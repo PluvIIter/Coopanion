@@ -13,6 +13,17 @@ import { FileWriteQueue, type AuxiliaryModelClient } from 'companion-runtime';
 import type { ExpressionGuard } from 'companion-expression';
 import type { MemoryEngine } from 'companion-memory';
 import { AntiRepeatLedger } from './anti-repeat.ts';
+import {
+  classifyScene,
+  classifyUnknownAppWithAi,
+  FocusSignalBus,
+  sanitizeSceneRules,
+  type ActivityScene,
+  type ForegroundWindowInfo,
+  type InputActivitySnapshot,
+  type SceneAppRule,
+  type SceneAssessment,
+} from './scene.ts';
 
 export interface ProactiveConfig {
   /** Master on/off toggle for proactive emotional outreach. */
@@ -31,6 +42,26 @@ export interface ProactiveConfig {
   breakReminder: boolean;
   /** Minutes of continuous activity before suggesting a short break. */
   breakMinutes: number;
+  /** When true, indefinitely defer all proactive outreach when keyboard + mouse + gamepad are idle >= `afkMinutes`. */
+  afkDeferEnabled: boolean;
+  /** Idle threshold (minutes) before entering `away` (infinite deferral). */
+  afkMinutes: number;
+  /** Enable 4-state scene awareness (distinguishing games/entertainment vs deep work vs casual vs away). */
+  sceneAwareEnabled: boolean;
+  /** Allow speaking during games/entertainment (including fullscreen games) with accelerated companion pacing. */
+  gameCompanionEnabled: boolean;
+  /** Cooldown multiplier applied in `entertainment_game` mode (0.15–1.0). */
+  gameCooldownMultiplier: number;
+  /** Minimum cooldown floor (minutes) in game companion mode so outreach stays lively without spamming. */
+  gameMinIntervalMinutes: number;
+  /** Automatically suppress proactive outreach during `deep_work` (IDEs, office, meetings, Pomodoro focus). */
+  workQuietEnabled: boolean;
+  /** Sliding window (seconds) used to gauge input activity intensity. */
+  intensityWindowSeconds: number;
+  /** Optional lightweight `recognition` AI classification + 6h cache for unknown desktop apps. */
+  aiSceneClassifierEnabled: boolean;
+  /** User-configured app/window classification rules (highest priority after AFK and plugin focus locks). */
+  sceneRules: SceneAppRule[];
 }
 
 export function defaultProactiveConfig(): ProactiveConfig {
@@ -43,6 +74,16 @@ export function defaultProactiveConfig(): ProactiveConfig {
     startupGreeting: true,
     breakReminder: true,
     breakMinutes: 90,
+    afkDeferEnabled: true,
+    afkMinutes: 3,
+    sceneAwareEnabled: true,
+    gameCompanionEnabled: true,
+    gameCooldownMultiplier: 0.4,
+    gameMinIntervalMinutes: 8,
+    workQuietEnabled: true,
+    intensityWindowSeconds: 30,
+    aiSceneClassifierEnabled: false,
+    sceneRules: [],
   };
 }
 
@@ -51,6 +92,8 @@ export type ProactiveReasonCode =
   | 'queued'
   | 'disabled'
   | 'quiet_hours'
+  | 'user_away'
+  | 'deep_work_quiet'
   | 'fullscreen_active'
   | 'user_busy'
   | 'cooldown_active'
@@ -67,10 +110,11 @@ export interface ProactiveOutcome {
   text?: string;
   topicKey?: string;
   directiveHitCount?: number;
+  scene?: ActivityScene;
 }
 
 export interface ProactiveCandidate {
-  kind: 'startup_greeting' | 'pinned_followup' | 'break_reminder' | 'gentle_checkin';
+  kind: 'startup_greeting' | 'pinned_followup' | 'break_reminder' | 'gentle_checkin' | 'game_companion';
   topicKey: string;
   /** Topic cooldown used consistently by BOTH `selectCandidate` and Hard Gate 2 (`undefined` = ledger 12h default). */
   topicCooldownMs?: number;
@@ -93,12 +137,20 @@ export interface ProactiveEngineDeps {
   deliver: (payload: { text: string; kind: ProactiveCandidate['kind']; topicKey: string }) => Promise<DeliverResult> | DeliverResult;
   /** Optional desktop activity snapshot reader — called ONLY when `privacyMode === false`. */
   readActivitySummary?: () => string | null;
-  /** Optional check returning true when a fullscreen app/game is currently focused (suppresses proactive outreach). */
+  /** Optional structured foreground window sensor (respects `includeTitle = !privacyMode`). */
+  readForegroundWindow?: (includeTitle: boolean) => ForegroundWindowInfo;
+  /** Optional full input activity sensor (keyboard + mouse + gamepad + intensity). */
+  readInputActivity?: (windowSec: number) => InputActivitySnapshot;
+  /** Optional check returning true when a fullscreen app/game is currently focused (fallback when `readForegroundWindow` is absent). */
   isFullscreenActive?: () => boolean;
-  /** Optional OS keyboard/mouse idle duration in ms (resets continuous desk timer after AFK >= 15 min). */
+  /** Optional OS keyboard/mouse idle duration in ms (fallback when `readInputActivity` is absent). */
   getSystemIdleMs?: () => number | null;
-  /** Optional check returning true when the user is currently typing or speaking into the mic (suppresses outreach). */
+  /** Optional check returning true when the user is actively speaking into the mic (blocks even in game companion mode). */
+  isVoiceActive?: () => boolean;
+  /** Optional check returning true when the user is currently typing or speaking into the mic (suppresses outreach in casual mode). */
   isUserBusy?: () => boolean;
+  /** Optional external plugin FocusSignal bus (defaults to a fresh internal bus). */
+  focusBus?: FocusSignalBus;
   now?: () => number;
 }
 
@@ -108,6 +160,12 @@ function clampInt(val: unknown, min: number, max: number, fallback: number): num
   const n = typeof val === 'number' ? val : Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function clampFloat(val: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n * 100) / 100));
 }
 
 /** Checks whether local hour falls inside `[startHour, endHour)` (supports midnight wrap like 23..8). */
@@ -122,7 +180,9 @@ export class ProactiveEngine {
   private readonly writer = new FileWriteQueue();
   private config: ProactiveConfig;
   readonly ledger: AntiRepeatLedger;
+  readonly focusBus: FocusSignalBus;
   private readonly now: () => number;
+  private readonly aiSceneCache = new Map<string, { scene: Exclude<ActivityScene, 'away'>; expiresAtMs: number }>();
 
   /** Monotonic counter bumped on every user message/speech/touch to detect round preemption. */
   private engagementSeq = 0;
@@ -145,6 +205,7 @@ export class ProactiveEngine {
     this.cfgFile = join(deps.dir, 'proactive_config.json');
     this.config = this.loadConfig();
     this.ledger = new AntiRepeatLedger(deps.dir);
+    this.focusBus = deps.focusBus ?? new FocusSignalBus();
     const startMs = this.now();
     this.launchedAt = startMs;
     this.lastUserActivityAt = startMs;
@@ -155,14 +216,22 @@ export class ProactiveEngine {
     const def = defaultProactiveConfig();
     if (!existsSync(this.cfgFile)) return def;
     try {
-      return { ...def, ...(JSON.parse(readFileSync(this.cfgFile, 'utf8')) as Partial<ProactiveConfig>) };
+      const parsed = JSON.parse(readFileSync(this.cfgFile, 'utf8')) as Partial<ProactiveConfig>;
+      return {
+        ...def,
+        ...parsed,
+        sceneRules: sanitizeSceneRules(parsed.sceneRules),
+      };
     } catch {
       return def;
     }
   }
 
   getConfig(): ProactiveConfig {
-    return { ...this.config };
+    return {
+      ...this.config,
+      sceneRules: this.config.sceneRules.map((r) => ({ ...r })),
+    };
   }
 
   updateConfig(patch: Partial<ProactiveConfig>): ProactiveConfig {
@@ -172,10 +241,20 @@ export class ProactiveEngine {
       ...(typeof patch.privacyMode === 'boolean' ? { privacyMode: patch.privacyMode } : {}),
       ...(typeof patch.startupGreeting === 'boolean' ? { startupGreeting: patch.startupGreeting } : {}),
       ...(typeof patch.breakReminder === 'boolean' ? { breakReminder: patch.breakReminder } : {}),
+      ...(typeof patch.afkDeferEnabled === 'boolean' ? { afkDeferEnabled: patch.afkDeferEnabled } : {}),
+      ...(typeof patch.sceneAwareEnabled === 'boolean' ? { sceneAwareEnabled: patch.sceneAwareEnabled } : {}),
+      ...(typeof patch.gameCompanionEnabled === 'boolean' ? { gameCompanionEnabled: patch.gameCompanionEnabled } : {}),
+      ...(typeof patch.workQuietEnabled === 'boolean' ? { workQuietEnabled: patch.workQuietEnabled } : {}),
+      ...(typeof patch.aiSceneClassifierEnabled === 'boolean' ? { aiSceneClassifierEnabled: patch.aiSceneClassifierEnabled } : {}),
       intervalMinutes: clampInt(patch.intervalMinutes, 5, 480, this.config.intervalMinutes),
       breakMinutes: clampInt(patch.breakMinutes, 20, 360, this.config.breakMinutes),
       quietStartHour: clampInt(patch.quietStartHour, 0, 23, this.config.quietStartHour),
       quietEndHour: clampInt(patch.quietEndHour, 0, 23, this.config.quietEndHour),
+      afkMinutes: clampInt(patch.afkMinutes, 1, 60, this.config.afkMinutes),
+      gameCooldownMultiplier: clampFloat(patch.gameCooldownMultiplier, 0.15, 1, this.config.gameCooldownMultiplier),
+      gameMinIntervalMinutes: clampInt(patch.gameMinIntervalMinutes, 2, 60, this.config.gameMinIntervalMinutes),
+      intensityWindowSeconds: clampInt(patch.intensityWindowSeconds, 10, 120, this.config.intensityWindowSeconds),
+      sceneRules: patch.sceneRules !== undefined ? sanitizeSceneRules(patch.sceneRules) : this.config.sceneRules,
     };
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`);
     this.config = next;
@@ -248,17 +327,82 @@ export class ProactiveEngine {
     this.pendingDelivery = null;
   }
 
+  private readWindowInfo(): ForegroundWindowInfo {
+    if (this.deps.readForegroundWindow) {
+      return this.deps.readForegroundWindow(!this.config.privacyMode);
+    }
+    const fullscreen = this.deps.isFullscreenActive?.() ?? false;
+    const title = this.config.privacyMode ? null : (this.deps.readActivitySummary?.() ?? null);
+    return {
+      title,
+      processName: null,
+      processPath: null,
+      fullscreen,
+      fullscreenKind: fullscreen ? 'borderless' : 'none',
+    };
+  }
+
+  private readInputSnapshot(): InputActivitySnapshot {
+    if (this.deps.readInputActivity) {
+      return this.deps.readInputActivity(this.config.intensityWindowSeconds);
+    }
+    const idleMs = this.deps.getSystemIdleMs?.() ?? null;
+    return {
+      idleMs,
+      keyboardMouseIdleMs: idleMs,
+      gamepadIdleMs: null,
+      gamepadActive: false,
+      intensity: idleMs !== null && idleMs < 5_000 ? 'medium' : 'idle',
+      activeTicksInWindow: 0,
+      windowSec: this.config.intensityWindowSeconds,
+    };
+  }
+
+  /** Computes live 4-state scene assessment (safe to call from status API & admission gate). */
+  assessCurrentScene(nowMs = this.now()): SceneAssessment {
+    return classifyScene({
+      windowInfo: this.readWindowInfo(),
+      input: this.readInputSnapshot(),
+      afkDeferEnabled: this.config.afkDeferEnabled,
+      afkMinutes: this.config.afkMinutes,
+      privacyMode: this.config.privacyMode,
+      rules: this.config.sceneRules,
+      focusLock: this.focusBus.getActiveLock(nowMs),
+      aiCache: this.aiSceneCache,
+      nowMs,
+    });
+  }
+
+  private computeEffectiveCooldownMinutes(scene?: SceneAssessment): number {
+    const mult = Math.min(4, 2 ** this.unansweredStreak);
+    let mins = this.config.intervalMinutes * mult;
+    if (
+      this.config.sceneAwareEnabled
+      && this.config.gameCompanionEnabled
+      && scene?.scene === 'entertainment_game'
+    ) {
+      mins = Math.round(mins * this.config.gameCooldownMultiplier);
+      if (scene.intensity === 'intense') {
+        mins = Math.round(mins * 0.75);
+      }
+      mins = Math.max(this.config.gameMinIntervalMinutes, mins);
+    }
+    return mins;
+  }
+
   getStatus(): {
     config: ProactiveConfig;
     unansweredStreak: number;
     effectiveCooldownMinutes: number;
+    currentScene: SceneAssessment;
     recentOutreach: ReturnType<AntiRepeatLedger['getRecent']>;
   } {
-    const mult = Math.min(4, 2 ** this.unansweredStreak);
+    const currentScene = this.assessCurrentScene();
     return {
       config: this.getConfig(),
       unansweredStreak: this.unansweredStreak,
-      effectiveCooldownMinutes: this.config.intervalMinutes * mult,
+      effectiveCooldownMinutes: this.computeEffectiveCooldownMinutes(currentScene),
+      currentScene,
       recentOutreach: this.ledger.getRecent(10),
     };
   }
@@ -273,8 +417,8 @@ export class ProactiveEngine {
     return true;
   }
 
-  /** Picks the highest-value proactive candidate right now, strictly honoring privacyMode & topic cooldowns. */
-  selectCandidate(nowMs: number, force = false): ProactiveCandidate | null {
+  /** Picks the highest-value proactive candidate right now, strictly honoring privacyMode, scene & topic cooldowns. */
+  selectCandidate(nowMs: number, force = false, scene?: SceneAssessment): ProactiveCandidate | null {
     // 1. Startup greeting (once per day/session; check ledger FIRST so relaunch within 12h never starves other candidates)
     if (this.config.startupGreeting && !this.greetingSentThisSession) {
       const localDay = new Intl.DateTimeFormat('en-CA').format(new Date(nowMs));
@@ -331,6 +475,27 @@ export class ProactiveEngine {
       }
     }
 
+    // 3.5 Game / Entertainment Companion Check-in (faster lively pacing when gaming/watching)
+    if (
+      this.config.sceneAwareEnabled
+      && this.config.gameCompanionEnabled
+      && scene?.scene === 'entertainment_game'
+    ) {
+      const gameCooldownMs = force ? 0 : Math.max(this.config.gameMinIntervalMinutes, 10) * 60_000;
+      if (!this.isTopicRejected('companion:game', nowMs, force) && this.ledger.check('game', 'companion:game', nowMs, gameCooldownMs).allowed) {
+        const what = scene.title || scene.processName || '正在玩游戏或看娱乐内容';
+        const paceNote = scene.intensity === 'intense'
+          ? '对方此刻操作非常密集，像在激战或关键时刻。说一句很短、轻快、不挡视线也不打断节奏的陪玩鼓励或自然吐槽。'
+          : '对方正在轻松娱乐或打游戏。用陪玩伴侣的口吻顺口搭一句简短有趣的话，不要说教、不要催休息。';
+        return {
+          kind: 'game_companion',
+          topicKey: 'companion:game',
+          topicCooldownMs: gameCooldownMs,
+          contextHint: `当前娱乐场景：${what}${scene.gamepadActive ? '（使用手柄中）' : ''}。${paceNote}`,
+        };
+      }
+    }
+
     // 4. Gentle Check-in (reads activity summary ONLY when privacyMode === false; stable key with 2h cooldown unless forced)
     const checkinCooldown = force ? 0 : 2 * 3600_000;
     const activity = this.config.privacyMode ? null : (this.deps.readActivitySummary?.() ?? null);
@@ -368,21 +533,79 @@ export class ProactiveEngine {
     if (this.inFlight || this.hasPendingDelivery()) return { ok: false, reasonCode: 'in_flight' };
     if (!this.config.enabled && !opts.force) return { ok: false, reasonCode: 'disabled' };
 
+    const windowInfo = this.readWindowInfo();
+    const inputSnap = this.readInputSnapshot();
+    let scene = classifyScene({
+      windowInfo,
+      input: inputSnap,
+      afkDeferEnabled: this.config.afkDeferEnabled,
+      afkMinutes: this.config.afkMinutes,
+      privacyMode: this.config.privacyMode,
+      rules: this.config.sceneRules,
+      focusLock: this.focusBus.getActiveLock(nowMs),
+      aiCache: this.aiSceneCache,
+      nowMs,
+    });
+
     if (!opts.force) {
       // Sync AFK state: if the OS has been idle >= 15 min (away/overnight), reset continuous desk session timer
-      const osIdleMs = this.deps.getSystemIdleMs?.() ?? null;
+      const osIdleMs = inputSnap.idleMs;
       if (osIdleMs !== null && osIdleMs >= 15 * 60_000) {
         this.sessionStartAt = nowMs;
       }
-      if (this.deps.isFullscreenActive?.()) {
-        return { ok: false, reasonCode: 'fullscreen_active' };
+
+      // 0a. Strict AFK infinite deferral (no keyboard, mouse, or gamepad activity >= afkMinutes)
+      if (this.config.afkDeferEnabled && scene.scene === 'away') {
+        return { ok: false, reasonCode: 'user_away', scene: 'away' };
       }
-      if (this.deps.isUserBusy?.()) {
-        return { ok: false, reasonCode: 'user_busy' };
+
+      // 0b. Optional AI classification for unknown apps when fallback hit (cached 6h per processName)
+      if (
+        this.config.sceneAwareEnabled
+        && this.config.aiSceneClassifierEnabled
+        && !this.config.privacyMode
+        && scene.source === 'fallback'
+        && windowInfo.processName
+      ) {
+        const key = windowInfo.processName.toLowerCase();
+        const aiScene = await classifyUnknownAppWithAi(this.deps.client, windowInfo, opts.signal);
+        if (aiScene) {
+          this.aiSceneCache.set(key, { scene: aiScene, expiresAtMs: this.now() + 6 * 3600_000 });
+          scene = { ...scene, scene: aiScene, source: 'ai_cache', reason: `AI 智能归类（${windowInfo.processName}）` };
+        }
       }
+
+      // 0c. Scene-aware admission vs legacy fullscreen/busy rules
+      if (this.config.sceneAwareEnabled) {
+        if (scene.scene === 'deep_work' && this.config.workQuietEnabled) {
+          return { ok: false, reasonCode: 'deep_work_quiet', scene: 'deep_work' };
+        }
+        if (scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) {
+          // In game companion mode, allow fullscreen & intense gameplay; ONLY pause if user is actively speaking into mic
+          if (this.deps.isVoiceActive?.()) {
+            return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
+          }
+        } else {
+          // Unknown fullscreen app (not recognized as a game) or gameCompanion disabled -> respect fullscreen
+          if (windowInfo.fullscreen) {
+            return { ok: false, reasonCode: 'fullscreen_active', scene: scene.scene };
+          }
+          if (this.deps.isVoiceActive?.() || this.deps.isUserBusy?.()) {
+            return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
+          }
+        }
+      } else {
+        if (windowInfo.fullscreen) {
+          return { ok: false, reasonCode: 'fullscreen_active', scene: scene.scene };
+        }
+        if (this.deps.isVoiceActive?.() || this.deps.isUserBusy?.()) {
+          return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
+        }
+      }
+
       const hour = new Date(nowMs).getHours();
       if (isWithinQuietHours(hour, this.config.quietStartHour, this.config.quietEndHour)) {
-        return { ok: false, reasonCode: 'quiet_hours' };
+        return { ok: false, reasonCode: 'quiet_hours', scene: scene.scene };
       }
       // Startup greeting fires shortly after launch (>= 15s warm-up) ONLY if no outreach has succeeded yet,
       // no rejection backoff is active, and today's greeting has neither been sent nor rejected
@@ -407,19 +630,18 @@ export class ProactiveEngine {
       }
       if (!startupGreetingReady) {
         if (nowMs < this.nextAttemptAt) {
-          return { ok: false, reasonCode: 'cooldown_active' };
+          return { ok: false, reasonCode: 'cooldown_active', scene: scene.scene };
         }
-        const mult = Math.min(4, 2 ** this.unansweredStreak);
-        const cooldownMs = this.config.intervalMinutes * mult * 60_000;
+        const cooldownMs = this.computeEffectiveCooldownMinutes(scene) * 60_000;
         const sinceLast = nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt);
         if (sinceLast < cooldownMs) {
-          return { ok: false, reasonCode: 'cooldown_active' };
+          return { ok: false, reasonCode: 'cooldown_active', scene: scene.scene };
         }
       }
     }
 
-    const candidate = this.selectCandidate(nowMs, opts.force);
-    if (!candidate) return { ok: false, reasonCode: 'no_candidate' };
+    const candidate = this.selectCandidate(nowMs, opts.force, scene);
+    if (!candidate) return { ok: false, reasonCode: 'no_candidate', scene: scene.scene };
 
     this.inFlight = true;
     const expectedSeq = this.engagementSeq;

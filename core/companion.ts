@@ -526,6 +526,14 @@ export async function main(): Promise<void> {
     },
   };
   const desktopSensors = createDesktopSensors();
+  desktopSensors.start();
+  const isVoiceActive = () => {
+    const voice = (pet as DesktopPetWorld | null)?.voiceState() as {
+      enabled?: boolean;
+      input?: { mode?: string; open?: boolean; talking?: boolean };
+    } | undefined;
+    return voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true));
+  };
   const COMPANION_BRAIN = companionBrainDefinition({
     deployDir,
     getWorkspaceDir: () => resolvedMemoryDir,
@@ -539,17 +547,13 @@ export async function main(): Promise<void> {
         && petSt?.onDesktop === true;
     },
     readActivitySummary: () => desktopSensors.readForegroundSummary(),
+    readForegroundWindow: (includeTitle) => desktopSensors.readForegroundWindow(includeTitle),
+    readInputActivity: (windowSec) => desktopSensors.readInputActivity(windowSec),
     isFullscreenActive: () => desktopSensors.isFullscreenActive(),
     getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
+    isVoiceActive,
     isUserBusy: () => {
-      const voice = (pet as DesktopPetWorld | null)?.voiceState() as {
-        enabled?: boolean;
-        input?: { mode?: string; open?: boolean; talking?: boolean };
-      } | undefined;
-      // Only treat voice as busy when ASR is enabled AND the user is actively speaking (never permanently busy in `always` mode)
-      if (voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true))) {
-        return true;
-      }
+      if (isVoiceActive()) return true;
       const idleMs = desktopSensors.getSystemIdleMs();
       return idleMs !== null && idleMs < 5_000;
     },
@@ -717,6 +721,7 @@ export async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     try {
+      desktopSensors.stop();
       const report = await bot.shutdown(reason);
       await tierStore.flush();
       await coo?.flushCommits(5_000);

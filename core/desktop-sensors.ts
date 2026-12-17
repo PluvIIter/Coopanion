@@ -1,27 +1,45 @@
 /**
- * Lightweight, privacy-respecting desktop activity & anti-disturb sensors for the Proactive Engine.
+ * Lightweight, privacy-respecting desktop activity, gamepad & scene sensors for the Proactive Engine.
  *
- * - Windows (`win32`): Win32 `user32.dll` / `kernel32.dll` / `shell32.dll` via `koffi` (zero process spawn).
- *   Uses BOTH `SHQueryUserNotificationState` (D3D fullscreen / presentation / busy) AND exact `WS_CAPTION`
- *   borderless-fullscreen monitor bounds check (`(style & WS_CAPTION) === WS_CAPTION`).
+ * - Windows (`win32`): Win32 `user32.dll` / `kernel32.dll` / `shell32.dll` / `xinput1_4.dll` / `winmm.dll` via `koffi`
+ *   (zero process spawn):
+ *   - Keyboard & mouse idle via `GetLastInputInfo` + `GetTickCount`
+ *   - Gamepad activity via `XInputGetState` (controllers 0–3) with `joyGetPosEx` DirectInput fallback
+ *   - Sliding-window input intensity (`idle` | `low` | `medium` | `intense`) via a 1 Hz in-memory ring buffer
+ *   - Exact fullscreen kind (`d3d_game` | `presentation` | `borderless` | `none`) via `SHQueryUserNotificationState` + monitor bounds
+ *   - Foreground window title + executable name/path via `QueryFullProcessImageNameW` (ONLY when `includeTitle === true`)
  * - macOS (`darwin`) & Linux (`linux`): non-blocking background cached refresh (never blocks event loop).
  *
  * Privacy invariant:
- * - `readForegroundSummary()` is called ONLY by `ProactiveEngine` when `privacyMode === false`.
- * - Never captures screenshots or keystrokes; reads only the active window title (max 80 chars).
+ * - Window title and executable path are NEVER queried when `includeTitle === false` (`privacyMode === true`).
  */
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
+import { basename } from 'node:path';
+import type {
+  ForegroundWindowInfo,
+  FullscreenKind,
+  InputActivitySnapshot,
+  InputIntensityLevel,
+} from 'companion-proactive';
 
 const require = createRequire(import.meta.url);
 
 export interface DesktopSensors {
+  /** Starts lightweight 1 Hz background input/gamepad intensity sampler (idempotent). */
+  start(): void;
+  /** Stops background sampler cleanly on shutdown. */
+  stop(): void;
   /** Returns a brief sanitized foreground window title (excluding desktop/own windows), or null. */
   readForegroundSummary(): string | null;
+  /** Returns structured foreground window info; strictly omits title/process when `includeTitle === false`. */
+  readForegroundWindow(includeTitle: boolean): ForegroundWindowInfo;
   /** Returns true when a fullscreen app/game/presentation covers the foreground monitor. */
   isFullscreenActive(): boolean;
-  /** Returns milliseconds since the last OS keyboard/mouse input, or null if unavailable. */
+  /** Returns combined milliseconds since the last keyboard/mouse/gamepad input, or null if unavailable. */
   getSystemIdleMs(): number | null;
+  /** Returns combined input activity snapshot (keyboard + mouse + gamepad + intensity within `windowSec`). */
+  readInputActivity(windowSec?: number): InputActivitySnapshot;
 }
 
 const DESKTOP_CLASSES = new Set([
@@ -32,6 +50,9 @@ const DESKTOP_CLASSES = new Set([
   'Windows.UI.Core.CoreWindow',
 ]);
 const OWN_WINDOW_RE = /^(?:coopanion|desktop pet|electron)$/i;
+const GAMEPAD_ACTIVE_WINDOW_MS = 90_000;
+const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+const JOY_RETURNALL = 0x000000ff;
 
 interface Win32Api {
   GetForegroundWindow(): bigint | number;
@@ -41,9 +62,15 @@ interface Win32Api {
   GetWindowRect(hwnd: bigint | number, rect: Buffer): number;
   MonitorFromWindow(hwnd: bigint | number, flags: number): bigint | number;
   GetMonitorInfoW(monitor: bigint | number, info: Buffer): number;
+  GetWindowThreadProcessId(hwnd: bigint | number, pidOut: Buffer): number;
   GetLastInputInfo(plii: Buffer): number;
   GetTickCount(): number;
+  OpenProcess(access: number, inherit: number, pid: number): bigint | number;
+  QueryFullProcessImageNameW(handle: bigint | number, flags: number, buf: Buffer, sizeInOut: Buffer): number;
+  CloseHandle(handle: bigint | number): number;
   SHQueryUserNotificationState?: (stateOut: Buffer) => number;
+  XInputGetState?: (userIndex: number, stateOut: Buffer) => number;
+  joyGetPosEx?: (joyId: number, infoOut: Buffer) => number;
 }
 
 let cachedWin32: Win32Api | null | undefined;
@@ -53,7 +80,6 @@ function requireKoffi(): { load(lib: string): { func(sig: string): (...args: unk
   try {
     return require('koffi') as { load(lib: string): { func(sig: string): (...args: unknown[]) => unknown } };
   } catch (rootErr) {
-    // Fallback resolution via workspace package in case pnpm hasn't hoisted koffi into root
     try {
       const petEntry = require.resolve('cortico-world-desktop-pet');
       return createRequire(petEntry)('koffi') as { load(lib: string): { func(sig: string): (...args: unknown[]) => unknown } };
@@ -80,6 +106,22 @@ function loadWin32(): Win32Api | null {
     } catch {
       queryNotif = undefined;
     }
+    let xinputGetState: Win32Api['XInputGetState'];
+    for (const dll of ['xinput1_4.dll', 'xinput1_3.dll', 'xinput9_1_0.dll']) {
+      try {
+        const mod = koffi.load(dll);
+        xinputGetState = mod.func('uint32_t __stdcall XInputGetState(uint32_t dwUserIndex, void *pState)') as Win32Api['XInputGetState'];
+        break;
+      } catch { /* try next XInput version */ }
+    }
+    let joyGetPosEx: Win32Api['joyGetPosEx'];
+    try {
+      const winmm = koffi.load('winmm.dll');
+      joyGetPosEx = winmm.func('uint32_t __stdcall joyGetPosEx(uint32_t uJoyID, void *pji)') as Win32Api['joyGetPosEx'];
+    } catch {
+      joyGetPosEx = undefined;
+    }
+
     cachedWin32 = {
       GetForegroundWindow: user32.func('intptr_t __stdcall GetForegroundWindow()') as Win32Api['GetForegroundWindow'],
       GetWindowTextW: user32.func('int __stdcall GetWindowTextW(intptr_t hwnd, void *buf, int maxCount)') as Win32Api['GetWindowTextW'],
@@ -88,9 +130,15 @@ function loadWin32(): Win32Api | null {
       GetWindowRect: user32.func('int __stdcall GetWindowRect(intptr_t hwnd, void *rect)') as Win32Api['GetWindowRect'],
       MonitorFromWindow: user32.func('intptr_t __stdcall MonitorFromWindow(intptr_t hwnd, uint32_t flags)') as Win32Api['MonitorFromWindow'],
       GetMonitorInfoW: user32.func('int __stdcall GetMonitorInfoW(intptr_t monitor, void *info)') as Win32Api['GetMonitorInfoW'],
+      GetWindowThreadProcessId: user32.func('uint32_t __stdcall GetWindowThreadProcessId(intptr_t hwnd, void *lpdwProcessId)') as Win32Api['GetWindowThreadProcessId'],
       GetLastInputInfo: user32.func('int __stdcall GetLastInputInfo(void *plii)') as Win32Api['GetLastInputInfo'],
       GetTickCount: kernel32.func('uint32_t __stdcall GetTickCount()') as Win32Api['GetTickCount'],
+      OpenProcess: kernel32.func('intptr_t __stdcall OpenProcess(uint32_t dwDesiredAccess, int bInheritHandle, uint32_t dwProcessId)') as Win32Api['OpenProcess'],
+      QueryFullProcessImageNameW: kernel32.func('int __stdcall QueryFullProcessImageNameW(intptr_t hProcess, uint32_t dwFlags, void *lpExeName, void *lpdwSize)') as Win32Api['QueryFullProcessImageNameW'],
+      CloseHandle: kernel32.func('int __stdcall CloseHandle(intptr_t hObject)') as Win32Api['CloseHandle'],
       SHQueryUserNotificationState: queryNotif,
+      XInputGetState: xinputGetState,
+      joyGetPosEx,
     };
   } catch (err) {
     if (!loggedLoadFailure) {
@@ -123,6 +171,14 @@ function sanitizeTitle(raw: string | null): string | null {
   return title.length > 80 ? `${title.slice(0, 77)}...` : title;
 }
 
+function computeIntensity(activeTicks: number, windowSec: number): InputIntensityLevel {
+  const ratio = activeTicks / Math.max(1, windowSec);
+  if (activeTicks === 0) return 'idle';
+  if (ratio >= 0.65) return 'intense';
+  if (ratio >= 0.25) return 'medium';
+  return 'low';
+}
+
 /**
  * Non-blocking cached probe for macOS & Linux so sync sensor reads never stall the event loop.
  * Strictly separates `refreshFullscreen()` from `refreshForeground()` so `privacyMode === true`
@@ -131,6 +187,7 @@ function sanitizeTitle(raw: string | null): string | null {
 function createUnixSensors(): DesktopSensors {
   let cachedIdleMs: number | null = null;
   let cachedTitle: string | null = null;
+  let cachedProc: string | null = null;
   let cachedFullscreen = false;
   let lastIdleAt = 0;
   let lastFgAt = 0;
@@ -139,6 +196,8 @@ function createUnixSensors(): DesktopSensors {
   let fgPending = false;
   let fsPending = false;
   const TTL_MS = 4_000;
+  const activeTimestamps: number[] = [];
+  let timer: ReturnType<typeof setInterval> | null = null;
 
   const refreshIdle = () => {
     if (idlePending || Date.now() - lastIdleAt < TTL_MS) return;
@@ -153,10 +212,16 @@ function createUnixSensors(): DesktopSensors {
           const n = out ? Number(out) : NaN;
           return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
         });
-    void task.then((v) => { cachedIdleMs = v; }).finally(() => { idlePending = false; });
+    void task.then((v) => {
+      cachedIdleMs = v;
+      if (v !== null && v < 1500) {
+        const now = Date.now();
+        activeTimestamps.push(now);
+        while (activeTimestamps.length > 0 && now - activeTimestamps[0]! > 120_000) activeTimestamps.shift();
+      }
+    }).finally(() => { idlePending = false; });
   };
 
-  /** Fullscreen-only probe: NEVER reads window titles or application names (safe under `privacyMode === true`). */
   const refreshFullscreen = () => {
     if (fsPending || Date.now() - lastFsAt < TTL_MS) return;
     fsPending = true;
@@ -177,7 +242,6 @@ function createUnixSensors(): DesktopSensors {
     void task.finally(() => { fsPending = false; });
   };
 
-  /** Foreground title probe: ONLY triggered when `readForegroundSummary()` is called (i.e. `privacyMode === false`). */
   const refreshForeground = () => {
     if (fgPending || Date.now() - lastFgAt < TTL_MS) return;
     fgPending = true;
@@ -187,6 +251,7 @@ function createUnixSensors(): DesktopSensors {
           '-e',
           'tell application "System Events" to return name of (first application process whose frontmost is true)',
         ]).then((out) => {
+          cachedProc = out?.trim() || null;
           cachedTitle = sanitizeTitle(out);
         })
       : execQuick('xdotool', ['getactivewindow', 'getwindowname']).then((out) => {
@@ -196,9 +261,28 @@ function createUnixSensors(): DesktopSensors {
   };
 
   return {
+    start() {
+      if (timer) return;
+      timer = setInterval(refreshIdle, 4_000);
+      timer.unref();
+    },
+    stop() {
+      if (timer) { clearInterval(timer); timer = null; }
+    },
     readForegroundSummary(): string | null {
       refreshForeground();
       return cachedTitle;
+    },
+    readForegroundWindow(includeTitle: boolean): ForegroundWindowInfo {
+      refreshFullscreen();
+      if (includeTitle) refreshForeground();
+      return {
+        title: includeTitle ? cachedTitle : null,
+        processName: includeTitle ? cachedProc : null,
+        processPath: null,
+        fullscreen: cachedFullscreen,
+        fullscreenKind: cachedFullscreen ? 'borderless' : 'none',
+      };
     },
     isFullscreenActive(): boolean {
       refreshFullscreen();
@@ -207,6 +291,21 @@ function createUnixSensors(): DesktopSensors {
     getSystemIdleMs(): number | null {
       refreshIdle();
       return cachedIdleMs;
+    },
+    readInputActivity(windowSec = 30): InputActivitySnapshot {
+      refreshIdle();
+      const clampedSec = Math.max(10, Math.min(120, Math.round(windowSec)));
+      const cutoff = Date.now() - clampedSec * 1000;
+      const ticks = activeTimestamps.filter((t) => t >= cutoff).length;
+      return {
+        idleMs: cachedIdleMs,
+        keyboardMouseIdleMs: cachedIdleMs,
+        gamepadIdleMs: null,
+        gamepadActive: false,
+        intensity: computeIntensity(ticks * 4, clampedSec),
+        activeTicksInWindow: ticks,
+        windowSec: clampedSec,
+      };
     },
   };
 }
@@ -221,79 +320,261 @@ export function createDesktopSensors(): DesktopSensors {
   const MONITOR_DEFAULTTONEAREST = 2;
   const MONITORINFO_BYTES = 40;
   // QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4
-  const QUNS_FULLSCREEN_STATES = new Set([2, 3, 4]);
+  const QUNS_BUSY = 2;
+  const QUNS_D3D_FULLSCREEN = 3;
+  const QUNS_PRESENTATION = 4;
+
+  // Gamepad tracking state (XInput packet numbers + DirectInput fallback hash)
+  const lastXInputPackets = new Map<number, number>();
+  const lastJoySignatures = new Map<number, string>();
+  let lastGamepadActivityAt = 0;
+
+  // 1 Hz sliding activity bucket timestamps (epoch ms, kept up to 120s)
+  const activeSeconds: number[] = [];
+  let lastSampledBucket = 0;
+  let samplerTimer: ReturnType<typeof setInterval> | null = null;
+
+  const readKbMouseIdleMs = (api: Win32Api): number | null => {
+    try {
+      const lii = Buffer.alloc(8);
+      lii.writeUInt32LE(8, 0);
+      if (!api.GetLastInputInfo(lii)) return null;
+      const lastTick = lii.readUInt32LE(4);
+      const nowTick = api.GetTickCount() >>> 0;
+      return (nowTick - lastTick) >>> 0;
+    } catch {
+      return null;
+    }
+  };
+
+  const pollGamepads = (api: Win32Api, nowMs: number): boolean => {
+    let sawChange = false;
+    let xinputConnected = false;
+
+    // 1. XInput (Xbox / Steam Input / DS4Windows controllers 0..3)
+    if (api.XInputGetState) {
+      const stateBuf = Buffer.alloc(16);
+      for (let i = 0; i < 4; i++) {
+        try {
+          if (api.XInputGetState(i, stateBuf) === 0) {
+            xinputConnected = true;
+            const packet = stateBuf.readUInt32LE(0);
+            const prev = lastXInputPackets.get(i);
+            if (prev !== undefined && prev !== packet) {
+              sawChange = true;
+            }
+            lastXInputPackets.set(i, packet);
+          } else {
+            lastXInputPackets.delete(i);
+          }
+        } catch { /* ignore individual slot errors */ }
+      }
+    }
+
+    // 2. DirectInput / legacy winmm `joyGetPosEx` fallback when no XInput controller is connected
+    if (!xinputConnected && api.joyGetPosEx) {
+      const joyBuf = Buffer.alloc(52);
+      for (let i = 0; i < 2; i++) {
+        try {
+          joyBuf.fill(0);
+          joyBuf.writeUInt32LE(52, 0); // dwSize
+          joyBuf.writeUInt32LE(JOY_RETURNALL, 4); // dwFlags
+          if (api.joyGetPosEx(i, joyBuf) === 0) {
+            // Quantize analog axes to avoid resting stick drift noise, keep exact button bitmask (offset 32)
+            const x = joyBuf.readUInt32LE(8) >> 11;
+            const y = joyBuf.readUInt32LE(12) >> 11;
+            const z = joyBuf.readUInt32LE(16) >> 11;
+            const r = joyBuf.readUInt32LE(20) >> 11;
+            const buttons = joyBuf.readUInt32LE(32);
+            const pov = joyBuf.readUInt32LE(40);
+            const sig = `${x}:${y}:${z}:${r}:${buttons}:${pov}`;
+            const prev = lastJoySignatures.get(i);
+            if (prev !== undefined && prev !== sig) {
+              sawChange = true;
+            }
+            lastJoySignatures.set(i, sig);
+          } else {
+            lastJoySignatures.delete(i);
+          }
+        } catch { /* ignore */ }
+      }
+    }
+
+    if (sawChange) {
+      lastGamepadActivityAt = nowMs;
+    }
+    return sawChange;
+  };
+
+  const sampleOnce = () => {
+    const api = loadWin32();
+    if (!api) return;
+    const nowMs = Date.now();
+    const kbIdle = readKbMouseIdleMs(api);
+    const padMoved = pollGamepads(api, nowMs);
+    const bucket = Math.floor(nowMs / 1000);
+    if (bucket !== lastSampledBucket && ((kbIdle !== null && kbIdle < 1200) || padMoved)) {
+      lastSampledBucket = bucket;
+      activeSeconds.push(nowMs);
+      while (activeSeconds.length > 0 && nowMs - activeSeconds[0]! > 120_000) {
+        activeSeconds.shift();
+      }
+    }
+  };
+
+  const detectFullscreenKind = (api: Win32Api, hwnd: bigint | number): FullscreenKind => {
+    if (api.SHQueryUserNotificationState) {
+      const stateBuf = Buffer.alloc(4);
+      const hr = api.SHQueryUserNotificationState(stateBuf);
+      if (hr === 0) {
+        const st = stateBuf.readInt32LE(0);
+        if (st === QUNS_D3D_FULLSCREEN) return 'd3d_game';
+        if (st === QUNS_PRESENTATION) return 'presentation';
+        if (st === QUNS_BUSY) return 'borderless';
+      }
+    }
+    if (!hwnd || BigInt(hwnd) === 0n) return 'none';
+    const clsBuf = Buffer.alloc(128);
+    const clsLen = api.GetClassNameW(hwnd, clsBuf, 64);
+    if (DESKTOP_CLASSES.has(readUtf16(clsBuf, clsLen))) return 'none';
+
+    const style = api.GetWindowLongW(hwnd, GWL_STYLE);
+    if ((style & WS_CAPTION) === WS_CAPTION) return 'none';
+
+    const monitor = api.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!monitor || BigInt(monitor) === 0n) return 'none';
+    const rect = Buffer.alloc(16);
+    const info = Buffer.alloc(MONITORINFO_BYTES);
+    info.writeUInt32LE(MONITORINFO_BYTES, 0);
+    if (!api.GetWindowRect(hwnd, rect) || !api.GetMonitorInfoW(monitor, info)) return 'none';
+    const covers = rect.readInt32LE(0) <= info.readInt32LE(4)
+      && rect.readInt32LE(4) <= info.readInt32LE(8)
+      && rect.readInt32LE(8) >= info.readInt32LE(12)
+      && rect.readInt32LE(12) >= info.readInt32LE(16);
+    return covers ? 'borderless' : 'none';
+  };
+
+  const readProcessPath = (api: Win32Api, hwnd: bigint | number): { processName: string | null; processPath: string | null } => {
+    try {
+      const pidBuf = Buffer.alloc(4);
+      api.GetWindowThreadProcessId(hwnd, pidBuf);
+      const pid = pidBuf.readUInt32LE(0);
+      if (!pid) return { processName: null, processPath: null };
+      const handle = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+      if (!handle || BigInt(handle) === 0n) return { processName: null, processPath: null };
+      try {
+        const pathBuf = Buffer.alloc(1024);
+        const sizeBuf = Buffer.alloc(4);
+        sizeBuf.writeUInt32LE(512, 0);
+        if (!api.QueryFullProcessImageNameW(handle, 0, pathBuf, sizeBuf)) {
+          return { processName: null, processPath: null };
+        }
+        const chars = sizeBuf.readUInt32LE(0);
+        const fullPath = readUtf16(pathBuf, chars);
+        if (!fullPath) return { processName: null, processPath: null };
+        const exe = basename(fullPath);
+        if (OWN_WINDOW_RE.test(exe.replace(/\.exe$/i, ''))) {
+          return { processName: null, processPath: null };
+        }
+        return { processName: exe || null, processPath: fullPath };
+      } finally {
+        api.CloseHandle(handle);
+      }
+    } catch {
+      return { processName: null, processPath: null };
+    }
+  };
+
+  const readInputActivity = (windowSec = 30): InputActivitySnapshot => {
+    const api = loadWin32();
+    const clampedSec = Math.max(10, Math.min(120, Math.round(windowSec)));
+    if (!api) {
+      return {
+        idleMs: null,
+        keyboardMouseIdleMs: null,
+        gamepadIdleMs: null,
+        gamepadActive: false,
+        intensity: 'idle',
+        activeTicksInWindow: 0,
+        windowSec: clampedSec,
+      };
+    }
+    const nowMs = Date.now();
+    const kbIdle = readKbMouseIdleMs(api);
+    pollGamepads(api, nowMs);
+    const gamepadIdleMs = lastGamepadActivityAt > 0 ? Math.max(0, nowMs - lastGamepadActivityAt) : null;
+    const gamepadActive = gamepadIdleMs !== null && gamepadIdleMs <= GAMEPAD_ACTIVE_WINDOW_MS;
+    const idleMs = kbIdle === null
+      ? gamepadIdleMs
+      : (gamepadIdleMs === null ? kbIdle : Math.min(kbIdle, gamepadIdleMs));
+    const cutoff = nowMs - clampedSec * 1000;
+    const ticks = activeSeconds.filter((t) => t >= cutoff).length;
+    return {
+      idleMs,
+      keyboardMouseIdleMs: kbIdle,
+      gamepadIdleMs,
+      gamepadActive,
+      intensity: computeIntensity(ticks, clampedSec),
+      activeTicksInWindow: ticks,
+      windowSec: clampedSec,
+    };
+  };
 
   return {
-    readForegroundSummary(): string | null {
-      const api = loadWin32();
-      if (!api) return null;
-      try {
-        const hwnd = api.GetForegroundWindow();
-        if (!hwnd || BigInt(hwnd) === 0n) return null;
-        const clsBuf = Buffer.alloc(128);
-        const clsLen = api.GetClassNameW(hwnd, clsBuf, 64);
-        const cls = readUtf16(clsBuf, clsLen);
-        if (DESKTOP_CLASSES.has(cls)) return null;
-
-        const titleBuf = Buffer.alloc(512);
-        const len = api.GetWindowTextW(hwnd, titleBuf, 256);
-        return sanitizeTitle(readUtf16(titleBuf, len));
-      } catch {
-        return null;
+    start() {
+      if (samplerTimer) return;
+      sampleOnce();
+      samplerTimer = setInterval(sampleOnce, 1_000);
+      samplerTimer.unref();
+    },
+    stop() {
+      if (samplerTimer) {
+        clearInterval(samplerTimer);
+        samplerTimer = null;
       }
     },
-
+    readForegroundSummary(): string | null {
+      return this.readForegroundWindow(true).title;
+    },
+    readForegroundWindow(includeTitle: boolean): ForegroundWindowInfo {
+      const api = loadWin32();
+      if (!api) {
+        return { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      }
+      try {
+        const hwnd = api.GetForegroundWindow();
+        const fsKind = detectFullscreenKind(api, hwnd);
+        const fullscreen = fsKind !== 'none';
+        if (!includeTitle || !hwnd || BigInt(hwnd) === 0n) {
+          return { title: null, processName: null, processPath: null, fullscreen, fullscreenKind: fsKind };
+        }
+        const clsBuf = Buffer.alloc(128);
+        const clsLen = api.GetClassNameW(hwnd, clsBuf, 64);
+        if (DESKTOP_CLASSES.has(readUtf16(clsBuf, clsLen))) {
+          return { title: null, processName: null, processPath: null, fullscreen, fullscreenKind: fsKind };
+        }
+        const titleBuf = Buffer.alloc(512);
+        const len = api.GetWindowTextW(hwnd, titleBuf, 256);
+        const title = sanitizeTitle(readUtf16(titleBuf, len));
+        const { processName, processPath } = readProcessPath(api, hwnd);
+        return { title, processName, processPath, fullscreen, fullscreenKind: fsKind };
+      } catch {
+        return { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      }
+    },
     isFullscreenActive(): boolean {
       const api = loadWin32();
       if (!api) return false;
       try {
-        // 1. OS notification state catches exclusive D3D fullscreen games & presentation mode directly
-        if (api.SHQueryUserNotificationState) {
-          const stateBuf = Buffer.alloc(4);
-          const hr = api.SHQueryUserNotificationState(stateBuf);
-          if (hr === 0 && QUNS_FULLSCREEN_STATES.has(stateBuf.readInt32LE(0))) {
-            return true;
-          }
-        }
-        // 2. Borderless fullscreen monitor coverage check (strict WS_CAPTION = WS_BORDER | WS_DLGFRAME)
         const hwnd = api.GetForegroundWindow();
-        if (!hwnd || BigInt(hwnd) === 0n) return false;
-        const clsBuf = Buffer.alloc(128);
-        const clsLen = api.GetClassNameW(hwnd, clsBuf, 64);
-        if (DESKTOP_CLASSES.has(readUtf16(clsBuf, clsLen))) return false;
-
-        const style = api.GetWindowLongW(hwnd, GWL_STYLE);
-        // Only reject standard captioned windows (both WS_BORDER and WS_DLGFRAME set); borderless fullscreen games may retain WS_BORDER
-        if ((style & WS_CAPTION) === WS_CAPTION) return false;
-
-        const monitor = api.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        if (!monitor || BigInt(monitor) === 0n) return false;
-        const rect = Buffer.alloc(16);
-        const info = Buffer.alloc(MONITORINFO_BYTES);
-        info.writeUInt32LE(MONITORINFO_BYTES, 0);
-        if (!api.GetWindowRect(hwnd, rect) || !api.GetMonitorInfoW(monitor, info)) return false;
-        return rect.readInt32LE(0) <= info.readInt32LE(4)
-          && rect.readInt32LE(4) <= info.readInt32LE(8)
-          && rect.readInt32LE(8) >= info.readInt32LE(12)
-          && rect.readInt32LE(12) >= info.readInt32LE(16);
+        return detectFullscreenKind(api, hwnd) !== 'none';
       } catch {
         return false;
       }
     },
-
     getSystemIdleMs(): number | null {
-      const api = loadWin32();
-      if (!api) return null;
-      try {
-        const lii = Buffer.alloc(8);
-        lii.writeUInt32LE(8, 0);
-        if (!api.GetLastInputInfo(lii)) return null;
-        const lastTick = lii.readUInt32LE(4);
-        const nowTick = api.GetTickCount() >>> 0;
-        return (nowTick - lastTick) >>> 0;
-      } catch {
-        return null;
-      }
+      return readInputActivity(30).idleMs;
     },
+    readInputActivity,
   };
 }

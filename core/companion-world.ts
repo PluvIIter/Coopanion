@@ -26,7 +26,13 @@ import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSect
 import { BackgroundQueue, type AuxiliaryModelClient } from 'companion-runtime';
 import { ExpressionGuard, type ExpressionConfig } from 'companion-expression';
 import { MemoryEngine, type WorkshopAction } from 'companion-memory';
-import { ProactiveEngine, type ProactiveConfig } from 'companion-proactive';
+import {
+  FocusSignalBus,
+  ProactiveEngine,
+  type ForegroundWindowInfo,
+  type InputActivitySnapshot,
+  type ProactiveConfig,
+} from 'companion-proactive';
 import type { CompanionBrainBridge } from './persona.ts';
 
 export const COMPANION_BRAIN_ID = 'companion-brain';
@@ -77,12 +83,20 @@ export interface CompanionBrainAssembly {
   reloadPrefix: () => Promise<void>;
   /** Optional desktop activity summary (called ONLY when proactive privacyMode is false). */
   readActivitySummary?: () => string | null;
+  /** Optional structured foreground window sensor (strictly respects `includeTitle`). */
+  readForegroundWindow?: (includeTitle: boolean) => ForegroundWindowInfo;
+  /** Optional full keyboard/mouse/gamepad + intensity sensor. */
+  readInputActivity?: (windowSec: number) => InputActivitySnapshot;
   /** Optional fullscreen application/game detector. */
   isFullscreenActive?: () => boolean;
-  /** Optional OS keyboard/mouse idle duration in ms (used for AFK break-reminder reset & idle habitual mining). */
+  /** Optional OS keyboard/mouse/gamepad idle duration in ms (used for AFK deferral & idle habitual mining). */
   getSystemIdleMs?: () => number | null;
+  /** Optional check returning true when the user is actively speaking into the mic. */
+  isVoiceActive?: () => boolean;
   /** Optional user typing/recording busy detector. */
   isUserBusy?: () => boolean;
+  /** Shared plugin FocusSignal bus (used by Pomodoro & future focus plugins). */
+  focusBus?: FocusSignalBus;
   /** Optional Layer 0 auxiliary tiers RPC (decouples `#/models` from `NoticeWorld`). */
   tiers?: {
     get: () => unknown;
@@ -152,9 +166,13 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       expression: this.expression,
       client: a.client,
       readActivitySummary: a.readActivitySummary,
+      readForegroundWindow: a.readForegroundWindow,
+      readInputActivity: a.readInputActivity,
       isFullscreenActive: a.isFullscreenActive,
       getSystemIdleMs: a.getSystemIdleMs,
+      isVoiceActive: a.isVoiceActive,
       isUserBusy: a.isUserBusy,
+      focusBus: a.focusBus,
       deliver: (payload) => {
         if (!this.host || !this.running || !this.loopIdle) return false;
         if (this.a.canDeliverProactive && !this.a.canDeliverProactive()) return false;

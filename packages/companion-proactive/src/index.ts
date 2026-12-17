@@ -4,6 +4,24 @@ export {
 } from './anti-repeat.ts';
 
 export {
+  classifyScene,
+  classifyUnknownAppWithAi,
+  FocusSignalBus,
+  sanitizeSceneRules,
+  type ActivityScene,
+  type ClassifySceneParams,
+  type FocusSignal,
+  type ForegroundWindowInfo,
+  type FullscreenKind,
+  type InputActivitySnapshot,
+  type InputIntensityLevel,
+  type SceneAppRule,
+  type SceneAssessment,
+  type SceneRuleMode,
+  type SceneSource,
+} from './scene.ts';
+
+export {
   defaultProactiveConfig,
   isWithinQuietHours,
   ProactiveEngine,

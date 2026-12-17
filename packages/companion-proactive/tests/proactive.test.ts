@@ -5,7 +5,14 @@ import { join } from 'node:path';
 import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
 import { ExpressionGuard } from 'companion-expression';
 import { MemoryEngine } from 'companion-memory';
-import { isWithinQuietHours, ProactiveEngine } from '../src/index.ts';
+import {
+  classifyScene,
+  FocusSignalBus,
+  isWithinQuietHours,
+  ProactiveEngine,
+  type ForegroundWindowInfo,
+  type InputActivitySnapshot,
+} from '../src/index.ts';
 
 describe('companion-proactive gate chain', () => {
   const dirs: string[] = [];
@@ -232,7 +239,7 @@ describe('companion-proactive gate chain', () => {
       client,
       deliver: () => true,
       readActivitySummary: () => '正在浏览网页',
-      getSystemIdleMs: () => 120 * 60_000, // keep break_reminder inactive
+      getSystemIdleMs: () => 15_000, // active user (< AFK threshold)
       now: () => now,
     });
     engine.updateConfig({ startupGreeting: false, breakReminder: false, privacyMode: false, intervalMinutes: 45 });
@@ -266,6 +273,177 @@ describe('companion-proactive gate chain', () => {
     expect(r4.ok).toBe(false);
     expect(r4.reasonCode).toBe('cooldown_active');
     expect(llmCalls).toBe(callsBefore + 1);
+
+    await engine.flush();
+    await memory.stop();
+    await expression.flush();
+    await tierStore.flush();
+  });
+
+  it('classifies scenes across 4-level waterfall (AFK, FocusLock, user rules, gamepad/D3D/path, apps/browser) and accelerates game companion while quieting deep work', async () => {
+    const baseInput = (patch: Partial<InputActivitySnapshot> = {}): InputActivitySnapshot => ({
+      idleMs: 1_000,
+      keyboardMouseIdleMs: 1_000,
+      gamepadIdleMs: null,
+      gamepadActive: false,
+      intensity: 'medium',
+      activeTicksInWindow: 15,
+      windowSec: 30,
+      ...patch,
+    });
+    const baseWin = (patch: Partial<ForegroundWindowInfo> = {}): ForegroundWindowInfo => ({
+      title: 'Untitled',
+      processName: 'unknown.exe',
+      processPath: null,
+      fullscreen: false,
+      fullscreenKind: 'none',
+      ...patch,
+    });
+
+    // 1. AFK overrides everything
+    expect(classifyScene({
+      windowInfo: baseWin({ fullscreen: true, fullscreenKind: 'd3d_game' }),
+      input: baseInput({ idleMs: 5 * 60_000, gamepadActive: false }),
+      afkDeferEnabled: true,
+      afkMinutes: 3,
+      privacyMode: false,
+      rules: [],
+      focusLock: null,
+    }).scene).toBe('away');
+
+    // 2. FocusSignalBus lock overrides game/browser into deep_work
+    const bus = new FocusSignalBus();
+    bus.setFocusLock('world:pomodoro', true, { label: '番茄钟专注中' });
+    expect(classifyScene({
+      windowInfo: baseWin({ processName: 'chrome.exe', title: '哔哩哔哩' }),
+      input: baseInput(),
+      afkDeferEnabled: true,
+      afkMinutes: 3,
+      privacyMode: false,
+      rules: [],
+      focusLock: bus.getActiveLock(),
+    })).toMatchObject({ scene: 'deep_work', source: 'focus_lock' });
+    bus.setFocusLock('world:pomodoro', false);
+
+    // 3. Hardware signals: gamepad & Steam path & presentation mode
+    expect(classifyScene({
+      windowInfo: baseWin(),
+      input: baseInput({ gamepadActive: true, gamepadIdleMs: 500 }),
+      afkDeferEnabled: true,
+      afkMinutes: 3,
+      privacyMode: true, // works even in privacyMode!
+      rules: [],
+      focusLock: null,
+    })).toMatchObject({ scene: 'entertainment_game', source: 'hardware_signal' });
+
+    expect(classifyScene({
+      windowInfo: baseWin({ processName: 'MyNewGame-Win64-Shipping.exe', processPath: 'D:\\Steam\\steamapps\\common\\BrandNew\\MyNewGame-Win64-Shipping.exe' }),
+      input: baseInput(),
+      afkDeferEnabled: true,
+      afkMinutes: 3,
+      privacyMode: false,
+      rules: [],
+      focusLock: null,
+    })).toMatchObject({ scene: 'entertainment_game', source: 'hardware_signal' });
+
+    expect(classifyScene({
+      windowInfo: baseWin({ fullscreen: true, fullscreenKind: 'presentation' }),
+      input: baseInput(),
+      afkDeferEnabled: true,
+      afkMinutes: 3,
+      privacyMode: true,
+      rules: [],
+      focusLock: null,
+    })).toMatchObject({ scene: 'deep_work', source: 'hardware_signal' });
+
+    // 4. Built-in apps & browser heuristics + user rule override
+    expect(classifyScene({
+      windowInfo: baseWin({ processName: 'Code.exe', title: 'engine.ts - Coopanion' }),
+      input: baseInput(),
+      afkDeferEnabled: true,
+      afkMinutes: 3,
+      privacyMode: false,
+      rules: [],
+      focusLock: null,
+    }).scene).toBe('deep_work');
+
+    expect(classifyScene({
+      windowInfo: baseWin({ processName: 'msedge.exe', title: '黑神话悟空 Boss 攻略 - 哔哩哔哩' }),
+      input: baseInput(),
+      afkDeferEnabled: true,
+      afkMinutes: 3,
+      privacyMode: false,
+      rules: [],
+      focusLock: null,
+    }).scene).toBe('entertainment_game');
+
+    expect(classifyScene({
+      windowInfo: baseWin({ processName: 'msedge.exe', title: 'Pull Request #42 · GitHub' }),
+      input: baseInput(),
+      afkDeferEnabled: true,
+      afkMinutes: 3,
+      privacyMode: false,
+      rules: [],
+      focusLock: null,
+    }).scene).toBe('deep_work');
+
+    expect(classifyScene({
+      windowInfo: baseWin({ processName: 'Code.exe', title: 'MyGame' }),
+      input: baseInput(),
+      afkDeferEnabled: true,
+      afkMinutes: 3,
+      privacyMode: false,
+      rules: [{ id: 'r1', pattern: 'Code.exe', mode: 'entertainment_game' }],
+      focusLock: null,
+    })).toMatchObject({ scene: 'entertainment_game', source: 'user_rule' });
+
+    // 5. End-to-end ProactiveEngine: AFK defers infinitely, deep_work quiets, fullscreen D3D game accelerates pacing!
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-2a-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
+    let winState: ForegroundWindowInfo = baseWin({ processName: 'Code.exe', title: 'index.ts' });
+    let inState: InputActivitySnapshot = baseInput({ idleMs: 10 * 60_000, intensity: 'idle' });
+    const tierStore = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const client = new AuxiliaryModelClient({
+      store: tierStore,
+      fetchImpl: (async () => new Response(JSON.stringify({
+        choices: [{ message: { content: '这波走位太极限啦，稳住稳住！' } }],
+      }), { status: 200 })) as unknown as typeof fetch,
+    });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory,
+      expression,
+      client,
+      focusBus: bus,
+      deliver: () => true,
+      readForegroundWindow: () => winState,
+      readInputActivity: () => inState,
+      isUserBusy: () => true, // simulates active keyboard/mouse input
+      isVoiceActive: () => false,
+      now: () => now,
+    });
+    engine.updateConfig({ startupGreeting: false, intervalMinutes: 45, afkMinutes: 3, gameCooldownMultiplier: 0.4, gameMinIntervalMinutes: 8 });
+
+    // 5a. AFK (10 min idle) -> indefinitely deferred (`user_away`) even after 2 hours
+    now += 120 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('user_away');
+
+    // 5b. User returns in VS Code -> silenced (`deep_work_quiet`)
+    inState = baseInput({ idleMs: 500, intensity: 'medium' });
+    expect((await engine.maybeTrigger()).reasonCode).toBe('deep_work_quiet');
+
+    // 5c. User launches fullscreen D3D game with intense gamepad play -> accelerates cooldown!
+    // Base 45m * 0.4 * 0.75 (intense) = 13.5m (~14m), so after 15m since user engagement it MUST fire!
+    engine.noteUserEngagement();
+    winState = baseWin({ processName: 'eldenring.exe', title: 'ELDEN RING', fullscreen: true, fullscreenKind: 'd3d_game' });
+    inState = baseInput({ idleMs: 200, gamepadIdleMs: 200, gamepadActive: true, intensity: 'intense', activeTicksInWindow: 25 });
+    now += 15 * 60_000;
+    const gameRes = await engine.maybeTrigger();
+    expect(gameRes.ok).toBe(true);
+    expect(gameRes.topicKey).toBe('companion:game');
 
     await engine.flush();
     await memory.stop();
