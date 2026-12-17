@@ -213,8 +213,11 @@ function restoreStrandedData() {
 const askStranded = INSTALLED && !PET_HOST && DATA === BESIDE && restoreStrandedData();
 
 // before anything asks Electron for a path: the single-instance lock and the profile live in userData
-app.setPath('userData', DATA);
-app.setPath('crashDumps', join(DATA, 'Crashpad'));
+const PROFILE_DIR = PET_HOST ? join(DATA, 'pet-window') : DATA;
+const CRASH_DIR = join(PROFILE_DIR, 'Crashpad');
+mkdirSync(CRASH_DIR, { recursive: true });
+app.setPath('userData', PROFILE_DIR);
+app.setPath('crashDumps', CRASH_DIR);
 // Chromium writes a dump for a process that dies only once the reporter is started; nothing is uploaded
 crashReporter.start({ uploadToServer: false });
 process.env.TEMP = process.env.TMP = process.env.TMPDIR = join(DATA, 'tmp');
@@ -223,7 +226,6 @@ mkdirSync(process.env.TEMP, { recursive: true });
 /* ---------- pet window mode ---------- */
 if (PET_HOST) {
   const arg = (name) => { const hit = process.argv.find((a) => a.startsWith(`--${name}=`)); return hit ? hit.slice(name.length + 3) : ''; };
-  app.setPath('userData', join(app.getPath('userData'), 'pet-window'));
   if (MAC) app.dock?.hide();
   const { runPetHost } = require(require.resolve('cortico-world-desktop-pet/host/electron-main.cjs'));
   runPetHost({ url: arg('pet-url'), parentPid: Number(arg('parent-pid')) || 0, tray: false });
