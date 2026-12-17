@@ -15,6 +15,28 @@ import { standardUsage, unknownMeters, type GenerateOptions, type TokenMeters } 
 import type { ModelSpec } from 'cortico/core/types.ts';
 import { requestContext, requestSpec } from 'cortico/providers/transport/native-input.ts';
 import type { CompatMediaOptions } from 'cortico/providers/transport/history.ts';
+import type { GeminiMediaResolution, GeminiSafetyMode } from '../vendors.ts';
+
+export interface GeminiNativeOptions {
+  safetyMode?: GeminiSafetyMode;
+  mediaResolution?: GeminiMediaResolution;
+  googleSearch?: boolean;
+  urlContext?: boolean;
+}
+
+const RELAXED_SAFETY_SETTINGS = [
+  { category: 'HARM_CATEGORY_HARASSMENT', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
+  { category: 'HARM_CATEGORY_CIVIC_INTEGRITY', threshold: 'BLOCK_NONE' },
+] as const;
+
+const MEDIA_RESOLUTION_WIRE: Record<Exclude<GeminiMediaResolution, 'default'>, string> = {
+  low: 'MEDIA_RESOLUTION_LOW',
+  medium: 'MEDIA_RESOLUTION_MEDIUM',
+  high: 'MEDIA_RESOLUTION_HIGH',
+};
 
 export interface GeminiPart {
   text?: string;
@@ -218,7 +240,11 @@ function toolConfig(choice: Request['tool_choice']): Record<string, unknown> | u
 }
 
 /** The inner `GenerateContentRequest`; function parameters pass through as JSON Schema. */
-export function geminiRequest(request: Request, options: GenerateOptions, opts: { media?: CompatMediaOptions; keepThinking?: () => boolean } = {}): Record<string, unknown> {
+export function geminiRequest(
+  request: Request,
+  options: GenerateOptions,
+  opts: { media?: CompatMediaOptions; keepThinking?: () => boolean; native?: GeminiNativeOptions } = {},
+): Record<string, unknown> {
   const spec = requestSpec(request, options);
   const generationConfig: Record<string, unknown> = { thinkingConfig: thinkingConfig(spec) };
   // Gemini 3 deprecates the sampling parameters; only 2.x models receive them.
@@ -227,12 +253,30 @@ export function geminiRequest(request: Request, options: GenerateOptions, opts: 
     if (request.top_p != null) generationConfig.topP = request.top_p;
   }
   if (spec.maxTokens !== undefined) generationConfig.maxOutputTokens = spec.maxTokens;
+  const mediaRes = opts.native?.mediaResolution;
+  if (mediaRes && mediaRes !== 'default') {
+    generationConfig.mediaResolution = MEDIA_RESOLUTION_WIRE[mediaRes];
+  }
   const format = request.text?.format;
   if (format?.type === 'json_schema') Object.assign(generationConfig, { responseMimeType: 'application/json', responseJsonSchema: format.schema });
   const body: Record<string, unknown> = { ...geminiInput(request, options, opts), generationConfig };
+  if (opts.native?.safetyMode === 'relaxed') {
+    body.safetySettings = RELAXED_SAFETY_SETTINGS.map((s) => ({ ...s }));
+  }
   const tools = request.tools?.filter(tool => tool.type === 'function');
-  if (tools?.length) body.tools = [{ functionDeclarations: tools.map(tool => ({
-    name: tool.name, description: tool.description ?? '', parametersJsonSchema: tool.parameters ?? { type: 'object', properties: {} } })) }];
+  const wireTools: Array<Record<string, unknown>> = [];
+  if (tools?.length) {
+    wireTools.push({
+      functionDeclarations: tools.map(tool => ({
+        name: tool.name,
+        description: tool.description ?? '',
+        parametersJsonSchema: tool.parameters ?? { type: 'object', properties: {} },
+      })),
+    });
+  }
+  if (opts.native?.googleSearch) wireTools.push({ googleSearch: {} });
+  if (opts.native?.urlContext) wireTools.push({ urlContext: {} });
+  if (wireTools.length) body.tools = wireTools;
   const config = toolConfig(request.tool_choice);
   if (config) body.toolConfig = config;
   return body;
@@ -278,6 +322,7 @@ export class GeminiResponseAssembly {
   private lastTouched: number | null = null;
   private callSignature: string | null = null;
   private textSignature: string | null = null;
+  private groundingMetadata: Record<string, unknown> | null = null;
 
   constructor(request: Request) { this.response = createResponse(`resp_${crypto.randomUUID()}`, request); }
 
@@ -346,6 +391,9 @@ export class GeminiResponseAssembly {
       if (part.thoughtSignature) this.textSignature = part.thoughtSignature;
       if (part.text) this.text(part.thought ? 'reasoning' : 'content', part.text, emit);
     }
+    if (candidate.groundingMetadata && typeof candidate.groundingMetadata === 'object') {
+      this.groundingMetadata = candidate.groundingMetadata as Record<string, unknown>;
+    }
     if (candidate.finishReason) {
       this.finishReason = candidate.finishReason;
       this.finishMessage = candidate.finishMessage ?? '';
@@ -383,8 +431,12 @@ export class GeminiResponseAssembly {
   /** `native` also carries the candidate's `finishReason`/`finishMessage` and the prompt's `blockReason` once seen. */
   meters(): TokenMeters {
     const meters = structuredClone(this.usage);
-    const finish = { ...(this.finishReason ? { finishReason: this.finishReason } : {}), ...(this.finishMessage ? { finishMessage: this.finishMessage } : {}),
-      ...(this.blockReason ? { blockReason: this.blockReason } : {}) };
+    const finish = {
+      ...(this.finishReason ? { finishReason: this.finishReason } : {}),
+      ...(this.finishMessage ? { finishMessage: this.finishMessage } : {}),
+      ...(this.blockReason ? { blockReason: this.blockReason } : {}),
+      ...(this.groundingMetadata ? { groundingMetadata: structuredClone(this.groundingMetadata) } : {}),
+    };
     if (Object.keys(finish).length) meters.native = { ...meters.native, ...finish };
     return meters;
   }

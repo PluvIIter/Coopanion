@@ -8,12 +8,16 @@
 import {
   CHATGPT,
   CHATGPT_MODULE,
+  GEMINI_MEDIA_RESOLUTIONS,
+  GEMINI_SAFETY_MODES,
   PROTOCOLS,
   chatgptEntry,
   connectionVendor,
   endpointName,
   siteOf,
   vendorEntry,
+  type GeminiMediaResolution,
+  type GeminiSafetyMode,
   type Protocol,
   type Region,
   type Vendor,
@@ -38,11 +42,24 @@ interface Status { modelConnection?: { name?: string; ready: boolean; model: str
 interface Detail { name: string; entry: Record<string, unknown>; revision: string; secretConfigured?: string }
 interface TestReply { ok?: boolean; elapsedMs?: number; error?: string; status?: number; hint?: string }
 
+export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high' | 'max';
+const REASONING_LEVELS: readonly ReasoningLevel[] = ['off', 'low', 'medium', 'high', 'max'];
+
 export interface ConnectVendorOptions {
   /** Custom base URL (e.g. relay / OneAPI / NewAPI). Empty string resets to the vendor's official URL. */
   baseUrl?: string;
   /** Optional protocol override ('responses' | 'chat' | 'anthropic' | 'gemini'). Empty string resets to vendor default. */
   protocol?: Protocol | '';
+  /** Optional reasoning / thinking effort level ('off' | 'low' | 'medium' | 'high' | 'max'). */
+  reasoningEffort?: ReasoningLevel;
+  /** Gemini native safety filter preset. */
+  safetyMode?: GeminiSafetyMode;
+  /** Gemini native media resolution preset. */
+  mediaResolution?: GeminiMediaResolution;
+  /** Gemini native inline Google Search Grounding toggle. */
+  googleSearch?: boolean;
+  /** Gemini native inline URL Context toggle. */
+  urlContext?: boolean;
 }
 
 export interface VendorEndpointSnapshot {
@@ -51,6 +68,11 @@ export interface VendorEndpointSnapshot {
   customBaseUrl: string;
   protocol: Protocol | '';
   model: string;
+  reasoningEffort: ReasoningLevel;
+  safetyMode: GeminiSafetyMode;
+  mediaResolution: GeminiMediaResolution;
+  googleSearch: boolean;
+  urlContext: boolean;
   hasSecret: boolean;
 }
 
@@ -73,19 +95,31 @@ function normalizeCustomBaseUrl(raw: string): string {
   return trimmed;
 }
 
-/** Reads the saved configuration of `vendor` on `region` so the Start page can pre-fill custom relay URL & protocol. */
+/** Reads the saved configuration of `vendor` on `region` so the Start page can pre-fill custom relay URL, protocol, thinking & Gemini native options. */
 export async function readVendorEndpoint(call: WebUiCall, vendor: Vendor, region: Region = 'cn'): Promise<VendorEndpointSnapshot> {
   const site = siteOf(vendor, region);
   const name = endpointName(vendor, region);
+  const defaultLevel: ReasoningLevel = (vendor.defaultEffort && vendor.defaultEffort !== 'none') ? vendor.defaultEffort : 'high';
   try {
     const d = await call<Detail>(`/api/providers/${encodeURIComponent(name)}`);
     const savedUrl = typeof d.entry?.baseUrl === 'string' ? d.entry.baseUrl.trim().replace(/\/+$/, '') : site.baseUrl;
     const isCustom = Boolean(savedUrl && savedUrl !== site.baseUrl);
-    const rawProto = (d.entry?.options as Record<string, unknown> | undefined)?.protocol;
+    const opts = (d.entry?.options as Record<string, unknown> | undefined) ?? {};
+    const rawProto = opts.protocol;
     const validProto = typeof rawProto === 'string' && PROTOCOLS.includes(rawProto as Protocol) ? (rawProto as Protocol) : '';
-    const specModel = typeof (d.entry?.spec as Record<string, unknown> | undefined)?.model === 'string'
-      ? String((d.entry.spec as Record<string, unknown>).model).trim()
-      : '';
+    const spec = (d.entry?.spec as Record<string, unknown> | undefined) ?? {};
+    const specModel = typeof spec.model === 'string' ? spec.model.trim() : '';
+    let reasoningEffort: ReasoningLevel = defaultLevel;
+    if (spec.thinking === false) {
+      reasoningEffort = 'off';
+    } else if (typeof spec.reasoningEffort === 'string' && REASONING_LEVELS.includes(spec.reasoningEffort as ReasoningLevel)) {
+      reasoningEffort = spec.reasoningEffort as ReasoningLevel;
+    }
+    const safetyMode: GeminiSafetyMode = opts.safetyMode === 'relaxed' ? 'relaxed' : 'default';
+    const rawRes = opts.mediaResolution;
+    const mediaResolution: GeminiMediaResolution = typeof rawRes === 'string' && GEMINI_MEDIA_RESOLUTIONS.includes(rawRes as GeminiMediaResolution)
+      ? (rawRes as GeminiMediaResolution)
+      : 'default';
     return {
       exists: true,
       baseUrl: savedUrl || site.baseUrl,
@@ -93,6 +127,11 @@ export async function readVendorEndpoint(call: WebUiCall, vendor: Vendor, region
       // Show explicit override only when it differs from the vendor's native protocol (keeps UI clean as "自动")
       protocol: validProto && validProto !== site.protocol ? validProto : '',
       model: specModel || vendor.model,
+      reasoningEffort,
+      safetyMode,
+      mediaResolution,
+      googleSearch: opts.googleSearch === true,
+      urlContext: opts.urlContext === true,
       hasSecret: d.secretConfigured !== undefined && d.secretConfigured !== 'none',
     };
   } catch {
@@ -102,6 +141,11 @@ export async function readVendorEndpoint(call: WebUiCall, vendor: Vendor, region
       customBaseUrl: '',
       protocol: '',
       model: vendor.model,
+      reasoningEffort: defaultLevel,
+      safetyMode: 'default',
+      mediaResolution: 'default',
+      googleSearch: false,
+      urlContext: false,
       hasSecret: false,
     };
   }
@@ -151,17 +195,36 @@ export async function connectVendor(
       ? (opts.protocol === '' ? '' : (PROTOCOLS.includes(opts.protocol) ? opts.protocol : undefined))
       : undefined;
     const list = await call<{ providers: Array<{ name: string }> }>('/api/providers');
+    const hasNativeOptionPatch = opts !== undefined && (
+      opts.safetyMode !== undefined
+      || opts.mediaResolution !== undefined
+      || opts.googleSearch !== undefined
+      || opts.urlContext !== undefined
+    );
     if (list.providers.some((p) => p.name === name)) {
       const d = await call<Detail>(`/api/providers/${encodeURIComponent(name)}`);
       const entry: Record<string, unknown> = { ...d.entry };
-      if (typed) {
-        entry.spec = { ...(d.entry.spec as Record<string, unknown> | undefined), model: typed };
-        entry.multimodal = (vendor.vision ?? []).includes(typed);
+      if (typed || opts?.reasoningEffort !== undefined) {
+        const nextSpec: Record<string, unknown> = { ...(d.entry.spec as Record<string, unknown> | undefined) };
+        if (typed) {
+          nextSpec.model = typed;
+          entry.multimodal = (vendor.vision ?? []).includes(typed);
+        }
+        if (opts?.reasoningEffort !== undefined && REASONING_LEVELS.includes(opts.reasoningEffort)) {
+          if (opts.reasoningEffort === 'off') {
+            nextSpec.thinking = false;
+            delete nextSpec.reasoningEffort;
+          } else {
+            nextSpec.thinking = true;
+            nextSpec.reasoningEffort = opts.reasoningEffort;
+          }
+        }
+        entry.spec = nextSpec;
       }
       if (customUrl !== undefined) {
         entry.baseUrl = customUrl || site.baseUrl;
       }
-      if (customUrl !== undefined || explicitProtocol !== undefined) {
+      if (customUrl !== undefined || explicitProtocol !== undefined || hasNativeOptionPatch) {
         const finalUrl = typeof entry.baseUrl === 'string' ? entry.baseUrl.trim().replace(/\/+$/, '') : site.baseUrl;
         const options = { ...((d.entry.options as Record<string, unknown> | undefined) ?? {}) };
         if (explicitProtocol) {
@@ -169,19 +232,40 @@ export async function connectVendor(
         } else if (explicitProtocol === '') {
           if (finalUrl !== site.baseUrl) options.protocol = site.protocol;
           else delete options.protocol;
-        } else if (finalUrl !== site.baseUrl && !options.protocol) {
+        } else if (customUrl !== undefined && finalUrl !== site.baseUrl && !options.protocol) {
           options.protocol = site.protocol;
-        } else if (finalUrl === site.baseUrl && options.protocol === site.protocol) {
+        } else if (customUrl !== undefined && finalUrl === site.baseUrl && options.protocol === site.protocol) {
           delete options.protocol;
+        }
+        if (opts?.safetyMode !== undefined && GEMINI_SAFETY_MODES.includes(opts.safetyMode)) {
+          if (opts.safetyMode === 'relaxed') options.safetyMode = 'relaxed';
+          else delete options.safetyMode;
+        }
+        if (opts?.mediaResolution !== undefined && GEMINI_MEDIA_RESOLUTIONS.includes(opts.mediaResolution)) {
+          if (opts.mediaResolution !== 'default') options.mediaResolution = opts.mediaResolution;
+          else delete options.mediaResolution;
+        }
+        if (opts?.googleSearch !== undefined) {
+          if (opts.googleSearch) options.googleSearch = true;
+          else delete options.googleSearch;
+        }
+        if (opts?.urlContext !== undefined) {
+          if (opts.urlContext) options.urlContext = true;
+          else delete options.urlContext;
         }
         entry.options = options;
       }
       await call(`/api/providers/${encodeURIComponent(name)}/save`, { name: d.name, entry, expectedRevision: d.revision, secretValue });
     } else {
-      const overrides = (customUrl || explicitProtocol)
+      const overrides = (customUrl || explicitProtocol || opts?.reasoningEffort || hasNativeOptionPatch)
         ? {
           ...(customUrl ? { baseUrl: customUrl } : {}),
           ...(explicitProtocol ? { protocol: explicitProtocol } : {}),
+          ...(opts?.reasoningEffort && REASONING_LEVELS.includes(opts.reasoningEffort) ? { reasoningEffort: opts.reasoningEffort } : {}),
+          ...(opts?.safetyMode && GEMINI_SAFETY_MODES.includes(opts.safetyMode) ? { safetyMode: opts.safetyMode } : {}),
+          ...(opts?.mediaResolution && GEMINI_MEDIA_RESOLUTIONS.includes(opts.mediaResolution) ? { mediaResolution: opts.mediaResolution } : {}),
+          ...(opts?.googleSearch !== undefined ? { googleSearch: opts.googleSearch } : {}),
+          ...(opts?.urlContext !== undefined ? { urlContext: opts.urlContext } : {}),
         }
         : undefined;
       await call('/api/providers', { name, entry: vendorEntry(vendor, typed || vendor.model, region, overrides), secretValue });

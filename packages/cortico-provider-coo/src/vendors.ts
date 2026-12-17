@@ -12,8 +12,16 @@
  * This file imports nothing, so the browser console and the app's first-run seed can use it.
  */
 
-/** The four thinking levels the provider offers; see `TIERS` in index.ts. */
-export type Effort = 'none' | 'low' | 'high' | 'max';
+/** The five thinking levels the provider offers; see `TIERS` in index.ts. */
+export type Effort = 'none' | 'low' | 'medium' | 'high' | 'max';
+
+/** Gemini native safety filter preset. */
+export type GeminiSafetyMode = 'default' | 'relaxed';
+export const GEMINI_SAFETY_MODES: readonly GeminiSafetyMode[] = ['default', 'relaxed'];
+
+/** Gemini native multimodal resolution preset. */
+export type GeminiMediaResolution = 'default' | 'low' | 'medium' | 'high';
+export const GEMINI_MEDIA_RESOLUTIONS: readonly GeminiMediaResolution[] = ['default', 'low', 'medium', 'high'];
 
 /** The effort value a service takes for each level where it differs; null leaves the effort out. */
 export type EffortMap = Partial<Record<Effort, string | null>>;
@@ -390,7 +398,15 @@ export function vendorEntry(
   v: Vendor,
   model = v.model,
   region: Region = 'cn',
-  overrides?: { baseUrl?: string; protocol?: Protocol },
+  overrides?: {
+    baseUrl?: string;
+    protocol?: Protocol;
+    reasoningEffort?: 'off' | 'low' | 'medium' | 'high' | 'max';
+    safetyMode?: GeminiSafetyMode;
+    mediaResolution?: GeminiMediaResolution;
+    googleSearch?: boolean;
+    urlContext?: boolean;
+  },
 ) {
   const site = siteOf(v, region);
   const customUrl = overrides?.baseUrl ? trimSlash(overrides.baseUrl.trim()) : '';
@@ -402,11 +418,25 @@ export function vendorEntry(
     // Preserve the vendor's native protocol when routing through a custom relay URL
     options.protocol = site.protocol;
   }
+  if (overrides?.safetyMode === 'relaxed') options.safetyMode = 'relaxed';
+  if (overrides?.mediaResolution && overrides.mediaResolution !== 'default') options.mediaResolution = overrides.mediaResolution;
+  if (overrides?.googleSearch === true) options.googleSearch = true;
+  if (overrides?.urlContext === true) options.urlContext = true;
+
+  const thinking = overrides?.reasoningEffort === 'off' ? false : true;
+  const reasoningEffort = overrides?.reasoningEffort === 'off'
+    ? undefined
+    : (overrides?.reasoningEffort ?? v.defaultEffort ?? 'high');
   return {
     kind: 'coo',
     baseUrl,
     secret: v.secret,
-    spec: { model, thinking: true, reasoningEffort: v.defaultEffort ?? 'high', maxTokens: 8192 },
+    spec: {
+      model,
+      thinking,
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      maxTokens: 8192,
+    },
     multimodal: (v.vision ?? []).includes(model),
     pricing: [],
     options,

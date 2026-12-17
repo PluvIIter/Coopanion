@@ -86,6 +86,39 @@ describe('geminiRequest', () => {
     expect(thinkingConfig({ model: 'gemini-4-carbon', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingLevel: 'high' });
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: false })).toEqual({ includeThoughts: false, thinkingBudget: 0 });
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true })).toEqual({ includeThoughts: true, thinkingBudget: -1 });
+    expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingBudget: 8192 });
+    expect(thinkingConfig({ model: 'gemini-4-hydrogen', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingLevel: 'medium' });
+  });
+
+  it('attaches Gemini native safetySettings, mediaResolution, googleSearch, urlContext, and captures groundingMetadata', () => {
+    const body = geminiRequest(
+      { model: 'gemini-4-hydrogen', reasoning: { effort: 'medium' }, tools: [{ type: 'function', name: 'look', description: 'd', parameters: { type: 'object', properties: {} } }] },
+      { context: [message('user', '查一下攻略')] },
+      { native: { safetyMode: 'relaxed', mediaResolution: 'high', googleSearch: true, urlContext: true } },
+    );
+    expect(body.generationConfig).toMatchObject({
+      mediaResolution: 'MEDIA_RESOLUTION_HIGH',
+      thinkingConfig: { includeThoughts: true, thinkingLevel: 'medium' },
+    });
+    expect(Array.isArray(body.safetySettings)).toBe(true);
+    expect((body.safetySettings as Array<{ threshold: string }>).every((s) => s.threshold === 'BLOCK_NONE')).toBe(true);
+    expect(body.tools).toEqual([
+      { functionDeclarations: [{ name: 'look', description: 'd', parametersJsonSchema: { type: 'object', properties: {} } }] },
+      { googleSearch: {} },
+      { urlContext: {} },
+    ]);
+
+    // Grounding metadata is preserved on meters().native
+    const { meters } = assemble([{
+      candidates: [{
+        content: { role: 'model', parts: [{ text: '攻略如下' }] },
+        groundingMetadata: { webSearchQueries: ['boss 攻略'], groundingChunks: [{ web: { uri: 'https://wiki.example', title: 'Wiki' } }] },
+        finishReason: 'STOP',
+      }],
+    }]);
+    expect((meters.native as Record<string, unknown>)?.groundingMetadata).toMatchObject({
+      webSearchQueries: ['boss 攻略'],
+    });
   });
 });
 

@@ -33,17 +33,33 @@ import { vendorPrices } from './pricing.ts';
 import { VendorResponses, responsesAudioMime } from './responses.ts';
 import { cooText } from './strings.ts';
 import { plainRemote } from './address.ts';
-import { PROTOCOLS, VENDORS, effortOf, locate, locateByName, siteOf, vendorOf, vendorName, type Language as VendorLanguage, type Protocol } from './vendors.ts';
+import {
+  GEMINI_MEDIA_RESOLUTIONS,
+  GEMINI_SAFETY_MODES,
+  PROTOCOLS,
+  VENDORS,
+  effortOf,
+  locate,
+  locateByName,
+  siteOf,
+  vendorOf,
+  vendorName,
+  type GeminiMediaResolution,
+  type GeminiSafetyMode,
+  type Language as VendorLanguage,
+  type Protocol,
+} from './vendors.ts';
 
 /** vendors.ts spells out Cortico's `Language`; this stops compiling when the two differ. */
 const SAME_LANGUAGES: [Language, VendorLanguage] extends [VendorLanguage, Language] ? true : never = true;
 
 type CooText = ReturnType<typeof cooText>;
 
-/** The four thinking levels, labelled from `t`. */
-const tiers = (t: CooText['tiers']): ReasoningTier[] => [
+/** The five thinking levels, labelled from `t`. */
+const tiers = (t: CooText['tiers'], language: Language = 'en'): ReasoningTier[] => [
   { id: 'off', label: t.off, thinking: false },
   { id: 'low', label: t.low, thinking: true, effort: 'low' },
+  { id: 'medium', label: language === 'zh' ? '思考 · 均衡' : language === 'zh-Hant' ? '思考 · 均衡' : 'Thinking · medium', thinking: true, effort: 'medium' },
   { id: 'high', label: t.high, thinking: true, effort: 'high' },
   { id: 'max', label: t.max, thinking: true, effort: 'max' },
 ];
@@ -51,6 +67,14 @@ const tiers = (t: CooText['tiers']): ReasoningTier[] => [
 export interface CooOptions {
   /** Unset: the listed service's own protocol, Responses for any other URL. */
   protocol?: Protocol;
+  /** Gemini native safety filter preset (`default` | `relaxed`). */
+  safetyMode?: GeminiSafetyMode;
+  /** Gemini native media resolution preset (`default` | `low` | `medium` | `high`). */
+  mediaResolution?: GeminiMediaResolution;
+  /** Gemini native Google Search Grounding (inline with main request). */
+  googleSearch?: boolean;
+  /** Gemini native URL Context tool (inline with main request). */
+  urlContext?: boolean;
 }
 
 const cooOptions = (entry: LLMProviderEntry): CooOptions => (entry.options ?? {}) as CooOptions;
@@ -77,6 +101,18 @@ function optionsGroup(name: string, t: CooText): ConfigGroup {
         [`providers.${name}.options.protocol`]: {
           type: 'string', enum: [...PROTOCOLS], title: t.protocol, description: t.protocolHint,
         },
+        [`providers.${name}.options.safetyMode`]: {
+          type: 'string', enum: [...GEMINI_SAFETY_MODES], title: 'Gemini 安全过滤', description: 'default 使用官方默认审查；relaxed 放宽安全过滤以减少情感聊天/游戏吐槽误截断。',
+        },
+        [`providers.${name}.options.mediaResolution`]: {
+          type: 'string', enum: [...GEMINI_MEDIA_RESOLUTIONS], title: 'Gemini 画面清晰度', description: '控制图片/视频的原生分辨率档位（low 省 Token，high 更清晰）。',
+        },
+        [`providers.${name}.options.googleSearch`]: {
+          type: 'boolean', title: 'Gemini 直挂 Google 搜索', description: '在主对话直接附加 googleSearch（部分中转站不支持与自定义工具混用）。',
+        },
+        [`providers.${name}.options.urlContext`]: {
+          type: 'boolean', title: 'Gemini 直挂 URL 网页直读', description: '允许 Gemini 直接读取对话中附带的网页链接。',
+        },
       },
     },
   };
@@ -85,6 +121,10 @@ function optionsGroup(name: string, t: CooText): ConfigGroup {
 function normalize(entry: LLMProviderEntry): LLMProviderEntry {
   const options: Record<string, unknown> = { ...entry.options };
   if (options.protocol === '') delete options.protocol;
+  if (options.safetyMode === '' || options.safetyMode === 'default') delete options.safetyMode;
+  if (options.mediaResolution === '' || options.mediaResolution === 'default') delete options.mediaResolution;
+  if (options.googleSearch === false) delete options.googleSearch;
+  if (options.urlContext === false) delete options.urlContext;
   return { ...entry, options };
 }
 
@@ -105,18 +145,22 @@ export const COO = {
   describe: { protocols: ['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini'], auth: ['api-key'], local: false, input: ['text', 'image', 'audio', 'video'] },
   localize: (language) => {
     const t = cooText(language);
-    return { description: t.description(VENDORS.map((v) => vendorName(v, language))), reasoningTiers: tiers(t.tiers) };
+    return { description: t.description(VENDORS.map((v) => vendorName(v, language))), reasoningTiers: tiers(t.tiers, language) };
   },
   defaultBaseUrl: siteOf(VENDORS[0]!, 'cn').baseUrl,
   baseUrlSuggestions: VENDORS.flatMap((v) => Object.values(v.sites).map((s) => s.baseUrl)),
-  reasoningTiers: tiers(cooText('en').tiers),
+  reasoningTiers: tiers(cooText('en').tiers, 'en'),
   serviceTiers: [],
   normalize,
   config: (name, _entry, language) => [optionsGroup(name, cooText(language))],
   validateEntry: (entry, language) => {
-    const { protocol } = cooOptions(entry);
+    const { protocol, safetyMode, mediaResolution } = cooOptions(entry);
     if (protocol !== undefined && !PROTOCOLS.includes(protocol))
       throw new Error(cooText(language).badProtocol(PROTOCOLS.join(' / ')));
+    if (safetyMode !== undefined && !GEMINI_SAFETY_MODES.includes(safetyMode))
+      throw new Error(`无效的安全过滤模式：${String(safetyMode)}`);
+    if (mediaResolution !== undefined && !GEMINI_MEDIA_RESOLUTIONS.includes(mediaResolution))
+      throw new Error(`无效的画面清晰度档位：${String(mediaResolution)}`);
     if (plainRemote(entry.baseUrl)) throw new Error(cooText(language).httpRemote);
   },
   accepts: (entry, _spec, mime) => takes(entry, mime),
@@ -170,8 +214,17 @@ export const COO = {
     }
     if (protocol === 'gemini') {
       const windows = new Map<string, number | undefined>();
+      const nativeOptions = () => {
+        const o = cooOptions(current());
+        return {
+          safetyMode: o.safetyMode,
+          mediaResolution: o.mediaResolution,
+          googleSearch: o.googleSearch === true,
+          urlContext: o.urlContext === true,
+        };
+      };
       return {
-        ...withFallback(new GeminiProvider({ baseUrl: entry.baseUrl, apiKey, media, keepThinking: host.keepThinking, log: host.log })),
+        ...withFallback(new GeminiProvider({ baseUrl: entry.baseUrl, apiKey, media, keepThinking: host.keepThinking, nativeOptions, log: host.log })),
         compatibilityKey,
         contextWindow: (model) => stated(model) ?? windows.get(model),
         listModels: async () => {

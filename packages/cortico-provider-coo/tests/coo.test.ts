@@ -504,12 +504,17 @@ describe('connecting a service through the WebUI routes', () => {
     expect(connectionVendor({ name: 'gemini', module: 'coo', baseUrl: 'https://relay.example.com/v1beta' }))
       .toMatchObject({ vendor: { id: 'gemini' }, region: null });
 
-    // readVendorEndpoint returns saved custom URL & protocol for Home page prefill
+    // readVendorEndpoint returns saved custom URL, protocol, thinking effort & Gemini native options for Home page prefill
     const customCall: WebUiCall = async () => ({
       name: 'gemini',
       revision: 'r2',
       secretConfigured: 'env',
-      entry: { kind: 'coo', baseUrl: 'https://oneapi.example.com/v1', spec: { model: 'gemini-2.5-pro' }, options: { protocol: 'chat' } },
+      entry: {
+        kind: 'coo',
+        baseUrl: 'https://oneapi.example.com/v1',
+        spec: { model: 'gemini-2.5-pro', thinking: true, reasoningEffort: 'medium' },
+        options: { protocol: 'chat', safetyMode: 'relaxed', mediaResolution: 'high', googleSearch: true, urlContext: true },
+      },
     }) as never;
     expect(await readVendorEndpoint(customCall, gemini, 'intl')).toEqual({
       exists: true,
@@ -517,6 +522,11 @@ describe('connecting a service through the WebUI routes', () => {
       customBaseUrl: 'https://oneapi.example.com/v1',
       protocol: 'chat',
       model: 'gemini-2.5-pro',
+      reasoningEffort: 'medium',
+      safetyMode: 'relaxed',
+      mediaResolution: 'high',
+      googleSearch: true,
+      urlContext: true,
       hasSecret: true,
     });
   });

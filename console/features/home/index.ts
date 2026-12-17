@@ -30,7 +30,7 @@ import { signInReason } from 'cortico-provider-coo/src/strings.ts';
 import { readMode, requestMode } from '../mode.ts';
 import {
   connectChatGPT, connectionVendor, connectVendor, consoleCall, defaultRegion, localized, readStatus, readVendorEndpoint, regionsOf, siteOf, testEndpoint, VENDOR_ICONS, vendorName, vendorsFor,
-  type ConnectResult, type Protocol, type Region, type Status, type Vendor,
+  type ConnectResult, type GeminiMediaResolution, type GeminiSafetyMode, type Protocol, type ReasoningLevel, type Region, type Status, type Vendor,
 } from './model.ts';
 import { S } from './strings.ts';
 
@@ -146,7 +146,18 @@ async function mount(ctx: PageContext): Promise<void> {
       { value: 'anthropic', label: 'Anthropic Messages' },
       { value: 'gemini', label: 'Gemini API' },
     ],
-    onChange: () => { urlDirty = true; syncResetVisibility(); },
+    onChange: () => { urlDirty = true; syncResetVisibility(); syncGeminiVisibility(); },
+  });
+  const reasoningSelect = ui.select({
+    value: 'high',
+    options: [
+      { value: 'off', label: '不思考' },
+      { value: 'low', label: '低（快）' },
+      { value: 'medium', label: '中（均衡）' },
+      { value: 'high', label: '高（标准）' },
+      { value: 'max', label: '最高（深度）' },
+    ],
+    onChange: () => { urlDirty = true; },
   });
   const resetUrlBtn = ui.button('恢复默认', {
     size: 'sm',
@@ -155,6 +166,7 @@ async function mount(ctx: PageContext): Promise<void> {
       protocolSelect.value = '';
       urlDirty = true;
       syncResetVisibility();
+      syncGeminiVisibility();
     },
   });
   resetUrlBtn.hidden = true;
@@ -162,9 +174,51 @@ async function mount(ctx: PageContext): Promise<void> {
   urlField.classList.add('home-urlfield');
   const protocolField = ui.field('接口协议', protocolSelect);
   protocolField.classList.add('home-protofield');
+  const reasoningField = ui.field('思考强度', reasoningSelect);
+  reasoningField.classList.add('home-reasonfield');
   const urlRow = ui.rowbar();
   urlRow.classList.add('home-urlrow');
-  urlRow.append(urlField, protocolField, resetUrlBtn);
+  urlRow.append(urlField, protocolField, reasoningField, resetUrlBtn);
+
+  // Gemini-specific native options row (shown when Gemini vendor or Gemini wire protocol is active)
+  const safetySelect = ui.select({
+    value: 'default',
+    options: [
+      { value: 'default', label: '默认过滤' },
+      { value: 'relaxed', label: '宽松（防误杀）' },
+    ],
+    onChange: () => { urlDirty = true; },
+  });
+  const mediaResSelect = ui.select({
+    value: 'default',
+    options: [
+      { value: 'default', label: '默认清晰度' },
+      { value: 'low', label: '低（省 Token）' },
+      { value: 'medium', label: '中（均衡）' },
+      { value: 'high', label: '高（看清小字）' },
+    ],
+    onChange: () => { urlDirty = true; },
+  });
+  const googleSearchSw = ui.checkbox('直挂 Google 搜索', { onChange: () => { urlDirty = true; } });
+  const urlContextSw = ui.checkbox('直挂 URL 网页直读', { onChange: () => { urlDirty = true; } });
+  const safetyField = ui.field('Gemini 安全过滤', safetySelect);
+  safetyField.classList.add('home-geminiselect');
+  const mediaResField = ui.field('画面清晰度', mediaResSelect);
+  mediaResField.classList.add('home-geminiselect');
+  const geminiChecks = ui.h('div', 'home-geminichecks');
+  geminiChecks.append(googleSearchSw.el, urlContextSw.el);
+  const geminiRow = ui.rowbar();
+  geminiRow.classList.add('home-geminirow');
+  geminiRow.append(safetyField, mediaResField, geminiChecks);
+  const isGeminiProtocol = () => {
+    if (vendor.signIn) return false;
+    const picked = protocolSelect.value as Protocol | '';
+    if (picked) return picked === 'gemini';
+    return siteOf(vendor, region).protocol === 'gemini';
+  };
+  const syncGeminiVisibility = () => {
+    geminiRow.hidden = !isGeminiProtocol();
+  };
 
   /** The active endpoint's service, platform and model, once the status is read. */
   let active: { vendor: Vendor | null; region: Region | null; model: string } = { vendor: null, region: null, model: '' };
@@ -220,7 +274,14 @@ async function mount(ctx: PageContext): Promise<void> {
     const autoOpt = protocolSelect.options[0];
     if (autoOpt) autoOpt.textContent = `自动（默认：${PROTO_LABELS[site.protocol]}）`;
     protocolSelect.value = '';
+    const defReasoning: ReasoningLevel = (v.defaultEffort && v.defaultEffort !== 'none') ? v.defaultEffort : 'high';
+    reasoningSelect.value = defReasoning;
+    safetySelect.value = 'default';
+    mediaResSelect.value = 'default';
+    googleSearchSw.setChecked(false);
+    urlContextSw.setChecked(false);
     syncResetVisibility();
+    syncGeminiVisibility();
     const label = keyField.querySelector('.fieldlabel');
     if (label) label.textContent = S.keyLabel(vendorName(v, LANGUAGE));
     getKey.textContent = S.getKey(vendorName(v, LANGUAGE));
@@ -229,6 +290,7 @@ async function mount(ctx: PageContext): Promise<void> {
     regionLink.textContent = region === 'cn' ? S.toIntl : S.toCn;
     // ChatGPT takes no key and picks its model from the plan's list once signed in
     keyField.hidden = modelField.hidden = getKey.hidden = urlRow.hidden = !!v.signIn;
+    if (v.signIn) geminiRow.hidden = true;
     quota.hidden = !v.signIn;
     save.textContent = v.signIn ? CHATGPT_TEXT.go : S.saveStart;
 
@@ -243,7 +305,13 @@ async function mount(ctx: PageContext): Promise<void> {
         if (!urlDirty) {
           urlInput.value = snap.customBaseUrl;
           protocolSelect.value = snap.protocol;
+          reasoningSelect.value = snap.reasoningEffort;
+          safetySelect.value = snap.safetyMode;
+          mediaResSelect.value = snap.mediaResolution;
+          googleSearchSw.setChecked(snap.googleSearch);
+          urlContextSw.setChecked(snap.urlContext);
           syncResetVisibility();
+          syncGeminiVisibility();
         }
       });
     }
@@ -263,7 +331,7 @@ async function mount(ctx: PageContext): Promise<void> {
   const links = ui.rowbar();
   links.classList.add('home-links');
   links.append(getKey, regionLink, ui.h('span', 'grow'), otherLink);
-  model.body.append(need, picker, keyRow, urlRow, quota, links, modelMsg);
+  model.body.append(need, picker, keyRow, urlRow, geminiRow, quota, links, modelMsg);
   root.append(model.el);
 
   /* ---------- pet ---------- */
@@ -360,6 +428,13 @@ async function mount(ctx: PageContext): Promise<void> {
       const r = await connectVendor(call, vendor, key, modelInput.value, region, {
         baseUrl: urlInput.value,
         protocol: protocolSelect.value as Protocol | '',
+        reasoningEffort: reasoningSelect.value as ReasoningLevel,
+        ...(isGeminiProtocol() ? {
+          safetyMode: safetySelect.value as GeminiSafetyMode,
+          mediaResolution: mediaResSelect.value as GeminiMediaResolution,
+          googleSearch: googleSearchSw.checked,
+          urlContext: urlContextSw.checked,
+        } : {}),
       });
       if (r.ok) {
         keyInput.value = '';

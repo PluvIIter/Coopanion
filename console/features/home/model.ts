@@ -11,6 +11,7 @@ import {
   testEndpoint,
   type ConnectResult,
   type ConnectVendorOptions,
+  type ReasoningLevel,
   type VendorEndpointSnapshot,
   type WebUiCall,
 } from 'cortico-provider-coo/src/connect.ts';
@@ -23,6 +24,8 @@ export {
   siteOf,
   vendorName,
   vendorsFor,
+  type GeminiMediaResolution,
+  type GeminiSafetyMode,
   type Protocol,
   type Region,
   type Vendor,
@@ -35,6 +38,7 @@ export {
   testEndpoint,
   type ConnectResult,
   type ConnectVendorOptions,
+  type ReasoningLevel,
   type VendorEndpointSnapshot,
 };
 

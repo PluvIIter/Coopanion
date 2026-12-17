@@ -11,13 +11,15 @@ import { OpenAIHttpClient } from 'cortico/providers/transport/chat.ts';
 import { LLMError } from 'cortico/providers/transport/errors.ts';
 import type { CompatMediaOptions } from 'cortico/providers/transport/history.ts';
 import type { ResponseAssembly } from 'cortico/providers/transport/response-assembly.ts';
-import { GeminiResponseAssembly, geminiRequest, parseGeminiResponse } from './wire.ts';
+import { GeminiResponseAssembly, geminiRequest, parseGeminiResponse, type GeminiNativeOptions } from './wire.ts';
 
 export interface GeminiProviderOptions {
   baseUrl: string;
   apiKey?: string;
   media?: CompatMediaOptions;
   keepThinking?: () => boolean;
+  /** Optional dynamic reader for Gemini native options (`safetyMode`, `mediaResolution`, `googleSearch`, `urlContext`). */
+  nativeOptions?: () => GeminiNativeOptions;
   log?: Logger;
 }
 
@@ -41,7 +43,11 @@ export class GeminiProvider extends OpenAIHttpClient {
   }
 
   protected override buildResponseBody(request: Request, options: GenerateOptions): Record<string, unknown> {
-    return geminiRequest(request, options, { media: this.opts.media, keepThinking: this.opts.keepThinking });
+    return geminiRequest(request, options, {
+      media: this.opts.media,
+      keepThinking: this.opts.keepThinking,
+      native: this.opts.nativeOptions?.(),
+    });
   }
 
   /** The body is built whole in `buildResponseBody`. */
