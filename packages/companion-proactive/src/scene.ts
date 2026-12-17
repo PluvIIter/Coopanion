@@ -245,9 +245,8 @@ export function classifyScene(params: ClassifySceneParams): SceneAssessment {
       const needle = rule.pattern.toLowerCase();
       if (!needle) continue;
       if (hay.includes(needle)) {
-        if (rule.mode === 'ignore') {
-          return build('casual', 'user_rule', `已忽略自定义规则「${rule.pattern}」，按日常态处理`);
-        }
+        // `ignore` ("不干预，交给自动判断") stops custom-rule matching and hands off to Level 1/2 automatic detection
+        if (rule.mode === 'ignore') break;
         return build(rule.mode, 'user_rule', `命中自定义规则「${rule.pattern}」`);
       }
     }

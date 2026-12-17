@@ -91,7 +91,7 @@ export interface ScreenVisionTransport {
   dispose(): void;
 }
 
-const BUILTIN_SENSITIVE_RE = /(?:1password|bitwarden|keepass|lastpass|dashlane|enpass|keychain|钥匙串|密码管理|支付宝|微信支付|网银|银行|网上银行|收银台|付款|支付页面|checkout|billing|inprivate|incognito|无痕浏览|隐私窗口|私人浏览)/i;
+const BUILTIN_SENSITIVE_RE = /(?:1password|bitwarden|keepass|lastpass|dashlane|enpass|keychain|authenticator|two-factor|\b2fa\b|one-time password|钥匙串|密码管理|密码输入|登录验证|安全验证|身份验证|支付宝|微信支付|网银|银行|网上银行|收银台|付款|支付页面|checkout|billing|inprivate|incognito|无痕浏览|隐私窗口|私人浏览)/i;
 
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {
   const n = typeof val === 'number' ? val : Number(val);
@@ -233,6 +233,8 @@ export class ScreenVisionController {
   private pausedReason: string | null = null;
   private recorderRunning = false;
   private recorderError: string | null = null;
+  private consecutiveErrors = 0;
+  private retryAfterMs = 0;
   private unsubState: (() => void) | null = null;
 
   constructor(
@@ -245,9 +247,14 @@ export class ScreenVisionController {
     this.unsubState = transport.onStateChange?.((st) => {
       this.recorderRunning = st.running;
       this.recorderError = st.error;
-      if (st.error) {
-        // Invalidate cache so next explicit enable/sync can retry cleanly
-        this.lastRecorderKey = '';
+      if (st.running) {
+        this.consecutiveErrors = 0;
+        this.retryAfterMs = 0;
+      } else if (st.error) {
+        // Exponential backoff (5s -> 15s -> 60s, max 3 automatic retries) prevents 1 Hz respawn storms
+        this.consecutiveErrors += 1;
+        const backoffMs = this.consecutiveErrors === 1 ? 5_000 : this.consecutiveErrors === 2 ? 15_000 : 60_000;
+        this.retryAfterMs = Date.now() + backoffMs;
       }
     }) ?? null;
   }
@@ -311,6 +318,10 @@ export class ScreenVisionController {
       sensitivePatterns: patch.sensitivePatterns !== undefined ? sanitizePatterns(patch.sensitivePatterns) : this.config.sensitivePatterns,
     };
     this.config = next;
+    // Explicit user config change resets error backoff so re-enabling retries immediately
+    this.consecutiveErrors = 0;
+    this.retryAfterMs = 0;
+    this.recorderError = null;
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
     const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}`;
     return { config: this.getConfig(), toolsChanged: prevTools !== nextTools };
@@ -339,6 +350,26 @@ export class ScreenVisionController {
       maxHeight: this.config.maxHeight,
       jpegQuality: this.config.jpegQuality,
     };
+    if (!this.config.rollingVideoEnabled) {
+      // Master switch is OFF: send `enabled: false` once if previously active, then reset `lastRecorderKey = ''` so 1 Hz polling stops immediately!
+      if (this.lastRecorderKey !== '' || this.recorderRunning) {
+        this.lastRecorderKey = '';
+        this.recorderRunning = false;
+        this.recorderError = null;
+        this.consecutiveErrors = 0;
+        this.retryAfterMs = 0;
+        this.transport.configureRecorder(payload);
+      }
+      return;
+    }
+    if (shouldRun && this.recorderError) {
+      // Respect exponential retry backoff & cap (<= 3 automatic retries until explicit config toggle)
+      if (this.consecutiveErrors > 3 || Date.now() < this.retryAfterMs) {
+        return;
+      }
+      this.lastRecorderKey = '';
+      this.recorderError = null;
+    }
     const key = JSON.stringify(payload);
     if (key !== this.lastRecorderKey) {
       this.lastRecorderKey = key;

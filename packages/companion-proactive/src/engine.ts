@@ -264,7 +264,7 @@ export class ProactiveEngine {
       intensityWindowSeconds: clampInt(patch.intensityWindowSeconds, 10, 120, this.config.intensityWindowSeconds),
       sceneRules: patch.sceneRules !== undefined ? sanitizeSceneRules(patch.sceneRules) : this.config.sceneRules,
     };
-    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`);
+    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
     this.config = next;
     return this.getConfig();
   }
@@ -413,6 +413,26 @@ export class ProactiveEngine {
       currentScene,
       recentOutreach: this.ledger.getRecent(10),
     };
+  }
+
+  private pruneAiCache(nowMs: number): void {
+    const MAX_ENTRIES = 128;
+    for (const [k, v] of this.aiSceneCache) {
+      if (v.expiresAtMs <= nowMs) this.aiSceneCache.delete(k);
+    }
+    while (this.aiSceneCache.size >= MAX_ENTRIES) {
+      const oldest = this.aiSceneCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.aiSceneCache.delete(oldest);
+    }
+    for (const [k, exp] of this.aiSceneNegativeCache) {
+      if (exp <= nowMs) this.aiSceneNegativeCache.delete(k);
+    }
+    while (this.aiSceneNegativeCache.size >= MAX_ENTRIES) {
+      const oldest = this.aiSceneNegativeCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.aiSceneNegativeCache.delete(oldest);
+    }
   }
 
   private isTopicRejected(topicKey: string, nowMs: number, force: boolean): boolean {
@@ -585,22 +605,30 @@ export class ProactiveEngine {
         const negUntil = key ? (this.aiSceneNegativeCache.get(key) ?? 0) : Infinity;
         const sinceLastAny = nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt);
         const earliestCooldownMs = this.config.gameCompanionEnabled
-          ? Math.min(this.computeEffectiveCooldownMinutes(scene), this.config.gameMinIntervalMinutes) * 60_000
+          ? Math.min(
+            this.computeEffectiveCooldownMinutes(scene),
+            this.computeEffectiveCooldownMinutes({ ...scene, scene: 'entertainment_game' }),
+          ) * 60_000
           : this.computeEffectiveCooldownMinutes(scene) * 60_000;
         const mayTriggerSoon = nowMs >= this.nextAttemptAt && (sinceLastAny >= earliestCooldownMs || (this.config.startupGreeting && !this.greetingSentThisSession && this.engagementSeq === 0 && this.lastProactiveAt === 0 && nowMs - this.launchedAt >= 15_000));
         if (key && negUntil <= nowMs && mayTriggerSoon) {
           this.aiClassifyInFlight = true;
           try {
             const aiScene = await classifyUnknownAppWithAi(this.deps.client, windowInfo, opts.signal);
+            const curNow = this.now();
             if (aiScene) {
               this.aiSceneNegativeCache.delete(key);
-              this.aiSceneCache.set(key, { scene: aiScene, expiresAtMs: this.now() + 6 * 3600_000 });
+              this.pruneAiCache(curNow);
+              this.aiSceneCache.set(key, { scene: aiScene, expiresAtMs: curNow + 6 * 3600_000 });
               scene = { ...scene, scene: aiScene, source: 'ai_cache', reason: `AI 智能归类（${windowInfo.processName}）` };
             } else {
-              this.aiSceneNegativeCache.set(key, this.now() + 30 * 60_000);
+              this.pruneAiCache(curNow);
+              this.aiSceneNegativeCache.set(key, curNow + 30 * 60_000);
             }
           } catch {
-            this.aiSceneNegativeCache.set(key, this.now() + 30 * 60_000);
+            const curNow = this.now();
+            this.pruneAiCache(curNow);
+            this.aiSceneNegativeCache.set(key, curNow + 30 * 60_000);
           } finally {
             this.aiClassifyInFlight = false;
           }

@@ -195,7 +195,7 @@ export function splitSentencesForStreaming(text: string): string[] {
       merged.push(s);
     }
   }
-  return merged.slice(0, 24);
+  return merged.slice(0, 120);
 }
 
 function escapeXml(s: string): string {
@@ -387,9 +387,12 @@ export class TtsEngine {
   private activeWorkers = 0;
   private synthesizing = false;
   private playbackActive = false;
+  private lastChunkEmittedAt = 0;
+  private lastNotifiedSpeaking = false;
   private lastError: string | null = null;
   private activeTasks = new Set<Promise<void>>();
   private unsubPlayback: (() => void) | null = null;
+  private readonly speakingListeners = new Set<(speaking: boolean) => void>();
 
   constructor(opts: {
     deployDir: string;
@@ -408,7 +411,23 @@ export class TtsEngine {
     this.config = this.loadConfig();
     this.unsubPlayback = opts.transport.onPlaybackState?.((playing) => {
       this.playbackActive = playing;
+      this.notifySpeakingChange();
     }) ?? null;
+  }
+
+  private notifySpeakingChange(): void {
+    const speaking = this.playbackActive;
+    if (speaking === this.lastNotifiedSpeaking) return;
+    this.lastNotifiedSpeaking = speaking;
+    for (const fn of this.speakingListeners) {
+      try { fn(speaking); } catch { /* ignore */ }
+    }
+  }
+
+  /** Subscribes to real audio playback transitions (`true` when audio is playing, `false` when finished/interrupted). */
+  onSpeakingChange(listener: (speaking: boolean) => void): () => void {
+    this.speakingListeners.add(listener);
+    return () => { this.speakingListeners.delete(listener); };
   }
 
   private loadConfig(): TtsConfig {
@@ -459,15 +478,17 @@ export class TtsEngine {
   }
 
   updateConfig(patch: Partial<TtsConfig> & { apiKey?: string; clearApiKey?: boolean }): TtsStatusView {
+    const targetMode = patch.mode && VALID_MODES.has(patch.mode) ? patch.mode : this.config.mode;
+    // Only enforce strict validation on the actively selected engine so a hidden inactive engine draft never blocks saving
     const nextBaseUrl = patch.openai?.baseUrl !== undefined
-      ? validateHttpUrl(patch.openai.baseUrl, { allowEmpty: true, strict: true, fallback: this.config.openai.baseUrl })
+      ? validateHttpUrl(patch.openai.baseUrl, { allowEmpty: true, strict: targetMode === 'openai_compat', fallback: this.config.openai.baseUrl })
       : this.config.openai.baseUrl;
     const nextPitch = patch.edge?.pitch !== undefined
-      ? normalizeEdgePitch(patch.edge.pitch, this.config.edge.pitch, true)
+      ? normalizeEdgePitch(patch.edge.pitch, this.config.edge.pitch, targetMode === 'edge_tts')
       : this.config.edge.pitch;
 
     const next: TtsConfig = {
-      mode: patch.mode && VALID_MODES.has(patch.mode) ? patch.mode : this.config.mode,
+      mode: targetMode,
       volume: clampFloat(patch.volume, 0.1, 1.0, this.config.volume),
       speed: clampFloat(patch.speed, 0.5, 2.0, this.config.speed),
       openai: {
@@ -551,6 +572,7 @@ export class TtsEngine {
         audioBase64: item.bytes.toString('base64'),
         volume,
       });
+      this.lastChunkEmittedAt = Date.now();
       this.nextEmitSeq += 1;
     }
   }
@@ -601,12 +623,13 @@ export class TtsEngine {
     const sentences = splitSentencesForStreaming(rawText);
     if (sentences.length === 0) return;
 
+    const withinPlaybackGrace = this.lastChunkEmittedAt > 0 && Date.now() - this.lastChunkEmittedAt < 1_500;
     const canAppend = Boolean(
       opts.append
       && this.activeAbort
       && !this.activeAbort.signal.aborted
       && this.activeGen === this.generationId
-      && (this.synthesizing || this.playbackActive || this.pendingSentences.length > 0),
+      && (this.synthesizing || this.playbackActive || this.pendingSentences.length > 0 || withinPlaybackGrace),
     );
 
     if (!canAppend) {
@@ -630,27 +653,28 @@ export class TtsEngine {
   /** Synthesizes a preview clip (supporting unsaved UI drafts) for the Console "试听音色" button. */
   async preview(
     sampleText = '你好呀，我是你的桌面伴侣，现在已经可以用自然人声陪你聊天啦。',
-    draft?: Partial<TtsConfig> & { apiKey?: string },
+    draft?: Partial<TtsConfig> & { apiKey?: string; clearApiKey?: boolean },
   ): Promise<{ ok: boolean; mime?: string; audioBase64?: string; latencyMs: number; error?: string }> {
     const started = Date.now();
     try {
+      const targetMode = draft?.mode && VALID_MODES.has(draft.mode) ? draft.mode : this.config.mode;
       const cfg: TtsConfig = draft
         ? {
-          mode: draft.mode && VALID_MODES.has(draft.mode) ? draft.mode : this.config.mode,
+          mode: targetMode,
           volume: clampFloat(draft.volume, 0.1, 1.0, this.config.volume),
           speed: clampFloat(draft.speed, 0.5, 2.0, this.config.speed),
           openai: {
             ...this.config.openai,
             ...(draft.openai ?? {}),
             baseUrl: draft.openai?.baseUrl !== undefined
-              ? validateHttpUrl(draft.openai.baseUrl, { allowEmpty: true, strict: true })
+              ? validateHttpUrl(draft.openai.baseUrl, { allowEmpty: true, strict: targetMode === 'openai_compat', fallback: this.config.openai.baseUrl })
               : this.config.openai.baseUrl,
           },
           edge: {
             ...this.config.edge,
             ...(draft.edge ?? {}),
             pitch: draft.edge?.pitch !== undefined
-              ? normalizeEdgePitch(draft.edge.pitch, this.config.edge.pitch, true)
+              ? normalizeEdgePitch(draft.edge.pitch, this.config.edge.pitch, targetMode === 'edge_tts')
               : this.config.edge.pitch,
           },
         }
@@ -658,7 +682,9 @@ export class TtsEngine {
       if (cfg.mode === 'off' || cfg.mode === 'muted') {
         return { ok: false, latencyMs: 0, error: '请先选择一种语音引擎（OpenAI 兼容接口或免费 Edge-TTS）再试听' };
       }
-      const apiKey = typeof draft?.apiKey === 'string' && draft.apiKey.trim() ? draft.apiKey.trim() : this.getApiKey();
+      const apiKey = draft?.clearApiKey
+        ? ''
+        : (typeof draft?.apiKey === 'string' && draft.apiKey.trim() ? draft.apiKey.trim() : this.getApiKey());
       const clean = cleanTtsText(sampleText) || '你好呀，语音试听正常。';
       const abort = new AbortController();
       const { bytes, mime } = await this.synthesizeSentence(clean, cfg, apiKey, abort.signal);
@@ -688,14 +714,17 @@ export class TtsEngine {
     this.readyChunks.clear();
     this.nextEnqueueSeq = 0;
     this.nextEmitSeq = 0;
+    this.lastChunkEmittedAt = 0;
     this.synthesizing = false;
     this.playbackActive = false;
+    this.notifySpeakingChange();
     this.transport.stop(this.generationId);
   }
 
   async stop(): Promise<void> {
     this.unsubPlayback?.();
     this.unsubPlayback = null;
+    this.speakingListeners.clear();
     this.interrupt();
     this.transport.dispose();
     await Promise.allSettled([...this.activeTasks, this.writer.flush(), this.envStore.flush()]);

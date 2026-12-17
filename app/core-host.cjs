@@ -145,7 +145,8 @@ class CoreHost extends EventEmitter {
       } else if (msg?.type === 'companion:tts-stop' && this.opts.tts) {
         this.opts.tts.stop(msg.generationId);
       } else if (msg?.type === 'companion:tts-dispose' && this.opts.tts) {
-        this.opts.tts.dispose();
+        // Reset hidden window on Core shutdown/restart without detaching the singleton Electron IPC listener
+        this.opts.tts.reset();
       } else if (msg?.type === 'companion:language') {
         this.emit('language', msg.language);
       } else if (msg?.type === 'companion:auto-update' && typeof msg.enabled === 'boolean') {
@@ -185,8 +186,9 @@ class CoreHost extends EventEmitter {
       this.child = null;
       this.port = null;
       // Ensure orphaned hidden MediaRecorder or runaway TTS audio never survives a Core crash or restart
+      // Use `reset()` (NOT `stop(Date.now())`) so the next Core generationId=1 isn't dropped behind a 13-digit epoch!
       void this.opts.vision?.configureRecorder({ enabled: false });
-      this.opts.tts?.stop(Date.now());
+      this.opts.tts?.reset();
       if (this.stopping || this.shutdownAsked) {
         this.shutdownAsked = false;
         this.state = 'stopped';

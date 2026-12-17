@@ -394,7 +394,10 @@ async function mount(ctx: PageContext): Promise<void> {
     elsewhere = ready && !current && mc ? { title: mc.moduleTitle, model: mc.model ?? '' } : null;
     // the boxes start on the service in use, once
     if (!vendorShown && current) { vendorShown = true; pickVendor(current); }
-    else placeVendors();
+    else {
+      placeVendors();
+      if (!vendor.signIn) keyInput.placeholder = canKeepSavedKey() ? S.keepKey : localized(vendor.keyHint, LANGUAGE);
+    }
   };
 
   const refreshModel = async () => {
@@ -445,6 +448,8 @@ async function mount(ctx: PageContext): Promise<void> {
       });
       if (r.ok) {
         keyInput.value = '';
+        savedHasSecret = true;
+        keyInput.placeholder = S.keepKey;
         urlDirty = false;
         protoDirty = false;
         reasoningDirty = false;

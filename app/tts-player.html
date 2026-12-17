@@ -23,12 +23,17 @@
 
   function cleanupAudio() {
     if (currentAudio) {
-      try { currentAudio.pause(); currentAudio.src = ''; } catch {}
+      const a = currentAudio;
       currentAudio = null;
+      // Detach handlers BEFORE clearing `src` so Chromium's async empty-src MEDIA_ERR never triggers `done()` for the next chunk
+      a.onended = null;
+      a.onerror = null;
+      try { a.pause(); a.removeAttribute('src'); a.load(); } catch {}
     }
     if (currentUrl) {
-      try { URL.revokeObjectURL(currentUrl); } catch {}
+      const u = currentUrl;
       currentUrl = null;
+      try { URL.revokeObjectURL(u); } catch {}
     }
     playing = false;
   }
@@ -59,8 +64,11 @@
     audio.volume = Math.max(0.05, Math.min(1, Number(item.volume) || 0.85));
     currentAudio = audio;
 
+    let settled = false;
     const done = () => {
-      if (gen !== currentGen) return;
+      if (settled) return;
+      settled = true;
+      if (gen !== currentGen || currentAudio !== audio) return;
       cleanupAudio();
       pump();
     };

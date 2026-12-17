@@ -661,6 +661,11 @@ export class DesktopPetWorld implements World {
     this.syncPrefs();
   }
 
+  /** Drives live lip-sync & bubble hold on the pet page while external TTS audio is actively playing. */
+  setExternalTtsSpeaking(speaking: boolean): void {
+    this.server.sendPet({ t: 'tts-speaking', speaking });
+  }
+
   /**
    * How the words the bot may use and the places it may go changed since it was last told, or ''. From here the
    * bot counts as told those of now.
@@ -1988,6 +1993,8 @@ export class DesktopPetWorld implements World {
     this.level = open ? this.segmenter.level : rmsDb(frame);
     const speaking = open && this.segmenter.active;
     if (speaking && !this.wasSpeaking) {
+      // Interrupt external TTS immediately on VAD speech onset (including `always`-listening mode)
+      this.opts.onTalkKeyDown?.();
       this.audioDisplay = null;
       this.server.sendPet({ t: 'listen', phase: 'start' });
     }

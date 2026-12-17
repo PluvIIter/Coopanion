@@ -200,7 +200,7 @@ function createUnixSensors(): DesktopSensors {
   let idlePending = false;
   let fgPending = false;
   let fsPending = false;
-  const TTL_MS = 4_000;
+  const TTL_MS = 3_500;
   const activeTimestamps: number[] = [];
   let timer: ReturnType<typeof setInterval> | null = null;
 
@@ -219,7 +219,7 @@ function createUnixSensors(): DesktopSensors {
         });
     void task.then((v) => {
       cachedIdleMs = v;
-      if (v !== null && v < 1500) {
+      if (v !== null && v < 4_500) {
         const now = Date.now();
         activeTimestamps.push(now);
         while (activeTimestamps.length > 0 && now - activeTimestamps[0]! > 120_000) activeTimestamps.shift();
@@ -384,8 +384,8 @@ export function createDesktopSensors(): DesktopSensors {
       }
     }
 
-    // 2. DirectInput / legacy winmm `joyGetPosEx` (runs whenever XInput saw no change so idle virtual Xbox pads never mask a DualSense/Switch/fightstick)
-    if (!sawChange && api.joyGetPosEx) {
+    // 2. DirectInput / legacy winmm `joyGetPosEx` (always polled so signatures stay current and never spike on release)
+    if (api.joyGetPosEx) {
       const joyBuf = Buffer.alloc(52);
       for (let i = 0; i < 4; i++) {
         try {
@@ -393,13 +393,13 @@ export function createDesktopSensors(): DesktopSensors {
           joyBuf.writeUInt32LE(52, 0); // dwSize
           joyBuf.writeUInt32LE(JOY_RETURNALL, 4); // dwFlags
           if (api.joyGetPosEx(i, joyBuf) === 0) {
-            // Quantize analog axes to avoid resting stick drift noise, keep exact button bitmask (offset 32)
-            const x = joyBuf.readUInt32LE(8) >> 11;
-            const y = joyBuf.readUInt32LE(12) >> 11;
-            const z = joyBuf.readUInt32LE(16) >> 11;
-            const r = joyBuf.readUInt32LE(20) >> 11;
-            const u = joyBuf.readUInt32LE(24) >> 11;
-            const v = joyBuf.readUInt32LE(28) >> 11;
+            // Unsigned quantized analog axes to avoid resting stick drift noise, keep exact button bitmask (offset 32)
+            const x = joyBuf.readUInt32LE(8) >>> 11;
+            const y = joyBuf.readUInt32LE(12) >>> 11;
+            const z = joyBuf.readUInt32LE(16) >>> 11;
+            const r = joyBuf.readUInt32LE(20) >>> 11;
+            const u = joyBuf.readUInt32LE(24) >>> 11;
+            const v = joyBuf.readUInt32LE(28) >>> 11;
             const buttons = joyBuf.readUInt32LE(32);
             const pov = joyBuf.readUInt32LE(40);
             const sig = `${x}:${y}:${z}:${r}:${u}:${v}:${buttons}:${pov}`;

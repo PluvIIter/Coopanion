@@ -159,18 +159,23 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     // Empty tavily baseUrl preserves official default instead of clearing to ""
     search.updateConfig({ engine: 'tavily', tavily: { baseUrl: '' } });
     expect(search.getStatus().config.tavily.baseUrl).toBe('https://api.tavily.com');
+    // Public IPv6 is allowed while IPv4-mapped loopback IPv6 is blocked
+    expect(isPublicHttpUrl('https://[2606:4700:4700::1111]/')).toBe(true);
+    expect(isPublicHttpUrl('http://[::ffff:127.0.0.1]/')).toBe(false);
     // Redirect to loopback is blocked
     const bounced = await search.fetchPage('https://evil.example/bounce');
     expect(bounced.ok).toBe(false);
     expect(bounced.text).toContain('重定向');
     await search.stop();
 
-    // Skipping Pomodoro focus must NOT credit completedFocus/focusedMinutes, and stopTimer clears task
+    // Skipping Pomodoro focus (even while paused!) must NOT credit stats, and MUST restart break timer cleanly
     let now = new Date(2026, 11, 17, 16, 0, 0).getTime();
     const bus = new FocusSignalBus();
     const pomo = new PomodoroWorld({ deployDir: dir, focusBus: bus, reloadPrefix: async () => {}, now: () => now });
     pomo.startFocus(25, '旧任务');
+    pomo.pause();
     pomo.skipPhase();
+    expect(pomo.getStatus().phase).toBe('short_break');
     expect(pomo.getStatus().today.completedFocus).toBe(0);
     expect(pomo.getStatus().today.focusedMinutes).toBe(0);
     pomo.stopTimer();

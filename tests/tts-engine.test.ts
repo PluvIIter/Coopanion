@@ -126,24 +126,31 @@ describe('Phase 2D: Streaming TTS Engine', () => {
         return { bytes: Buffer.from(text), mime: 'audio/mpeg' };
       },
     });
-    expect(() => engine.updateConfig({ edge: { voice: 'zh-CN-XiaoxiaoNeural', pitch: 'bad-pitch' } })).toThrow(/音调/);
-    expect(() => engine.updateConfig({ openai: { baseUrl: 'ftp://bad.test', model: 'tts-1', voice: 'nova', format: 'mp3' } })).toThrow(/接口地址/);
+    expect(() => engine.updateConfig({ mode: 'edge_tts', edge: { voice: 'zh-CN-XiaoxiaoNeural', pitch: 'bad-pitch' } })).toThrow(/音调/);
+    expect(() => engine.updateConfig({ mode: 'openai_compat', openai: { baseUrl: 'ftp://bad.test', model: 'tts-1', voice: 'nova', format: 'mp3' } })).toThrow(/接口地址/);
+    // Cross-mode safety: invalid inactive openai.baseUrl does NOT block saving `edge_tts`
+    expect(() => engine.updateConfig({ mode: 'edge_tts', openai: { baseUrl: 'ftp://ignored.test', model: 'tts-1', voice: 'nova', format: 'mp3' } })).not.toThrow();
+
+    const speakingEvents: boolean[] = [];
+    engine.onSpeakingChange((s) => speakingEvents.push(s));
 
     engine.updateConfig({ mode: 'edge_tts' });
-    // Sequential `pet_say` with `{ append: true }` shares generationId without cutting off the first utterance!
+    // Sequential `pet_say` with `{ append: true }` shares generationId even if bubble 2 arrives right after bubble 1 finishes synthesis (within IPC grace window!)
     engine.speak('第一条气泡。', { append: true });
+    await new Promise((r) => setTimeout(r, 40)); // bubble 1 synthesis done, playback IPC not yet back
     engine.speak('第二条气泡。', { append: true });
-    await new Promise((r) => setTimeout(r, 80));
+    await new Promise((r) => setTimeout(r, 60));
     expect(emitted).toHaveLength(2);
     expect(emitted[0]!.generationId).toBe(emitted[1]!.generationId);
     expect(emitted.map((e) => e.seq)).toEqual([0, 1]);
     expect(emitted.map((e) => e.text)).toEqual(['第一条气泡。', '第二条气泡。']);
 
-    // Playback state keeps `speaking` true until audio finishes
+    // Playback state keeps `speaking` true and emits lip-sync callbacks
     playbackHolder.cb?.(true);
     expect(engine.getStatus().speaking).toBe(true);
     playbackHolder.cb?.(false);
     expect(engine.getStatus().speaking).toBe(false);
+    expect(speakingEvents).toEqual([true, false]);
 
     // Worker failure aborts sibling worker cleanly
     let siblingAborted = false;

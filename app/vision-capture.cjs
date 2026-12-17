@@ -3,7 +3,8 @@
  * - Single-frame screenshot via `desktopCapturer.getSources()` targeting the active display (cursor monitor).
  * - Optional rolling video buffer via a single lazily-created hidden `BrowserWindow` (`vision-recorder.html`)
  *   running staggered dual `MediaRecorder` + canvas JPEG keyframes strictly in RAM.
- *   Destroyed immediately whenever disabled, on Core exit, or on app quit (zero background overhead when off).
+ *   Follows active display changes cleanly while running, guards IPC senders, handles load failures,
+ *   and destroys immediately whenever disabled, on Core exit, or on app quit (zero overhead when off).
  */
 const { BrowserWindow, desktopCapturer, ipcMain, screen } = require('electron');
 const { join } = require('node:path');
@@ -17,6 +18,10 @@ function pickActiveDisplaySource(sources) {
       const targetId = String(target.id);
       const matched = sources.find((s) => s.display_id && String(s.display_id) === targetId);
       if (matched) return matched;
+      // Fallback when `display_id` is empty on X11/Wayland/virtual monitors: align by display index
+      const displays = screen.getAllDisplays();
+      const idx = displays.findIndex((d) => d.id === target.id);
+      if (idx >= 0 && idx < sources.length) return sources[idx];
     }
   } catch { /* fall back to primary / first source */ }
   return sources[0] ?? null;
@@ -25,7 +30,10 @@ function pickActiveDisplaySource(sources) {
 function createVisionCapture(opts = {}) {
   let win = null;
   let winReady = false;
+  let disposed = false;
   let lastConfig = null;
+  let activeSourceId = null;
+  let displayFollowTimer = null;
   let configSeq = 0;
   let state = { running: false, error: null };
   let clipSeq = 0;
@@ -39,7 +47,8 @@ function createVisionCapture(opts = {}) {
     try { stateListener?.({ ...state }); } catch { /* ignore listener failure */ }
   };
 
-  const onClipReply = (_ev, payload) => {
+  const onClipReply = (ev, payload) => {
+    if (!win || win.isDestroyed() || ev.sender !== win.webContents) return;
     const entry = pendingClips.get(payload?.id);
     if (!entry) return;
     pendingClips.delete(payload.id);
@@ -47,7 +56,8 @@ function createVisionCapture(opts = {}) {
     entry.resolve(payload);
   };
 
-  const onState = (_ev, next) => {
+  const onState = (ev, next) => {
+    if (!win || win.isDestroyed() || ev.sender !== win.webContents) return;
     setState(next);
   };
 
@@ -63,6 +73,7 @@ function createVisionCapture(opts = {}) {
   }
 
   async function captureScreenshot(reqOpts = {}) {
+    if (disposed) return { ok: false, error: '截屏服务已关闭' };
     try {
       const maxWidth = Math.max(320, Math.min(1920, Number(reqOpts.maxWidth) || 1280));
       const maxHeight = Math.max(180, Math.min(1080, Number(reqOpts.maxHeight) || 720));
@@ -88,13 +99,23 @@ function createVisionCapture(opts = {}) {
     }
   }
 
-  function destroyRecorder(error = null) {
-    if (win && !win.isDestroyed()) {
-      try { win.destroy(); } catch { /* ignore */ }
+  function clearDisplayFollowTimer() {
+    if (displayFollowTimer) {
+      clearInterval(displayFollowTimer);
+      displayFollowTimer = null;
     }
+  }
+
+  function destroyRecorder(error = null) {
+    clearDisplayFollowTimer();
+    const target = win;
     win = null;
     winReady = false;
+    activeSourceId = null;
     setState({ running: false, error });
+    if (target && !target.isDestroyed()) {
+      try { target.destroy(); } catch { /* ignore */ }
+    }
     for (const [, entry] of pendingClips) {
       clearTimeout(entry.timer);
       entry.resolve({ ok: false, error: error || '后台环形录屏已关闭' });
@@ -102,8 +123,28 @@ function createVisionCapture(opts = {}) {
     pendingClips.clear();
   }
 
+  function ensureDisplayFollowTimer() {
+    if (displayFollowTimer) return;
+    // Only active while rolling video is ON; switches recorder cleanly if user moves to another monitor
+    displayFollowTimer = setInterval(() => {
+      if (disposed || !win || win.isDestroyed() || !winReady || !lastConfig?.enabled) {
+        clearDisplayFollowTimer();
+        return;
+      }
+      const seq = configSeq;
+      void pickActiveSourceId().then((nextId) => {
+        if (disposed || seq !== configSeq || !win || win.isDestroyed() || !winReady || !lastConfig?.enabled) return;
+        if (nextId && nextId !== activeSourceId) {
+          activeSourceId = nextId;
+          try { win.webContents.send('vision:config', { ...lastConfig, sourceId: nextId }); } catch { /* ignore */ }
+        }
+      }).catch(() => {});
+    }, 5_000);
+    if (typeof displayFollowTimer.unref === 'function') displayFollowTimer.unref();
+  }
+
   async function sendConfigToWindow(cfg, seq) {
-    if (!win || win.isDestroyed() || !winReady || seq !== configSeq) return;
+    if (disposed || !win || win.isDestroyed() || !winReady || seq !== configSeq) return;
     let sourceId = null;
     try {
       sourceId = await pickActiveSourceId();
@@ -111,18 +152,24 @@ function createVisionCapture(opts = {}) {
       if (seq === configSeq) setState({ running: false, error: err instanceof Error ? err.message : String(err) });
       return;
     }
-    if (seq !== configSeq || !win || win.isDestroyed() || !winReady) return;
+    if (disposed || seq !== configSeq || !win || win.isDestroyed() || !winReady) return;
     if (!sourceId) {
       setState({ running: false, error: '未找到可录制的屏幕源' });
       return;
     }
-    win.webContents.send('vision:config', { ...cfg, sourceId });
+    activeSourceId = sourceId;
+    try {
+      win.webContents.send('vision:config', { ...cfg, sourceId });
+      ensureDisplayFollowTimer();
+    } catch (err) {
+      if (seq === configSeq) destroyRecorder(err instanceof Error ? err.message : String(err));
+    }
   }
 
   async function configureRecorder(cfg) {
     const seq = ++configSeq;
     lastConfig = cfg ? { ...cfg } : null;
-    if (!cfg || !cfg.enabled) {
+    if (disposed || !cfg || !cfg.enabled) {
       destroyRecorder(null);
       return { running: false, error: null };
     }
@@ -142,7 +189,7 @@ function createVisionCapture(opts = {}) {
       });
       win = w;
       w.webContents.once('did-finish-load', () => {
-        if (win !== w) return;
+        if (win !== w || disposed) return;
         winReady = true;
         if (lastConfig?.enabled) void sendConfigToWindow(lastConfig, configSeq);
       });
@@ -156,11 +203,16 @@ function createVisionCapture(opts = {}) {
       });
       w.on('closed', () => {
         if (win !== w) return;
+        clearDisplayFollowTimer();
         win = null;
         winReady = false;
+        activeSourceId = null;
         if (state.running) setState({ running: false, error: state.error });
       });
-      void w.loadFile(join(__dirname, 'vision-recorder.html'));
+      void w.loadFile(join(__dirname, 'vision-recorder.html')).catch(() => {
+        // Guard against ERR_ABORTED / Object destroyed when closed mid-load
+        if (win === w && !disposed) destroyRecorder('录屏后台页面未能完成加载');
+      });
     } else if (winReady) {
       await sendConfigToWindow(cfg, seq);
     }
@@ -168,7 +220,7 @@ function createVisionCapture(opts = {}) {
   }
 
   function captureClip(reqOpts = {}) {
-    if (!win || win.isDestroyed() || !winReady || !lastConfig?.enabled) {
+    if (disposed || !win || win.isDestroyed() || !winReady || !lastConfig?.enabled) {
       return Promise.resolve({ ok: false, error: state.error || '后台环形录屏未开启或已暂停' });
     }
     return new Promise((resolve) => {
@@ -197,6 +249,7 @@ function createVisionCapture(opts = {}) {
   }
 
   function dispose() {
+    disposed = true;
     ++configSeq;
     destroyRecorder(null);
     ipcMain.removeListener('vision:clip-reply', onClipReply);

@@ -112,22 +112,41 @@ export function defaultWebSearchConfig(): WebSearchConfig {
   };
 }
 
-function sanitizeHttpUrl(raw: unknown, fallback = '', allowEmpty = false): string {
+function sanitizeHttpUrl(raw: unknown, fallback = '', allowEmpty = false, strict = false): string {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) return allowEmpty ? '' : fallback;
   try {
     const u = new URL(trimmed);
     const proto = u.protocol.toLowerCase();
-    if (proto !== 'http:' && proto !== 'https:') return fallback;
-    if (u.username || u.password) return fallback;
+    if (proto !== 'http:' && proto !== 'https:') {
+      if (strict) throw new Error('接口地址必须以 http:// 或 https:// 开头');
+      return fallback;
+    }
+    if (u.username || u.password) {
+      if (strict) throw new Error('接口地址不能包含内嵌账号密码');
+      return fallback;
+    }
     return trimmed;
-  } catch {
+  } catch (err) {
+    if (strict) {
+      throw err instanceof Error && err.message.startsWith('接口地址')
+        ? err
+        : new Error(`无效的接口地址：${trimmed}`);
+    }
     return fallback;
   }
 }
 
-/** Rejects private/loopback hosts for `web_fetch` SSRF protection. */
+function isPrivateIpv4(a: number, b: number): boolean {
+  return a === 0 || a === 127 || a === 10
+    || (a === 172 && b >= 16 && b <= 31)
+    || (a === 192 && b === 168)
+    || (a === 169 && b === 254)
+    || (a === 100 && b >= 64 && b <= 127);
+}
+
+/** Rejects private/loopback hosts for `web_fetch` SSRF protection (while allowing valid public IPv6 literals). */
 export function isPublicHttpUrl(raw: string): boolean {
   let u: URL;
   try { u = new URL(raw); } catch { return false; }
@@ -138,14 +157,36 @@ export function isPublicHttpUrl(raw: string): boolean {
   if (!host || host === 'localhost' || host.endsWith('.localhost') || /\.(local|lan|internal|home\.arpa)$/.test(host)) return false;
   const v4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
   if (v4) {
-    const a = Number(v4[1]);
-    const b = Number(v4[2]);
-    if (a === 0 || a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 169 && b === 254) || (a === 100 && b >= 64 && b <= 127)) {
+    return !isPrivateIpv4(Number(v4[1]), Number(v4[2]));
+  }
+  if (host.includes(':')) {
+    if (host === '::' || host === '::1' || /^f[cd]/i.test(host) || /^fe[89ab]/i.test(host)) return false;
+    // Block IPv4-mapped IPv6 (`::ffff:127.0.0.1` or normalized `::ffff:7f00:1`)
+    if (host.startsWith('::ffff:')) {
+      const tail = host.slice('::ffff:'.length);
+      const mappedV4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(tail);
+      if (mappedV4) return !isPrivateIpv4(Number(mappedV4[1]), Number(mappedV4[2]));
+      const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
+      if (hexPair) {
+        const hi = parseInt(hexPair[1]!, 16);
+        return !isPrivateIpv4((hi >> 8) & 0xff, hi & 0xff);
+      }
       return false;
     }
+    return /^[0-9a-f:]+$/.test(host);
   }
-  if (host.includes(':') && (host === '::1' || /^f[cd]/i.test(host) || /^fe[89ab]/i.test(host))) return false;
   return host.includes('.');
+}
+
+function stripModelsPrefix(model: string): string {
+  return model.trim().replace(/^models\//i, '');
+}
+
+function geminiSearchThinkingConfig(model: string): Record<string, unknown> {
+  const bare = stripModelsPrefix(model);
+  if (/(?:^|\/)gemini-2\.5-pro/i.test(bare)) return { thinkingBudget: 128 };
+  if (/(?:^|\/)gemini-2\./i.test(bare)) return { thinkingBudget: 0 };
+  return { thinkingLevel: 'low' };
 }
 
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
@@ -154,6 +195,7 @@ const MAX_REDIRECT_HOPS = 3;
 async function readLimitedText(res: Response, maxBytes = MAX_FETCH_BYTES): Promise<string> {
   const lenHeader = Number(res.headers?.get?.('content-length') ?? '');
   if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+    void res.body?.cancel().catch(() => {});
     throw new Error(`网页体积超过限制（>${Math.round(maxBytes / 1024 / 1024)} MB）`);
   }
   const body = res.body;
@@ -316,24 +358,31 @@ export class WebSearchWorld implements World {
     }
   }
 
-  private mergeConfig(base: WebSearchConfig, patch?: Partial<WebSearchConfig>): WebSearchConfig {
+  private mergeConfig(base: WebSearchConfig, patch?: Partial<WebSearchConfig>, strict = false): WebSearchConfig {
     if (!patch) return base;
     const def = defaultWebSearchConfig();
+    const targetEngine = patch.engine && VALID_ENGINES.has(patch.engine) ? patch.engine : base.engine;
+    const gUsePrimary = typeof patch.gemini?.usePrimaryEndpoint === 'boolean' ? patch.gemini.usePrimaryEndpoint : base.gemini.usePrimaryEndpoint;
+    const dUsePrimary = typeof patch.deepseek?.usePrimaryEndpoint === 'boolean' ? patch.deepseek.usePrimaryEndpoint : base.deepseek.usePrimaryEndpoint;
     return {
       enabled: typeof patch.enabled === 'boolean' ? patch.enabled : base.enabled,
-      engine: patch.engine && VALID_ENGINES.has(patch.engine) ? patch.engine : base.engine,
+      engine: targetEngine,
       maxResults: patch.maxResults !== undefined
         ? Math.max(1, Math.min(10, Math.round(Number(patch.maxResults) || base.maxResults)))
         : base.maxResults,
       gemini: {
-        usePrimaryEndpoint: typeof patch.gemini?.usePrimaryEndpoint === 'boolean' ? patch.gemini.usePrimaryEndpoint : base.gemini.usePrimaryEndpoint,
-        baseUrl: patch.gemini?.baseUrl !== undefined ? sanitizeHttpUrl(patch.gemini.baseUrl, def.gemini.baseUrl, false) : base.gemini.baseUrl,
+        usePrimaryEndpoint: gUsePrimary,
+        baseUrl: patch.gemini?.baseUrl !== undefined
+          ? sanitizeHttpUrl(patch.gemini.baseUrl, def.gemini.baseUrl, false, strict && targetEngine === 'gemini_google' && !gUsePrimary)
+          : base.gemini.baseUrl,
         model: typeof patch.gemini?.model === 'string' ? patch.gemini.model.trim() : base.gemini.model,
         enableUrlContext: typeof patch.gemini?.enableUrlContext === 'boolean' ? patch.gemini.enableUrlContext : base.gemini.enableUrlContext,
       },
       deepseek: {
-        usePrimaryEndpoint: typeof patch.deepseek?.usePrimaryEndpoint === 'boolean' ? patch.deepseek.usePrimaryEndpoint : base.deepseek.usePrimaryEndpoint,
-        baseUrl: patch.deepseek?.baseUrl !== undefined ? sanitizeHttpUrl(patch.deepseek.baseUrl, def.deepseek.baseUrl, false) : base.deepseek.baseUrl,
+        usePrimaryEndpoint: dUsePrimary,
+        baseUrl: patch.deepseek?.baseUrl !== undefined
+          ? sanitizeHttpUrl(patch.deepseek.baseUrl, def.deepseek.baseUrl, false, strict && targetEngine === 'deepseek_search' && !dUsePrimary)
+          : base.deepseek.baseUrl,
         model: typeof patch.deepseek?.model === 'string' ? patch.deepseek.model.trim() : base.deepseek.model,
         searchMode: patch.deepseek?.searchMode && VALID_DS_MODES.has(patch.deepseek.searchMode)
           ? patch.deepseek.searchMode
@@ -343,13 +392,19 @@ export class WebSearchWorld implements World {
           : (base.deepseek.extraBodyJson ?? ''),
       },
       tavily: {
-        baseUrl: patch.tavily?.baseUrl !== undefined ? sanitizeHttpUrl(patch.tavily.baseUrl, def.tavily.baseUrl, false) : base.tavily.baseUrl,
+        baseUrl: patch.tavily?.baseUrl !== undefined
+          ? sanitizeHttpUrl(patch.tavily.baseUrl, def.tavily.baseUrl, false, strict && targetEngine === 'tavily')
+          : base.tavily.baseUrl,
       },
       bocha: {
-        baseUrl: patch.bocha?.baseUrl !== undefined ? sanitizeHttpUrl(patch.bocha.baseUrl, def.bocha.baseUrl, false) : base.bocha.baseUrl,
+        baseUrl: patch.bocha?.baseUrl !== undefined
+          ? sanitizeHttpUrl(patch.bocha.baseUrl, def.bocha.baseUrl, false, strict && targetEngine === 'bocha')
+          : base.bocha.baseUrl,
       },
       searxng: {
-        baseUrl: patch.searxng?.baseUrl !== undefined ? sanitizeHttpUrl(patch.searxng.baseUrl, '', true) : base.searxng.baseUrl,
+        baseUrl: patch.searxng?.baseUrl !== undefined
+          ? sanitizeHttpUrl(patch.searxng.baseUrl, '', true, strict && targetEngine === 'searxng')
+          : base.searxng.baseUrl,
       },
     };
   }
@@ -374,7 +429,7 @@ export class WebSearchWorld implements World {
 
   updateConfig(patch: WebSearchConfigPatch): { status: WebSearchStatusView; toolsChanged: boolean } {
     const prevEnabled = this.config.enabled;
-    const next = this.mergeConfig(this.config, patch);
+    const next = this.mergeConfig(this.config, patch, true);
     if (patch.secrets) this.updateSecrets(patch.secrets);
     this.config = next;
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
@@ -449,7 +504,8 @@ export class WebSearchWorld implements World {
     if (!creds) {
       return { ok: false, text: '未检测到可用的 Gemini 端点或密钥：请在主页连接 Gemini，或在联网搜索插件中填写独立 Gemini 接口与 API Key。', sources: [] };
     }
-    const url = `${creds.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(creds.model)}:generateContent`;
+    const modelId = stripModelsPrefix(creds.model);
+    const url = `${creds.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(modelId)}:generateContent`;
     const body = {
       contents: [{
         role: 'user',
@@ -457,7 +513,8 @@ export class WebSearchWorld implements World {
       }],
       tools: [{ googleSearch: {} }],
       generationConfig: {
-        maxOutputTokens: 1024,
+        maxOutputTokens: 2048,
+        thinkingConfig: geminiSearchThinkingConfig(modelId),
       },
     };
     const res = await this.fetchImpl(url, {
@@ -598,7 +655,8 @@ export class WebSearchWorld implements World {
   ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
     const apiKey = this.getSecret('tavily', draftSecrets);
     if (!apiKey) return { ok: false, text: '请先在联网搜索插件中配置 Tavily API Key。', sources: [] };
-    const endpoint = `${cfg.tavily.baseUrl.replace(/\/+$/, '')}/search`;
+    const base = cfg.tavily.baseUrl.replace(/\/+$/, '');
+    const endpoint = base.endsWith('/search') ? base : `${base}/search`;
     const res = await this.fetchImpl(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -650,7 +708,8 @@ export class WebSearchWorld implements World {
   ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
     const base = cfg.searxng.baseUrl.replace(/\/+$/, '');
     if (!base) return { ok: false, text: '请先在联网搜索插件中配置 SearXNG 实例地址。', sources: [] };
-    const url = `${base}/search?format=json&q=${encodeURIComponent(query)}`;
+    const searchBase = base.endsWith('/search') ? base : `${base}/search`;
+    const url = `${searchBase}?format=json&q=${encodeURIComponent(query)}`;
     const res = await this.fetchImpl(url, { signal });
     if (!res.ok) return { ok: false, text: `SearXNG 返回 HTTP ${res.status}`, sources: [] };
     const data = await res.json() as { results?: Array<{ title?: string; url?: string; content?: string }> };
@@ -674,7 +733,8 @@ export class WebSearchWorld implements World {
       const creds = this.resolveGeminiCreds();
       if (creds) {
         try {
-          const endpoint = `${creds.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(creds.model)}:generateContent`;
+          const modelId = stripModelsPrefix(creds.model);
+          const endpoint = `${creds.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(modelId)}:generateContent`;
           const prompt = focus?.trim()
             ? `请阅读网页 ${cleanUrl}，围绕「${focus.trim()}」提取关键要点（不超过 500 字）。`
             : `请阅读网页 ${cleanUrl} 并用简明中文总结核心内容（不超过 500 字）。`;
@@ -684,7 +744,10 @@ export class WebSearchWorld implements World {
             body: JSON.stringify({
               contents: [{ role: 'user', parts: [{ text: prompt }] }],
               tools: [{ urlContext: {} }],
-              generationConfig: { maxOutputTokens: 1024 },
+              generationConfig: {
+                maxOutputTokens: 2048,
+                thinkingConfig: geminiSearchThinkingConfig(modelId),
+              },
             }),
             signal: sig,
           });
@@ -713,6 +776,7 @@ export class WebSearchWorld implements World {
         });
         if (res.status >= 300 && res.status < 400) {
           const loc = res.headers?.get?.('location');
+          void res.body?.cancel().catch(() => {});
           if (!loc) return { ok: false, text: `读取网页失败（HTTP ${res.status} 无重定向目标）` };
           if (hop === MAX_REDIRECT_HOPS) return { ok: false, text: '读取网页失败：重定向次数过多' };
           let nextUrl: string;
@@ -725,9 +789,13 @@ export class WebSearchWorld implements World {
         }
         break;
       }
-      if (!res || !res.ok) return { ok: false, text: `读取网页失败（HTTP ${res?.status ?? '?'}）` };
+      if (!res || !res.ok) {
+        void res?.body?.cancel().catch(() => {});
+        return { ok: false, text: `读取网页失败（HTTP ${res?.status ?? '?'}）` };
+      }
       const ct = (res.headers?.get?.('content-type') ?? '').toLowerCase();
       if (ct && !/(?:^text\/|application\/(?:json|xml|xhtml\+xml)|charset=)/.test(ct)) {
+        void res.body?.cancel().catch(() => {});
         return { ok: false, text: `不支持的非文本网页内容类型（${ct.split(';')[0]}）` };
       }
       const raw = await readLimitedText(res, MAX_FETCH_BYTES);

@@ -533,6 +533,7 @@ function onOrder(m) {
     case 'portrait': portraits = portraits.then(() => takePortrait(m.id)); break;
     case 'listen': onListen(m); break;
     case 'talk-key': hushForTalkKey(m.down === true); break;
+    case 'tts-speaking': setExternalTtsSpeaking(m.speaking === true); break;
     // a message sent from the chat page, once the bot has it, and one taken back before delivery
     case 'said': if (prefs.saidBubbles) addLine('chat', typeof m.text === 'string' ? m.text : '', false, { images: Number(m.images) || 0, cursor: m.cursor ?? null }); break;
     case 'said-withdrawn': withdrawLine(m.cursor); break;
@@ -807,7 +808,21 @@ function headInUse() {
   return !!el && (sliding() || amongControls(cursor.at, el));
 }
 
+let externalTtsSpeaking = false;
+let externalTtsTalkAcc = 0;
+function setExternalTtsSpeaking(on) {
+  externalTtsSpeaking = on;
+  if (!on) externalTtsTalkAcc = 0;
+}
+
 function stepDialog(dt) {
+  if (externalTtsSpeaking) {
+    externalTtsTalkAcc += dt;
+    if (externalTtsTalkAcc >= 0.13) {
+      externalTtsTalkAcc = 0;
+      body?.talk();
+    }
+  }
   if (!item && queue.length && at() && !at().busy && (!headInUse() || queue.some((q) => q.confirm))) startItem(queue.shift());
   const it = item;
   if (!it) return;
@@ -817,6 +832,10 @@ function stepDialog(dt) {
     if (it.i < 0 || it.beatDone) {
       if (it.beatDone) {
         if (held) it.holdUntil += dt;
+        // Keep the final speech bubble visible while external TTS voice is still reading aloud
+        if (externalTtsSpeaking && !it.rush && it.i === it.beats.length - 1) {
+          it.holdUntil = Math.max(it.holdUntil, T + 0.5);
+        }
         // a question or guide card waiting behind the line ends a fixed hold where the automatic one would
         const cut = !it.rush && queue.some((q) => q.kind === 'ask' || q.kind === 'dialog') ? it.extraHold : 0;
         if (T < it.holdUntil - cut) return;

@@ -288,6 +288,18 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
   const testSearchBtn = ui.button('测试联网搜索', {
     size: 'sm',
     onClick: () => {
+      if (dExtraIn.value.trim()) {
+        try {
+          const parsed = JSON.parse(dExtraIn.value.trim());
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            searchTestMsg.textContent = '额外 JSON 参数必须是 JSON 对象，例如 {"search_options":{}}';
+            return;
+          }
+        } catch {
+          searchTestMsg.textContent = '额外 JSON 参数格式无效，请检查括号与引号。';
+          return;
+        }
+      }
       searchTestMsg.textContent = '正在执行实时联网搜索测试…';
       searchInFlight += 1;
       void runLocked(ui, [testSearchBtn, saveSearchBtn], () =>

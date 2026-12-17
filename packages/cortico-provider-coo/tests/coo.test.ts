@@ -417,11 +417,12 @@ describe('connecting a service through the WebUI routes', () => {
   }
   const qwen = VENDORS.find((v) => v.id === 'qwen')!;
 
-  it('creates the endpoint the first time, tests it, makes it active and resumes', async () => {
+  it('probes the draft before creating the endpoint the first time, makes it active and resumes', async () => {
     const { call, calls } = fakeConsole(['deepseek'], true);
     expect(await connectVendor(call, qwen, 'sk-1')).toEqual({ ok: true, ms: 42, why: null });
-    expect(calls.map(([p]) => p)).toEqual(['/api/providers', '/api/providers', '/api/providers/qwen/test', '/api/providers/qwen/activate', '/api/run/resume']);
-    expect(calls[1]![1]).toEqual({ name: 'qwen', entry: vendorEntry(qwen), secretValue: 'sk-1' });
+    expect(calls.map(([p]) => p)).toEqual(['/api/providers', '/api/providers/qwen/test', '/api/providers', '/api/providers/qwen/activate', '/api/run/resume']);
+    expect(calls[1]![1]).toEqual({ entry: vendorEntry(qwen), secretValue: 'sk-1' });
+    expect(calls[2]![1]).toEqual({ name: 'qwen', entry: vendorEntry(qwen), secretValue: 'sk-1' });
   });
 
   it("keeps an existing endpoint's own settings, probes draft before saving, and only replaces its key", async () => {
@@ -444,12 +445,13 @@ describe('connecting a service through the WebUI routes', () => {
     }]);
     const fresh = fakeConsole([], true);
     await connectVendor(fresh.call, qwen, 'sk-3', 'qwen3.8-flash');
-    expect(fresh.calls[1]![1]).toEqual({ name: 'qwen', entry: vendorEntry(qwen, 'qwen3.8-flash'), secretValue: 'sk-3' });
+    expect(fresh.calls[2]![1]).toEqual({ name: 'qwen', entry: vendorEntry(qwen, 'qwen3.8-flash'), secretValue: 'sk-3' });
   });
 
-  it('does not switch to an endpoint whose test fails', async () => {
+  it('does not create or switch to a new endpoint whose draft test fails', async () => {
     const { call, calls } = fakeConsole([], false);
     expect(await connectVendor(call, qwen, 'bad')).toEqual({ ok: false, ms: null, why: '密钥无效' });
+    expect(calls.some(([p, body]) => p === '/api/providers' && body !== undefined)).toBe(false);
     expect(calls.some(([p]) => p.endsWith('/activate') || p === '/api/run/resume')).toBe(false);
   });
 
@@ -460,12 +462,12 @@ describe('connecting a service through the WebUI routes', () => {
     expect(await connectVendor(fresh.call, gemini, 'sk-relay', 'gemini-2.5-flash', 'intl', {
       baseUrl: 'https://relay.example.com/v1beta/',
     })).toEqual({ ok: true, ms: 42, why: null });
-    expect(fresh.calls[1]![1]).toEqual({
+    expect(fresh.calls[2]![1]).toEqual({
       name: 'gemini',
       entry: vendorEntry(gemini, 'gemini-2.5-flash', 'intl', { baseUrl: 'https://relay.example.com/v1beta' }),
       secretValue: 'sk-relay',
     });
-    expect((fresh.calls[1]![1] as { entry: { baseUrl: string; options: { protocol?: string } } }).entry).toMatchObject({
+    expect((fresh.calls[2]![1] as { entry: { baseUrl: string; options: { protocol?: string } } }).entry).toMatchObject({
       baseUrl: 'https://relay.example.com/v1beta',
       options: { protocol: 'gemini' },
     });

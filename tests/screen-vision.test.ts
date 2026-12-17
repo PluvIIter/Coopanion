@@ -190,11 +190,32 @@ describe('Phase 2B: ScreenVisionController & CompanionBrainWorld visual tools', 
     );
     expect(injected.some((i) => i.kind === 'foreground_context')).toBe(false);
 
-    // Recorder error state propagates to getStatus()
-    vision.updateConfig({ rollingVideoEnabled: true });
+    // Recorder error state propagates to getStatus() and does NOT trigger an immediate 1 Hz restart storm
+    let configureCalls = 0;
+    const stormTransport: ScreenVisionTransport = {
+      captureScreenshot: async () => ({ ok: false, error: 'none' }),
+      configureRecorder: () => { configureCalls += 1; },
+      captureClip: async () => ({ ok: false, error: 'none' }),
+      onStateChange: (cb) => { stateHolder.cb = cb; return () => { stateHolder.cb = null; }; },
+      dispose: () => {},
+    };
+    const stormVision = new ScreenVisionController(join(dir, 'vision2'), stormTransport);
+    const gameWin = { title: 'ELDEN RING', processName: 'eldenring.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' as const };
+    stormVision.updateConfig({ rollingVideoEnabled: true });
+    stormVision.syncRecorderState({ privacyMode: false, isAway: false, windowInfo: gameWin });
+    expect(configureCalls).toBe(1);
     stateHolder.cb?.({ running: false, error: '录屏权限被拒绝' });
-    expect(vision.getStatus().recorderError).toBe('录屏权限被拒绝');
-    expect(vision.getStatus().recorderActive).toBe(false);
+    expect(stormVision.getStatus().recorderError).toBe('录屏权限被拒绝');
+    expect(stormVision.getStatus().recorderActive).toBe(false);
+    // Immediate re-sync inside backoff window must NOT spam configureRecorder
+    stormVision.syncRecorderState({ privacyMode: false, isAway: false, windowInfo: gameWin });
+    expect(configureCalls).toBe(1);
+
+    // Disabling rollingVideoEnabled sends `enabled: false` once and clears `isRecorderNeededOrRunning()` so 1 Hz polling stops
+    stormVision.updateConfig({ rollingVideoEnabled: false });
+    stormVision.syncRecorderState({ privacyMode: false, isAway: false, windowInfo: gameWin });
+    expect(stormVision.isRecorderNeededOrRunning()).toBe(false);
+    stormVision.stop();
 
     await world.stop();
     vision.stop();

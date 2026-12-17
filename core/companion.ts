@@ -149,8 +149,10 @@ function readSearchProviderCreds(config: CoreConfig | null, family: 'gemini' | '
       ? proto === 'gemini'
       : (name === 'gemini' || /generativelanguage\.googleapis\.com/i.test(entry.baseUrl));
     const isAnthropic = proto === 'anthropic' || (!proto && (name === 'anthropic' || /api\.anthropic\.com/i.test(entry.baseUrl)));
+    // Mainland GLM `/api/v1` is Responses-only (Chat completions live at `/api/paas/v4`)
+    const isResponsesOnly = proto !== 'chat' && /open\.bigmodel\.cn\/api\/v1(?:\/|$)/i.test(entry.baseUrl);
     if (family === 'gemini' && !isGemini) continue;
-    if (family === 'deepseek' && (isGemini || isAnthropic)) continue;
+    if (family === 'deepseek' && (isGemini || isAnthropic || isResponsesOnly)) continue;
     const apiKey = entry.secret ? secretReader(join(providersRoot(), name, '.env'))(entry.secret) : '';
     if (!apiKey) continue;
     return { baseUrl: entry.baseUrl, model: entry.spec.model, apiKey };
@@ -538,6 +540,7 @@ export async function main(): Promise<void> {
   const focusBus = new FocusSignalBus();
   const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport());
   const ttsEngine = new TtsEngine({ deployDir, envStore, transport: createElectronTtsTransport() });
+  ttsEngine.onSpeakingChange((speaking) => (pet as DesktopPetWorld | null)?.setExternalTtsSpeaking(speaking));
 
   const DESKTOP_PET = desktopPetDefinition({
     // `displayName` of the live config: a rename reaches the menu header, the chat page and computer use's question without a restart
@@ -637,7 +640,7 @@ export async function main(): Promise<void> {
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig & UpdateConfig & { companion: { proxyUrl?: string } }> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_BRAIN.id],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_BRAIN.id, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],

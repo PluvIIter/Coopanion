@@ -172,12 +172,12 @@ export class PomodoroWorld implements World {
   }
 
   private pruneRecentDays(days: PomodoroDailyStats[], nowMs = this.now()): PomodoroDailyStats[] {
-    const cutoff = nowMs - 7 * 86_400_000;
+    const todayKey = localDayKey(nowMs);
+    const cutoffKey = localDayKey(nowMs - 6 * 86_400_000);
     const byDate = new Map<string, PomodoroDailyStats>();
     for (const d of days) {
-      if (!d || typeof d.date !== 'string') continue;
-      const ts = Date.parse(`${d.date}T12:00:00`);
-      if (!Number.isFinite(ts) || ts < cutoff) continue;
+      if (!d || typeof d.date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(d.date)) continue;
+      if (d.date < cutoffKey || d.date > todayKey) continue;
       byDate.set(d.date, {
         date: d.date,
         completedFocus: Math.max(0, Math.round(Number(d.completedFocus) || 0)),
@@ -288,6 +288,7 @@ export class PomodoroWorld implements World {
       this.phase = nextPhase;
       this.totalDurationMs = breakMins * 60_000;
       this.targetEndsAt = this.now() + this.totalDurationMs;
+      this.ensureTimer();
       this.syncFocusLock();
       this.persist();
       if (!skipped) {

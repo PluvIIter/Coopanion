@@ -217,10 +217,11 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           render: () => {
             // Drop silently if preempted by user engagement before delivery!
             if (!this.running || !this.proactive.hasPendingDelivery()) return null;
+            const privacy = this.proactive.getConfig().privacyMode;
             const vCfg = this.a.vision?.getConfig();
             const enabledVisionTools: string[] = [];
-            if (vCfg?.screenVisionEnabled) enabledVisionTools.push('look_screen');
-            if (vCfg?.rollingVideoEnabled) enabledVisionTools.push('look_recent_video');
+            if (!privacy && vCfg?.screenVisionEnabled) enabledVisionTools.push('look_screen');
+            if (!privacy && vCfg?.rollingVideoEnabled) enabledVisionTools.push('look_recent_video');
             if (payload.kind === 'game_companion' && vCfg?.proactiveAttachVisual && enabledVisionTools.length > 0) {
               return `[主动陪伴提示] 当前处于游戏/娱乐陪玩态。你可以先调用 ${enabledVisionTools.join(' 或 ')} 看一眼当前画面，再结合画面内容与下面已通过审校的参考台词，经 pet_say 自然搭一句简短的话（保留自然语气与表情，不要偏离主题或触发用户禁令）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`;
             }
@@ -318,7 +319,8 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           this.a.vision.getConfig().sensitivePatterns,
         );
         if (!sensitiveHit && (sc.processName || sc.title)) {
-          const sceneText = sc.scene === 'entertainment_game' ? '游戏/娱乐' : sc.scene === 'deep_work' ? '工作/专注' : sc.scene === 'away' ? '离席' : '日常';
+          // User literally just spoke or typed on this turn, so never label an active voice turn as "离席"
+          const sceneText = sc.scene === 'entertainment_game' ? '游戏/娱乐' : sc.scene === 'deep_work' ? '工作/专注' : '日常';
           const appLabel = [sc.title, sc.processName ? `(${sc.processName})` : ''].filter(Boolean).join(' ');
           injectInternal(`[当前前台] ${appLabel} · 场景：${sceneText}${sc.gamepadActive ? ' · 手柄活跃' : ''}`, 'foreground_context');
         }

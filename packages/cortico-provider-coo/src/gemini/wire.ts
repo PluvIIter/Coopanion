@@ -405,8 +405,8 @@ export class GeminiResponseAssembly {
       if (part.thoughtSignature) this.textSignature = part.thoughtSignature;
       if (part.text) this.text(part.thought ? 'reasoning' : 'content', part.text, emit);
     }
-    if (candidate.groundingMetadata && typeof candidate.groundingMetadata === 'object') {
-      this.groundingMetadata = candidate.groundingMetadata as Record<string, unknown>;
+    if (candidate.groundingMetadata && typeof candidate.groundingMetadata === 'object' && Object.keys(candidate.groundingMetadata).length > 0) {
+      this.groundingMetadata = { ...(this.groundingMetadata ?? {}), ...(candidate.groundingMetadata as Record<string, unknown>) };
     }
     if (candidate.finishReason) {
       this.finishReason = candidate.finishReason;

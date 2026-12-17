@@ -82,21 +82,26 @@ const cooOptions = (entry: LLMProviderEntry): CooOptions => (entry.options ?? {}
 /** The longest Anthropic model list read; listing stops there. */
 const MODELS_MAX = 2000;
 
-/** Resolves the vendor for an entry by official base URL first, then by its standard vendor secret name (supports custom relay URLs). */
-function vendorOfEntry(entry: LLMProviderEntry): ReturnType<typeof vendorOf> {
-  const byUrl = vendorOf(entry.baseUrl);
+/**
+ * Unified vendor/site resolution shared by `protocolOf`, `takes`, `prices`, and `create`:
+ * official `baseUrl` -> standard endpoint `name` -> standard vendor `secret` (supporting custom relays and custom endpoint names).
+ */
+function locateEntry(entry: LLMProviderEntry, name?: string) {
+  const byUrl = locate(entry.baseUrl);
   if (byUrl) return byUrl;
+  if (name) {
+    const byName = locateByName(name);
+    if (byName) return byName;
+  }
   if (entry.secret) {
-    return VENDORS.find((v) => v.secret && v.secret === entry.secret) ?? null;
+    const v = VENDORS.find((x) => x.secret && x.secret === entry.secret);
+    if (v) return { vendor: v, region: null, site: siteOf(v, 'cn') };
   }
   return null;
 }
 
-export const protocolOf = (entry: LLMProviderEntry): Protocol =>
-  cooOptions(entry).protocol
-  ?? locate(entry.baseUrl)?.site.protocol
-  ?? (vendorOfEntry(entry) ? siteOf(vendorOfEntry(entry)!, 'cn').protocol : undefined)
-  ?? 'responses';
+export const protocolOf = (entry: LLMProviderEntry, name?: string): Protocol =>
+  cooOptions(entry).protocol ?? locateEntry(entry, name)?.site.protocol ?? 'responses';
 
 /** The Messages API states an oversized prompt as `prompt is too long`, the Gemini API as a token count over the maximum. */
 function contextOverflow(error: { status: number; body: string }): boolean {
@@ -145,10 +150,11 @@ function normalize(entry: LLMProviderEntry): LLMProviderEntry {
  * Attachment types an endpoint takes: images when it is marked multimodal, on the Gemini API also audio, video and documents,
  * and on a Responses service with `audioInput` also audio.
  */
-function takes(entry: LLMProviderEntry, mime: string): boolean {
+function takes(entry: LLMProviderEntry, mime: string, name?: string): boolean {
+  const proto = protocolOf(entry, name);
   return entry.multimodal === true && (mime.startsWith('image/')
-    || (protocolOf(entry) === 'gemini' && geminiInlineMime(mime) !== null)
-    || (protocolOf(entry) === 'responses' && vendorOfEntry(entry)?.audioInput === true && responsesAudioMime(mime) !== null));
+    || (proto === 'gemini' && geminiInlineMime(mime) !== null)
+    || (proto === 'responses' && locateEntry(entry, name)?.vendor.audioInput === true && responsesAudioMime(mime) !== null));
 }
 
 export const COO = {
@@ -177,7 +183,7 @@ export const COO = {
     if (plainRemote(entry.baseUrl)) throw new Error(cooText(language).httpRemote);
   },
   accepts: (entry, _spec, mime) => takes(entry, mime),
-  prices: (entry, _request, at) => vendorPrices(vendorOfEntry(entry)?.id, at.startedAt),
+  prices: (entry, _request, at) => vendorPrices(locateEntry(entry)?.vendor.id, at.startedAt),
   contextOverflow,
   create(name: string, entry: LLMProviderEntry, host): ProviderInstance {
     if (plainRemote(entry.baseUrl)) {
@@ -188,14 +194,14 @@ export const COO = {
     }
     const apiKey = entry.secret ? host.secret(entry.secret) : undefined;
     const current = () => host.currentEntry?.() ?? entry;
-    const located = locate(entry.baseUrl) ?? locateByName(name);
+    const located = locateEntry(entry, name);
     const vendor = located?.vendor ?? null;
-    const protocol = cooOptions(entry).protocol ?? located?.site.protocol ?? 'responses';
+    const protocol = protocolOf(entry, name);
     const media = { enabled: () => current().multimodal === true, read: host.readBlob };
     /** `client` behind the attachment fallback, declared so that `ProviderRegistry.bind` adds no second one. */
     const withFallback = (client: BaseProvider) => ({
       client: new AttachmentFallback(client, {
-        media, contextOverflow, accepts: (mime) => takes(current(), mime), log: host.log,
+        media, contextOverflow, accepts: (mime) => takes(current(), mime, name), log: host.log,
       }),
       handlesRefusedAttachments: true,
     });

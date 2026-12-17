@@ -460,14 +460,17 @@ describe('companion-proactive gate chain', () => {
       title: 'App', processName: 'unknown.exe', processPath: null, fullscreen: false, fullscreenKind: 'none', ...patch,
     });
 
-    // `ignore` rule returns casual immediately without falling through to built-in rules
+    // `ignore` rule ("不干预，交给自动判断") stops custom-rule override and hands off to Level 1/2 automatic detection
     expect(classifyScene({
       windowInfo: baseWin({ processName: 'Code.exe', title: 'notes.md' }),
       input: baseInput,
       afkDeferEnabled: true, afkMinutes: 3, privacyMode: false,
-      rules: [{ id: 'r1', pattern: 'Code.exe', mode: 'ignore' }],
+      rules: [
+        { id: 'r1', pattern: 'Code.exe', mode: 'ignore' },
+        { id: 'r2', pattern: 'Code.exe', mode: 'entertainment_game' },
+      ],
       focusLock: null,
-    })).toMatchObject({ scene: 'casual', source: 'user_rule' });
+    })).toMatchObject({ scene: 'deep_work', source: 'builtin_rule' });
 
     // `javaw.exe` (Java desktop apps) is NOT blindly tagged as entertainment_game
     expect(classifyScene({

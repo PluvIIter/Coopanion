@@ -85,10 +85,14 @@ export class CompanionEnvStore {
    * Passing `null` or `''` deletes the key.
    */
   setMany(patch: Record<string, string | null | undefined>): boolean {
-    // Validate all incoming values up-front before mutating state
+    // Validate all incoming keys and values up-front before mutating state
     const cleanedEntries: Array<[string, string]> = [];
-    for (const [key, rawVal] of Object.entries(patch)) {
-      if (!key.trim()) continue;
+    for (const [rawKey, rawVal] of Object.entries(patch)) {
+      const key = rawKey.trim();
+      if (!key) continue;
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+        throw new Error(`无效的环境变量名：${key}`);
+      }
       if (rawVal === null || rawVal === undefined || rawVal === '') {
         cleanedEntries.push([key, '']);
       } else {

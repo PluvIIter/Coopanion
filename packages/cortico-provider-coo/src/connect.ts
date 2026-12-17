@@ -287,12 +287,22 @@ export async function connectVendor(
           ...(opts?.urlContext !== undefined ? { urlContext: opts.urlContext } : {}),
         }
         : undefined;
-      await call('/api/providers', { name, entry: vendorEntry(vendor, typed || vendor.model, region, overrides), secretValue });
+      const entry = vendorEntry(vendor, typed || vendor.model, region, overrides);
+      // Probe the candidate draft BEFORE creating on disk so a bad key or mistyped relay URL never pollutes config/.env
+      const probe = await testEndpoint(call, name, { entry, ...(secretValue ? { secretValue } : {}) });
+      if (!probe.ok) return probe;
+      await call('/api/providers', { name, entry, secretValue });
+      try {
+        await call(`/api/providers/${encodeURIComponent(name)}/activate`, {});
+        await call('/api/run/resume', {});
+      } catch (err) {
+        return { ok: false, ms: probe.ms, why: errText(err) };
+      }
+      return probe;
     }
   } catch (err) {
     return { ok: false, ms: null, why: errText(err) };
   }
-  return testAndStart(call, name);
 }
 
 /** Tests the endpoint `name` and, once the test passes, makes it the active endpoint and resumes the run. */

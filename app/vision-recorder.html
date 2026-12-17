@@ -10,9 +10,8 @@
   let stream = null;
   let videoEl = null;
   let canvasEl = null;
-  // Staggered dual-recorder slots (A & B offset by durationSec/2) so a full continuous clip is always available
+  // Staggered dual-recorder slots (A & B offset by durationSec/2) rotated strictly by actual slot age
   const slots = [null, null]; // each: { rec, chunks, startedAt, mime }
-  let nextSlotToRotate = 0;
   let staggerTimer = null;
   let rotateTimer = null;
   let frameTimer = null;
@@ -106,6 +105,15 @@
     lastCompletedClip = null;
   }
 
+  function storeClipIfBetter(clip) {
+    if (!clip) return;
+    const now = Date.now();
+    const prevFresh = lastCompletedClip && now - lastCompletedClip.capturedAt <= cfg.durationSec * 2500;
+    // Never overwrite a valid recent multi-second clip with a tiny fragment (< 3s)
+    if (clip.durationSec < 3 && prevFresh && lastCompletedClip.durationSec >= 3) return;
+    lastCompletedClip = clip;
+  }
+
   function finishSlot(idx) {
     return new Promise((resolve) => {
       const s = slots[idx];
@@ -155,23 +163,52 @@
       rec.onerror = (ev) => {
         if (seq !== configSeq) return;
         const msg = ev?.error?.message || String(ev?.error || 'MediaRecorder error');
+        // Release stream, sibling slot & timers immediately on fatal recorder error
+        stopStreamAndTimers();
         api.reportState({ running: false, error: msg });
       };
       rec.start(1000);
       slots[idx] = { rec, chunks, startedAt, mime };
     } catch (err) {
+      stopStreamAndTimers();
       api.reportState({ running: false, error: String(err) });
     }
   }
 
-  async function rotateNextSlot(seq) {
+  /** Rotates ONLY slots whose actual recording age has reached `durationSec`, preserving true stagger even after on-demand `captureClip`. */
+  async function rotateMatureSlots(seq) {
     if (seq !== configSeq || !stream) return;
-    const idx = nextSlotToRotate;
-    nextSlotToRotate = idx === 0 ? 1 : 0;
-    const clip = await finishSlot(idx);
-    if (seq !== configSeq || !stream) return;
-    if (clip) lastCompletedClip = clip;
-    startSlot(idx, seq);
+    const now = Date.now();
+    const matureMs = cfg.durationSec * 900;
+    for (let idx = 0; idx < slots.length; idx++) {
+      const s = slots[idx];
+      if (!s || s.rec.state !== 'recording') continue;
+      if (now - s.startedAt < matureMs) continue;
+      const clip = await finishSlot(idx);
+      if (seq !== configSeq || !stream) return;
+      storeClipIfBetter(clip);
+      startSlot(idx, seq);
+      // Rotate at most one slot per tick so the sibling slot stays continuously recording
+      break;
+    }
+  }
+
+  function scheduleStaggeredSlot1(seq, delayMs) {
+    if (staggerTimer) { clearTimeout(staggerTimer); staggerTimer = null; }
+    staggerTimer = setTimeout(() => {
+      staggerTimer = null;
+      void enqueueOp(() => {
+        if (seq !== configSeq || !stream || slots[1]) return;
+        const halfMs = Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2));
+        const age0 = slots[0] ? (Date.now() - slots[0].startedAt) : 0;
+        // If `captureClip` just reset Slot 0, delay Slot 1 launch so the two slots remain truly staggered
+        if (slots[0] && age0 < halfMs * 0.6) {
+          scheduleStaggeredSlot1(seq, Math.max(1_000, halfMs - age0));
+          return;
+        }
+        startSlot(1, seq);
+      });
+    }, delayMs);
   }
 
   async function applyConfig(next, seq) {
@@ -224,24 +261,15 @@
         return;
       }
 
-      // Start Slot 0 immediately, stagger Slot 1 by half duration so overlap covers the full rolling window
-      nextSlotToRotate = 0;
       startSlot(0, seq);
       grabKeyframe();
       const halfMs = Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2));
       const frameStepMs = Math.max(2_000, Math.round((cfg.durationSec * 1000) / 5));
       frameTimer = setInterval(() => { if (seq === configSeq) grabKeyframe(); }, frameStepMs);
-      staggerTimer = setTimeout(() => {
-        staggerTimer = null;
-        if (seq !== configSeq || !stream) return;
-        void enqueueOp(() => {
-          if (seq !== configSeq || !stream) return;
-          startSlot(1, seq);
-          rotateTimer = setInterval(() => {
-            void enqueueOp(() => rotateNextSlot(seq));
-          }, halfMs);
-        });
-      }, halfMs);
+      scheduleStaggeredSlot1(seq, halfMs);
+      rotateTimer = setInterval(() => {
+        void enqueueOp(() => rotateMatureSlots(seq));
+      }, 2_000);
 
       api.reportState({ running: true });
     } catch (err) {
@@ -276,7 +304,6 @@
 
         let video = null;
         if (req.wantVideo && stream) {
-          // Pick whichever active staggered slot has accumulated the longest continuous footage
           let bestIdx = -1;
           let bestElapsedMs = -1;
           for (let i = 0; i < slots.length; i++) {
@@ -291,13 +318,13 @@
           }
           if (bestIdx >= 0 && bestElapsedMs >= 2500) {
             video = await finishSlot(bestIdx);
-            if (video) lastCompletedClip = video;
+            storeClipIfBetter(video);
             if (seq === configSeq && stream) startSlot(bestIdx, seq);
           } else if (lastCompletedClip && now - lastCompletedClip.capturedAt <= cfg.durationSec * 2500) {
             video = lastCompletedClip;
           } else if (bestIdx >= 0) {
             video = await finishSlot(bestIdx);
-            if (video) lastCompletedClip = video;
+            storeClipIfBetter(video);
             if (seq === configSeq && stream) startSlot(bestIdx, seq);
           }
         }

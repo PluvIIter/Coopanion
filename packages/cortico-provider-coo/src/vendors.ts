@@ -386,7 +386,7 @@ export function connectionVendor(connection: { name?: string; module?: string; b
  * then falls back to known multimodal families (handling custom / unlisted / relay-prefixed IDs
  * such as `gemini-2.5-pro`, `google/gemini-2.5-flash`, `gpt-4o`, `claude-sonnet-4-5`, `qwen2.5-vl`).
  */
-const LIKELY_VISION_MODEL_RE = /^(?:gemini-|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|gpt-6|o3|o4|claude-3|claude-4|claude-5|claude-sonnet|claude-opus|claude-haiku|grok-2-vision|grok-3|grok-4|doubao-seed|kimi-k|step-|minimax-m3|deepseek-flash|deepseek-v4\.1-flash|qwen.*-vl|glm-4v|glm-4\.6v|glm-5\.3-flash|ernie-.*-vl)/i;
+const LIKELY_VISION_MODEL_RE = /^(?:gemini-|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|gpt-6|o3|o4|claude-3|claude-4|claude-5|claude-sonnet|claude-opus|claude-haiku|grok-2-vision|grok-3|grok-4|doubao-seed|kimi-k3|step-|minimax-m3|deepseek-flash|deepseek-v4\.1-flash|qwen.*-vl|glm-4v|glm-4\.6v|glm-5\.3-flash|ernie-.*-vl)/i;
 
 export function isLikelyVisionModel(vendor: Vendor, model: string): boolean {
   const clean = model.trim();

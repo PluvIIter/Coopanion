@@ -1,10 +1,13 @@
 /**
  * Dedicated top-level sidebar page: 「情感与记忆」 (`#/companion`)
- * Hosts the four full-featured emotional companion tabs cleanly separated from 「习惯」:
+ * Hosts all companion tabs cleanly separated from 「习惯」:
  * 1. 记忆工坊 (Memory Workshop)
  * 2. 表达与防崩 (Expression Guard)
  * 3. 主动陪伴 (Proactive Engine)
- * 4. 工作区快照与回滚 (Git Snapshots)
+ * 4. 屏幕视觉 (Screen Vision & Rolling Video)
+ * 5. 语音合成 (Streaming TTS)
+ * 6. 搜索与番茄钟 (Built-in World Plugins)
+ * 7. 工作区快照与回滚 (Git Snapshots)
  */
 import type { Page, PageContext } from '../../base/page.ts';
 import { sectionTabs } from '../../base/ui/section-tabs.ts';
@@ -23,7 +26,7 @@ async function mount(ctx: PageContext): Promise<void> {
   root.classList.add('home', 'companion-brain-page');
 
   const heading = intro(ui, '情感与记忆', {
-    desc: '四层科学记忆工坊、去 AI 味表达防崩体系、多级门控主动陪伴与工作区 Git 安全快照。',
+    desc: '四层科学记忆、表达防崩、四态场景主动陪伴、屏幕视觉录屏、流式语音合成、联网搜索/番茄钟插件与 Git 安全快照。',
   });
   root.append(heading);
 
