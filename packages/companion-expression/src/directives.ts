@@ -95,8 +95,17 @@ export class UserDirectivesStore {
     signal?: AbortSignal,
     nowIso = new Date().toISOString(),
   ): Promise<UserDirective | null> {
-    if (!DIRECTIVE_CUE_RE.test(userMessage)) return null;
+    const cueMatch = DIRECTIVE_CUE_RE.exec(userMessage);
+    if (!cueMatch) return null;
     if (!client) return null;
+
+    // Center the 400-char slice around the prohibition cue so trailing directives in long messages are never clipped off
+    const excerpt = userMessage.length <= 400
+      ? userMessage
+      : (() => {
+          const start = Math.max(0, Math.min(userMessage.length - 400, cueMatch.index - 150));
+          return userMessage.slice(start, start + 400);
+        })();
 
     const parsed = await client.chatJson<{
       hasDirective?: boolean;
@@ -113,7 +122,7 @@ export class UserDirectivesStore {
             '如果没有明确禁令，返回 {"hasDirective":false}。',
           ].join('\n'),
         },
-        { role: 'user', content: userMessage.slice(0, 400) },
+        { role: 'user', content: excerpt },
       ],
       maxCompletionTokens: 160,
       timeoutMs: 10_000,

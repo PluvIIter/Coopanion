@@ -3,7 +3,7 @@ import { createServer as createHttpServer } from 'node:http';
 import { connect, createServer as createNetServer, type Socket } from 'node:net';
 import { request } from 'undici';
 import { isLoopbackHost, isSocks5ProxyUrl, matchesNoProxy, normalizeProxyUrl, parseSocks5ProxyUrl, redactProxyUrl } from '../core/socks5.ts';
-import { askEnvProxy, SystemProxy, SystemProxyDispatcher } from '../core/system-proxy.ts';
+import { askEnvProxy, installSystemProxy, SystemProxy, SystemProxyDispatcher } from '../core/system-proxy.ts';
 
 /** Minimal RFC 1928 + RFC 1929 SOCKS5 test server forwarding all CONNECT requests to `forwardPort`. */
 async function startMockSocks5(forwardPort: number, auth?: { user: string; pass: string }) {
@@ -112,11 +112,33 @@ describe('SOCKS5 proxy routing', () => {
     });
   });
 
-  it('snapshots initial env proxy so clearing manual proxy does not loop back', async () => {
+  it('snapshots initial env proxy so clearing manual proxy does not loop back, and preserves HTTP_PROXY-only configs on refresh', async () => {
     const envCopy: NodeJS.ProcessEnv = { HTTPS_PROXY: 'http://env.test:7890' };
     const ask = askEnvProxy(envCopy);
     envCopy.HTTPS_PROXY = 'http://mutated.test:9999';
     expect((await ask('https://api.test')).proxy).toBe('http://env.test:7890');
+
+    // P1 #13: HTTP_PROXY-only config must survive refresh() without being wiped by HTTPS DIRECT probe
+    const savedHttp = process.env.HTTP_PROXY;
+    const savedHttps = process.env.HTTPS_PROXY;
+    const savedHttpLo = process.env.http_proxy;
+    const savedHttpsLo = process.env.https_proxy;
+    try {
+      const httpOnlyAsk = askEnvProxy({ HTTP_PROXY: 'http://http-only.test:7890' });
+      const proxy = new SystemProxy(httpOnlyAsk, () => {});
+      const stopProxy = await installSystemProxy(proxy);
+      try {
+        expect(process.env.HTTP_PROXY).toBe('http://http-only.test:7890');
+        expect(process.env.HTTPS_PROXY).toBeUndefined();
+      } finally {
+        stopProxy();
+      }
+    } finally {
+      if (savedHttp === undefined) delete process.env.HTTP_PROXY; else process.env.HTTP_PROXY = savedHttp;
+      if (savedHttps === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = savedHttps;
+      if (savedHttpLo === undefined) delete process.env.http_proxy; else process.env.http_proxy = savedHttpLo;
+      if (savedHttpsLo === undefined) delete process.env.https_proxy; else process.env.https_proxy = savedHttpsLo;
+    }
   });
 
   it('routes undici requests through SOCKS5H (no-auth and username/password) while keeping loopback direct', async () => {

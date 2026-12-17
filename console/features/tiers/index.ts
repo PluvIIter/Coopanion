@@ -15,6 +15,7 @@ import type {
 } from 'companion-runtime';
 import { invokePanel } from '../../base/api.ts';
 import type { Page, PageContext } from '../../base/page.ts';
+import { ConsoleInvokeError } from '../../base/protocol.ts';
 import { sectionTabs } from '../../base/ui/section-tabs.ts';
 import { errText, makeRowBuilder, runLocked } from '../companion/shared.ts';
 import { intro } from '../intro.ts';
@@ -22,10 +23,21 @@ import { intro } from '../intro.ts';
 const TIERS_PRIMARY_PAGE = 'world:companion-brain';
 const TIERS_FALLBACK_PAGE = 'world:coopanion';
 
+function shouldFallbackToNotice(err: unknown): boolean {
+  if ((err as { name?: unknown } | null)?.name === 'AbortError') return false;
+  if (err instanceof ConsoleInvokeError) {
+    if (err.status === 404 || err.status === 503) return true;
+    return /no panel|not found|unknown page|unavailable|disabled|stopped/i.test(err.message);
+  }
+  return false;
+}
+
 async function invokeTiers<T>(method: string, args: unknown[], opts: { signal: AbortSignal }): Promise<T> {
   try {
     return await invokePanel<T>(TIERS_PRIMARY_PAGE, 'tiers', method, args, opts);
-  } catch {
+  } catch (err) {
+    // Never mask aborts, validation errors, or failed connectivity probes by re-running on the fallback page
+    if (opts.signal.aborted || !shouldFallbackToNotice(err)) throw err;
     return await invokePanel<T>(TIERS_FALLBACK_PAGE, 'tiers', method, args, opts);
   }
 }
@@ -479,7 +491,7 @@ async function mount(ctx: PageContext): Promise<void> {
   }
 
   await sync();
-  ctx.lifecycle.interval(() => void sync(), 8000);
+  ctx.lifecycle.interval(() => { if (!root.ownerDocument.hidden) void sync(); }, 10_000);
 }
 
 export const tiersPage: Page = {

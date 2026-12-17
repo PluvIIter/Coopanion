@@ -15,6 +15,7 @@ import { scoreBm25 } from './bm25.ts';
 import {
   applyDisputation,
   applyReinforcement,
+  evaluateEvidence,
   evaluateReflectionLifecycle,
   hasUserBacking,
   shouldArchivePersona,
@@ -396,8 +397,11 @@ async function runStage2EvidenceSignals(
   let refChanged = false;
   let personaChanged = false;
 
+  const seenIds = new Set<string>();
   for (const sig of parsed.signals) {
     if (!sig?.id || (sig.relation !== 'reinforce' && sig.relation !== 'dispute')) continue;
+    if (seenIds.has(sig.id)) continue;
+    seenIds.add(sig.id);
     const ref = activeRefs.find((r) => r.id === sig.id);
     if (ref && !ref.permanentlySuppressed && ref.status !== 'archived' && ref.status !== 'promoted') {
       if (sig.relation === 'reinforce') {
@@ -609,12 +613,13 @@ export async function runPersonaPromotion(
     const existingSameEntity = persona.filter((p) => !p.archived && !p.permanentlySuppressed && p.entity === ref.entity);
 
     if (!cfg.powerfulMemory || existingSameEntity.length === 0) {
+      const decayed = evaluateEvidence(ref, nowMs);
       persona.push({
         id: `p_${randomUUID().slice(0, 8)}`,
         entity: ref.entity,
         text: ref.text,
-        reinforcement: ref.reinforcement,
-        disputation: ref.disputation,
+        reinforcement: decayed.effectiveReinforcement,
+        disputation: decayed.effectiveDisputation,
         lastReinforcedAt: nowIso,
         lastDisputedAt: nowIso,
         createdAt: nowIso,
@@ -704,12 +709,13 @@ export async function runPersonaPromotion(
       }
     }
     if (action === 'create') {
+      const decayed = evaluateEvidence(ref, nowMs);
       persona.push({
         id: `p_${randomUUID().slice(0, 8)}`,
         entity: ref.entity,
         text: ref.text,
-        reinforcement: ref.reinforcement,
-        disputation: ref.disputation,
+        reinforcement: decayed.effectiveReinforcement,
+        disputation: decayed.effectiveDisputation,
         lastReinforcedAt: nowIso,
         lastDisputedAt: nowIso,
         createdAt: nowIso,
@@ -929,18 +935,20 @@ export async function runReflectionRefine(
     older.supersededBy = newer.id;
     older.updatedAt = nowIso;
 
+    const nowMs = Date.parse(nowIso) || Date.now();
+    const olderEv = evaluateEvidence(older, nowMs);
     newer.text = refinedText;
     newer.supersedes = [...new Set([...(newer.supersedes ?? []), older.id])];
     newer.sourceFactIds = [...new Set([...newer.sourceFactIds, ...older.sourceFactIds])];
     newer.userFactCount = Math.max(newer.userFactCount, older.userFactCount);
     newer.userBackedSignals += older.userBackedSignals;
-    applyReinforcement(newer, Math.min(0.6, older.reinforcement * 0.4), nowIso);
-    if (older.disputation > 0) {
-      applyDisputation(newer, older.disputation, nowIso);
+    applyReinforcement(newer, Math.min(0.6, olderEv.effectiveReinforcement * 0.4), nowIso);
+    if (olderEv.effectiveDisputation > 0.05) {
+      applyDisputation(newer, olderEv.effectiveDisputation, nowIso);
     }
     delete newer.embedding;
     newer.updatedAt = nowIso;
-    evaluateReflectionLifecycle(newer, Date.parse(nowIso));
+    evaluateReflectionLifecycle(newer, nowMs);
     mergedCount += 1;
   }
 

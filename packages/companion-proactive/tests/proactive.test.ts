@@ -78,7 +78,11 @@ describe('companion-proactive gate chain', () => {
     expect(ctx.engine.ledger.getRecent()).toHaveLength(0);
     expect(ctx.delivered).toHaveLength(0);
 
-    // Safe draft delivers startup greeting and increments unansweredStreak -> next cooldown doubles to 90 min
+    // Backoff prevents immediate LLM spin right after directive rejection
+    expect((await ctx.engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+
+    // After backoff expires, safe draft delivers and increments unansweredStreak -> next cooldown doubles to 90 min
+    ctx.advanceMinutes(15);
     nextDraft = '下午好呀，刚刚有没有顺手喝口水？';
     const ok1 = await ctx.engine.maybeTrigger();
     expect(ok1.ok).toBe(true);
@@ -193,5 +197,79 @@ describe('companion-proactive gate chain', () => {
     expect(afterAfk.topicKey).not.toBe('break:reminder');
 
     await engine.flush();
+  });
+
+  it('aligns gentle_checkin 2h topic cooldown with OutreachLedger (no 12h spin loop) and backs off after directive rejection', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-r3-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 14, 0, 0).getTime();
+    let llmCalls = 0;
+    const replies = [
+      '下午茶时间到了，稍微歇口气呀。',
+      '忙到现在辛苦啦，喝杯水放松一下。',
+      '记得别熬夜太晚哦。',
+    ];
+    const tierStore = new TierSettingsStore(dir, () => ({
+      baseUrl: 'https://mock.local/v1',
+      model: 'm',
+      apiKey: 'k',
+    }));
+    const client = new AuxiliaryModelClient({
+      store: tierStore,
+      fetchImpl: (async () => {
+        const text = replies[Math.min(llmCalls, replies.length - 1)]!;
+        llmCalls += 1;
+        return new Response(JSON.stringify({ choices: [{ message: { content: text } }] }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory,
+      expression,
+      client,
+      deliver: () => true,
+      readActivitySummary: () => '正在浏览网页',
+      getSystemIdleMs: () => 120 * 60_000, // keep break_reminder inactive
+      now: () => now,
+    });
+    engine.updateConfig({ startupGreeting: false, breakReminder: false, privacyMode: false, intervalMinutes: 45 });
+
+    // First gentle_checkin after 50m -> succeeds
+    now += 50 * 60_000;
+    const r1 = await engine.maybeTrigger();
+    expect(r1.ok).toBe(true);
+    expect(r1.topicKey).toBe('checkin:gentle');
+    engine.noteUserEngagement();
+
+    // 2h 10m later (well under 12h default!) -> gentle_checkin MUST succeed instead of hitting blocked_anti_repeat
+    now += 130 * 60_000;
+    const r2 = await engine.maybeTrigger();
+    expect(r2.ok).toBe(true);
+    expect(r2.topicKey).toBe('checkin:gentle');
+    engine.noteUserEngagement();
+
+    // Now add a directive that blocks the next draft -> must trigger rejection backoff so next tick does NOT burn LLM
+    expression.directives.addManual('不要提熬夜', ['熬夜']);
+    now += 130 * 60_000;
+    const callsBefore = llmCalls;
+    const r3 = await engine.maybeTrigger();
+    expect(r3.ok).toBe(false);
+    expect(r3.reasonCode).toBe('blocked_directive');
+    expect(llmCalls).toBe(callsBefore + 1);
+
+    // 1 minute later: MUST back off (`cooldown_active`) with zero extra LLM calls!
+    now += 60_000;
+    const r4 = await engine.maybeTrigger();
+    expect(r4.ok).toBe(false);
+    expect(r4.reasonCode).toBe('cooldown_active');
+    expect(llmCalls).toBe(callsBefore + 1);
+
+    await engine.flush();
+    await memory.stop();
+    await expression.flush();
+    await tierStore.flush();
   });
 });

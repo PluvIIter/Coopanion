@@ -25,9 +25,10 @@ export function buildSnapshotsTab(
 
   const statusLine = ui.msgline('');
   let rollingBack = false;
+  let lastHistoryDigest = '';
   const refreshBtn = ui.button('刷新快照列表', {
     size: 'sm',
-    onClick: () => void runLocked(ui, [refreshBtn], () => sync()),
+    onClick: () => void runLocked(ui, [refreshBtn], () => sync(true)),
   });
   const tagsList = ui.h('div', 'companion-card-list');
   const commitsList = ui.h('div', 'companion-card-list');
@@ -59,7 +60,7 @@ export function buildSnapshotsTab(
       if (res.ok) {
         statusLine.textContent = `已成功回滚至 ${label}（安全提交：${res.hash ?? 'done'}），系统前缀已重新加载。`;
         rollingBack = false;
-        await Promise.all([sync(), onAfterRollback()]);
+        await Promise.all([sync(true), onAfterRollback()]);
       } else {
         statusLine.textContent = `回滚失败：${res.error ?? '未知错误'}`;
       }
@@ -70,7 +71,10 @@ export function buildSnapshotsTab(
     }
   };
 
-  function render(history: GitSnapshotHistoryView): void {
+  function render(history: GitSnapshotHistoryView, force = false): void {
+    const digest = JSON.stringify(history);
+    if (!force && digest === lastHistoryDigest) return;
+    lastHistoryDigest = digest;
     tagsList.replaceChildren();
     commitsList.replaceChildren();
 
@@ -129,11 +133,11 @@ export function buildSnapshotsTab(
     }
   }
 
-  async function sync(): Promise<void> {
+  async function sync(force = false): Promise<void> {
     if (rollingBack) return;
     try {
       const history = await invokePanel<GitSnapshotHistoryView>(BRAIN_PAGE, 'memory', 'gitHistory', [], opts);
-      if (!signal.aborted) render(history);
+      if (!signal.aborted && !rollingBack) render(history, force);
     } catch (err) {
       if (!signal.aborted) statusLine.textContent = `加载快照历史失败：${errText(err)}`;
     }

@@ -93,7 +93,7 @@ import {
   type TierName,
 } from 'companion-runtime';
 import { setManualProxy } from './system-proxy.ts';
-import { normalizeProxyUrl } from './socks5.ts';
+import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
 import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
 
@@ -250,7 +250,7 @@ function companionGroup(language: Language): ConfigGroup {
 function watchManualProxy(config: UpdateConfig & { companion: { proxyUrl?: string } }): void {
   const apply = (raw: string) => {
     if (raw && !normalizeProxyUrl(raw)) {
-      console.warn(`[proxy] 无效的手动代理地址「${raw}」（需以 http://、https://、socks5:// 或 socks5h:// 开头），已退回系统代理`);
+      console.warn(`[proxy] 无效的手动代理地址「${redactProxyUrl(raw)}」（需以 http://、https://、socks5:// 或 socks5h:// 开头），已退回系统代理`);
     }
     setManualProxy(raw);
   };
@@ -510,7 +510,11 @@ export async function main(): Promise<void> {
   });
   const tiersRpc = {
     get: () => tierStore.getPublicView(),
-    save: (patch: unknown) => tierStore.update((patch && typeof patch === 'object' ? patch : {}) as Parameters<TierSettingsStore['update']>[0]),
+    save: async (patch: unknown) => {
+      const view = tierStore.update((patch && typeof patch === 'object' ? patch : {}) as Parameters<TierSettingsStore['update']>[0]);
+      await tierStore.flush();
+      return view;
+    },
     test: (tier: unknown, draft: unknown) => {
       if (tier !== 'memory' && tier !== 'recognition' && tier !== 'embedding') {
         throw new Error(`未知的模型槽位: ${String(tier)}`);
@@ -714,6 +718,7 @@ export async function main(): Promise<void> {
     stopping = true;
     try {
       const report = await bot.shutdown(reason);
+      await tierStore.flush();
       await coo?.flushCommits(5_000);
       process.exit(report.complete ? 0 : 1);
     } catch (error) {

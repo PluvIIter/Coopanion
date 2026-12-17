@@ -121,8 +121,12 @@ export function validateCustomSlopRule(rule: SlopRule): { ok: true } | { ok: fal
   if (hasReDoSRisk(rule.pattern)) {
     return { ok: false, error: '正则表达式包含嵌套量词或高回溯风险结构，请简化' };
   }
+  if (rule.flags && !/^[gimu]*$/i.test(rule.flags)) {
+    return { ok: false, error: '正则标志仅允许 g / i / m / u（不支持 sticky y 标志）' };
+  }
   try {
-    const flags = rule.flags?.includes('g') ? rule.flags : `${rule.flags ?? ''}g`;
+    const safeFlags = (rule.flags ?? '').replace(/[^gimu]/g, '');
+    const flags = safeFlags.includes('g') ? safeFlags : `${safeFlags}g`;
     const re = new RegExp(rule.pattern, flags);
     if (re.test('')) return { ok: false, error: '正则不能匹配空字符串' };
     return { ok: true };
@@ -164,7 +168,8 @@ export class SlopFilter {
       if (!r.pattern || r.pattern.length > MAX_CUSTOM_PATTERN_LEN || !r.replacements.length) return;
       if (isCustom && hasReDoSRisk(r.pattern)) return;
       try {
-        const flags = r.flags?.includes('g') ? r.flags : `${r.flags ?? ''}g`;
+        const rawFlags = isCustom ? (r.flags ?? '').replace(/[^gimu]/g, '') : (r.flags ?? '');
+        const flags = rawFlags.includes('g') ? rawFlags : `${rawFlags}g`;
         const regex = new RegExp(r.pattern, flags);
         if (regex.test('')) return;
         regex.lastIndex = 0;

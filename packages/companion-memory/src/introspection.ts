@@ -82,37 +82,47 @@ export function renderAnnotatedMemoryBlock(
     if (out.length) sections.push(`### 常驻重要事项（只读参照）\n${out.join('\n')}`);
   }
 
-  // 2. Active Persona
+  // 2. Active Persona (matches `renderMemoryPrefix`: non-negative netScore + global priority across entities)
   const activePersona = store.getPersona()
-    .filter((p) => !p.archived && !p.permanentlySuppressed)
+    .filter((p) => !p.archived && !p.permanentlySuppressed && (p.protected || evaluateEvidence(p, nowMs).netScore >= 0))
     .sort((a, b) => {
       if (!!a.protected !== !!b.protected) return a.protected ? -1 : 1;
       return evaluateEvidence(b, nowMs).netScore - evaluateEvidence(a, nowMs).netScore;
     });
   if (activePersona.length > 0) {
-    const out: string[] = [];
+    const selectedByEntity: Record<'partner' | 'relationship' | 'self', typeof activePersona> = {
+      partner: [],
+      relationship: [],
+      self: [],
+    };
     let used = 0;
+    for (const p of activePersona) {
+      const body = truncateToTokens(p.text, 120);
+      const estCost = estimateTokens(`- [${seq + 1}${p.protected ? ' RO' : ''} · 00-00] ${body}`) + 2;
+      if (used + estCost > PERSONA_BUDGET_TOKENS) continue;
+      selectedByEntity[p.entity].push(p);
+      used += estCost;
+    }
+    const out: string[] = [];
     for (const entity of ['partner', 'relationship', 'self'] as const) {
-      const group = activePersona.filter((p) => p.entity === entity);
+      const group = selectedByEntity[entity];
       if (group.length === 0) continue;
       const gLines: string[] = [];
       for (const p of group) {
         const body = truncateToTokens(p.text, 120);
-        const estCost = estimateTokens(`- [${seq + 1}${p.protected ? ' RO' : ''} · 00-00] ${body}`) + 2;
-        if (used + estCost > PERSONA_BUDGET_TOKENS) continue;
         const prefix = tag('persona', p.id, p.entity, p.text, !!p.protected, p.updatedAt);
-        const line = `- ${prefix}${body}`;
-        used += estimateTokens(line) + 2;
-        gLines.push(line);
+        gLines.push(`- ${prefix}${body}`);
       }
       if (gLines.length) out.push(`**${entity}**\n${gLines.join('\n')}`);
     }
     if (out.length) sections.push(`### 长期沉淀记忆（Persona）\n${out.join('\n')}`);
   }
 
-  // 3. Active Reflections
+  // 3. Active Reflections (matches `renderMemoryPrefix`: non-negative netScore)
   const reflections = store.getReflections()
-    .filter((r) => !r.permanentlySuppressed && (r.status === 'confirmed' || (r.status === 'pending' && hasUserBacking(r))))
+    .filter((r) => !r.permanentlySuppressed
+      && (r.status === 'confirmed' || (r.status === 'pending' && hasUserBacking(r)))
+      && evaluateEvidence(r, nowMs).netScore >= 0)
     .sort((a, b) => {
       if (a.status !== b.status) return a.status === 'confirmed' ? -1 : 1;
       return evaluateEvidence(b, nowMs).netScore - evaluateEvidence(a, nowMs).netScore;

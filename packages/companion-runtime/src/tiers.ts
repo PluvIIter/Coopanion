@@ -14,7 +14,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteFile } from './fs-utils.ts';
+import { FileWriteQueue } from './fs-utils.ts';
 
 export type ChatTierName = 'memory' | 'recognition';
 export type TierName = ChatTierName | 'embedding';
@@ -194,6 +194,7 @@ export class TierSettingsStore {
   private readonly secretFile: string;
   private settings: CompanionTiersSettings;
   private secretCache: Record<string, string> | null = null;
+  private readonly writer = new FileWriteQueue();
   private readonly listeners = new Set<(next: CompanionTiersSettings) => void>();
 
   constructor(
@@ -249,8 +250,13 @@ export class TierSettingsStore {
     const nextSecrets = { ...this.readSecrets() };
     if (cleaned) nextSecrets[envKey] = cleaned;
     else delete nextSecrets[envKey];
-    atomicWriteFile(this.secretFile, serializeDotEnv(nextSecrets), { secret: true });
     this.secretCache = nextSecrets;
+    void this.writer.writeAtomic(this.secretFile, serializeDotEnv(nextSecrets), { secret: true }).catch(() => {});
+  }
+
+  /** Awaits all queued asynchronous config/secret writes (used by RPC save, shutdown, and tests). */
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 
   getSettings(): CompanionTiersSettings {
@@ -296,10 +302,10 @@ export class TierSettingsStore {
       embedding: patch.embedding ? sanitizeEmbeddingTier({ ...this.settings.embedding, ...patch.embedding }, this.settings.embedding) : { ...this.settings.embedding },
     };
 
-    atomicWriteFile(this.configFile, `${JSON.stringify(next, null, 2)}\n`);
     this.settings = next;
+    void this.writer.writeAtomic(this.configFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
 
-    // Batch secret updates into a single atomic write of `.env.companion`
+    // Batch secret updates into a single non-blocking atomic write of `.env.companion`
     let secretsDirty = false;
     const nextSecrets = { ...this.readSecrets() };
     for (const tier of ['memory', 'recognition', 'embedding'] as const) {
@@ -317,8 +323,8 @@ export class TierSettingsStore {
       }
     }
     if (secretsDirty) {
-      atomicWriteFile(this.secretFile, serializeDotEnv(nextSecrets), { secret: true });
       this.secretCache = nextSecrets;
+      void this.writer.writeAtomic(this.secretFile, serializeDotEnv(nextSecrets), { secret: true }).catch(() => {});
     }
 
     const snap = this.getSettings();

@@ -11,6 +11,7 @@
  *   and invokes `onProjectionChanged(message)` so Coopanion's Git workspace commits a versioned snapshot.
  */
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { FileWriteQueue } from 'companion-runtime';
 import { evaluateEvidence, hasUserBacking } from './evidence.ts';
@@ -102,6 +103,12 @@ export class MemoryStore {
       lastSynthesisAt: loadedCursors.lastSynthesisAt ?? null,
       lastIntrospectionAt: loadedCursors.lastIntrospectionAt ?? null,
       lastRebuttalScanAt: loadedCursors.lastRebuttalScanAt ?? null,
+      ...(Array.isArray(loadedCursors.rejectedRefinePairs)
+        ? { rejectedRefinePairs: loadedCursors.rejectedRefinePairs.filter((s): s is string => typeof s === 'string').slice(-120) }
+        : {}),
+      ...(Array.isArray(loadedCursors.skippedPromotionIds)
+        ? { skippedPromotionIds: loadedCursors.skippedPromotionIds.filter((s): s is string => typeof s === 'string').slice(-100) }
+        : {}),
     };
 
     this.facts = readJson<FactRecord[]>(this.path('facts.json'), []);
@@ -240,7 +247,10 @@ export class MemoryStore {
   }
 
   saveFacts(commitMsg?: string, opts?: { archiveChanged?: boolean }): void {
-    // Compact JSON prevents multi-MB pretty-printed embedding arrays; skip archive write unless mutated
+    // Compact JSON prevents multi-MB pretty-printed embedding arrays; cap archive to prevent unbounded disk/Git growth
+    if (opts?.archiveChanged && this.factsArchive.length > 1500) {
+      this.factsArchive.splice(0, this.factsArchive.length - 1500);
+    }
     const factsSnapshot = JSON.stringify(this.facts);
     void this.writer.writeAtomic(this.path('facts.json'), factsSnapshot);
     if (opts?.archiveChanged) {
@@ -262,6 +272,12 @@ export class MemoryStore {
   }
 
   saveReflections(commitMsg = 'Update memory reflections', opts?: { project?: boolean }): void {
+    // Keep all active/suppressed reflections + at most 200 historical archived/denied/promoted reflections
+    const active = this.reflections.filter((r) => r.permanentlySuppressed || r.status === 'pending' || r.status === 'confirmed');
+    const hist = this.reflections.filter((r) => !r.permanentlySuppressed && r.status !== 'pending' && r.status !== 'confirmed');
+    if (hist.length > 200) {
+      this.reflections = [...active, ...hist.slice(-200)];
+    }
     const snap = JSON.stringify(this.reflections);
     void this.writer.writeAtomic(this.path('reflections.json'), snap);
     if (opts?.project !== false) this.projectMarkdown(commitMsg);
@@ -274,9 +290,44 @@ export class MemoryStore {
   }
 
   saveContradictions(commitMsg?: string): void {
+    const open = this.contradictions.filter((c) => !c.resolved);
+    const resolved = this.contradictions.filter((c) => c.resolved);
+    if (resolved.length > 50) {
+      this.contradictions = [...open, ...resolved.slice(-50)];
+    }
     const snap = `${JSON.stringify(this.contradictions, null, 2)}\n`;
     void this.writer.writeAtomic(this.path('contradictions.json'), snap);
     if (commitMsg) this.projectMarkdown(commitMsg);
+  }
+
+  /** Clears cached embeddings whose dimension mismatches the active embedding model so backfill re-embeds them cleanly. */
+  clearEmbeddingsForDimensionMismatch(expectedDim: number): number {
+    if (!Number.isInteger(expectedDim) || expectedDim <= 0) return 0;
+    let clearedFacts = 0;
+    let clearedRefs = 0;
+    let clearedPersona = 0;
+    for (const f of this.facts) {
+      if (f.embedding?.length && f.embedding.length !== expectedDim) {
+        delete f.embedding;
+        clearedFacts += 1;
+      }
+    }
+    for (const r of this.reflections) {
+      if (r.embedding?.length && r.embedding.length !== expectedDim) {
+        delete r.embedding;
+        clearedRefs += 1;
+      }
+    }
+    for (const p of this.persona) {
+      if (p.embedding?.length && p.embedding.length !== expectedDim) {
+        delete p.embedding;
+        clearedPersona += 1;
+      }
+    }
+    if (clearedFacts > 0) this.saveFacts();
+    if (clearedRefs > 0) this.saveReflections(undefined, { project: false });
+    if (clearedPersona > 0) this.savePersona(undefined, { project: false });
+    return clearedFacts + clearedRefs + clearedPersona;
   }
 
   /** Renders a transparent, human-readable Markdown mirror of all durable memory layers. */
@@ -342,7 +393,7 @@ export class MemoryStore {
     return lines.join('\n');
   }
 
-  /** Serializes structured memory layers (without bulky embeddings) into `<workspace>/.companion-state/memory-state.json` for atomic Git snapshots. */
+  /** Serializes structured memory layers (compact, without bulky embeddings) into `<workspace>/.companion-state/memory-state.json` for atomic Git snapshots. */
   private renderWorkspaceStateSnapshot(): string {
     const stripVec = <T extends { embedding?: number[] }>(arr: readonly T[]) =>
       arr.map(({ embedding: _v, ...rest }) => rest);
@@ -351,17 +402,16 @@ export class MemoryStore {
       savedAt: new Date().toISOString(),
       pinned: this.pinned,
       facts: stripVec(this.facts),
-      factsArchive: stripVec(this.factsArchive),
+      factsArchive: stripVec(this.factsArchive.slice(-1000)),
       reflections: stripVec(this.reflections),
       persona: stripVec(this.persona),
       contradictions: this.contradictions,
-    }, null, 2)}\n`;
+    })}\n`;
   }
 
   /**
    * Restores all 4 structured memory layers from `<workspace>/.companion-state/memory-state.json`
-   * after a Git workspace rollback. If the target historical commit predates the state file (e.g.
-   * initial `start-*` tag), resets durable layers to empty so rolled-back state matches Git exactly.
+   * after a Git workspace rollback (fully async; also resets stale pipeline cursors).
    */
   async restoreFromWorkspaceSnapshot(): Promise<boolean> {
     const ws = this.resolveWorkspaceDir();
@@ -369,7 +419,8 @@ export class MemoryStore {
     const stateFile = join(ws, '.companion-state', 'memory-state.json');
     if (existsSync(stateFile)) {
       try {
-        const parsed = JSON.parse(readFileSync(stateFile, 'utf8')) as {
+        const raw = await readFile(stateFile, 'utf8');
+        const parsed = JSON.parse(raw) as {
           pinned?: PinnedFactRecord[];
           facts?: FactRecord[];
           factsArchive?: FactRecord[];
@@ -395,6 +446,15 @@ export class MemoryStore {
       this.persona = [];
       this.contradictions = [];
     }
+    // Reset stale pipeline cursors (`rejectedRefinePairs`, `skippedPromotionIds`, periodic timestamps) after rollback
+    this.saveCursors({
+      ...this.cursors,
+      lastSynthesisAt: null,
+      lastIntrospectionAt: null,
+      lastRebuttalScanAt: null,
+      rejectedRefinePairs: [],
+      skippedPromotionIds: [],
+    });
     this.writer.writeAtomic(this.path('pinned_facts.json'), `${JSON.stringify(this.pinned, null, 2)}\n`);
     this.writer.writeAtomic(this.path('facts.json'), JSON.stringify(this.facts));
     this.writer.writeAtomic(this.path('facts_archive.json'), JSON.stringify(this.factsArchive));

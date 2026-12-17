@@ -62,17 +62,17 @@ export function splitIntoSessions(turns: readonly HabitualTurn[]): HabitualTurn[
  * collocations), excluding inline action markers `【...】` / `<...>`.
  */
 function extractCandidateNgrams(text: string): Set<string> {
-  const cleaned = text.replace(/【[^】]*】|<[^>]*>/g, ' ');
+  const cleaned = text.replace(/【[^】]*】|<[^>]*>|＜[^＞]*＞/g, ' ');
   const out = new Set<string>();
 
-  // 1. CJK segments (3–8 chars)
-  for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{3,16}/g)) {
-    const seg = m[0];
-    if (seg.length <= 8) {
-      if (seg.length >= 3) out.add(seg);
-    } else {
-      for (const len of [3, 4, 5, 6]) {
-        for (let i = 0; i <= seg.length - len && i < 10; i++) out.add(seg.slice(i, i + len));
+  // 1. CJK segments (emit 3–6 char sliding n-grams even inside 4–8 char unpunctuated clauses like "说实话我觉得不错")
+  for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{3,}/g)) {
+    const seg = m[0].slice(0, 48);
+    if (seg.length >= 3 && seg.length <= 8) out.add(seg);
+    for (const len of [3, 4, 5, 6]) {
+      if (seg.length < len) continue;
+      for (let i = 0; i <= seg.length - len && i < 24; i++) {
+        out.add(seg.slice(i, i + len));
       }
     }
   }
@@ -218,6 +218,7 @@ export class HabitualPhraseStore {
   ): Promise<string[]> {
     const mined = mineHabitualCandidates(assistantTurns);
     const uncached = mined.filter((m) => !(m.phrase in this.state.verdictCache));
+    let llmSucceeded = true;
 
     if (uncached.length > 0 && client && !signal?.aborted) {
       const parsed = await client.chatJson<{ verdicts?: Record<string, 'avoid' | 'keep'> }>({
@@ -243,6 +244,8 @@ export class HabitualPhraseStore {
         for (const [k, v] of Object.entries(parsed.verdicts)) {
           if (v === 'avoid' || v === 'keep') this.state.verdictCache[k] = v;
         }
+      } else {
+        llmSucceeded = false;
       }
     }
 
@@ -252,7 +255,10 @@ export class HabitualPhraseStore {
       item.verdict = this.state.verdictCache[item.phrase] ?? fallbackVerdict;
     }
     this.state.phrases = mined;
-    this.state.updatedAt = new Date().toISOString();
+    // Only advance `updatedAt` when LLM classification actually succeeded (or wasn't needed) so transient errors retry after 6h backoff
+    if (llmSucceeded) {
+      this.state.updatedAt = new Date().toISOString();
+    }
     this.saveState();
     return this.getAvoidList();
   }

@@ -39,7 +39,11 @@ describe('companion-runtime budget & json helpers', () => {
 
 describe('TierSettingsStore & AuxiliaryModelClient', () => {
   const dirs: string[] = [];
-  afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+  const stores: TierSettingsStore[] = [];
+  afterEach(async () => {
+    await Promise.all(stores.splice(0).map((s) => s.flush()));
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
 
   function makeDir() {
     const d = mkdtempSync(join(tmpdir(), 'companion-runtime-'));
@@ -47,9 +51,15 @@ describe('TierSettingsStore & AuxiliaryModelClient', () => {
     return d;
   }
 
-  it('inherits primary provider by default and keeps API keys out of JSON config', () => {
+  function makeStore(dir: string, readPrimary?: ConstructorParameters<typeof TierSettingsStore>[1]) {
+    const s = new TierSettingsStore(dir, readPrimary);
+    stores.push(s);
+    return s;
+  }
+
+  it('inherits primary provider by default and keeps API keys out of JSON config', async () => {
     const dir = makeDir();
-    const store = new TierSettingsStore(dir, () => ({
+    const store = makeStore(dir, () => ({
       baseUrl: 'https://primary.test/v1/',
       model: 'primary-model',
       apiKey: 'sk-primary',
@@ -68,6 +78,7 @@ describe('TierSettingsStore & AuxiliaryModelClient', () => {
       memory: { mode: 'custom', baseUrl: 'https://mem.test/v1/', model: 'mem-mini', apiKey: 'sk-secret-mem' },
       embedding: { enabled: true, baseUrl: 'https://emb.test/v1', model: 'text-emb-3', dimensions: 512, apiKey: 'sk-secret-emb' },
     });
+    await store.flush();
 
     const jsonText = readFileSync(join(dir, 'companion-tiers.json'), 'utf8');
     expect(jsonText).not.toContain('sk-secret-mem');
@@ -79,7 +90,7 @@ describe('TierSettingsStore & AuxiliaryModelClient', () => {
 
   it('never sends temperature, falls back to max_tokens on 400, and trips circuit breaker after consecutive failures', async () => {
     const dir = makeDir();
-    const store = new TierSettingsStore(dir);
+    const store = makeStore(dir);
     store.update({ memory: { mode: 'custom', baseUrl: 'https://llm.test/v1', model: 'test-m', apiKey: 'k' } });
 
     const bodies: Array<Record<string, unknown>> = [];
@@ -127,7 +138,7 @@ describe('TierSettingsStore & AuxiliaryModelClient', () => {
 
   it('normalizes remote embeddings and detects dimension mismatch in connectivity test', async () => {
     const dir = makeDir();
-    const store = new TierSettingsStore(dir);
+    const store = makeStore(dir);
     store.update({ embedding: { enabled: true, baseUrl: 'https://emb.test/v1', model: 'emb-1', dimensions: 4, apiKey: 'k' } });
 
     const fakeFetch = (async () => new Response(JSON.stringify({
@@ -190,6 +201,7 @@ describe('BackgroundQueue', () => {
       const client = new AuxiliaryModelClient({ store, fetchImpl: failFetch });
       expect(await client.chatJson({ tier: 'memory', messages: [{ role: 'user', content: 'hi' }], maxCompletionTokens: 32, timeoutMs: 2000 })).toBeNull();
       expect(await client.embed({ texts: ['hello'], timeoutMs: 2000 })).toBeNull();
+      await store.flush();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

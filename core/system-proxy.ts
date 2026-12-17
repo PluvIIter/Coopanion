@@ -28,9 +28,11 @@ export const PROXY_TTL_MS = 10_000;
 export const ASK_MS = 6_000;
 /** Max cached origin answers to keep memory bounded. */
 const MAX_CACHED_ORIGINS = 256;
-/** The origin whose answer node:http, node:https and child processes follow. */
-const SHARED_ORIGIN = 'https://registry.npmjs.org';
-const PROXY_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'] as const;
+/** Origins whose answers node:http, node:https and child processes follow independently per scheme. */
+const SHARED_HTTP_ORIGIN = 'http://registry.npmjs.org';
+const SHARED_HTTPS_ORIGIN = 'https://registry.npmjs.org';
+const HTTP_VARS = ['HTTP_PROXY', 'http_proxy'] as const;
+const HTTPS_VARS = ['HTTPS_PROXY', 'https_proxy'] as const;
 
 /** The app process's answer: a proxy URL Node can use, or null for direct, and the rule it came from. */
 export interface ProxyAnswer { proxy: string | null; rule: string }
@@ -181,29 +183,46 @@ function buildNoProxyWithLoopback(): string {
   return parts.join(',');
 }
 
-/** Points node:http, node:https and the proxy variables of child processes at `proxy`, or direct for null. */
-function shareProxy(proxy: string | null): void {
+/** Points node:http, node:https and child-process proxy env vars independently for HTTP vs HTTPS (preserving HTTP-only / split configs). */
+function shareProxy(httpProxy: string | null, httpsProxy: string | null): void {
   const prevHttp = http.globalAgent;
   const prevHttps = https.globalAgent;
-  if (proxy && isSocks5ProxyUrl(proxy)) {
-    for (const key of PROXY_VARS) delete process.env[key];
-    process.env.ALL_PROXY = proxy;
-    process.env.all_proxy = proxy;
-    const { httpAgent, httpsAgent } = createSocks5NodeAgents(proxy);
-    http.globalAgent = httpAgent;
-    https.globalAgent = httpsAgent;
+  const noProxy = buildNoProxyWithLoopback();
+
+  const httpSocks = Boolean(httpProxy && isSocks5ProxyUrl(httpProxy));
+  const httpsSocks = Boolean(httpsProxy && isSocks5ProxyUrl(httpsProxy));
+
+  // Configure env vars for child processes
+  if (httpSocks || httpsSocks) {
+    process.env.ALL_PROXY = (httpsSocks ? httpsProxy : httpProxy)!;
+    process.env.all_proxy = process.env.ALL_PROXY;
   } else {
     delete process.env.ALL_PROXY;
     delete process.env.all_proxy;
-    for (const key of PROXY_VARS) {
-      if (proxy) process.env[key] = proxy;
-      else delete process.env[key];
-    }
-    const noProxy = buildNoProxyWithLoopback();
-    const proxyEnv = proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: noProxy } : {};
+  }
+  for (const key of HTTP_VARS) {
+    if (httpProxy && !httpSocks) process.env[key] = httpProxy;
+    else delete process.env[key];
+  }
+  for (const key of HTTPS_VARS) {
+    if (httpsProxy && !httpsSocks) process.env[key] = httpsProxy;
+    else delete process.env[key];
+  }
+
+  // Configure `http.globalAgent` & `https.globalAgent` independently
+  if (httpSocks) {
+    http.globalAgent = createSocks5NodeAgents(httpProxy!).httpAgent;
+  } else {
+    const proxyEnv = httpProxy ? { HTTP_PROXY: httpProxy, NO_PROXY: noProxy } : {};
     http.globalAgent = new http.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
+  }
+  if (httpsSocks) {
+    https.globalAgent = createSocks5NodeAgents(httpsProxy!).httpsAgent;
+  } else {
+    const proxyEnv = httpsProxy ? { HTTPS_PROXY: httpsProxy, NO_PROXY: noProxy } : {};
     https.globalAgent = new https.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
   }
+
   // Only close idle keep-alive sockets on the previous agents so active in-flight HTTP requests finish cleanly
   destroyIdleSockets(prevHttp);
   destroyIdleSockets(prevHttps);
@@ -252,10 +271,17 @@ export function askAppProcess(): AskProxy {
 export async function installSystemProxy(system: SystemProxy, ttlMs = PROXY_TTL_MS): Promise<() => void> {
   activeSystemProxy = system;
   setGlobalDispatcher(new SystemProxyDispatcher(system));
-  let shared: string | null | undefined;
+  let sharedKey: string | undefined;
   const refresh = async () => {
-    const proxy = await system.lookup(SHARED_ORIGIN);
-    if (proxy !== shared) shareProxy(shared = proxy);
+    const [httpProxy, httpsProxy] = await Promise.all([
+      system.lookup(SHARED_HTTP_ORIGIN),
+      system.lookup(SHARED_HTTPS_ORIGIN),
+    ]);
+    const key = `${httpProxy ?? ''}|${httpsProxy ?? ''}`;
+    if (key !== sharedKey) {
+      sharedKey = key;
+      shareProxy(httpProxy, httpsProxy);
+    }
   };
   activeRefreshShared = refresh;
   await refresh();

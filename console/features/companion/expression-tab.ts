@@ -28,6 +28,7 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
 
   let snap: ExpressionSnapshot | null = null;
   let lastSnapDigest = '';
+  let inFlightActions = 0;
   let slopQuery = '';
   let slopFilterMode = 'all';
   let slopPage = 0;
@@ -35,6 +36,7 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
   const statusLine = ui.msgline('');
 
   const callExpr = async (method: string, args: unknown[], lockEls: Array<{ disabled: boolean }> = []): Promise<boolean> => {
+    inFlightActions += 1;
     try {
       const next = await runLocked(ui, lockEls, () =>
         invokePanel<ExpressionSnapshot>(BRAIN_PAGE, 'expression', method, args, opts),
@@ -50,6 +52,8 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
         if (snap) applySnapshot(snap, true);
       }
       return false;
+    } finally {
+      inFlightActions = Math.max(0, inFlightActions - 1);
     }
   };
 
@@ -444,9 +448,10 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
   return {
     el: sheet.el,
     async sync(): Promise<void> {
+      if (inFlightActions > 0) return;
       try {
         const next = await invokePanel<ExpressionSnapshot>(BRAIN_PAGE, 'expression', 'snapshot', [], opts);
-        if (!signal.aborted) applySnapshot(next);
+        if (!signal.aborted && inFlightActions === 0) applySnapshot(next);
       } catch (err) {
         if (!signal.aborted) statusLine.textContent = `表达守卫加载失败：${errText(err)}`;
       }

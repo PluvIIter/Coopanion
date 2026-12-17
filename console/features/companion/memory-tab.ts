@@ -55,6 +55,8 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
   });
 
   let snap: MemoryWorkshopSnapshot | null = null;
+  let lastSnapDigest = '';
+  let inFlightActions = 0;
   let personaQuery = '';
   let personaEntity = 'all';
   let personaPage = 0;
@@ -72,6 +74,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
   const statusLine = ui.msgline('');
 
   const callAction = async (action: Record<string, unknown>, lockEls: Array<{ disabled: boolean }> = []): Promise<boolean> => {
+    inFlightActions += 1;
     try {
       const next = await runLocked(ui, lockEls, () =>
         invokePanel<MemoryWorkshopSnapshot>(BRAIN_PAGE, 'memory', 'action', [action], opts),
@@ -87,6 +90,8 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
         if (snap) applySnapshot(snap, true);
       }
       return false;
+    } finally {
+      inFlightActions = Math.max(0, inFlightActions - 1);
     }
   };
 
@@ -600,6 +605,9 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
   }
 
   function applySnapshot(next: MemoryWorkshopSnapshot, forceRender = false): void {
+    const digest = JSON.stringify(next);
+    if (!forceRender && digest === lastSnapDigest) return;
+    lastSnapDigest = digest;
     snap = next;
     memEnabled.setChecked(next.config.enabled);
     memPowerful.setChecked(next.config.powerfulMemory);
@@ -612,7 +620,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     }
     renderStats();
     renderPinned();
-    // Avoid clobbering active inline edit input during background 6s poll; always re-render after explicit actions
+    // Avoid clobbering active inline edit input during background polls; always re-render after explicit actions
     if (forceRender || !editingPersonaId) renderPersona();
     renderReflections();
     if (forceRender || !editingFactId) renderFacts();
@@ -622,9 +630,10 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
   return {
     el: sheet.el,
     async sync(): Promise<void> {
+      if (inFlightActions > 0) return;
       try {
         const next = await invokePanel<MemoryWorkshopSnapshot>(BRAIN_PAGE, 'memory', 'snapshot', [], opts);
-        if (!signal.aborted) applySnapshot(next);
+        if (!signal.aborted && inFlightActions === 0) applySnapshot(next);
       } catch (err) {
         if (!signal.aborted) statusLine.textContent = `记忆数据加载失败：${errText(err)}`;
       }

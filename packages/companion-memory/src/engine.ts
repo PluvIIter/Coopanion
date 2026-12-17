@@ -415,6 +415,7 @@ export class MemoryEngine {
           const nextText = typeof action.text === 'string' ? action.text.trim() : '';
           if (entry && nextText && nextText !== entry.text) {
             entry.versionHistory.push({ text: entry.text, replacedAt: nowIso, reason: '用户手动编辑' });
+            if (entry.versionHistory.length > 8) entry.versionHistory.splice(0, entry.versionHistory.length - 8);
             entry.text = nextText;
             delete entry.embedding; // Clear stale vector so semantic search doesn't match old wording
             entry.updatedAt = nowIso;
@@ -447,6 +448,7 @@ export class MemoryEngine {
           const target = entry?.versionHistory[action.versionIndex];
           if (entry && target) {
             entry.versionHistory.push({ text: entry.text, replacedAt: nowIso, reason: '恢复历史版本' });
+            if (entry.versionHistory.length > 8) entry.versionHistory.splice(0, entry.versionHistory.length - 8);
             entry.text = target.text;
             delete entry.embedding; // Clear stale vector
             entry.updatedAt = nowIso;
@@ -527,6 +529,7 @@ export class MemoryEngine {
               const entry = this.store.getPersona().find((p) => p.id === item.existingEntryId && !p.permanentlySuppressed);
               if (entry) {
                 entry.versionHistory.push({ text: entry.text, replacedAt: nowIso, reason: '矛盾仲裁采纳新记忆' });
+                if (entry.versionHistory.length > 8) entry.versionHistory.splice(0, entry.versionHistory.length - 8);
                 entry.text = item.candidateText;
                 delete entry.embedding; // Clear stale vector
                 entry.updatedAt = nowIso;

@@ -393,8 +393,12 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
           handler: async (args, ctx) => {
             const brain = this.activeBrain();
             const spoken = typeof args[field] === 'string' ? args[field] : '';
-            if (brain && spoken.trim()) {
-              const blockedReason = brain.validateProactiveSpeech(spoken);
+            const optionText = t.name === 'pet_ask' && Array.isArray(args.options)
+              ? args.options.filter((o): o is string => typeof o === 'string').join(' ')
+              : '';
+            const toValidate = [spoken, optionText].filter(Boolean).join(' ').trim();
+            if (brain && toValidate) {
+              const blockedReason = brain.validateProactiveSpeech(toValidate);
               if (blockedReason) {
                 return { text: blockedReason, failed: true as const };
               }

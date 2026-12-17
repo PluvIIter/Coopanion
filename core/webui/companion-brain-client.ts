@@ -1,9 +1,9 @@
 /**
- * Console panel bundle for `world:companion-brain` (`memory`, `expression`, `proactive`),
+ * Console panel bundle for `world:companion-brain` (`memory`, `expression`, `proactive`, `tiers`),
  * built by `scripts/stage.ts` into `build/panels/companion-brain/`.
  *
  * Displays live real-time metrics from each subsystem AND provides a direct one-click
- * navigation button into the dedicated 「情感与记忆」 (`#/companion`) sidebar page.
+ * navigation button into the dedicated 「情感与记忆」 (`#/companion`) / 「辅助模型」 (`#/models`) sidebar pages.
  */
 import type { WebUiClientBundle, WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 
@@ -66,7 +66,7 @@ const memoryPanel: WebUiPanel = {
       }
     };
     void refresh();
-    ctx.interval(() => void refresh(), 8000);
+    ctx.interval(() => { if (!ctx.root.ownerDocument.hidden) void refresh(); }, 10000);
   },
 };
 
@@ -95,7 +95,7 @@ const expressionPanel: WebUiPanel = {
       }
     };
     void refresh();
-    ctx.interval(() => void refresh(), 8000);
+    ctx.interval(() => { if (!ctx.root.ownerDocument.hidden) void refresh(); }, 10000);
   },
 };
 
@@ -125,7 +125,40 @@ const proactivePanel: WebUiPanel = {
       }
     };
     void refresh();
-    ctx.interval(() => void refresh(), 8000);
+    ctx.interval(() => { if (!ctx.root.ownerDocument.hidden) void refresh(); }, 10000);
+  },
+};
+
+const tiersPanel: WebUiPanel = {
+  mount(ctx) {
+    const card = ctx.ui.sheet({
+      title: '辅助模型',
+      desc: '按职责分配记忆整理、轻量判定与可选在线向量模型，默认直接复用主模型。',
+    });
+    const summary = ctx.ui.msgline('正在加载辅助模型配置…');
+    card.body.append(jumpBar(ctx, summary, '打开「辅助模型」配置页', '#/models'));
+    ctx.root.appendChild(card.el);
+
+    const fmtChat = (t?: { mode?: string; model?: string }) => (
+      t?.mode === 'custom' ? `自定义(${t.model || '未填'})` : '跟随主模型'
+    );
+    const refresh = async () => {
+      try {
+        const view = await ctx.invoke<{
+          primary?: { available?: boolean; model?: string };
+          memory?: { mode?: string; model?: string };
+          recognition?: { mode?: string; model?: string };
+          embedding?: { enabled?: boolean; model?: string };
+        }>('get');
+        if (ctx.signal.aborted) return;
+        const emb = view?.embedding?.enabled ? `在线向量(${view.embedding.model || '已启'})` : 'BM25 纯关键词';
+        summary.textContent = `记忆：${fmtChat(view?.memory)} · 判定：${fmtChat(view?.recognition)} · 召回：${emb}`;
+      } catch {
+        if (!ctx.signal.aborted) summary.textContent = '辅助模型配置已挂载，可点击右侧按钮进入完整配置页。';
+      }
+    };
+    void refresh();
+    ctx.interval(() => { if (!ctx.root.ownerDocument.hidden) void refresh(); }, 10000);
   },
 };
 
@@ -134,6 +167,7 @@ const bundle: WebUiClientBundle = {
     memory: memoryPanel,
     expression: expressionPanel,
     proactive: proactivePanel,
+    tiers: tiersPanel,
   },
 };
 

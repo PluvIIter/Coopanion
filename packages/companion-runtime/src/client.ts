@@ -462,10 +462,12 @@ export class AuxiliaryModelClient {
       }
       const ep = this.deps.store.resolveChat(tier, opts.draft as ChatTierDraftOverride | undefined);
       if (!ep) return { ok: false, latencyMs: 0, error: '未配置可用的对话模型端点（请检查主模型密钥或自定义接口）' };
+      // Give always-thinking / reasoning models (o3, deepseek-reasoner, gemini-3/4, claude-opus-5) enough headroom
+      // to finish minimal reasoning and emit "OK" (regular models still stop after ~2 tokens).
       const res = await this.chatWithEndpoint(tier, ep, {
         tier,
         messages: [{ role: 'user', content: 'Reply with OK.' }],
-        maxCompletionTokens: 64,
+        maxCompletionTokens: 512,
         thinking: false,
         timeoutMs,
       }, { updateBreaker: !isDraftProbe, diagnostic: true });

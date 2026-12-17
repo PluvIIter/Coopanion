@@ -123,15 +123,21 @@ function sanitizeTitle(raw: string | null): string | null {
   return title.length > 80 ? `${title.slice(0, 77)}...` : title;
 }
 
-/** Non-blocking cached probe for macOS & Linux so sync sensor reads never stall the event loop. */
+/**
+ * Non-blocking cached probe for macOS & Linux so sync sensor reads never stall the event loop.
+ * Strictly separates `refreshFullscreen()` from `refreshForeground()` so `privacyMode === true`
+ * NEVER queries foreground window titles or application names!
+ */
 function createUnixSensors(): DesktopSensors {
   let cachedIdleMs: number | null = null;
   let cachedTitle: string | null = null;
   let cachedFullscreen = false;
   let lastIdleAt = 0;
   let lastFgAt = 0;
+  let lastFsAt = 0;
   let idlePending = false;
   let fgPending = false;
+  let fsPending = false;
   const TTL_MS = 4_000;
 
   const refreshIdle = () => {
@@ -150,6 +156,28 @@ function createUnixSensors(): DesktopSensors {
     void task.then((v) => { cachedIdleMs = v; }).finally(() => { idlePending = false; });
   };
 
+  /** Fullscreen-only probe: NEVER reads window titles or application names (safe under `privacyMode === true`). */
+  const refreshFullscreen = () => {
+    if (fsPending || Date.now() - lastFsAt < TTL_MS) return;
+    fsPending = true;
+    lastFsAt = Date.now();
+    const task = process.platform === 'darwin'
+      ? execQuick('osascript', [
+          '-e',
+          'try\ntell application "System Events" to return (value of attribute "AXFullScreen" of front window of (first application process whose frontmost is true)) as string\non error\nreturn "false"\nend try',
+        ]).then((out) => {
+          cachedFullscreen = out?.trim().toLowerCase() === 'true';
+        })
+      : execQuick('xprop', ['-root', '_NET_ACTIVE_WINDOW']).then(async (rootOut) => {
+          const id = rootOut?.match(/0x[0-9a-fA-F]+/)?.[0];
+          if (!id || id === '0x0') { cachedFullscreen = false; return; }
+          const stateOut = await execQuick('xprop', ['-id', id, '_NET_WM_STATE']);
+          cachedFullscreen = Boolean(stateOut && stateOut.includes('_NET_WM_STATE_FULLSCREEN'));
+        });
+    void task.finally(() => { fsPending = false; });
+  };
+
+  /** Foreground title probe: ONLY triggered when `readForegroundSummary()` is called (i.e. `privacyMode === false`). */
   const refreshForeground = () => {
     if (fgPending || Date.now() - lastFgAt < TTL_MS) return;
     fgPending = true;
@@ -157,18 +185,9 @@ function createUnixSensors(): DesktopSensors {
     const task = process.platform === 'darwin'
       ? execQuick('osascript', [
           '-e',
-          'tell application "System Events" to set p to first application process whose frontmost is true',
-          '-e',
-          'tell application "System Events" to set n to name of p',
-          '-e',
-          'try\ntell application "System Events" to set w to value of attribute "AXFullScreen" of front window of p\non error\nset w to false\nend try',
-          '-e',
-          'return n & "\t" & (w as string)',
+          'tell application "System Events" to return name of (first application process whose frontmost is true)',
         ]).then((out) => {
-          if (!out) return;
-          const [name, fs] = out.split('\t');
-          cachedTitle = sanitizeTitle(name ?? null);
-          cachedFullscreen = fs?.trim().toLowerCase() === 'true';
+          cachedTitle = sanitizeTitle(out);
         })
       : execQuick('xdotool', ['getactivewindow', 'getwindowname']).then((out) => {
           cachedTitle = sanitizeTitle(out);
@@ -182,7 +201,7 @@ function createUnixSensors(): DesktopSensors {
       return cachedTitle;
     },
     isFullscreenActive(): boolean {
-      refreshForeground();
+      refreshFullscreen();
       return cachedFullscreen;
     },
     getSystemIdleMs(): number | null {

@@ -39,17 +39,21 @@ async function mount(ctx: PageContext): Promise<void> {
     { value: 'snapshots', label: '快照与回滚', el: snapshotsTab.el },
   ]).el);
 
-  const syncAll = async () => {
+  // Refresh Git history lazily when the user navigates to the Snapshots section (never poll git.exe on a timer)
+  snapshotsTab.el.addEventListener('focus', () => void snapshotsTab.sync(), { signal });
+
+  const syncLiveTabs = async () => {
     await Promise.all([
       memoryTab.sync(),
       expressionTab.sync(),
       proactiveTab.sync(),
-      snapshotsTab.sync(),
     ]);
   };
 
-  await syncAll();
-  ctx.lifecycle.interval(() => void syncAll(), 6000);
+  await Promise.all([syncLiveTabs(), snapshotsTab.sync()]);
+  ctx.lifecycle.interval(() => {
+    if (!root.ownerDocument.hidden) void syncLiveTabs();
+  }, 10_000);
 }
 
 export const companionPage: Page = {

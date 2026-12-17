@@ -177,12 +177,37 @@ describe('companion-expression anti-slop & persona protection', () => {
     expect(hasReDoSRisk('(a|aa)+')).toBe(true);
     expect(validateCustomSlopRule({ id: 'x', name: 'bad', pattern: '((a)+)+', replacements: ['ok'] }).ok).toBe(false);
 
-    // 3-character Chinese habitual phrases are mined cleanly
+    // 3-character Chinese habitual phrases are mined cleanly (both punctuated and unpunctuated 4–8 char clauses)
     const zh3 = mineHabitualCandidates([
-      { ts: '2026-12-10T10:00:00Z', text: '说实话，今天天气真不错' },
-      { ts: '2026-12-11T10:00:00Z', text: '说实话，我也有点困了' },
-      { ts: '2026-12-12T10:00:00Z', text: '说实话，这样挺好的' },
+      { ts: '2026-12-10T10:00:00Z', text: '说实话我觉得不错' },
+      { ts: '2026-12-11T10:00:00Z', text: '说实话今天有点困' },
+      { ts: '2026-12-12T10:00:00Z', text: '说实话这样挺好的' },
     ], 3);
     expect(zh3.some((m) => m.phrase === '说实话')).toBe(true);
+
+    // Sticky `y` regex flag is rejected by custom rule validator
+    expect(validateCustomSlopRule({ id: 'y_bad', name: 'sticky', pattern: 'foo', flags: 'gy', replacements: ['bar'] }).ok).toBe(false);
+  });
+
+  it('does not advance habitual updatedAt when LLM verdict classification fails (preserves retry)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-expr-r3-'));
+    dirs.push(dir);
+    const tierStore = new TierSettingsStore(dir);
+    tierStore.update({ memory: { mode: 'custom', baseUrl: 'https://fail.mock/v1', model: 'm', apiKey: 'k' } });
+    const failingClient = new AuxiliaryModelClient({
+      store: tierStore,
+      fetchImpl: (async () => new Response('upstream 500', { status: 500 })) as unknown as typeof fetch,
+    });
+    const guard = new ExpressionGuard(join(dir, 'expr'));
+    const messages = [
+      { ts: '2026-12-10T10:00:00Z', text: '说实话我觉得不错' },
+      { ts: '2026-12-11T10:00:00Z', text: '说实话今天有点困' },
+      { ts: '2026-12-12T10:00:00Z', text: '说实话这样挺好的' },
+    ];
+    await guard.habitual.recompute(messages, '', failingClient);
+    // LLM failed, so updatedAt must remain null so periodic scheduler retries after 6h instead of waiting 7d
+    expect(guard.habitual.getLastUpdatedAt()).toBeNull();
+    await guard.flush();
+    await tierStore.flush();
   });
 });

@@ -72,6 +72,8 @@ export interface ProactiveOutcome {
 export interface ProactiveCandidate {
   kind: 'startup_greeting' | 'pinned_followup' | 'break_reminder' | 'gentle_checkin';
   topicKey: string;
+  /** Topic cooldown used consistently by BOTH `selectCandidate` and Hard Gate 2 (`undefined` = ledger 12h default). */
+  topicCooldownMs?: number;
   angle?: string;
   contextHint: string;
 }
@@ -131,6 +133,10 @@ export class ProactiveEngine {
   private greetingSentThisSession = false;
   private unansweredStreak = 0;
   private inFlight = false;
+  /** Backoff timestamp after empty/rejected attempts so a failing candidate never triggers a 60s LLM spin loop. */
+  private nextAttemptAt = 0;
+  /** Per-topic cooldown after Hard Gate 1/2 rejection so a directive-blocked pin doesn't starve or burn tokens. */
+  private readonly rejectedUntilByTopic = new Map<string, number>();
   private pendingDelivery: { candidate: ProactiveCandidate; draft: string; queuedAt: number } | null = null;
 
   constructor(private readonly deps: ProactiveEngineDeps) {
@@ -236,6 +242,7 @@ export class ProactiveEngine {
     this.engagementSeq += 1;
     this.lastUserActivityAt = cur;
     this.unansweredStreak = 0;
+    this.nextAttemptAt = 0;
     // Once the user initiates conversation on their own, never send a delayed "just opened the app" startup greeting later
     this.greetingSentThisSession = true;
     this.pendingDelivery = null;
@@ -256,13 +263,23 @@ export class ProactiveEngine {
     };
   }
 
+  private isTopicRejected(topicKey: string, nowMs: number, force: boolean): boolean {
+    if (force) return false;
+    const until = this.rejectedUntilByTopic.get(topicKey) ?? 0;
+    if (until <= nowMs) {
+      if (until > 0) this.rejectedUntilByTopic.delete(topicKey);
+      return false;
+    }
+    return true;
+  }
+
   /** Picks the highest-value proactive candidate right now, strictly honoring privacyMode & topic cooldowns. */
   selectCandidate(nowMs: number, force = false): ProactiveCandidate | null {
     // 1. Startup greeting (once per day/session; check ledger FIRST so relaunch within 12h never starves other candidates)
     if (this.config.startupGreeting && !this.greetingSentThisSession) {
       const localDay = new Intl.DateTimeFormat('en-CA').format(new Date(nowMs));
       const greetKey = `greeting:${localDay}`;
-      if (this.ledger.check('greeting', greetKey, nowMs).allowed) {
+      if (!this.isTopicRejected(greetKey, nowMs, force) && this.ledger.check('greeting', greetKey, nowMs).allowed) {
         const angle = this.ledger.pickNextGreetingAngle(GREETING_ANGLES);
         const hour = new Date(nowMs).getHours();
         const period = hour < 11 ? '上午' : hour < 14 ? '中午' : hour < 18 ? '下午' : '晚上';
@@ -273,12 +290,16 @@ export class ProactiveEngine {
           contextHint: `现在是${period}，刚打开应用不久。角度：${angle}。自然地打个简短招呼，不要说“好久不见”或客服腔。`,
         };
       }
-      this.greetingSentThisSession = true;
+      if (!this.ledger.check('greeting', greetKey, nowMs).allowed) {
+        this.greetingSentThisSession = true;
+      }
     }
 
     // 2. Live Pinned Commitments / Upcoming Plans (honors explicit YYYY-MM-DD date in text if present, else expiresAt)
     const livePinned = this.deps.memory.store.getLivePinned(nowMs);
     const soonPin = livePinned.find((p) => {
+      const pinKey = `pin:${p.id}`;
+      if (this.isTopicRejected(pinKey, nowMs, force)) return false;
       const explicitDate = p.text.match(/\b(20\d{2}-\d{2}-\d{2})\b/)?.[1];
       let targetMs = Date.parse(p.expiresAt);
       if (explicitDate) {
@@ -286,7 +307,7 @@ export class ProactiveEngine {
         if (Number.isFinite(parsedDay)) targetMs = parsedDay;
       }
       const rem = targetMs - nowMs;
-      return rem >= -12 * 3600_000 && rem <= 48 * 3600_000 && this.ledger.check(p.text, `pin:${p.id}`, nowMs).allowed;
+      return rem >= -12 * 3600_000 && rem <= 48 * 3600_000 && this.ledger.check(p.text, pinKey, nowMs).allowed;
     });
     if (soonPin) {
       return {
@@ -296,13 +317,15 @@ export class ProactiveEngine {
       };
     }
 
-    // 3. Gentle Break Reminder (stable topicKey with 3h cooldown)
+    // 3. Gentle Break Reminder (stable topicKey with 3h cooldown — passed identically to Hard Gate 2!)
     const continuousMin = (nowMs - this.sessionStartAt) / 60_000;
+    const breakCooldownMs = 3 * 3600_000;
     if (this.config.breakReminder && continuousMin >= this.config.breakMinutes) {
-      if (this.ledger.check('break', 'break:reminder', nowMs, 3 * 3600_000).allowed) {
+      if (!this.isTopicRejected('break:reminder', nowMs, force) && this.ledger.check('break', 'break:reminder', nowMs, breakCooldownMs).allowed) {
         return {
           kind: 'break_reminder',
           topicKey: 'break:reminder',
+          topicCooldownMs: breakCooldownMs,
           contextHint: `对方已经在电脑前连续待了大约 ${Math.round(continuousMin)} 分钟。用自然、不唠叨的语气提醒活动一下或喝口水。`,
         };
       }
@@ -311,10 +334,11 @@ export class ProactiveEngine {
     // 4. Gentle Check-in (reads activity summary ONLY when privacyMode === false; stable key with 2h cooldown unless forced)
     const checkinCooldown = force ? 0 : 2 * 3600_000;
     const activity = this.config.privacyMode ? null : (this.deps.readActivitySummary?.() ?? null);
-    if ((activity || force) && this.ledger.check('checkin', 'checkin:gentle', nowMs, checkinCooldown).allowed) {
+    if ((activity || force) && !this.isTopicRejected('checkin:gentle', nowMs, force) && this.ledger.check('checkin', 'checkin:gentle', nowMs, checkinCooldown).allowed) {
       return {
         kind: 'gentle_checkin',
         topicKey: 'checkin:gentle',
+        topicCooldownMs: checkinCooldown,
         contextHint: activity
           ? `对方此刻桌面活动简述：${activity}。轻轻搭一句自然的话，不打扰也不要查户口。`
           : '空闲时间轻轻问候一句或找个轻松简短的小话题。',
@@ -323,10 +347,11 @@ export class ProactiveEngine {
 
     // Fallback check-in using durable persona/reflections even in privacy mode (read-only so lastRenderedIds is untouched)
     const rendered = this.deps.memory.renderPrefixReadOnly(nowMs);
-    if (rendered && this.ledger.check('checkin', 'checkin:gentle', nowMs, checkinCooldown).allowed) {
+    if (rendered && !this.isTopicRejected('checkin:gentle', nowMs, force) && this.ledger.check('checkin', 'checkin:gentle', nowMs, checkinCooldown).allowed) {
       return {
         kind: 'gentle_checkin',
         topicKey: 'checkin:gentle',
+        topicCooldownMs: checkinCooldown,
         contextHint: '在空闲时基于你们过往的默契轻轻聊一句（一两句即可，不要说教）。',
       };
     }
@@ -359,22 +384,31 @@ export class ProactiveEngine {
       if (isWithinQuietHours(hour, this.config.quietStartHour, this.config.quietEndHour)) {
         return { ok: false, reasonCode: 'quiet_hours' };
       }
-      // Startup greeting fires shortly after launch (>= 15s warm-up) ONLY if today's greeting has not already been sent
+      // Startup greeting fires shortly after launch (>= 15s warm-up) ONLY if no outreach has succeeded yet,
+      // no rejection backoff is active, and today's greeting has neither been sent nor rejected
       let startupGreetingReady = false;
       if (
         this.config.startupGreeting
         && !this.greetingSentThisSession
         && this.engagementSeq === 0
+        && this.lastProactiveAt === 0
         && nowMs - this.launchedAt >= 15_000
+        && nowMs >= this.nextAttemptAt
       ) {
         const localDay = new Intl.DateTimeFormat('en-CA').format(new Date(nowMs));
-        if (this.ledger.check('greeting', `greeting:${localDay}`, nowMs).allowed) {
-          startupGreetingReady = true;
-        } else {
-          this.greetingSentThisSession = true;
+        const greetKey = `greeting:${localDay}`;
+        if (!this.isTopicRejected(greetKey, nowMs, false)) {
+          if (this.ledger.check('greeting', greetKey, nowMs).allowed) {
+            startupGreetingReady = true;
+          } else {
+            this.greetingSentThisSession = true;
+          }
         }
       }
       if (!startupGreetingReady) {
+        if (nowMs < this.nextAttemptAt) {
+          return { ok: false, reasonCode: 'cooldown_active' };
+        }
         const mult = Math.min(4, 2 ** this.unansweredStreak);
         const cooldownMs = this.config.intervalMinutes * mult * 60_000;
         const sinceLast = nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt);
@@ -412,17 +446,31 @@ export class ProactiveEngine {
       });
 
       const draft = draftRes?.text.trim() ?? '';
-      if (!draft) return { ok: false, reasonCode: 'draft_empty' };
+      if (!draft) {
+        if (!opts.force) this.nextAttemptAt = this.now() + 15 * 60_000;
+        return { ok: false, reasonCode: 'draft_empty' };
+      }
 
-      // HARD GATE 1: User Directives (BEFORE any anti-repeat or logging; silent drop on hit)
+      // HARD GATE 1: User Directives (BEFORE any anti-repeat or logging; silent drop + topic backoff to prevent 60s spin)
       const dirCheck = this.deps.expression.checkProactiveDirectives(draft, this.now());
       if (dirCheck.blocked) {
+        if (!opts.force) {
+          const t = this.now();
+          this.rejectedUntilByTopic.set(candidate.topicKey, t + 2 * 3600_000);
+          this.nextAttemptAt = t + 10 * 60_000;
+        }
         return { ok: false, reasonCode: 'blocked_directive', directiveHitCount: dirCheck.hitCount };
       }
 
-      // HARD GATE 2: 3-Layer Anti-Repeat (bypass topic cooldown only on manual force test, still block exact/BM25 repeats)
-      const repeatCheck = this.ledger.check(draft, candidate.topicKey, this.now(), opts.force ? 0 : undefined);
+      // HARD GATE 2: 3-Layer Anti-Repeat (uses the EXACT same `topicCooldownMs` as `selectCandidate`!)
+      const topicCooldown = opts.force ? 0 : candidate.topicCooldownMs;
+      const repeatCheck = this.ledger.check(draft, candidate.topicKey, this.now(), topicCooldown);
       if (!repeatCheck.allowed) {
+        if (!opts.force) {
+          const t = this.now();
+          this.rejectedUntilByTopic.set(candidate.topicKey, t + 60 * 60_000);
+          this.nextAttemptAt = t + 15 * 60_000;
+        }
         return { ok: false, reasonCode: 'blocked_anti_repeat', topicKey: candidate.topicKey };
       }
 
@@ -431,25 +479,36 @@ export class ProactiveEngine {
         return { ok: false, reasonCode: 'preempted_by_user' };
       }
 
-      const delivered = await this.deps.deliver({
-        text: draft,
-        kind: candidate.kind,
-        topicKey: candidate.topicKey,
-      });
+      // Pre-arm `pendingDelivery` BEFORE calling `deliver()` so any synchronous or immediate `render()` sees it reliably
+      const queuedEntry = { candidate, draft, queuedAt: this.now() };
+      this.pendingDelivery = queuedEntry;
+      let delivered: DeliverResult;
+      try {
+        delivered = await this.deps.deliver({
+          text: draft,
+          kind: candidate.kind,
+          topicKey: candidate.topicKey,
+        });
+      } catch (err) {
+        if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
+        throw err;
+      }
 
-      if (!delivered) {
+      if (!delivered || this.engagementSeq !== expectedSeq) {
+        if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
         return { ok: false, reasonCode: 'preempted_by_user' };
       }
 
       if (delivered === 'queued') {
-        // Hold accounting until `pet_say` actually succeeds (prevents false cooldown burn on silence/failure)
-        this.pendingDelivery = { candidate, draft, queuedAt: this.now() };
+        // Hold accounting until `pet_say` / `pet_ask` actually succeeds (prevents false cooldown burn on silence/failure)
         return { ok: true, reasonCode: 'queued', text: draft, topicKey: candidate.topicKey };
       }
 
-      // Direct-delivery hosts: commit accounting immediately
+      // Direct-delivery hosts: clear queued hold & commit accounting immediately
+      if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
       const deliveredAt = new Date(this.now()).toISOString();
       this.lastProactiveAt = this.now();
+      this.nextAttemptAt = 0;
       this.unansweredStreak += 1;
       if (candidate.kind === 'startup_greeting') this.greetingSentThisSession = true;
       this.ledger.recordDelivered({
@@ -461,6 +520,7 @@ export class ProactiveEngine {
 
       return { ok: true, reasonCode: 'delivered', text: draft, topicKey: candidate.topicKey };
     } catch {
+      if (!opts.force) this.nextAttemptAt = this.now() + 15 * 60_000;
       return { ok: false, reasonCode: 'draft_empty' };
     } finally {
       this.inFlight = false;

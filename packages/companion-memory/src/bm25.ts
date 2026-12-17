@@ -170,17 +170,28 @@ export function parseTimeWindow(expr: string, nowMs = Date.now()): TimeWindow | 
   const startOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
   const endOfDay = (d: Date) => new Date(d.getFullYear(), d.getMonth(), d.getDate(), 23, 59, 59, 999).getTime();
 
-  // Exact YYYY-MM-DD
-  const ymd = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s);
+  const validDate = (year: number, month1: number, day: number): Date | null => {
+    if (month1 < 1 || month1 > 12 || day < 1 || day > 31) return null;
+    const d = new Date(year, month1 - 1, day);
+    if (d.getFullYear() !== year || d.getMonth() !== month1 - 1 || d.getDate() !== day) return null;
+    return d;
+  };
+
+  // Exact or embedded YYYY-MM-DD / YYYY年M月D日
+  const ymd = /(?<!\d)(\d{4})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)/.exec(s);
   if (ymd) {
-    const d = new Date(Number(ymd[1]), Number(ymd[2]) - 1, Number(ymd[3]));
+    const d = validDate(Number(ymd[1]), Number(ymd[2]), Number(ymd[3]));
+    if (!d) return null;
     return { fromMs: startOfDay(d), toMs: endOfDay(d) };
   }
-  // Exact YYYY-MM
-  const ym = /^(\d{4})-(\d{1,2})$/.exec(s);
+  // Exact or embedded YYYY-MM / YYYY年M月
+  const ym = /(?<!\d)(\d{4})(?:年(\d{1,2})月|[-/.](\d{1,2})(?![-/.月\d]))/.exec(s);
   if (ym) {
-    const from = new Date(Number(ym[1]), Number(ym[2]) - 1, 1);
-    const to = new Date(Number(ym[1]), Number(ym[2]), 0);
+    const y = Number(ym[1]);
+    const m = Number(ym[2] ?? ym[3]);
+    if (m < 1 || m > 12) return null;
+    const from = new Date(y, m - 1, 1);
+    const to = new Date(y, m, 0);
     return { fromMs: startOfDay(from), toMs: endOfDay(to) };
   }
   if (/今天|today/i.test(s)) return { fromMs: startOfDay(now), toMs: endOfDay(now) };
@@ -191,6 +202,15 @@ export function parseTimeWindow(expr: string, nowMs = Date.now()): TimeWindow | 
   if (/前天/.test(s)) {
     const d = new Date(nowMs - 2 * 86_400_000);
     return { fromMs: startOfDay(d), toMs: endOfDay(d) };
+  }
+  if (/前几天|这几天|a few days ago/i.test(s)) {
+    return { fromMs: startOfDay(new Date(nowMs - 5 * 86_400_000)), toMs: endOfDay(now) };
+  }
+  if (/上周末|last weekend/i.test(s)) {
+    const day = (now.getDay() + 6) % 7; // Mon=0..Sun=6
+    const lastSat = new Date(nowMs - (day + 2) * 86_400_000);
+    const lastSun = new Date(nowMs - (day + 1) * 86_400_000);
+    return { fromMs: startOfDay(lastSat), toMs: endOfDay(lastSun) };
   }
   if (/本周|这周|this week/i.test(s)) {
     const day = (now.getDay() + 6) % 7; // Mon=0
@@ -210,6 +230,11 @@ export function parseTimeWindow(expr: string, nowMs = Date.now()): TimeWindow | 
   if (/上个月|上月|last month/i.test(s)) {
     const first = new Date(now.getFullYear(), now.getMonth() - 1, 1);
     const last = new Date(now.getFullYear(), now.getMonth(), 0);
+    return { fromMs: startOfDay(first), toMs: endOfDay(last) };
+  }
+  if (/去年|last year/i.test(s)) {
+    const first = new Date(now.getFullYear() - 1, 0, 1);
+    const last = new Date(now.getFullYear() - 1, 11, 31);
     return { fromMs: startOfDay(first), toMs: endOfDay(last) };
   }
   const recentDays = /(?:最近|过去|last)\s*(\d{1,3})\s*(?:天|日|days?)/i.exec(s);

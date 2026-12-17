@@ -57,26 +57,31 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
   });
 
   let lastStatus: ProactiveStatusView | null = null;
+  let lastStatusDigest = '';
+  let inFlightActions = 0;
   const liveStatusLine = ui.h('div', 'companion-banner');
   const saveMsgLine = ui.msgline('');
   const testResultLine = ui.msgline('');
 
   const callSave = async (patch: Partial<ProactiveConfig>, lockEls: Array<{ disabled: boolean }> = []): Promise<boolean> => {
+    inFlightActions += 1;
     try {
       const next = await runLocked(ui, lockEls, () =>
         invokePanel<ProactiveStatusView>(BRAIN_PAGE, 'proactive', 'save', [patch], opts),
       );
       if (signal.aborted) return false;
-      applyStatus(next);
+      applyStatus(next, true);
       return true;
     } catch (err) {
       if (!signal.aborted) {
         const msg = `保存失败：${errText(err)}`;
         saveMsgLine.textContent = msg;
         ui.toast(msg, 'bad');
-        if (lastStatus) applyStatus(lastStatus);
+        if (lastStatus) applyStatus(lastStatus, true);
       }
       return false;
+    } finally {
+      inFlightActions = Math.max(0, inFlightActions - 1);
     }
   };
 
@@ -162,6 +167,7 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
     size: 'sm',
     onClick: () => {
       testResultLine.textContent = '正在执行四级门控与草稿生成…';
+      inFlightActions += 1;
       void runLocked(ui, [testBtn], () =>
         invokePanel<ProactiveOutcome>(BRAIN_PAGE, 'proactive', 'triggerNow', [], opts),
       ).then((res) => {
@@ -170,9 +176,11 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
         testResultLine.textContent = res.ok && res.text
           ? `${label}：「${res.text}」`
           : `本次未触发：${label}`;
-        void sync();
       }).catch((err) => {
         if (!signal.aborted) testResultLine.textContent = `测试失败：${errText(err)}`;
+      }).finally(() => {
+        inFlightActions = Math.max(0, inFlightActions - 1);
+        if (!signal.aborted) void sync();
       });
     },
   });
@@ -190,7 +198,10 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
     row('近期主动记录', outreachList, '仅在桌宠真正播报成功后入账，用于防复读校验与状态追踪。'),
   );
 
-  function applyStatus(st: ProactiveStatusView): void {
+  function applyStatus(st: ProactiveStatusView, force = false): void {
+    const digest = JSON.stringify(st);
+    if (!force && digest === lastStatusDigest) return;
+    lastStatusDigest = digest;
     lastStatus = st;
     enabledSw.setChecked(st.config.enabled);
     privacySw.setChecked(st.config.privacyMode);
@@ -232,9 +243,10 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
   }
 
   async function sync(): Promise<void> {
+    if (inFlightActions > 0) return;
     try {
       const st = await invokePanel<ProactiveStatusView>(BRAIN_PAGE, 'proactive', 'status', [], opts);
-      if (!signal.aborted) applyStatus(st);
+      if (!signal.aborted && inFlightActions === 0) applyStatus(st);
     } catch (err) {
       if (!signal.aborted) liveStatusLine.textContent = `主动陪伴状态加载失败：${errText(err)}`;
     }

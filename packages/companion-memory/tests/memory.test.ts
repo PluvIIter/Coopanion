@@ -11,8 +11,10 @@ import {
   evaluateEvidence,
   evaluateReflectionLifecycle,
   MemoryEngine,
+  MemoryStore,
   MEMORY_SNAPSHOT_FILE,
   parseTimeWindow,
+  renderMemoryPrefix,
   runPeriodicRebuttalScan,
   runWeeklyMemoryIntrospection,
   type ReflectionRecord,
@@ -470,5 +472,90 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
     expect(engine.store.getPersona().some((p) => p.id === 'p_ver')).toBe(true);
 
     await engine.stop();
+    await tiers.flush();
+  });
+
+  it('persists refine/promotion skip cursors, recovers from embedding dimension mismatch, protects self/relationship under global Persona budget, and parses extended CJK time windows', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-mem-r3-'));
+    dirs.push(dir);
+
+    // 1. P1 #3: rejectedRefinePairs and skippedPromotionIds survive MemoryStore reload
+    const s1 = new MemoryStore({ engineDir: join(dir, 'store') });
+    s1.saveCursors({
+      ...s1.getCursors(),
+      rejectedRefinePairs: ['r1::r2'],
+      skippedPromotionIds: ['r_skip'],
+    });
+    await s1.flush();
+    const s2 = new MemoryStore({ engineDir: join(dir, 'store') });
+    expect(s2.getCursors().rejectedRefinePairs).toEqual(['r1::r2']);
+    expect(s2.getCursors().skippedPromotionIds).toEqual(['r_skip']);
+
+    // 2. P1 #4: Dimension-mismatched stored embedding falls back to BM25 and gets cleared automatically
+    const fakeFetch = (async () => new Response(JSON.stringify({
+      data: [{ index: 0, embedding: [1, 0, 0] }], // 3D query vector
+    }), { status: 200 })) as unknown as typeof fetch;
+    const tiers = new TierSettingsStore(dir);
+    tiers.update({ embedding: { enabled: true, baseUrl: 'https://embed.mock/v1', model: 'emb-3d', apiKey: 'k' } });
+    const client = new AuxiliaryModelClient({ store: tiers, fetchImpl: fakeFetch });
+    const engine = new MemoryEngine({ engineDir: join(dir, 'engine'), client });
+    engine.store.getFacts().push({
+      id: 'f_stale_2d',
+      text: '对方特别喜欢在京都岚山听风铃声',
+      source: 'user',
+      importance: 4,
+      createdAt: '2026-12-10T00:00:00Z',
+      embedding: [0.6, 0.8], // stale 2D vector from an old embedding model!
+    });
+    engine.store.saveFacts();
+    const recallText = await engine.recall({ query: '京都岚山风铃' });
+    expect(recallText).toContain('京都岚山');
+    expect(engine.store.getFacts().find((f) => f.id === 'f_stale_2d')?.embedding).toBeUndefined();
+
+    // 3. P1 #5: Protected `self` entry is NOT starved when `partner` has many long entries
+    const longPartner = Array.from({ length: 18 }, (_, i) => ({
+      id: `p_partner_${i}`,
+      entity: 'partner' as const,
+      text: `关于对方的详细长期偏好记录编号${i}：喜欢在周末午后慢慢整理书架和收藏的老唱片与手冲咖啡器材，每次都要花上两三个小时沉浸其中`,
+      reinforcement: 5,
+      disputation: 0,
+      lastReinforcedAt: '2026-12-16T00:00:00Z',
+      lastDisputedAt: '2026-12-16T00:00:00Z',
+      createdAt: '2026-12-01T00:00:00Z',
+      updatedAt: '2026-12-16T00:00:00Z',
+      versionHistory: [],
+      mentionCount: 2,
+    }));
+    const protectedSelf = {
+      id: 'p_self_locked',
+      entity: 'self' as const,
+      text: '【锁定自设】说话从不使用敷衍客服套话',
+      reinforcement: 1,
+      disputation: 0,
+      lastReinforcedAt: '2026-12-16T00:00:00Z',
+      lastDisputedAt: '2026-12-16T00:00:00Z',
+      createdAt: '2026-12-01T00:00:00Z',
+      updatedAt: '2026-12-16T00:00:00Z',
+      versionHistory: [],
+      mentionCount: 0,
+      protected: true,
+    };
+    const sBudget = new MemoryStore({ engineDir: join(dir, 'budget-store') });
+    sBudget.getPersona().push(...longPartner, protectedSelf);
+    const rendered = renderMemoryPrefix(sBudget, Date.parse('2026-12-17T00:00:00Z'));
+    expect(rendered.text).toContain('【锁定自设】说话从不使用敷衍客服套话');
+
+    // 4. P2 parseTimeWindow: CJK YYYY年M月D日 / YYYY年M月 / 上周末 / 去年 + invalid calendar rejection
+    const refNow = new Date(2026, 11, 17, 12, 0, 0).getTime(); // Thu 2026-12-17
+    expect(parseTimeWindow('2026年5月3日发生了什么', refNow)).not.toBeNull();
+    expect(parseTimeWindow('2026年5月聊过什么', refNow)).not.toBeNull();
+    expect(parseTimeWindow('上周末我们去了哪', refNow)).not.toBeNull();
+    expect(parseTimeWindow('去年冬天聊的事', refNow)).not.toBeNull();
+    expect(parseTimeWindow('2026-02-31聊过什么', refNow)).toBeNull();
+
+    await engine.stop();
+    await sBudget.flush();
+    await s2.flush();
+    await tiers.flush();
   });
 });

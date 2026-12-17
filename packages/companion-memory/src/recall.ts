@@ -142,6 +142,7 @@ async function computeVectorScores(
   client: AuxiliaryModelClient | null,
   timeoutMs = 4_000,
   signal?: AbortSignal,
+  store?: MemoryStore,
 ): Promise<Map<string, number>> {
   const scores = new Map<string, number>();
   if (!client || !client.hasEmbedding()) return scores;
@@ -150,9 +151,18 @@ async function computeVectorScores(
   const qVecs = await client.embed({ texts: [query], timeoutMs, signal });
   const qVec = qVecs?.[0];
   if (!qVec) return scores;
+  let sawDimMismatch = false;
   for (const d of withVecs) {
-    // Store every embedded item's similarity (even <= 0) so `vecMap.has(id)` accurately distinguishes embedded vs un-embedded items
+    // Skip stale embeddings from a different model/dimension so they fall back cleanly to BM25 instead of storing 0!
+    if (d.embedding!.length !== qVec.length) {
+      sawDimMismatch = true;
+      continue;
+    }
+    // Store every compatible embedded item's similarity (even <= 0) so `vecMap.has(id)` distinguishes embedded vs un-embedded
     scores.set(d.id, dotProduct(qVec, d.embedding!));
+  }
+  if (sawDimMismatch && store) {
+    store.clearEmbeddingsForDimensionMismatch(qVec.length);
   }
   return scores;
 }
@@ -167,7 +177,7 @@ export interface ExplicitRecallOptions {
 /** Explicit user/model-invoked hybrid memory recall (`recall_memory` tool). */
 export async function recallMemory(
   store: MemoryStore,
-  renderedIds: ReadonlySet<string>,
+  _renderedIds: ReadonlySet<string>,
   client: AuxiliaryModelClient | null,
   opts: ExplicitRecallOptions,
 ): Promise<{ hits: RecallHit[]; outsideTimeWindow: boolean }> {
@@ -205,7 +215,7 @@ export async function recallMemory(
   }
 
   const bm25 = scoreBm25(query, pool).slice(0, limit);
-  const vecMap = await computeVectorScores(query, pool, client);
+  const vecMap = await computeVectorScores(query, pool, client, 4_000, undefined, store);
   const vecRanked: RankedItem[] = [...vecMap.entries()]
     .filter(([, s]) => s >= 0.32)
     .map(([id, score]) => ({ id, score }))
@@ -311,7 +321,7 @@ export class PassiveRecallTracker {
       const ac = new AbortController();
       const timer = setTimeout(() => ac.abort(), maxEmbeddingWaitMs);
       try {
-        vecMap = await computeVectorScores(query, pool, client, Math.max(4_000, maxEmbeddingWaitMs * 4), ac.signal);
+        vecMap = await computeVectorScores(query, pool, client, Math.max(4_000, maxEmbeddingWaitMs * 4), ac.signal, store);
       } catch {
         vecMap = new Map();
       } finally {

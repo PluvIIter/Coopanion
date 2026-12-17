@@ -82,7 +82,8 @@ export function renderMemoryPrefix(store: MemoryStore, nowMs = Date.now()): Rend
     }
   }
 
-  // 2. Durable Persona (protected first, then non-negative effective score with gentle 5h mention cooldown rotation)
+  // 2. Durable Persona: allocate budget globally by priority (`protected` first across ALL entities, then highest effective score)
+  //    so high-volume `partner` entries can NEVER starve `relationship` or `self` (especially locked entries)!
   const activePersona = store.getPersona()
     .filter((p) => !p.archived && !p.permanentlySuppressed && (p.protected || evaluateEvidence(p, nowMs).netScore >= 0))
     .sort((a, b) => {
@@ -92,20 +93,23 @@ export function renderMemoryPrefix(store: MemoryStore, nowMs = Date.now()): Rend
       return scoreB - scoreA;
     });
   if (activePersona.length > 0) {
-    const personaLines: string[] = [];
+    const selectedByEntity: Record<'partner' | 'relationship' | 'self', string[]> = {
+      partner: [],
+      relationship: [],
+      self: [],
+    };
     let used = 0;
+    for (const p of activePersona) {
+      const line = `- ${truncateToTokens(p.text, 120)}`;
+      const cost = estimateTokens(line) + 2;
+      if (used + cost > PERSONA_BUDGET_TOKENS) continue;
+      selectedByEntity[p.entity].push(line);
+      used += cost;
+      renderedIds.add(p.id);
+    }
+    const personaLines: string[] = [];
     for (const entity of ['partner', 'relationship', 'self'] as const) {
-      const group = activePersona.filter((p) => p.entity === entity);
-      if (group.length === 0) continue;
-      const groupLines: string[] = [];
-      for (const p of group) {
-        const line = `- ${truncateToTokens(p.text, 120)}`;
-        const cost = estimateTokens(line) + 2;
-        if (used + cost > PERSONA_BUDGET_TOKENS) continue;
-        groupLines.push(line);
-        used += cost;
-        renderedIds.add(p.id);
-      }
+      const groupLines = selectedByEntity[entity];
       if (groupLines.length > 0) {
         personaLines.push(`**${ENTITY_TITLES[entity]}**\n${groupLines.join('\n')}`);
       }

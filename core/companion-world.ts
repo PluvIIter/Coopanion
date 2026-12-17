@@ -92,7 +92,10 @@ export interface CompanionBrainAssembly {
   onActiveChange?: (world: CompanionBrainWorld | null) => void;
 }
 
-/** Extracts clean text from a desktop-pet user event line (`[HH:MM] [typed] 伙伴:实际内容`). */
+/** Strips desktop-pet inline action/expression tags (`【...】`, `<...>`, `＜...＞`) for clean memory/guard text. */
+function stripPetMarkup(raw: string): string {
+  return raw.replace(/【[^】]*】|<[^>]*>|＜[^＞]*＞/g, ' ').replace(/\s+/g, ' ').trim();
+}
 export function extractUserEventText(raw: string): string {
   const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -124,8 +127,8 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
   private lastBehaviorAt: number;
   private nextHabitualCheckAt = 0;
   private nextBehaviorCheckAt = 0;
-  /** Per-batch proactive state: non-null whenever `companion-brain.proactive` was rendered into the current batch. */
-  private activeProactiveBatch: { spoken: boolean } | null = null;
+  /** Per-batch proactive state: `mixedWithUser` distinguishes a user+proactive collision batch from pure outreach. */
+  private activeProactiveBatch: { spoken: boolean; mixedWithUser: boolean } | null = null;
   private directiveSeq = 0;
 
   constructor(private readonly a: CompanionBrainAssembly) {
@@ -237,8 +240,9 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
 
     if (userUtterances.length > 0) {
       // If a deferred proactive event was already rendered into this exact batch alongside user input,
-      // keep directive validation armed so the rendered proactive prompt can NEVER bypass `validateProactiveSpeech`.
-      this.activeProactiveBatch = sawProactive ? { spoken: false } : null;
+      // arm directive-only validation (`mixedWithUser: true`) so user replies are NEVER blocked by proactive anti-repeat
+      // and are still recorded as `engaged: true`!
+      this.activeProactiveBatch = sawProactive ? { spoken: false, mixedWithUser: true } : null;
       this.proactive.abortPendingDelivery();
       for (const u of userUtterances) {
         this.onUserMessage(u.text, u.source, false);
@@ -250,14 +254,23 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         injectInternal(hint, 'memory_hint');
       }
     } else if (sawProactive) {
-      this.activeProactiveBatch = { spoken: false };
+      this.activeProactiveBatch = { spoken: false, mixedWithUser: false };
     }
   }
 
   /** Anti-bypass guard run inside `pet_say` / `pet_ask` BEFORE showing speech on a proactive outreach turn. */
   validateProactiveSpeech(script: string): string | null {
     if (!this.activeProactiveBatch) return null;
-    const check = this.proactive.validateOutboundSpeech(script);
+    const clean = stripPetMarkup(script);
+    if (!clean) return null;
+    if (this.activeProactiveBatch.mixedWithUser) {
+      // User-initiated turn with a collided proactive hint: enforce user directives ONLY (never block real user replies with proactive anti-repeat)
+      if (this.expression.checkProactiveDirectives(clean).blocked) {
+        return '[blocked] 回复内容触发了用户设定的禁令词，已拦截。请换一种说法回应用户。';
+      }
+      return null;
+    }
+    const check = this.proactive.validateOutboundSpeech(clean);
     if (!check.ok) {
       return check.reason === 'blocked_directive'
         ? '[blocked] 这句主动搭话触发了用户设定的禁令词，已拦截。请直接调用 end_turn 保持安静。'
@@ -269,12 +282,14 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
   /** Called ONLY after `pet_say` / `pet_ask` succeeds without `failed: true`. */
   onAssistantSpeechDelivered(script: string, toolName = 'pet_say'): void {
     if (!this.running) return;
-    const isProactive = this.activeProactiveBatch !== null;
-    if (isProactive) {
+    const clean = stripPetMarkup(script);
+    if (!clean) return;
+    const isPureProactive = this.activeProactiveBatch !== null && !this.activeProactiveBatch.mixedWithUser;
+    if (isPureProactive) {
       this.activeProactiveBatch!.spoken = true;
-      this.proactive.confirmPendingDelivery(script);
+      this.proactive.confirmPendingDelivery(clean);
     }
-    this.memory.recordAssistantTurn(script, toolName, !isProactive);
+    this.memory.recordAssistantTurn(clean, toolName, !isPureProactive);
   }
 
   /** Resets per-batch proactive state cleanly at turn/batch end and triggers due extraction AFTER assistant finishes replying. */
