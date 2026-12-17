@@ -13,8 +13,8 @@ import { functionCall, functionResult, message } from 'cortico/protocol/open-res
 import { RESERVED_FRAME_NAMES } from 'cortico/core/loop.ts';
 import { blobLine } from 'cortico/core/blobs.ts';
 import COO, { OFF_PEAK, VENDORS, VENDOR_ICONS, protocolOf, vendorEntry, vendorOf } from '../src/index.ts';
-import { PROTOCOLS, endpointName, locate, regionsOf, siteOf } from '../src/vendors.ts';
-import { connectVendor, type WebUiCall } from '../src/connect.ts';
+import { PROTOCOLS, connectionVendor, endpointName, locate, locateByName, regionsOf, siteOf } from '../src/vendors.ts';
+import { connectVendor, readVendorEndpoint, type WebUiCall } from '../src/connect.ts';
 
 const entry = (patch: Partial<LLMProviderEntry> = {}): LLMProviderEntry => ({
   kind: 'coo', baseUrl: 'https://api.deepseek.com', secret: 'KEY',
@@ -445,6 +445,80 @@ describe('connecting a service through the WebUI routes', () => {
     const { call, calls } = fakeConsole([], false);
     expect(await connectVendor(call, qwen, 'bad')).toEqual({ ok: false, ms: null, why: '密钥无效' });
     expect(calls.some(([p]) => p.endsWith('/activate') || p === '/api/run/resume')).toBe(false);
+  });
+
+  it('supports custom relay base URLs, preserves native protocol or explicit override, resets cleanly, and recognizes active vendor by endpoint name', async () => {
+    const gemini = VENDORS.find((v) => v.id === 'gemini')!;
+    // Creating a new Gemini endpoint with a custom relay URL preserves native `gemini` protocol automatically
+    const fresh = fakeConsole([], true);
+    expect(await connectVendor(fresh.call, gemini, 'sk-relay', 'gemini-2.5-flash', 'intl', {
+      baseUrl: 'https://relay.example.com/v1beta/',
+    })).toEqual({ ok: true, ms: 42, why: null });
+    expect(fresh.calls[1]![1]).toEqual({
+      name: 'gemini',
+      entry: vendorEntry(gemini, 'gemini-2.5-flash', 'intl', { baseUrl: 'https://relay.example.com/v1beta' }),
+      secretValue: 'sk-relay',
+    });
+    expect((fresh.calls[1]![1] as { entry: { baseUrl: string; options: { protocol?: string } } }).entry).toMatchObject({
+      baseUrl: 'https://relay.example.com/v1beta',
+      options: { protocol: 'gemini' },
+    });
+
+    // Updating an existing endpoint to an OpenAI-Chat relay (OneAPI / NewAPI) sets `options.protocol = 'chat'`
+    const saved = fakeConsole(['gemini'], true);
+    expect(await connectVendor(saved.call, gemini, '', 'gemini-2.5-pro', 'intl', {
+      baseUrl: 'https://oneapi.example.com/v1/',
+      protocol: 'chat',
+    })).toEqual({ ok: true, ms: 42, why: null });
+    expect(saved.calls[2]).toEqual(['/api/providers/gemini/save', {
+      name: 'gemini',
+      entry: {
+        kind: 'coo',
+        baseUrl: 'https://oneapi.example.com/v1',
+        spec: { model: 'gemini-2.5-pro' },
+        multimodal: false,
+        options: { protocol: 'chat' },
+      },
+      expectedRevision: 'r1',
+      secretValue: undefined,
+    }]);
+
+    // Clearing custom baseUrl + protocol resets back to official URL & clears protocol override
+    const reset = fakeConsole(['gemini'], true);
+    await connectVendor(reset.call, gemini, '', '', 'intl', { baseUrl: '', protocol: '' });
+    expect(reset.calls[2]).toEqual(['/api/providers/gemini/save', {
+      name: 'gemini',
+      entry: { kind: 'coo', baseUrl: siteOf(gemini, 'intl').baseUrl, spec: { model: 'mine' }, options: {} },
+      expectedRevision: 'r1',
+      secretValue: undefined,
+    }]);
+
+    // Rejects invalid relay URLs
+    const bad = fakeConsole([], true);
+    const badRes = await connectVendor(bad.call, gemini, 'sk-1', 'gemini-2.5-flash', 'intl', { baseUrl: 'ftp://bad.example' });
+    expect(badRes.ok).toBe(false);
+    expect(badRes.why).toContain('http');
+
+    // locateByName & connectionVendor recognize custom relay endpoints by standard endpoint name
+    expect(locateByName('qwen-intl')).toMatchObject({ vendor: { id: 'qwen' }, region: 'intl' });
+    expect(connectionVendor({ name: 'gemini', module: 'coo', baseUrl: 'https://relay.example.com/v1beta' }))
+      .toMatchObject({ vendor: { id: 'gemini' }, region: null });
+
+    // readVendorEndpoint returns saved custom URL & protocol for Home page prefill
+    const customCall: WebUiCall = async () => ({
+      name: 'gemini',
+      revision: 'r2',
+      secretConfigured: 'env',
+      entry: { kind: 'coo', baseUrl: 'https://oneapi.example.com/v1', spec: { model: 'gemini-2.5-pro' }, options: { protocol: 'chat' } },
+    }) as never;
+    expect(await readVendorEndpoint(customCall, gemini, 'intl')).toEqual({
+      exists: true,
+      baseUrl: 'https://oneapi.example.com/v1',
+      customBaseUrl: 'https://oneapi.example.com/v1',
+      protocol: 'chat',
+      model: 'gemini-2.5-pro',
+      hasSecret: true,
+    });
   });
 });
 

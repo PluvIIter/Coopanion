@@ -5,7 +5,19 @@
  * through the `chatgpt` module's WebUI panel methods. `call` is the caller's way to reach the WebUI routes (fetch in the Core, the
  * settings window's own api in the browser); nothing here imports Node or the DOM.
  */
-import { CHATGPT, CHATGPT_MODULE, chatgptEntry, connectionVendor, endpointName, vendorEntry, type Region, type Vendor } from './vendors.ts';
+import {
+  CHATGPT,
+  CHATGPT_MODULE,
+  PROTOCOLS,
+  chatgptEntry,
+  connectionVendor,
+  endpointName,
+  siteOf,
+  vendorEntry,
+  type Protocol,
+  type Region,
+  type Vendor,
+} from './vendors.ts';
 
 /** GET when `body` is left out, POST otherwise; throws on an error status. */
 export type WebUiCall = <T>(path: string, body?: unknown) => Promise<T>;
@@ -22,9 +34,78 @@ export interface Connection {
 
 export interface ConnectResult { ok: boolean; why: string | null; ms: number | null }
 
-interface Status { modelConnection?: { ready: boolean; model: string | null; module?: string; baseUrl?: string } | null }
-interface Detail { name: string; entry: Record<string, unknown>; revision: string }
+interface Status { modelConnection?: { name?: string; ready: boolean; model: string | null; module?: string; baseUrl?: string } | null }
+interface Detail { name: string; entry: Record<string, unknown>; revision: string; secretConfigured?: string }
 interface TestReply { ok?: boolean; elapsedMs?: number; error?: string; status?: number; hint?: string }
+
+export interface ConnectVendorOptions {
+  /** Custom base URL (e.g. relay / OneAPI / NewAPI). Empty string resets to the vendor's official URL. */
+  baseUrl?: string;
+  /** Optional protocol override ('responses' | 'chat' | 'anthropic' | 'gemini'). Empty string resets to vendor default. */
+  protocol?: Protocol | '';
+}
+
+export interface VendorEndpointSnapshot {
+  exists: boolean;
+  baseUrl: string;
+  customBaseUrl: string;
+  protocol: Protocol | '';
+  model: string;
+  hasSecret: boolean;
+}
+
+function normalizeCustomBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error('接口地址格式不正确，请填写完整的 http:// 或 https:// 地址');
+  }
+  const proto = parsed.protocol.toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:') {
+    throw new Error('接口地址必须以 http:// 或 https:// 开头');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('接口地址不能包含内嵌账号密码');
+  }
+  return trimmed;
+}
+
+/** Reads the saved configuration of `vendor` on `region` so the Start page can pre-fill custom relay URL & protocol. */
+export async function readVendorEndpoint(call: WebUiCall, vendor: Vendor, region: Region = 'cn'): Promise<VendorEndpointSnapshot> {
+  const site = siteOf(vendor, region);
+  const name = endpointName(vendor, region);
+  try {
+    const d = await call<Detail>(`/api/providers/${encodeURIComponent(name)}`);
+    const savedUrl = typeof d.entry?.baseUrl === 'string' ? d.entry.baseUrl.trim().replace(/\/+$/, '') : site.baseUrl;
+    const isCustom = Boolean(savedUrl && savedUrl !== site.baseUrl);
+    const rawProto = (d.entry?.options as Record<string, unknown> | undefined)?.protocol;
+    const validProto = typeof rawProto === 'string' && PROTOCOLS.includes(rawProto as Protocol) ? (rawProto as Protocol) : '';
+    const specModel = typeof (d.entry?.spec as Record<string, unknown> | undefined)?.model === 'string'
+      ? String((d.entry.spec as Record<string, unknown>).model).trim()
+      : '';
+    return {
+      exists: true,
+      baseUrl: savedUrl || site.baseUrl,
+      customBaseUrl: isCustom ? savedUrl : '',
+      // Show explicit override only when it differs from the vendor's native protocol (keeps UI clean as "自动")
+      protocol: validProto && validProto !== site.protocol ? validProto : '',
+      model: specModel || vendor.model,
+      hasSecret: d.secretConfigured !== undefined && d.secretConfigured !== 'none',
+    };
+  } catch {
+    return {
+      exists: false,
+      baseUrl: site.baseUrl,
+      customBaseUrl: '',
+      protocol: '',
+      model: vendor.model,
+      hasSecret: false,
+    };
+  }
+}
 
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
 
@@ -52,22 +133,58 @@ export async function testEndpoint(call: WebUiCall, name: string): Promise<Conne
  * `model` keeps the endpoint's model, or takes the service's default for a new endpoint. `region`
  * matters only for a service with a platform per region.
  */
-export async function connectVendor(call: WebUiCall, vendor: Vendor, key: string, model = '', region: Region = 'cn'): Promise<ConnectResult> {
+export async function connectVendor(
+  call: WebUiCall,
+  vendor: Vendor,
+  key: string,
+  model = '',
+  region: Region = 'cn',
+  opts?: ConnectVendorOptions,
+): Promise<ConnectResult> {
   const secretValue = key.trim() || undefined;
   const typed = model.trim();
   const name = endpointName(vendor, region);
+  const site = siteOf(vendor, region);
   try {
+    const customUrl = opts?.baseUrl !== undefined ? normalizeCustomBaseUrl(opts.baseUrl) : undefined;
+    const explicitProtocol: Protocol | '' | undefined = opts?.protocol !== undefined
+      ? (opts.protocol === '' ? '' : (PROTOCOLS.includes(opts.protocol) ? opts.protocol : undefined))
+      : undefined;
     const list = await call<{ providers: Array<{ name: string }> }>('/api/providers');
     if (list.providers.some((p) => p.name === name)) {
       const d = await call<Detail>(`/api/providers/${encodeURIComponent(name)}`);
-      const entry = { ...d.entry };
+      const entry: Record<string, unknown> = { ...d.entry };
       if (typed) {
         entry.spec = { ...(d.entry.spec as Record<string, unknown> | undefined), model: typed };
         entry.multimodal = (vendor.vision ?? []).includes(typed);
       }
+      if (customUrl !== undefined) {
+        entry.baseUrl = customUrl || site.baseUrl;
+      }
+      if (customUrl !== undefined || explicitProtocol !== undefined) {
+        const finalUrl = typeof entry.baseUrl === 'string' ? entry.baseUrl.trim().replace(/\/+$/, '') : site.baseUrl;
+        const options = { ...((d.entry.options as Record<string, unknown> | undefined) ?? {}) };
+        if (explicitProtocol) {
+          options.protocol = explicitProtocol;
+        } else if (explicitProtocol === '') {
+          if (finalUrl !== site.baseUrl) options.protocol = site.protocol;
+          else delete options.protocol;
+        } else if (finalUrl !== site.baseUrl && !options.protocol) {
+          options.protocol = site.protocol;
+        } else if (finalUrl === site.baseUrl && options.protocol === site.protocol) {
+          delete options.protocol;
+        }
+        entry.options = options;
+      }
       await call(`/api/providers/${encodeURIComponent(name)}/save`, { name: d.name, entry, expectedRevision: d.revision, secretValue });
     } else {
-      await call('/api/providers', { name, entry: vendorEntry(vendor, typed || vendor.model, region), secretValue });
+      const overrides = (customUrl || explicitProtocol)
+        ? {
+          ...(customUrl ? { baseUrl: customUrl } : {}),
+          ...(explicitProtocol ? { protocol: explicitProtocol } : {}),
+        }
+        : undefined;
+      await call('/api/providers', { name, entry: vendorEntry(vendor, typed || vendor.model, region, overrides), secretValue });
     }
   } catch (err) {
     return { ok: false, ms: null, why: errText(err) };

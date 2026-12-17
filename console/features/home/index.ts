@@ -29,8 +29,8 @@ import { CHATGPT_TEXT, openInBrowser } from '../chatgpt/index.ts';
 import { signInReason } from 'cortico-provider-coo/src/strings.ts';
 import { readMode, requestMode } from '../mode.ts';
 import {
-  connectChatGPT, connectionVendor, connectVendor, consoleCall, defaultRegion, localized, readStatus, regionsOf, siteOf, testEndpoint, VENDOR_ICONS, vendorName, vendorsFor,
-  type ConnectResult, type Region, type Status, type Vendor,
+  connectChatGPT, connectionVendor, connectVendor, consoleCall, defaultRegion, localized, readStatus, readVendorEndpoint, regionsOf, siteOf, testEndpoint, VENDOR_ICONS, vendorName, vendorsFor,
+  type ConnectResult, type Protocol, type Region, type Status, type Vendor,
 } from './model.ts';
 import { S } from './strings.ts';
 
@@ -118,12 +118,61 @@ async function mount(ctx: PageContext): Promise<void> {
   const modelField = ui.field(S.modelLabel, modelInput);
   modelField.classList.add('home-modelfield');
   keyRow.append(modelField, keyField, modelList, save);
+
+  // Optional custom base URL & wire protocol row so any vendor can route through a relay / proxy API (中转 API)
+  const PROTO_LABELS: Record<Protocol, string> = {
+    chat: 'OpenAI Chat',
+    responses: 'OpenAI Responses',
+    anthropic: 'Anthropic Messages',
+    gemini: 'Gemini API',
+  };
+  let urlDirty = false;
+  let savedHasSecret = false;
+  let pickSeq = 0;
+  const syncResetVisibility = () => {
+    resetUrlBtn.hidden = !urlInput.value.trim() && !protocolSelect.value;
+  };
+  const urlInput = ui.input({
+    onInput: () => { urlDirty = true; syncResetVisibility(); },
+  });
+  urlInput.autocomplete = 'off';
+  urlInput.spellcheck = false;
+  const protocolSelect = ui.select({
+    value: '',
+    options: [
+      { value: '', label: '自动（跟随供应商）' },
+      { value: 'chat', label: 'OpenAI Chat (/chat/completions)' },
+      { value: 'responses', label: 'OpenAI Responses (/responses)' },
+      { value: 'anthropic', label: 'Anthropic Messages' },
+      { value: 'gemini', label: 'Gemini API' },
+    ],
+    onChange: () => { urlDirty = true; syncResetVisibility(); },
+  });
+  const resetUrlBtn = ui.button('恢复默认', {
+    size: 'sm',
+    onClick: () => {
+      urlInput.value = '';
+      protocolSelect.value = '';
+      urlDirty = true;
+      syncResetVisibility();
+    },
+  });
+  resetUrlBtn.hidden = true;
+  const urlField = ui.field('自定义接口地址（可选，支持中转 API）', urlInput);
+  urlField.classList.add('home-urlfield');
+  const protocolField = ui.field('接口协议', protocolSelect);
+  protocolField.classList.add('home-protofield');
+  const urlRow = ui.rowbar();
+  urlRow.classList.add('home-urlrow');
+  urlRow.append(urlField, protocolField, resetUrlBtn);
+
   /** The active endpoint's service, platform and model, once the status is read. */
   let active: { vendor: Vendor | null; region: Region | null; model: string } = { vendor: null, region: null, model: '' };
   /** The active endpoint when it is none of the listed services (set up by hand on the Model page). */
   let elsewhere: { title: string; model: string } | null = null;
-  /** The key box is for the endpoint in use, whose saved key an empty box keeps. */
+  /** The key box is for the endpoint in use (or one already saved on disk), whose saved key an empty box keeps. */
   const inUse = () => active.vendor === vendor && (active.region ?? region) === region;
+  const canKeepSavedKey = () => inUse() || savedHasSecret;
   const getKey = ui.h('a', 'home-link', '');
   getKey.target = '_blank'; getKey.rel = 'noopener';
   const regionLink = ui.h('a', 'home-link', '');
@@ -158,20 +207,46 @@ async function mount(ctx: PageContext): Promise<void> {
   const pickVendor = (v: Vendor, r?: Region) => {
     vendor = v;
     region = r ?? (active.vendor === v ? active.region : null) ?? defaultRegion(LANGUAGE);
+    const site = siteOf(v, region);
+    urlDirty = false;
+    savedHasSecret = false;
+    const seq = ++pickSeq;
     placeVendors();
     keyInput.placeholder = inUse() ? S.keepKey : localized(v.keyHint, LANGUAGE);
     modelInput.value = inUse() && active.model ? active.model : v.model;
     modelList.replaceChildren(...[v.model, ...(v.models ?? [])].map((m) => Object.assign(document.createElement('option'), { value: m })));
+    urlInput.value = '';
+    urlInput.placeholder = `留空使用官方地址：${site.baseUrl}`;
+    const autoOpt = protocolSelect.options[0];
+    if (autoOpt) autoOpt.textContent = `自动（默认：${PROTO_LABELS[site.protocol]}）`;
+    protocolSelect.value = '';
+    syncResetVisibility();
     const label = keyField.querySelector('.fieldlabel');
     if (label) label.textContent = S.keyLabel(vendorName(v, LANGUAGE));
     getKey.textContent = S.getKey(vendorName(v, LANGUAGE));
-    getKey.href = siteOf(v, region).keyUrl;
+    getKey.href = site.keyUrl;
     regionLink.hidden = !regionsOf(v).length;
     regionLink.textContent = region === 'cn' ? S.toIntl : S.toCn;
     // ChatGPT takes no key and picks its model from the plan's list once signed in
-    keyField.hidden = modelField.hidden = getKey.hidden = !!v.signIn;
+    keyField.hidden = modelField.hidden = getKey.hidden = urlRow.hidden = !!v.signIn;
     quota.hidden = !v.signIn;
     save.textContent = v.signIn ? CHATGPT_TEXT.go : S.saveStart;
+
+    if (!v.signIn) {
+      void readVendorEndpoint(call, v, region).then((snap) => {
+        if (signal.aborted || seq !== pickSeq) return;
+        savedHasSecret = snap.hasSecret;
+        keyInput.placeholder = canKeepSavedKey() ? S.keepKey : localized(v.keyHint, LANGUAGE);
+        if (snap.exists && !inUse() && modelInput.value === v.model && snap.model) {
+          modelInput.value = snap.model;
+        }
+        if (!urlDirty) {
+          urlInput.value = snap.customBaseUrl;
+          protocolSelect.value = snap.protocol;
+          syncResetVisibility();
+        }
+      });
+    }
   };
   pickVendor(vendor);
   const need = ui.h('p', 'home-note', S.modelNeed(vendorName(shown[0]!, LANGUAGE)));
@@ -188,7 +263,7 @@ async function mount(ctx: PageContext): Promise<void> {
   const links = ui.rowbar();
   links.classList.add('home-links');
   links.append(getKey, regionLink, ui.h('span', 'grow'), otherLink);
-  model.body.append(need, picker, keyRow, quota, links, modelMsg);
+  model.body.append(need, picker, keyRow, urlRow, quota, links, modelMsg);
   root.append(model.el);
 
   /* ---------- pet ---------- */
@@ -277,13 +352,19 @@ async function mount(ctx: PageContext): Promise<void> {
       return;
     }
     const key = keyInput.value.trim();
-    // only the endpoint in use has a key saved to keep
-    if (!key && !inUse()) { keyInput.focus(); return; }
+    // only an endpoint already in use or saved on disk has a key to keep
+    if (!key && !canKeepSavedKey()) { keyInput.focus(); return; }
     save.disabled = true;
     try {
       testing();
-      const r = await connectVendor(call, vendor, key, modelInput.value, region);
-      if (r.ok) keyInput.value = '';
+      const r = await connectVendor(call, vendor, key, modelInput.value, region, {
+        baseUrl: urlInput.value,
+        protocol: protocolSelect.value as Protocol | '',
+      });
+      if (r.ok) {
+        keyInput.value = '';
+        urlDirty = false;
+      }
       showTest(r);
       if (r.ok) modelMsg.textContent = S.started;
       await refreshModel();

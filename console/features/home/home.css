@@ -15,7 +15,14 @@
 .home-keyrow > label.home-modelfield { flex: 0 1 240px; }
 .home-keyrow input { width: 100%; }
 .home-keyrow > .btn { flex: none; height: 40px; }
-@media (max-width: 640px) { .home-picker { grid-template-columns: 1fr; } .home-pickerlabel { padding-top: 0; } .home-keyrow { flex-wrap: wrap; } }
+/* 可选自定义接口地址（支持中转 API）与协议选择行 */
+.home-urlrow { align-items: flex-end; flex-wrap: nowrap; gap: 12px; margin-bottom: 8px; }
+.home-urlrow[hidden] { display: none; }
+.home-urlrow > label.home-urlfield { flex: 1 1 auto; min-width: 0; }
+.home-urlrow > label.home-protofield { flex: 0 1 230px; min-width: 0; }
+.home-urlrow input, .home-urlrow select { width: 100%; }
+.home-urlrow > .btn { flex: none; height: 40px; }
+@media (max-width: 640px) { .home-picker { grid-template-columns: 1fr; } .home-pickerlabel { padding-top: 0; } .home-keyrow, .home-urlrow { flex-wrap: wrap; } }
 .home-vendor { display: inline-flex; align-items: center; gap: 7px; padding: 6px 12px 6px 8px; border: 1px solid var(--border); border-radius: 999px; background: transparent; color: var(--ink-soft); font: inherit; font-size: 13px; cursor: pointer; transition: border-color var(--motion-fast), background var(--motion-fast), color var(--motion-fast); }
 .home-vendor[hidden] { display: none; }
 .home-vendor:hover { border-color: var(--ink-dim); color: var(--foreground); }

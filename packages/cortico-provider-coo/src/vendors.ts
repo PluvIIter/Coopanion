@@ -324,6 +324,26 @@ export function locate(baseUrl: string | undefined): Located | null {
   return null;
 }
 
+/**
+ * Resolves a vendor and platform from its standard endpoint name (`deepseek`, `qwen`, `qwen-intl`, `gemini`, …).
+ * Used as a fallback when an endpoint points at a custom relay / proxy base URL instead of the official host.
+ */
+export function locateByName(name: string | undefined): Located | null {
+  if (!name) return null;
+  const clean = name.trim();
+  if (!clean) return null;
+  for (const vendor of VENDORS) {
+    if ('global' in vendor.sites) {
+      if (clean === vendor.id) return { vendor, region: null, site: vendor.sites.global };
+    } else {
+      for (const region of REGIONS) {
+        if (clean === endpointName(vendor, region)) return { vendor, region, site: siteOf(vendor, region) };
+      }
+    }
+  }
+  return null;
+}
+
 /** The service an endpoint's base URL points at, or null for any other URL. */
 export const vendorOf = (baseUrl: string | undefined): Vendor | null => locate(baseUrl)?.vendor ?? null;
 
@@ -344,10 +364,13 @@ export function vendorsFor(language: Language): { shown: Vendor[]; more: Vendor[
 /** The service a new install for `language` starts on. */
 export const firstVendor = (language: Language): Vendor => vendorsFor(language).shown[0]!;
 
-/** The service of the active endpoint as `/api/status` reports it: a ChatGPT plan by its module, the rest by base URL. */
-export function connectionVendor(connection: { module?: string; baseUrl?: string }): Located | null {
+/** The service of the active endpoint as `/api/status` reports it: ChatGPT by module, others by base URL or standard endpoint name (supporting custom relay URLs). */
+export function connectionVendor(connection: { name?: string; module?: string; baseUrl?: string }): Located | null {
   if (connection.module === CHATGPT_MODULE) return { vendor: CHATGPT, region: null, site: siteOf(CHATGPT, 'cn') };
-  return locate(connection.baseUrl);
+  const byUrl = locate(connection.baseUrl);
+  if (byUrl) return byUrl;
+  if (!connection.module || connection.module === 'coo') return locateByName(connection.name);
+  return null;
 }
 
 /** A new ChatGPT plan endpoint with `model`; it has no key, the sign-in writes the account's tokens to its `.env`. */
@@ -363,14 +386,29 @@ export function chatgptEntry(model = CHATGPT.model) {
 }
 
 /** A new endpoint's config for `v` on `region` (`kind: 'coo'`) with `model`; the key goes into its `.env` under `v.secret`. */
-export function vendorEntry(v: Vendor, model = v.model, region: Region = 'cn') {
+export function vendorEntry(
+  v: Vendor,
+  model = v.model,
+  region: Region = 'cn',
+  overrides?: { baseUrl?: string; protocol?: Protocol },
+) {
+  const site = siteOf(v, region);
+  const customUrl = overrides?.baseUrl ? trimSlash(overrides.baseUrl.trim()) : '';
+  const baseUrl = customUrl || site.baseUrl;
+  const options: Record<string, unknown> = {};
+  if (overrides?.protocol) {
+    options.protocol = overrides.protocol;
+  } else if (baseUrl !== site.baseUrl) {
+    // Preserve the vendor's native protocol when routing through a custom relay URL
+    options.protocol = site.protocol;
+  }
   return {
     kind: 'coo',
-    baseUrl: siteOf(v, region).baseUrl,
+    baseUrl,
     secret: v.secret,
     spec: { model, thinking: true, reasoningEffort: v.defaultEffort ?? 'high', maxTokens: 8192 },
     multimodal: (v.vision ?? []).includes(model),
     pricing: [],
-    options: {},
+    options,
   };
 }

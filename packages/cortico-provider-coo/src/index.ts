@@ -33,7 +33,7 @@ import { vendorPrices } from './pricing.ts';
 import { VendorResponses, responsesAudioMime } from './responses.ts';
 import { cooText } from './strings.ts';
 import { plainRemote } from './address.ts';
-import { PROTOCOLS, VENDORS, effortOf, locate, siteOf, vendorOf, vendorName, type Language as VendorLanguage, type Protocol } from './vendors.ts';
+import { PROTOCOLS, VENDORS, effortOf, locate, locateByName, siteOf, vendorOf, vendorName, type Language as VendorLanguage, type Protocol } from './vendors.ts';
 
 /** vendors.ts spells out Cortico's `Language`; this stops compiling when the two differ. */
 const SAME_LANGUAGES: [Language, VendorLanguage] extends [VendorLanguage, Language] ? true : never = true;
@@ -131,9 +131,9 @@ export const COO = {
     }
     const apiKey = entry.secret ? host.secret(entry.secret) : undefined;
     const current = () => host.currentEntry?.() ?? entry;
-    const located = locate(entry.baseUrl);
+    const located = locate(entry.baseUrl) ?? locateByName(name);
     const vendor = located?.vendor ?? null;
-    const protocol = protocolOf(entry);
+    const protocol = cooOptions(entry).protocol ?? located?.site.protocol ?? 'responses';
     const media = { enabled: () => current().multimodal === true, read: host.readBlob };
     /** `client` behind the attachment fallback, declared so that `ProviderRegistry.bind` adds no second one. */
     const withFallback = (client: BaseProvider) => ({
