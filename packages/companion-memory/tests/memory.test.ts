@@ -1,0 +1,187 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
+import {
+  applyDisputation,
+  applyReinforcement,
+  EVIDENCE_REINFORCEMENT_CAP,
+  evaluateEvidence,
+  evaluateReflectionLifecycle,
+  MemoryEngine,
+  MEMORY_SNAPSHOT_FILE,
+  parseTimeWindow,
+  type ReflectionRecord,
+} from '../src/index.ts';
+
+describe('companion-memory evidence & time math', () => {
+  it('enforces dual-clock decay, reinforcement cap, and anti-self-reinforcement', () => {
+    const t0 = '2026-01-01T00:00:00.000Z';
+    const ref: ReflectionRecord = {
+      id: 'r_ai_only',
+      text: 'AI 自己猜对方喜欢香菜',
+      entity: 'partner',
+      status: 'pending',
+      batchId: 'b1',
+      sourceFactIds: ['f1'],
+      userFactCount: 0,
+      aiFactCount: 1,
+      userBackedSignals: 0,
+      reinforcement: 3.0,
+      disputation: 0,
+      lastReinforcedAt: t0,
+      lastDisputedAt: t0,
+      createdAt: t0,
+      updatedAt: t0,
+      surfacedCount: 0,
+    };
+
+    // Pure AI disclosure without user backing MUST NEVER confirm or promote
+    expect(evaluateReflectionLifecycle(ref, Date.parse(t0))).toEqual({ changed: false, readyToPromote: false });
+    expect(ref.status).toBe('pending');
+
+    // Once backed by a user signal, it confirms and is ready to promote
+    ref.userBackedSignals = 1;
+    expect(evaluateReflectionLifecycle(ref, Date.parse(t0))).toEqual({ changed: true, readyToPromote: true });
+    expect(ref.status).toBe('confirmed');
+
+    // Cap enforcement & independent disputation overturning
+    applyReinforcement(ref, 10, t0);
+    expect(ref.reinforcement).toBe(EVIDENCE_REINFORCEMENT_CAP);
+
+    const later = '2026-03-02T00:00:00.000Z'; // +60 days -> reinforcement halves to 2.5
+    expect(evaluateEvidence(ref, Date.parse(later)).effectiveReinforcement).toBeCloseTo(2.5, 1);
+    applyDisputation(ref, 3.5, later);
+    expect(evaluateReflectionLifecycle(ref, Date.parse(later)).changed).toBe(true);
+    expect(ref.status).toBe('denied');
+  });
+
+  it('parses Chinese and ISO time windows', () => {
+    const now = Date.parse('2026-12-17T12:00:00+08:00');
+    const ymd = parseTimeWindow('2026-12-10', now);
+    expect(ymd).not.toBeNull();
+    expect(new Date(ymd!.fromMs).getDate()).toBe(10);
+
+    const yesterday = parseTimeWindow('昨天', now);
+    expect(yesterday).not.toBeNull();
+    expect(yesterday!.toMs).toBeLessThan(now);
+
+    const recent = parseTimeWindow('最近7天', now);
+    expect(recent).not.toBeNull();
+    expect(recent!.toMs - recent!.fromMs).toBeGreaterThanOrEqual(7 * 86_400_000);
+  });
+});
+
+describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection', () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+  function makeTemp() {
+    const d = mkdtempSync(join(tmpdir(), 'companion-memory-'));
+    dirs.push(d);
+    return d;
+  }
+
+  it('enforces participation gate, extracts facts/pins, synthesizes reflections, promotes persona, projects Markdown, and supports hybrid + passive recall', async () => {
+    const root = makeTemp();
+    const engineDir = join(root, 'engine');
+    const workspaceDir = join(root, 'workspace');
+    const commits: string[] = [];
+
+    const tierStore = new TierSettingsStore(root);
+    tierStore.update({ memory: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'mock-m', apiKey: 'k' } });
+
+    let llmCalls = 0;
+    const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      llmCalls += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
+      const sys = body.messages?.[0]?.content ?? '';
+      let reply = '{}';
+
+      if (sys.includes('长期记忆提取器')) {
+        reply = JSON.stringify({
+          facts: [
+            { text: '对方非常喜欢冰美式，讨厌香菜', source: 'user', importance: 4, eventTime: '2026-12-17', pin: null },
+            { text: '对方正在用 NetBird 组建多台设备局域网', source: 'user', importance: 4, eventTime: '2026-12-17', pin: null },
+            { text: '明天早上九点要提醒对方开项目评审会', source: 'user', importance: 5, eventTime: '2026-12-18', pin: { category: 'plan', lifetimeDays: 3 } },
+            { text: '我答应帮对方整理 VRChat 形象迁移清单', source: 'user', importance: 4, eventTime: '2026-12-17', pin: { category: 'promise', lifetimeDays: 14 } },
+          ],
+        });
+      } else if (sys.includes('常驻记忆区仲裁器')) {
+        reply = JSON.stringify({ action: 'add' });
+      } else if (sys.includes('关系与人格反思合成器')) {
+        reply = JSON.stringify({
+          reflections: [
+            { text: '对方偏爱直接清晰的交流方式，且喜欢折腾局域网与桌面效率工具', entity: 'partner', based_on: [] },
+          ],
+        });
+      } else if (sys.includes('长期人格记忆升格决策器')) {
+        reply = JSON.stringify({ action: 'create' });
+      }
+      return new Response(JSON.stringify({
+        model: 'mock-m',
+        choices: [{ message: { content: reply } }],
+        usage: { prompt_tokens: 50, completion_tokens: 40 },
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const client = new AuxiliaryModelClient({ store: tierStore, fetchImpl: fakeFetch });
+    const engine = new MemoryEngine({
+      engineDir,
+      workspaceDir,
+      client,
+      onProjectionChanged: (msg) => { commits.push(msg); },
+    });
+
+    // 1. Participation gate: pure unsolicited proactive AI utterance MUST NOT call LLM
+    engine.recordAssistantTurn('你还在忙吗？', 'proactive', false);
+    const noopRes = await engine.runMaintenancePass();
+    expect(noopRes.addedFacts).toBe(0);
+    expect(llmCalls).toBe(0);
+
+    // 2. Real user turns trigger extraction, pinned facts, and reflection synthesis
+    engine.recordUserTurn('我超爱喝冰美式，但绝对不吃香菜', 'desktop-pet.message');
+    engine.recordAssistantTurn('记住啦，绝不提香菜！', 'pet_say', true);
+    engine.recordUserTurn('我在用 NetBird 把家里电脑连起来，明早九点记得提醒我开评审会', 'desktop-pet.message');
+
+    const pass = await engine.runMaintenancePass();
+    expect(pass.addedFacts).toBe(4);
+    expect(pass.synthesized).toBe(1);
+    expect(engine.store.getLivePinned().length).toBe(2);
+    expect(existsSync(join(workspaceDir, MEMORY_SNAPSHOT_FILE))).toBe(true);
+    expect(readFileSync(join(workspaceDir, MEMORY_SNAPSHOT_FILE), 'utf8')).toContain('明天早上九点');
+    expect(commits.length).toBeGreaterThan(0);
+
+    // 3. Boost reflection evidence and promote into Persona
+    const ref = engine.store.getReflections()[0]!;
+    applyReinforcement(ref, 1.5, new Date().toISOString());
+    const pass2 = await engine.runMaintenancePass();
+    expect(pass2.promoted).toBe(1);
+    expect(engine.store.getPersona().length).toBe(1);
+
+    // 4. Render system prefix & verify permanent suppression hides entries everywhere
+    const rendered = engine.renderPrefix();
+    expect(rendered.text).toContain('常驻重要事项与承诺');
+    expect(rendered.text).toContain('长期沉淀记忆');
+
+    // 5. Explicit recall finds facts not in prefix (e.g. NetBird)
+    const recalled = await engine.recall({ query: 'NetBird 局域网' });
+    expect(recalled).toContain('NetBird');
+
+    // 6. Passive per-turn recall surfaces rare term (`冰美式` / `香菜`) once, then cools down for 8 turns
+    const hint1 = await engine.buildPassiveTurnHint('中午买了一杯冰美式，差点被放香菜');
+    expect(hint1).toContain('冰美式');
+    const hint2 = await engine.buildPassiveTurnHint('又喝了一杯冰美式，还是讨厌香菜');
+    expect(hint2).toBeNull(); // In 8-turn cooldown!
+
+    // 7. Workshop edit + version restore + permanent suppression
+    const pId = engine.store.getPersona()[0]!.id;
+    await engine.applyWorkshopAction({ type: 'editPersona', id: pId, text: '更新后的长期印象' });
+    expect(engine.store.getPersona()[0]!.versionHistory).toHaveLength(1);
+    await engine.applyWorkshopAction({ type: 'suppressPersona', id: pId });
+    expect(engine.renderPrefix().text).not.toContain('更新后的长期印象');
+
+    await engine.stop();
+  });
+});

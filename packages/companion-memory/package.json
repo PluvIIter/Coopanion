@@ -1,0 +1,17 @@
+{
+  "name": "companion-memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Four-layer evidence-driven scientific memory engine (Facts, Pinned Facts, Dual-Clock Reflections, Persona) with hybrid BM25+remote-vector recall, passive turn context, and Markdown+Git workspace projection",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "companion-runtime": "workspace:*"
+  }
+}

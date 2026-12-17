@@ -1,0 +1,108 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
+import { ExpressionGuard, mineHabitualCandidates, SlopFilter } from '../src/index.ts';
+
+describe('companion-expression anti-slop & persona protection', () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+  function makeDir() {
+    const d = mkdtempSync(join(tmpdir(), 'companion-expr-'));
+    dirs.push(d);
+    return d;
+  }
+
+  it('rewrites repeated AI cliches deterministically starting from 2nd occurrence without mutating input', () => {
+    const filter = new SlopFilter();
+    const original = [
+      '她嘴角微微勾起一抹弧度，说今天真开心。',
+      '听到这话，她嘴角轻轻勾起一丝笑意。',
+      '我完全理解你的感受，如果你有任何其他问题，请随时告诉我。',
+      '我完全理解你的心情，如果你有任何需要随时告诉我。',
+    ];
+    const snapshot = [...original];
+    const res = filter.rewriteSequence(original);
+    // Input array untouched
+    expect(original).toEqual(snapshot);
+    // First occurrence untouched; second occurrence rewritten
+    expect(res.texts[0]).toBe(original[0]);
+    expect(res.texts[1]).not.toContain('嘴角轻轻勾起一丝笑意');
+    expect(res.texts[3]).not.toContain('我完全理解你的心情');
+    expect(res.rewrites).toBeGreaterThanOrEqual(3);
+    // Deterministic across runs
+    expect(filter.rewriteSequence(original).texts).toEqual(res.texts);
+  });
+
+  it('mines habitual phrases across >= 3 distinct sessions and respects user overrides', async () => {
+    const dir = makeDir();
+    const turns = [
+      { ts: '2026-12-10T10:00:00Z', text: '没关系慢慢来嘛，今天也辛苦了' },
+      { ts: '2026-12-11T10:00:00Z', text: '没关系慢慢来嘛，先喝口水' },
+      { ts: '2026-12-12T10:00:00Z', text: '没关系慢慢来嘛，别着急' },
+    ];
+    const mined = mineHabitualCandidates(turns, 3);
+    expect(mined.some((m) => m.phrase.includes('没关系慢慢来嘛'))).toBe(true);
+
+    const guard = new ExpressionGuard(dir);
+    await guard.habitual.recompute(turns, '# 我是谁\n我是简洁的朋友', null);
+    expect(guard.habitual.getAvoidList().some((p) => p.includes('没关系慢慢来嘛'))).toBe(true);
+
+    // User allows a phrase explicitly -> removed from avoid list
+    const phrase = guard.habitual.getAvoidList()[0]!;
+    guard.habitual.setOverride(phrase, 'allow');
+    expect(guard.habitual.getAvoidList()).not.toContain(phrase);
+  });
+
+  it('extracts user directives, enforces zero-leak hard gate, and runs weekly behavior review', async () => {
+    const dir = makeDir();
+    const tierStore = new TierSettingsStore(dir);
+    tierStore.update({
+      memory: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'm', apiKey: 'k' },
+      recognition: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'r', apiKey: 'k' },
+    });
+
+    const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
+      const sys = body.messages?.[0]?.content ?? '';
+      let reply = '{}';
+      if (sys.includes('沟通禁令')) {
+        reply = JSON.stringify({ hasDirective: true, rule: '不要再提加班和 KPI', keywords: ['加班', 'KPI'] });
+      } else if (sys.includes('去 AI 味质检员')) {
+        reply = JSON.stringify({ reminders: [{ text: '回复太长像写工作报告，收回到一两句口语', evidenceCount: 4 }] });
+      }
+      return new Response(JSON.stringify({
+        model: 'm',
+        choices: [{ message: { content: reply } }],
+        usage: { prompt_tokens: 20, completion_tokens: 20 },
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const client = new AuxiliaryModelClient({ store: tierStore, fetchImpl: fakeFetch });
+    const guard = new ExpressionGuard(dir);
+
+    const extracted = await guard.observeUserMessage('以后别再提加班和 KPI 了，烦死了', client);
+    expect(extracted?.rule).toContain('加班');
+
+    // Hard gate blocks drafts containing forbidden words and returns only { blocked, hitCount }
+    const blocked = guard.checkProactiveDirectives('晚上还在加班吗？');
+    expect(blocked).toEqual({ blocked: true, hitCount: 1 });
+    expect(guard.checkProactiveDirectives('晚上吃了什么好吃的？')).toEqual({ blocked: false, hitCount: 0 });
+
+    // Weekly behavior review
+    await guard.runPeriodicReview(
+      [
+        { ts: '2026-12-10T10:00:00Z', text: '第一点我们需要注意...' },
+        { ts: '2026-12-11T10:00:00Z', text: '第二点综上所述...' },
+        { ts: '2026-12-12T10:00:00Z', text: '第三点总结如下...' },
+      ],
+      '# 我是谁\n我说话简短自然',
+      client,
+    );
+    const prefix = guard.renderPrefixBlock();
+    expect(prefix).toContain('不要再提加班');
+    expect(prefix).toContain('一两句口语');
+  });
+});

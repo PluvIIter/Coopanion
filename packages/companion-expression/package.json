@@ -1,0 +1,17 @@
+{
+  "name": "companion-expression",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Anti-slop prompt-side rewriting, habitual phrase radar, user directives, and weekly persona/behavior protection",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "companion-runtime": "workspace:*"
+  }
+}

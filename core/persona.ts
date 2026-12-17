@@ -170,6 +170,15 @@ export function coopanionPersona(Base: typeof Cormini) {
       return this.git.available();
     }
 
+    /** Serializes a Git commit for external memory projections (e.g. MEMORY_SNAPSHOT.md). */
+    commitProjection(message: string): Promise<void> {
+      this.git.ensureRepo();
+      if (!this.git.available()) return Promise.resolve();
+      const run = () => this.git.commitAllAsync(message, AUTHOR_APP);
+      this.commits = this.commits.then(run, run);
+      return this.commits.then(() => undefined, () => undefined);
+    }
+
     protected override partnerDocFile(): string {
       return join(this.memoryDir, PARTNER_FILE);
     }

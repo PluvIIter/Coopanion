@@ -11,8 +11,9 @@
  * API keys are stored in `<deployDir>/.env.companion` (mode 0600 on POSIX) and never written
  * into JSON config files.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { atomicWriteFile } from './fs-utils.ts';
 
 export type ChatTierName = 'memory' | 'recognition';
 export type TierName = ChatTierName | 'embedding';
@@ -70,13 +71,6 @@ export function defaultTierSettings(): CompanionTiersSettings {
     recognition: { mode: 'inherit', baseUrl: '', model: '', thinking: false },
     embedding: { enabled: false, baseUrl: '', model: '', dimensions: null },
   };
-}
-
-function atomicWrite(file: string, content: string, secret = false): void {
-  mkdirSync(dirname(file), { recursive: true });
-  const tmp = `${file}.tmp.${process.pid}.${Date.now()}`;
-  writeFileSync(tmp, content, secret ? { encoding: 'utf8', mode: 0o600 } : 'utf8');
-  renameSync(tmp, file);
 }
 
 function parseDotEnv(raw: string): Record<string, string> {
@@ -222,7 +216,7 @@ export class TierSettingsStore {
     const nextSecrets = { ...this.readSecrets() };
     if (cleaned) nextSecrets[envKey] = cleaned;
     else delete nextSecrets[envKey];
-    atomicWrite(this.secretFile, serializeDotEnv(nextSecrets), true);
+    atomicWriteFile(this.secretFile, serializeDotEnv(nextSecrets), { secret: true });
     this.secretCache = nextSecrets;
   }
 
@@ -263,7 +257,7 @@ export class TierSettingsStore {
     };
 
     // Persist before mutating in-memory state so disk & memory never diverge on write failure
-    atomicWrite(this.configFile, `${JSON.stringify(next, null, 2)}\n`, false);
+    atomicWriteFile(this.configFile, `${JSON.stringify(next, null, 2)}\n`);
     this.settings = next;
 
     for (const tier of ['memory', 'recognition', 'embedding'] as const) {

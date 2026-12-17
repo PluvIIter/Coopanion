@@ -1,0 +1,19 @@
+{
+  "name": "companion-proactive",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Pluggable proactive companion engine with multi-stage gate chain, user directive hard gate, 3-tier anti-repeat, privacy mode, and round preemption",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "companion-expression": "workspace:*",
+    "companion-memory": "workspace:*",
+    "companion-runtime": "workspace:*"
+  }
+}

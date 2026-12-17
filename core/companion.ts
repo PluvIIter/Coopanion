@@ -67,11 +67,17 @@ import { appWebUiAsset, bundledWebUiAssets } from './bundled-panels.ts';
 import { followPetLook, refreshFigureSchemes } from './console-theme.ts';
 import { askForKey, guideDone, runGuide, type GuideDeps } from './guide.ts';
 import { NOTICE_ID, noticeDefinition, type NoticeWorld } from './notice.ts';
+import {
+  COMPANION_BRAIN_ID,
+  companionBrainDefinition,
+  installCompanionMiddleware,
+  type CompanionBrainWorld,
+} from './companion-world.ts';
 import { coreText } from './i18n/index.ts';
 import { petToolDescriber } from './pet-status.ts';
 import { appLanguage, modelLanguage, replyLanguage } from './language.ts';
 import { CONSOLE_PORT, DEPLOYMENT, DISPLAY_NAME, followLanguage as followPersonaLanguage, seed } from './seed.ts';
-import { coopanionPersona } from './persona.ts';
+import { coopanionPersona, type CoopanionPersona } from './persona.ts';
 import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts';
 import type { contextStageConfigGroup } from '../vendor/cortico/bots/cormini/persona/config.ts';
 import type { CorminiConfig } from '../vendor/cortico/bots/cormini/index.ts';
@@ -365,6 +371,8 @@ export async function main(): Promise<void> {
   let guide: GuideDeps | null = null;
   let config: CoreConfig | null = null;
   let notice: NoticeWorld | null = null;
+  let brain: CompanionBrainWorld | null = null;
+  let coo: CoopanionPersona | null = null;
   /** The introduction is running: the settings it makes are not told as changes. */
   let guiding = false;
   const guideRun = async (deps: GuideDeps) => {
@@ -411,8 +419,18 @@ export async function main(): Promise<void> {
   const system = process.env.COOPANION_SYSTEM_LANGUAGE;
   seed(home, isLanguage(system) ? system : 'zh');
   const deployDir = join(home, DEPLOYMENT);
+  let resolvedMemoryDir: string | null = null;
   const tierStore = new TierSettingsStore(deployDir, () => readPrimaryProvider(config));
   const auxClient = new AuxiliaryModelClient({ store: tierStore });
+  const COMPANION_BRAIN = companionBrainDefinition({
+    deployDir,
+    getWorkspaceDir: () => resolvedMemoryDir,
+    client: auxClient,
+    canDeliverProactive: () => !(bus?.isPaused() ?? true) && (pet as DesktopPetWorld | null)?.petState().connected === true,
+    onSnapshotWritten: (msg) => coo?.commitProjection(msg),
+    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    onActiveChange: (world) => { brain = world; },
+  });
   const NOTICE = noticeDefinition({
     version: APP_VERSION,
     notesDir: join(APP_ROOT, 'docs', 'releases'),
@@ -441,7 +459,7 @@ export async function main(): Promise<void> {
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig & UpdateConfig & { companion: { proxyUrl?: string } }> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_BRAIN.id],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],
@@ -475,6 +493,7 @@ export async function main(): Promise<void> {
         tickDelayMs: () => (cfg.tick.intervalMinutes === null ? null : cfg.tick.intervalMinutes * 60_000),
       });
       persona.snapshot(APP_VERSION);
+      coo = persona;
       return {
         persona,
         onStart: () => persona.startRhythm(),
@@ -487,7 +506,7 @@ export async function main(): Promise<void> {
       };
     },
   };
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, COMPANION_BRAIN] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -497,10 +516,12 @@ export async function main(): Promise<void> {
   registerProviderModules([COO, CHATGPT_PROVIDER, ...extensions.providers]);
   extensions.webUiAssets.push(...bundledWebUiAssets([
     { id: DESKTOP_PET.id, packageName: 'cortico-world-desktop-pet' },
-  ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION));
+  ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION),
+  ...appWebUiAsset(COMPANION_BRAIN_ID, join(APP_ROOT, 'build', 'panels', 'companion-brain'), APP_VERSION));
   const definition = withWorlds(definitionBase, [...bundled, ...extensions.worlds]);
 
   const loaded = loadDeployment(definition, deployDir, repoRoot(), join(repoRoot(), 'bots', 'cormini'), providersRoot());
+  resolvedMemoryDir = loaded.memoryDir;
   config = loaded.config;
   watchAutoUpdate(loaded.config, (enabled) => process.send?.({ type: 'companion:auto-update', enabled }));
   watchManualProxy(loaded.config);
@@ -521,6 +542,7 @@ export async function main(): Promise<void> {
   const bot = createBot(loaded, definition, { extensions });
   bus = bot.core.bus;
   core = bot.core;
+  installCompanionMiddleware(bot.core, () => brain);
   hintFailures(bot.core, loaded.config, () => pet);
   delete process.env.COOPANION_CORE_EXIT;
   // without a key every model call fails: hold events until the home page saves one and resumes

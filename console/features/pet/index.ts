@@ -50,6 +50,7 @@ import { motionLevel } from '../../base/motion.ts';
 import { MOTION_GROUP, MOTION_KEY, useMotionChoice } from '../../base/motion-choice.ts';
 import type { MotionChoice } from 'cortico-world-desktop-pet/web/motion-level.js';
 import { bubblePreview } from './bubble-preview.ts';
+import { companionSection } from './companion.ts';
 import { tiersSection } from './tiers.ts';
 
 const GROUP = 'world:desktop-pet';
@@ -686,8 +687,9 @@ async function mount(ctx: PageContext): Promise<void> {
     speedRow,
   );
   const cua = cuaSection(ctx, row);
+  const companion = companionSection(ctx, row);
   const tiers = tiersSection(ctx, row);
-  root.append(sounds.el, bubbles.el, speechSheet.el, cua.el, tiers.el);
+  root.append(sounds.el, bubbles.el, speechSheet.el, cua.el, companion.el, tiers.el);
 
   /* ---------- other: the OBS overlay, the context ring ---------- */
   const other = ui.sheet({ title: S.groupOther });
@@ -713,6 +715,7 @@ async function mount(ctx: PageContext): Promise<void> {
     { value: 'bubbles', label: S.groupBubbles, el: bubbles.el },
     { value: 'speech', label: S.speechTitle, el: speechSheet.el },
     { value: 'cua', label: CUA.title, el: cua.el },
+    { value: 'companion', label: '情感与记忆', el: companion.el },
     { value: 'tiers', label: '辅助模型', el: tiers.el },
     { value: 'other', label: S.groupOther, el: other.el },
   ]).el);
@@ -868,7 +871,7 @@ async function mount(ctx: PageContext): Promise<void> {
       picked = (values[KEYS.hover] as string).split(',').map((x) => x.trim()).filter((x) => ACTIONS.some(([a]) => a === x));
       renderHover();
     }
-    await tiers.sync();
+    await Promise.all([tiers.sync(), companion.sync()]);
   };
 
   await refreshValues();

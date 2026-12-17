@@ -1,0 +1,122 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
+import { ExpressionGuard } from 'companion-expression';
+import { MemoryEngine } from 'companion-memory';
+import { isWithinQuietHours, ProactiveEngine } from '../src/index.ts';
+
+describe('companion-proactive gate chain', () => {
+  const dirs: string[] = [];
+  afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
+
+  function setup(draftProvider: () => Promise<string> | string, startNowMs = new Date(2026, 11, 17, 14, 0, 0).getTime()) {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-'));
+    dirs.push(dir);
+    let now = startNowMs;
+    const tierStore = new TierSettingsStore(dir);
+    tierStore.update({
+      memory: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'm', apiKey: 'k' },
+      recognition: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'r', apiKey: 'k' },
+    });
+    const fakeFetch = (async () => {
+      const text = await draftProvider();
+      return new Response(JSON.stringify({
+        model: 'r',
+        choices: [{ message: { content: text } }],
+        usage: { prompt_tokens: 10, completion_tokens: 10 },
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const client = new AuxiliaryModelClient({ store: tierStore, fetchImpl: fakeFetch });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+    const delivered: Array<{ text: string; kind: string; topicKey: string }> = [];
+    let activityReads = 0;
+
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory,
+      expression,
+      client,
+      deliver: (p) => { delivered.push(p); return true; },
+      readActivitySummary: () => { activityReads += 1; return '正在看代码编辑器'; },
+      now: () => now,
+    });
+
+    return {
+      engine, memory, expression, delivered,
+      getActivityReads: () => activityReads,
+      advanceMinutes: (m: number) => { now += m * 60_000; },
+      setTime: (ms: number) => { now = ms; },
+    };
+  }
+
+  it('handles quiet hours across midnight correctly', () => {
+    expect(isWithinQuietHours(23, 23, 8)).toBe(true);
+    expect(isWithinQuietHours(3, 23, 8)).toBe(true);
+    expect(isWithinQuietHours(8, 23, 8)).toBe(false);
+    expect(isWithinQuietHours(15, 23, 8)).toBe(false);
+    expect(isWithinQuietHours(14, 13, 15)).toBe(true);
+  });
+
+  it('enforces directive hard gate before anti-repeat, blocks repeats, respects privacyMode, and backs off when ignored', async () => {
+    let nextDraft = '今天还在加班写代码吗？';
+    const ctx = setup(() => nextDraft);
+    ctx.expression.directives.addManual('不要再提加班', ['加班']);
+
+    // Still in initial cooldown -> blocked
+    expect((await ctx.engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+
+    // Advance past 45 min cooldown -> draft hits directive hard gate (dropped silently, ledger stays empty)
+    ctx.advanceMinutes(50);
+    const blocked = await ctx.engine.maybeTrigger();
+    expect(blocked.ok).toBe(false);
+    expect(blocked.reasonCode).toBe('blocked_directive');
+    expect(blocked.directiveHitCount).toBe(1);
+    expect(ctx.engine.ledger.getRecent()).toHaveLength(0);
+    expect(ctx.delivered).toHaveLength(0);
+
+    // Safe draft delivers startup greeting and increments unansweredStreak -> next cooldown doubles to 90 min
+    nextDraft = '下午好呀，刚刚有没有顺手喝口水？';
+    const ok1 = await ctx.engine.maybeTrigger();
+    expect(ok1.ok).toBe(true);
+    expect(ok1.reasonCode).toBe('delivered');
+    expect(ctx.delivered).toHaveLength(1);
+    expect(ctx.engine.getStatus().effectiveCooldownMinutes).toBe(90);
+
+    // 60 min later -> still in 90 min backed-off cooldown!
+    ctx.advanceMinutes(60);
+    expect((await ctx.engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+
+    // Exact repeat blocked by Anti-Repeat even when forced
+    const rep = await ctx.engine.maybeTrigger({ force: true });
+    expect(rep.reasonCode).toBe('blocked_anti_repeat');
+
+    // Privacy mode prevents reading desktop activity summary
+    ctx.engine.updateConfig({ privacyMode: true });
+    const readsBefore = ctx.getActivityReads();
+    nextDraft = '对了，今晚打算吃点什么呀？';
+    await ctx.engine.maybeTrigger({ force: true });
+    expect(ctx.getActivityReads()).toBe(readsBefore);
+  });
+
+  it('preempts outreach atomically if user engages while draft is generating', async () => {
+    let releaseDraft!: (text: string) => void;
+    const ctx = setup(() => new Promise<string>((r) => { releaseDraft = r; }));
+    ctx.advanceMinutes(50);
+
+    const pending = ctx.engine.maybeTrigger();
+    // Wait a tick for LLM call to start, then simulate user speaking
+    await new Promise((r) => setTimeout(r, 15));
+    ctx.engine.noteUserEngagement();
+    releaseDraft('下午好呀，在忙什么呢？');
+
+    const res = await pending;
+    expect(res.ok).toBe(false);
+    expect(res.reasonCode).toBe('preempted_by_user');
+    expect(ctx.delivered).toHaveLength(0);
+    expect(ctx.engine.ledger.getRecent()).toHaveLength(0);
+  });
+});

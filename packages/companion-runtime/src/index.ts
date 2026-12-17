@@ -33,6 +33,11 @@ export {
 } from './client.ts';
 
 export {
+  atomicWriteFile,
+  type AtomicWriteOptions,
+} from './fs-utils.ts';
+
+export {
   BackgroundQueue,
   type BackgroundJob,
 } from './queue.ts';

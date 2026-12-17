@@ -28,6 +28,9 @@
     "typecheck:worlds": "tsc -p tsconfig.worlds.json"
   },
   "dependencies": {
+    "companion-expression": "workspace:*",
+    "companion-memory": "workspace:*",
+    "companion-proactive": "workspace:*",
     "companion-runtime": "workspace:*",
     "cortico-provider-coo": "workspace:*",
     "cortico-world-desktop-pet": "workspace:*",
