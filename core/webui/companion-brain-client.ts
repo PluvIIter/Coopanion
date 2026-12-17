@@ -169,7 +169,7 @@ const visionPanel: WebUiPanel = {
       desc: '只读按需截屏与后台内存环形录屏（与键鼠操控解耦，自动避让密码/银行等敏感窗口）。',
     });
     const summary = ctx.ui.msgline('正在加载屏幕视觉状态…');
-    card.body.append(jumpBar(ctx, summary, '打开「情感与记忆」配置', '#/companion'));
+    card.body.append(jumpBar(ctx, summary, '打开「习惯 → 屏幕视觉」', '#/pet'));
     ctx.root.appendChild(card.el);
 
     const refresh = async () => {
@@ -203,7 +203,7 @@ const ttsPanel: WebUiPanel = {
       desc: '低延迟流式切句并发语音合成（支持 OpenAI 兼容中转 / 本地 GPT-SoVITS・Fish-Speech 网关与免费 Edge-TTS）。',
     });
     const summary = ctx.ui.msgline('正在加载语音合成状态…');
-    card.body.append(jumpBar(ctx, summary, '打开「情感与记忆」配置', '#/companion'));
+    card.body.append(jumpBar(ctx, summary, '打开「语音 → 语音播报」', '#/voice'));
     ctx.root.appendChild(card.el);
 
     const refresh = async () => {

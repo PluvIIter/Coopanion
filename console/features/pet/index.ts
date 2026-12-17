@@ -43,6 +43,7 @@ import { intro } from '../intro.ts';
 import { sectionTabs } from '../../base/ui/section-tabs.ts';
 import { CUA_GROUP, cuaSection } from '../cua/index.ts';
 import { S as CUA } from '../cua/strings.ts';
+import { visionSection } from '../vision/index.ts';
 import { announceName } from '../bot-name.ts';
 import { scaleSlider } from 'cortico-world-desktop-pet/web/scale-slider.js';
 import { S } from './strings.ts';
@@ -684,8 +685,9 @@ async function mount(ctx: PageContext): Promise<void> {
     pitchRow,
     speedRow,
   );
+  const vision = visionSection(ctx, row);
   const cua = cuaSection(ctx, row);
-  root.append(sounds.el, bubbles.el, speechSheet.el, cua.el);
+  root.append(sounds.el, bubbles.el, speechSheet.el, vision.el, cua.el);
 
   /* ---------- other: the OBS overlay, the context ring ---------- */
   const other = ui.sheet({ title: S.groupOther });
@@ -710,6 +712,7 @@ async function mount(ctx: PageContext): Promise<void> {
     { value: 'sounds', label: S.soundTitle, el: sounds.el },
     { value: 'bubbles', label: S.groupBubbles, el: bubbles.el },
     { value: 'speech', label: S.speechTitle, el: speechSheet.el },
+    { value: 'vision', label: '屏幕视觉', el: vision.el },
     { value: 'cua', label: CUA.title, el: cua.el },
     { value: 'other', label: S.groupOther, el: other.el },
   ]).el);
@@ -791,6 +794,7 @@ async function mount(ctx: PageContext): Promise<void> {
       statsValues = d.groups?.find((g) => g.group.id === STATS_GROUP)?.values ?? {};
       nameValues = d.groups?.find((g) => g.group.id === NAME_GROUP)?.values ?? {};
       cua.sync(d.groups?.find((g) => g.group.id === CUA_GROUP)?.values ?? {});
+      void vision.sync();
     } catch { return; }
     if (typeof statsValues[PROXY_URL_KEY] === 'string' && document.activeElement !== proxyUrl) {
       proxyUrl.value = statsValues[PROXY_URL_KEY] as string;

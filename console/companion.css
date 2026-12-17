@@ -312,123 +312,172 @@ input:where([type="checkbox"], [type="radio"]):where(:not(.pet-switch, .companio
 .cua-risks { margin: 0 0 12px; padding-left: 1.3em; list-style: disc; display: flex; flex-direction: column; gap: 6px; color: var(--danger); line-height: 1.55; }
 .cua-risk-note { margin: 0 0 14px; font-size: 13px; color: var(--ink-soft); }
 
-/* ---------- companion emotional memory / expression / proactive / tiers layout ---------- */
-/* Scoped strictly to `.companion-brain-page` so existing `pet` / `home` / `advanced/config` rules are untouched. */
-.companion-brain-page .companion-switchbox {
-  display: flex; flex-direction: column; gap: 10px; align-items: stretch;
+/* ---------- companion native complements (strictly reusing Coopanion tokens) ---------- */
+.pagetitle > .pill {
+  margin-left: 10px;
+  vertical-align: 2px;
+  font-weight: 400;
 }
-.companion-brain-page .companion-inline {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+.companion-btn-outline {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink-soft);
 }
-.companion-brain-page .companion-inline > input:not([type="number"]):not([type="checkbox"]):not([type="radio"]) {
-  flex: 1 1 180px; min-width: 140px;
+.companion-btn-outline:hover:enabled {
+  border-color: var(--border-strong);
+  background: var(--hover);
+  color: var(--foreground);
 }
-.companion-brain-page .companion-control > input:not([type="number"]):not([type="checkbox"]):not([type="radio"]) {
-  width: 100%; max-width: none;
+.featureslot > .featureintro + .companion-section-group > .sheet:first-child {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: 0;
 }
-.companion-num-input {
-  width: 84px !important; flex: none !important;
+.companion-section-group > .sheet + .sheet {
+  margin-top: 0;
 }
-.companion-banner {
-  padding: 10px 14px; margin-bottom: 12px; border-radius: 10px;
-  border: 1px solid var(--border); background: var(--paper-2);
-  font-size: 13px; line-height: 1.55; color: var(--ink-soft);
+.companion-section-group .statgrid {
+  margin-bottom: 12px;
 }
-.companion-banner.is-ok {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  color: var(--ink);
+.companion-empty-inline {
+  padding: 4px 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--ink-dim);
 }
-.companion-banner.is-warn {
-  border-color: color-mix(in srgb, var(--warn) 55%, var(--border));
-  color: var(--ink);
+.companion-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
 }
-.companion-stats-bar {
-  display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px;
+.companion-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-soft);
 }
-.companion-stat-pill {
-  display: inline-flex; align-items: center; gap: 6px;
-  padding: 4px 10px; border-radius: 999px;
-  border: 1px solid var(--border); background: var(--paper-2);
-  font-size: 12px; color: var(--ink-soft);
+.companion-tag-x {
+  display: inline-grid;
+  place-items: center;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--ink-dim);
+  font: 600 13px/1 var(--sans);
+  cursor: pointer;
 }
-.companion-stat-pill strong { color: var(--ink); font-weight: 600; }
-.companion-toolbar {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin: 8px 0;
-}
-.companion-toolbar > input[type="search"],
-.companion-toolbar > input[type="text"] {
-  flex: 1 1 180px; min-width: 140px;
-}
-.companion-card-list {
-  display: flex; flex-direction: column; gap: 8px; margin-top: 8px;
-}
-.companion-item-row {
-  display: flex; flex-direction: column; gap: 6px;
-  padding: 10px 12px; border-radius: 10px;
-  border: 1px solid var(--border); background: var(--background);
-}
-.companion-item-head {
-  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; flex-wrap: wrap;
-}
-.companion-item-text {
-  flex: 1 1 220px; min-width: 0; font-size: 13.5px; line-height: 1.55; color: var(--ink);
-  white-space: pre-line; word-break: break-word; -webkit-user-select: text; user-select: text;
-}
-.companion-item-meta {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
-  font-size: 12px; color: var(--ink-dim);
-}
-.companion-item-actions {
-  display: flex; align-items: center; gap: 6px; flex-wrap: wrap; flex: none;
-}
-.companion-badge {
-  display: inline-flex; align-items: center; padding: 1px 7px; border-radius: 999px;
-  border: 1px solid var(--border); background: var(--paper-2);
-  font-size: 11px; line-height: 1.6; color: var(--ink-soft); white-space: nowrap;
-}
-.companion-badge.is-accent {
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  color: var(--accent);
-}
-.companion-badge.is-warn {
-  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
-  background: color-mix(in srgb, var(--warn) 12%, transparent);
-  color: var(--warn);
-}
-.companion-badge.is-danger {
-  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+.companion-tag-x:hover {
   background: color-mix(in srgb, var(--danger) 12%, transparent);
   color: var(--danger);
 }
-.companion-edit-row {
-  display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px;
+.companion-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
 }
-.companion-edit-row > input,
-.companion-edit-row > textarea {
-  flex: 1 1 240px; min-width: 180px;
+.companion-item-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 9px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.companion-item-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.companion-item-inline {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.companion-item-title {
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--ink);
+  word-break: break-word;
+}
+.companion-item-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-size: 13.5px;
+  line-height: 1.55;
+  color: var(--ink);
+  white-space: pre-line;
+  word-break: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.companion-item-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+.companion-item-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+  flex: none;
 }
 .companion-version-list {
-  display: flex; flex-direction: column; gap: 6px;
-  margin-top: 6px; padding: 8px 10px; border-radius: 8px;
-  border: 1px dashed var(--border); background: var(--paper-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 8px 10px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
 }
 .companion-version-item {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  font-size: 12px; color: var(--ink-soft);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--ink-soft);
 }
 .companion-pager {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
-  margin-top: 8px; font-size: 12px; color: var(--ink-dim);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--ink-dim);
 }
-.companion-form-grid {
-  display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 8px;
-  width: 100%; margin-bottom: 8px;
+.companion-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
-.companion-hint-line {
-  font-size: 12px; color: var(--ink-dim); line-height: 1.5; margin-top: 4px;
+.companion-drawer-body > .home-note {
+  margin-top: 0;
 }
-.companion-panel-jump {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
-  margin-top: 10px;
+.companion-brain-page .companion-control > input:not([type="number"]):not([type="checkbox"]):not([type="radio"]) {
+  max-width: 440px;
 }

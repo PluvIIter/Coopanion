@@ -17,7 +17,7 @@ import { invokePanel } from '../../base/api.ts';
 import type { Page, PageContext } from '../../base/page.ts';
 import { ConsoleInvokeError } from '../../base/protocol.ts';
 import { sectionTabs } from '../../base/ui/section-tabs.ts';
-import { errText, makeRowBuilder, runLocked } from '../companion/shared.ts';
+import { errText, makeRowBuilder, outlineButton, runLocked } from '../companion/shared.ts';
 import { intro } from '../intro.ts';
 
 const TIERS_PRIMARY_PAGE = 'world:companion-brain';
@@ -63,14 +63,12 @@ async function mount(ctx: PageContext): Promise<void> {
   const heading = intro(ui, '辅助模型', {
     desc: '按职责分配记忆整理、轻量判定与可选在线向量模型；默认直接跟随当前主模型，零额外配置即可开箱使用。',
   });
-  root.append(heading);
+  const primaryPill = ui.pill('读取主模型中', 'off');
+  heading.querySelector('.pagetitle')?.append(primaryPill);
+  const primaryNote = ui.h('p', 'home-note');
+  root.append(heading, primaryNote);
 
   const row = makeRowBuilder(ui);
-
-  /* ---------- Primary Provider Status Banner ---------- */
-  const primaryBanner = ui.h('div', 'companion-banner');
-  primaryBanner.textContent = '正在读取主模型状态…';
-  root.append(primaryBanner);
 
   let latestView: TierPublicView | null = null;
 
@@ -119,6 +117,7 @@ async function mount(ctx: PageContext): Promise<void> {
     });
     const clearKeyBtn = ui.button('清除已保存 Key', {
       size: 'sm',
+      variant: 'danger',
       onClick: () => {
         clearApiKey = true;
         apiKeyIn.value = '';
@@ -128,12 +127,14 @@ async function mount(ctx: PageContext): Promise<void> {
     });
     clearKeyBtn.hidden = true;
 
-    const keyRow = ui.h('div', 'companion-inline');
+    const keyRow = ui.rowbar();
+    keyRow.style.marginBottom = '0';
+    apiKeyIn.style.flex = '1 1 220px';
     keyRow.append(apiKeyIn, clearKeyBtn);
 
-    const urlFieldRow = row('接口地址', baseUrlIn, '支持标准 OpenAI 兼容 `/chat/completions` 接口（自动补全路径）。');
+    const urlFieldRow = row('接口地址', baseUrlIn, '支持标准 OpenAI 兼容 /chat/completions 接口（自动补全路径）。');
     const modelFieldRow = row('模型名称', modelIn);
-    const keyFieldRow = row('API Key', keyRow, '密钥单独存放在本地 `.env.companion` 中，不写入普通配置文件。');
+    const keyFieldRow = row('API Key', keyRow, '密钥单独存放在本地 .env.companion 中，不写入普通配置文件。');
 
     const msgLine = ui.msgline('');
     const saveBtn = ui.button('保存配置', {
@@ -144,15 +145,11 @@ async function mount(ctx: PageContext): Promise<void> {
     // Zero flicker: hidden until user edits any field
     saveBtn.hidden = true;
 
-    const testBtn = ui.button('测试连通性', {
-      size: 'sm',
-      onClick: () => void doTest(),
-    });
+    const testBtn = outlineButton(ui, '测试连通性', () => void doTest());
 
-    const actBar = ui.h('div', 'companion-inline');
-    actBar.append(saveBtn, testBtn);
-    const actBox = ui.h('div', 'companion-switchbox');
-    actBox.append(actBar, msgLine);
+    const actBar = ui.rowbar();
+    actBar.style.marginBottom = '0';
+    actBar.append(saveBtn, testBtn, msgLine);
 
     sheet.body.append(
       row('模型来源', modeSeg.el, '选择「跟随主模型」时直接走 Cortico 原生驱动，兼容 Claude / Gemini / ChatGPT / GLM 等全部主模型。'),
@@ -160,7 +157,7 @@ async function mount(ctx: PageContext): Promise<void> {
       urlFieldRow,
       modelFieldRow,
       keyFieldRow,
-      row('保存与校验', actBox, '测试会直接检验你当前输入框里的草稿参数，无需先保存即可验证。'),
+      row('保存与校验', actBar, '测试会直接检验当前输入框里的草稿参数，无需先保存即可验证。'),
     );
 
     const updateCustomVisibility = () => {
@@ -274,11 +271,12 @@ async function mount(ctx: PageContext): Promise<void> {
     });
     const baseUrlIn = ui.input({ placeholder: 'https://api.openai.com/v1', onInput: () => markDirty() });
     const modelIn = ui.input({ placeholder: '例如：text-embedding-3-small / BAAI/bge-m3', onInput: () => markDirty() });
-    const dimsIn = ui.input({ type: 'number', placeholder: '可选（留空由模型决定）', onInput: () => markDirty() });
+    const dimsIn = ui.input({ type: 'number', placeholder: '默认', onInput: () => markDirty() });
     dimsIn.min = '1';
     dimsIn.max = '16384';
     dimsIn.step = '1';
-    dimsIn.classList.add('companion-num-input');
+    const dimsBox = ui.h('div', 'companion-rangebox');
+    dimsBox.append(dimsIn, ui.h('span', 'companion-rangeval', '维（留空自动）'));
 
     let defaultEmbKeyPlaceholder = '输入向量 API Key';
     const apiKeyIn = ui.input({
@@ -294,6 +292,7 @@ async function mount(ctx: PageContext): Promise<void> {
     });
     const clearKeyBtn = ui.button('清除已保存 Key', {
       size: 'sm',
+      variant: 'danger',
       onClick: () => {
         clearApiKey = true;
         apiKeyIn.value = '';
@@ -302,12 +301,14 @@ async function mount(ctx: PageContext): Promise<void> {
       },
     });
     clearKeyBtn.hidden = true;
-    const keyRow = ui.h('div', 'companion-inline');
+    const keyRow = ui.rowbar();
+    keyRow.style.marginBottom = '0';
+    apiKeyIn.style.flex = '1 1 220px';
     keyRow.append(apiKeyIn, clearKeyBtn);
 
-    const urlRow = row('接口地址', baseUrlIn, '自动请求 `<baseUrl>/embeddings`。');
+    const urlRow = row('接口地址', baseUrlIn, '自动请求 <baseUrl>/embeddings。');
     const modelRow = row('向量模型', modelIn);
-    const dimsRow = row('向量维度', dimsIn, '留空使用模型默认维度；若模型支持降维（如 512 / 1024）可填写正整数。');
+    const dimsRow = row('向量维度', dimsBox, '留空使用模型默认维度；若模型支持降维（如 512 / 1024）可填写正整数。');
     const keyRowWrap = row('API Key', keyRow);
 
     const msgLine = ui.msgline('');
@@ -318,15 +319,11 @@ async function mount(ctx: PageContext): Promise<void> {
     });
     saveBtn.hidden = true;
 
-    const testBtn = ui.button('测试向量连通性', {
-      size: 'sm',
-      onClick: () => void doTest(),
-    });
+    const testBtn = outlineButton(ui, '测试向量连通性', () => void doTest());
 
-    const actBar = ui.h('div', 'companion-inline');
-    actBar.append(saveBtn, testBtn);
-    const actBox = ui.h('div', 'companion-switchbox');
-    actBox.append(actBar, msgLine);
+    const actBar = ui.rowbar();
+    actBar.style.marginBottom = '0';
+    actBar.append(saveBtn, testBtn, msgLine);
 
     sheet.body.append(
       row('启用开关', enabledSw.el),
@@ -334,7 +331,7 @@ async function mount(ctx: PageContext): Promise<void> {
       modelRow,
       dimsRow,
       keyRowWrap,
-      row('保存与校验', actBox),
+      row('保存与校验', actBar),
     );
 
     const updateFieldsVisibility = () => {
@@ -466,12 +463,16 @@ async function mount(ctx: PageContext): Promise<void> {
   function applyView(view: TierPublicView, force = false): void {
     latestView = view;
     if (view.primary.available) {
-      primaryBanner.className = 'companion-banner is-ok';
+      primaryPill.textContent = '主模型已就绪';
+      primaryPill.className = 'pill on';
       const providerLabel = [view.primary.providerName, view.primary.kind].filter(Boolean).join(' · ');
-      primaryBanner.textContent = `当前主模型已就绪：${providerLabel ? `${providerLabel} / ` : ''}${view.primary.model}（设为「跟随主模型」的槽位将自动复用此通道）`;
+      primaryNote.className = 'home-note';
+      primaryNote.textContent = `当前主模型：${providerLabel ? `${providerLabel} / ` : ''}${view.primary.model}（设为「跟随主模型」的槽位将自动复用此通道）。`;
     } else {
-      primaryBanner.className = 'companion-banner is-warn';
-      primaryBanner.textContent = '尚未连接主模型：请先在「主页」连接主模型，或为下方辅助槽位配置独立的自定义接口。';
+      primaryPill.textContent = '未连接主模型';
+      primaryPill.className = 'pill off';
+      primaryNote.className = 'home-note bad';
+      primaryNote.textContent = '尚未连接主模型：请先在「开始」页连接主模型，或为下方辅助槽位配置独立的自定义接口。';
     }
     memorySheet.syncFromView(view, force);
     recognitionSheet.syncFromView(view, force);
@@ -484,8 +485,10 @@ async function mount(ctx: PageContext): Promise<void> {
       if (!signal.aborted) applyView(view);
     } catch (err) {
       if (!signal.aborted && !latestView) {
-        primaryBanner.className = 'companion-banner is-warn';
-        primaryBanner.textContent = `辅助模型状态加载失败：${errText(err)}`;
+        primaryPill.textContent = '加载失败';
+        primaryPill.className = 'pill off';
+        primaryNote.className = 'home-note bad';
+        primaryNote.textContent = `辅助模型状态加载失败：${errText(err)}`;
       }
     }
   }

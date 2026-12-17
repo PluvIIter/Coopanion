@@ -1,12 +1,12 @@
 /**
- * Tab 1: 记忆工坊 (Memory Workshop)
- * Full CRUD & inspection for Pinned Facts, Persona (search/filter/pagination/edit/lock/version-restore/suppress),
- * Reflections (filter/pagination/suppress), Facts (search/filter/pagination/edit/archive), and Contradictions.
+ * Section 1 of 「情感与记忆」: 记忆工坊 (4-Layer Memory Workshop)
+ * Uses Coopanion's native `ui.statgrid`, `ui.pill`, `ui.chip`, `ui.foldSheet`,
+ * single-setting `companion-row`, and compact `emptyInline` patterns.
  */
 import type { MemoryWorkshopSnapshot, PinnedCategory, PinnedLifetimeDays } from 'companion-memory';
 import { invokePanel } from '../../base/api.ts';
 import type { PageContext } from '../../base/page.ts';
-import { badge, BRAIN_PAGE, errText, fmtTime, runLocked, type RowBuilder } from './shared.ts';
+import { BRAIN_PAGE, emptyInline, errText, fmtTime, outlineButton, runLocked, type RowBuilder } from './shared.ts';
 
 const PAGE_SIZE = 12;
 
@@ -31,12 +31,12 @@ const ENTITY_LABELS: Record<string, string> = {
   relationship: '双方关系',
 };
 
-const STATUS_LABELS: Record<string, { label: string; tone: 'default' | 'accent' | 'warn' | 'danger' }> = {
-  pending: { label: '待确认', tone: 'default' },
+const STATUS_LABELS: Record<string, { label: string; tone?: 'accent' | 'warn' }> = {
+  pending: { label: '待确认' },
   confirmed: { label: '已确认', tone: 'accent' },
   promoted: { label: '已晋升', tone: 'accent' },
-  denied: { label: '已否决', tone: 'danger' },
-  archived: { label: '已归档', tone: 'default' },
+  denied: { label: '已否决', tone: 'warn' },
+  archived: { label: '已归档' },
 };
 
 const CAT_LABELS: Record<string, string> = Object.fromEntries(PIN_CATEGORIES.map((c) => [c.value, c.label]));
@@ -49,14 +49,20 @@ export interface MemoryTabHandle {
 export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHandle {
   const { ui, signal } = ctx;
   const opts = { signal };
-  const sheet = ui.sheet({
+  const wrap = ui.h('div', 'companion-section-group');
+
+  /* ---------- 1. Core Memory Overview & Toggles ---------- */
+  const mainSheet = ui.sheet({
     title: '记忆工坊',
-    desc: '四层科学记忆管理：常驻重要事项、长期沉淀印象（支持编辑/锁定/版本回溯/压制）、近期反思、原子事实与矛盾仲裁。',
+    desc: '四层科学记忆（对话日志 → 原子事实 → 相处反思 → 长期印象），在后台异步沉淀不阻塞回复。',
   });
+  const statusPill = ui.pill('读取中', 'off');
+  mainSheet.el.querySelector(':scope > h3')?.append(statusPill);
 
   let snap: MemoryWorkshopSnapshot | null = null;
   let lastSnapDigest = '';
   let inFlightActions = 0;
+
   let personaQuery = '';
   let personaEntity = 'all';
   let personaPage = 0;
@@ -85,6 +91,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     } catch (err) {
       if (!signal.aborted) {
         const msg = `操作失败：${errText(err)}`;
+        statusLine.classList.add('bad');
         statusLine.textContent = msg;
         ui.toast(msg, 'bad');
         if (snap) applySnapshot(snap, true);
@@ -95,80 +102,99 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     }
   };
 
-  /* ---------- Toggles & Stats ---------- */
+  /* StatGrid */
+  const journalVal = ui.h('span', null, '0');
+  const factsVal = ui.h('span', null, '0');
+  const pinnedVal = ui.h('span', null, '0');
+  const personaVal = ui.h('span', null, '0');
+  const statGrid = ui.statgrid([
+    { k: '对话日志', v: journalVal },
+    { k: '活跃事实', v: factsVal },
+    { k: '常驻事项', v: pinnedVal },
+    { k: '长期印象', v: personaVal, accent: true },
+  ]);
+
+  /* Individual Toggles (one setting per companion-row) */
   const memEnabled = ui.checkbox('启用四层科学记忆整理', {
     onChange: (on) => void callAction({ type: 'setConfig', patch: { enabled: on } }),
   });
-  const memPowerful = ui.checkbox('强力记忆模式（证据晋升 / 矛盾仲裁 / 每周自省）', {
+  const memPowerful = ui.checkbox('开启证据晋升、矛盾仲裁与每周记忆自省', {
     onChange: (on) => void callAction({ type: 'setConfig', patch: { powerfulMemory: on } }),
   });
-  const memPassive = ui.checkbox('每轮对话被动召回关联历史记忆', {
+  const memPassive = ui.checkbox('每轮对话自动检索并召回关联历史记忆', {
     onChange: (on) => void callAction({ type: 'setConfig', patch: { passiveTurnRecall: on } }),
   });
-  const switchBox = ui.h('div', 'companion-switchbox');
-  switchBox.append(memEnabled.el, memPowerful.el, memPassive.el);
 
-  const statsBar = ui.h('div', 'companion-stats-bar');
-  const timesLine = ui.h('div', 'companion-hint-line');
-  const runMaintBtn = ui.button('立即运行一轮记忆整理', {
-    size: 'sm',
-    onClick: () => {
-      statusLine.textContent = '正在运行一轮后台记忆提取与整理…';
-      void callAction({ type: 'runMaintenanceNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
-        if (ok && !signal.aborted) statusLine.textContent = '已完成一轮记忆整理。';
-      });
-    },
+  const timesNote = ui.h('p', 'home-note');
+  const runMaintBtn = outlineButton(ui, '立即运行记忆整理', () => {
+    statusLine.classList.remove('bad');
+    statusLine.textContent = '正在运行一轮后台记忆整理…';
+    void callAction({ type: 'runMaintenanceNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
+      if (ok && !signal.aborted) statusLine.textContent = '已完成一轮记忆整理。';
+    });
   });
-  const runIntroBtn = ui.button('立即运行每周记忆自省', {
-    size: 'sm',
-    onClick: () => {
-      statusLine.textContent = '正在执行每周记忆自省（去重 / 消歧 / 冲突审视）…';
-      void callAction({ type: 'runIntrospectionNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
-        if (ok && !signal.aborted) statusLine.textContent = '已完成记忆自省。';
-      });
-    },
+  const runIntroBtn = outlineButton(ui, '运行每周记忆自省', () => {
+    statusLine.classList.remove('bad');
+    statusLine.textContent = '正在执行每周记忆自省（去重 / 消歧 / 冲突审视）…';
+    void callAction({ type: 'runIntrospectionNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
+      if (ok && !signal.aborted) statusLine.textContent = '已完成每周记忆自省。';
+    });
   });
-  const actionBar = ui.h('div', 'companion-inline');
-  actionBar.append(runMaintBtn, runIntroBtn);
-  const overviewBox = ui.h('div');
-  overviewBox.append(statsBar, timesLine, actionBar, statusLine);
+  const maintBar = ui.rowbar();
+  maintBar.append(runMaintBtn, runIntroBtn, statusLine);
 
-  /* ---------- Pinned Facts ---------- */
-  const pinCat = ui.select({
-    value: 'explicit',
-    options: PIN_CATEGORIES,
-  });
-  const pinLife = ui.select({
-    value: '90',
-    options: PIN_LIFETIMES,
-  });
-  const pinInput = ui.input({ placeholder: '添加一条需要长期记住的重要事项、日期或约定…' });
+  /* Pinned Facts */
+  const pinCat = ui.select({ value: 'explicit', options: PIN_CATEGORIES });
+  const pinLife = ui.select({ value: '90', options: PIN_LIFETIMES });
+  const pinInput = ui.input({ placeholder: '添加需要长期记住的重要事项、日期或约定…' });
   const pinAddBtn = ui.button('添加', {
     size: 'sm',
     variant: 'primary',
     onClick: () => {
       const text = pinInput.value.trim();
-      if (!text) return;
+      if (!text) { pinInput.focus(); return; }
       const category = (pinCat.value || 'explicit') as PinnedCategory;
       const lifetimeDays = (Number(pinLife.value) || 90) as PinnedLifetimeDays;
       void callAction({ type: 'addPinned', text, category, lifetimeDays }, [pinAddBtn, pinInput]).then((ok) => {
         if (ok && !signal.aborted) {
           pinInput.value = '';
-          statusLine.textContent = '已添加常驻事项。';
+          ui.toast('已添加常驻事项', 'ok');
         }
       });
     },
   });
-  const pinAddRow = ui.h('div', 'companion-inline');
-  pinAddRow.append(pinCat, pinLife, pinInput, pinAddBtn);
+  pinInput.addEventListener('keydown', (e) => { if (e.key === 'Enter') pinAddBtn.click(); }, { signal });
+  const pinBar = ui.rowbar();
+  pinInput.style.flex = '1 1 200px';
+  pinBar.append(pinCat, pinLife, pinInput, pinAddBtn);
   const pinnedList = ui.h('div', 'companion-card-list');
   const pinnedBox = ui.h('div');
-  pinnedBox.append(pinAddRow, pinnedList);
+  pinnedBox.append(pinBar, pinnedList);
 
-  /* ---------- Persona (Search + Filter + Pagination + Edit + Lock + Versions + Suppress) ---------- */
+  /* Contradictions (shown prominently only when conflicts exist) */
+  const contraList = ui.h('div', 'companion-card-list');
+  const contraRow = row('待审记忆矛盾', contraList, '新旧长期印象发生冲突时暂停自动覆盖，由你决定保留哪一条。');
+  contraRow.hidden = true;
+
+  mainSheet.body.append(
+    statGrid,
+    row('记忆整理', memEnabled.el),
+    row('强力记忆', memPowerful.el),
+    row('被动召回', memPassive.el),
+    row('手动维护', maintBar, timesNote),
+    row('常驻事项', pinnedBox, '不受遗忘衰减影响，到期自动清理。'),
+    contraRow,
+  );
+
+  /* ---------- 2. Persona (FoldSheet, defaultOpen: true) ---------- */
+  const personaSheet = ui.foldSheet('companion-memory-persona', {
+    title: '长期沉淀印象',
+    desc: '支持检索筛选、直接编辑修正、锁定保护（永不衰减）以及历史版本回溯。',
+    defaultOpen: true,
+  });
   const personaSearch = ui.input({
     type: 'search',
-    placeholder: '搜索长期印象内容…',
+    placeholder: '搜索长期印象…',
     onInput: (v) => { personaQuery = v.trim().toLowerCase(); personaPage = 0; renderPersona(); },
   });
   const personaFilter = ui.select({
@@ -181,14 +207,18 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     ],
     onChange: (v) => { personaEntity = v; personaPage = 0; renderPersona(); },
   });
-  const personaToolbar = ui.h('div', 'companion-toolbar');
+  const personaToolbar = ui.rowbar();
+  personaSearch.style.flex = '1 1 220px';
   personaToolbar.append(personaSearch, personaFilter);
   const personaList = ui.h('div', 'companion-card-list');
   const personaPager = ui.h('div', 'companion-pager');
-  const personaBox = ui.h('div');
-  personaBox.append(personaToolbar, personaList, personaPager);
+  personaSheet.body.append(personaToolbar, personaList, personaPager);
 
-  /* ---------- Reflections ---------- */
+  /* ---------- 3. Reflections (FoldSheet) ---------- */
+  const reflSheet = ui.foldSheet('companion-memory-reflections', {
+    title: '近期相处反思',
+    desc: '多条原子事实归纳出的规律，经跨时段印证后晋升为长期印象。',
+  });
   const reflFilter = ui.select({
     value: 'all',
     options: [
@@ -199,14 +229,17 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     ],
     onChange: (v) => { reflStatus = v; reflPage = 0; renderReflections(); },
   });
-  const reflToolbar = ui.h('div', 'companion-toolbar');
+  const reflToolbar = ui.rowbar();
   reflToolbar.append(reflFilter);
   const reflList = ui.h('div', 'companion-card-list');
   const reflPager = ui.h('div', 'companion-pager');
-  const reflBox = ui.h('div');
-  reflBox.append(reflToolbar, reflList, reflPager);
+  reflSheet.body.append(reflToolbar, reflList, reflPager);
 
-  /* ---------- Facts (Search + Source Filter + Pagination + Edit + Archive) ---------- */
+  /* ---------- 4. Atomic Facts (FoldSheet) ---------- */
+  const factSheet = ui.foldSheet('companion-memory-facts', {
+    title: '近期原子事实',
+    desc: '从对话中提炼的具体事件与偏好，区分来源以防 AI 自我强化幻觉。',
+  });
   const factSearch = ui.input({
     type: 'search',
     placeholder: '搜索近期原子事实…',
@@ -221,26 +254,16 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     ],
     onChange: (v) => { factSource = v; factPage = 0; renderFacts(); },
   });
-  const factToolbar = ui.h('div', 'companion-toolbar');
+  const factToolbar = ui.rowbar();
+  factSearch.style.flex = '1 1 220px';
   factToolbar.append(factSearch, factFilter);
   const factList = ui.h('div', 'companion-card-list');
   const factPager = ui.h('div', 'companion-pager');
-  const factBox = ui.h('div');
-  factBox.append(factToolbar, factList, factPager);
+  factSheet.body.append(factToolbar, factList, factPager);
 
-  /* ---------- Contradictions ---------- */
-  const contraList = ui.h('div', 'companion-card-list');
+  wrap.append(mainSheet.el, personaSheet.el, reflSheet.el, factSheet.el);
 
-  sheet.body.append(
-    row('记忆引擎开关', switchBox, '四层沉淀默认使用轻量/主模型在后台分批运行，不拖慢前台回复。'),
-    row('运行概览', overviewBox),
-    row('常驻重要事项', pinnedBox, '明确要求记住的事项、日期承诺与健康安全边界，不受遗忘衰减影响，到期自动清理。'),
-    row('长期沉淀印象', personaBox, '支持搜索筛选、直接编辑修正、锁定保护（永不自动衰减）、查看历史版本并一键回溯。'),
-    row('近期相处反思', reflBox, '多条原子事实归纳出的模式，经跨时段印证后自动晋升为长期印象。'),
-    row('近期原子事实', factBox, '从对话中提炼的具体事件与偏好，标记来源以防止 AI 自我强化幻觉。'),
-    row('待审记忆矛盾', contraList, '新旧长期印象发生冲突时暂停自动覆盖，交由你决定保留哪一条。'),
-  );
-
+  /* ---------- Renderers ---------- */
   function renderPager(
     container: HTMLElement,
     total: number,
@@ -252,11 +275,12 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     if (total === 0) return;
     const from = page * PAGE_SIZE + 1;
     const to = Math.min(total, (page + 1) * PAGE_SIZE);
-    container.append(ui.h('span', null, `显示第 ${from}–${to} 条，共 ${total} 条`));
+    container.append(ui.h('span', null, `第 ${from}–${to} 条，共 ${total} 条`));
     if (pages > 1) {
-      const btns = ui.h('div', 'companion-inline');
-      const prev = ui.button('上一页', { size: 'sm', onClick: () => onChange(Math.max(0, page - 1)) });
-      const next = ui.button('下一页', { size: 'sm', onClick: () => onChange(Math.min(pages - 1, page + 1)) });
+      const btns = ui.rowbar();
+      btns.style.marginBottom = '0';
+      const prev = outlineButton(ui, '上一页', () => onChange(Math.max(0, page - 1)));
+      const next = outlineButton(ui, '下一页', () => onChange(Math.min(pages - 1, page + 1)));
       prev.disabled = page === 0;
       next.disabled = page >= pages - 1;
       btns.append(prev, ui.h('span', null, `${page + 1} / ${pages}`), next);
@@ -267,44 +291,39 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
   function renderStats(): void {
     if (!snap) return;
     const s = snap.stats;
-    const pills: Array<[string, string]> = [
-      ['对话日志', `${s.journalCount}`],
-      ['活跃/归档事实', `${s.activeFacts} / ${s.archivedFacts}`],
-      ['常驻事项', `${s.livePinned}`],
-      ['活跃反思', `${s.activeReflections}`],
-      ['长期印象', `${s.activePersona}`],
-      ['待审矛盾', `${s.openContradictions}`],
-    ];
-    statsBar.replaceChildren(...pills.map(([k, v]) => {
-      const el = ui.h('span', 'companion-stat-pill');
-      el.append(ui.h('span', null, k), ui.h('strong', null, v));
-      return el;
-    }));
-    timesLine.textContent = `最近反思归纳：${fmtTime(s.lastSynthesisAt)} · 最近反驳巡检：${fmtTime(s.lastRebuttalScanAt)} · 最近每周自省：${fmtTime(s.lastIntrospectionAt)}`;
+    statusPill.textContent = snap.config.enabled ? '运行中' : '已暂停';
+    statusPill.className = snap.config.enabled ? 'pill on' : 'pill off';
+    journalVal.textContent = String(s.journalCount);
+    factsVal.textContent = `${s.activeFacts} / ${s.archivedFacts}`;
+    pinnedVal.textContent = String(s.livePinned);
+    personaVal.textContent = String(s.activePersona);
+    timesNote.textContent = `反思归纳：${fmtTime(s.lastSynthesisAt)} · 反驳巡检：${fmtTime(s.lastRebuttalScanAt)} · 每周自省：${fmtTime(s.lastIntrospectionAt)}`;
+    personaSheet.note.textContent = `${snap.persona.length} 条`;
+    reflSheet.note.textContent = `${snap.reflections.length} 条`;
+    factSheet.note.textContent = `${snap.facts.length} 条`;
   }
 
   function renderPinned(): void {
     pinnedList.replaceChildren();
     const items = snap?.pinned ?? [];
     if (!items.length) {
-      pinnedList.append(ui.placeholder('暂无常驻事项'));
+      pinnedList.append(emptyInline(ui, '暂无常驻事项'));
       return;
     }
     for (const p of items) {
       const item = ui.h('div', 'companion-item-row');
       const head = ui.h('div', 'companion-item-head');
-      const text = ui.h('div', 'companion-item-text', p.text);
       const delBtn = ui.button('删除', {
         size: 'sm',
         variant: 'danger',
         onClick: () => void callAction({ type: 'deletePinned', id: p.id }, [delBtn]),
       });
-      head.append(text, delBtn);
+      head.append(ui.h('div', 'companion-item-text', p.text), delBtn);
       const meta = ui.h('div', 'companion-item-meta');
       meta.append(
-        badge(ui, CAT_LABELS[p.category] ?? p.category, 'accent'),
-        badge(ui, `有效期至 ${p.expiresAt.slice(0, 10)}`),
-        ui.h('span', null, `修订 v${p.rev}`),
+        ui.chip(CAT_LABELS[p.category] ?? p.category, 'accent'),
+        ui.chip(`有效期至 ${p.expiresAt.slice(0, 10)}`),
+        ui.h('span', null, `v${p.rev}`),
       );
       item.append(head, meta);
       pinnedList.append(item);
@@ -320,7 +339,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
       return true;
     });
     if (!filtered.length) {
-      personaList.append(ui.placeholder(all.length ? '没有匹配筛选条件的长期印象' : '尚无长期沉淀印象'));
+      personaList.append(emptyInline(ui, all.length ? '没有匹配筛选条件的长期印象' : '尚无长期沉淀印象'));
       personaPager.replaceChildren();
       return;
     }
@@ -334,12 +353,9 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
       head.append(ui.h('div', 'companion-item-text', entry.text));
 
       const acts = ui.h('div', 'companion-item-actions');
-      const editBtn = ui.button(editingPersonaId === entry.id ? '收起编辑' : '编辑', {
+      const editBtn = ui.button(editingPersonaId === entry.id ? '收起' : '编辑', {
         size: 'sm',
-        onClick: () => {
-          editingPersonaId = editingPersonaId === entry.id ? null : entry.id;
-          renderPersona();
-        },
+        onClick: () => { editingPersonaId = editingPersonaId === entry.id ? null : entry.id; renderPersona(); },
       });
       const lockBtn = ui.button(entry.protected ? '解锁' : '锁定', {
         size: 'sm',
@@ -349,13 +365,10 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
 
       if (entry.versionHistory.length > 0) {
         const verBtn = ui.button(
-          expandedVersionId === entry.id ? '收起历史' : `历史版本 (${entry.versionHistory.length})`,
+          expandedVersionId === entry.id ? '收起历史' : `历史 (${entry.versionHistory.length})`,
           {
             size: 'sm',
-            onClick: () => {
-              expandedVersionId = expandedVersionId === entry.id ? null : entry.id;
-              renderPersona();
-            },
+            onClick: () => { expandedVersionId = expandedVersionId === entry.id ? null : entry.id; renderPersona(); },
           },
         );
         acts.append(verBtn);
@@ -378,20 +391,20 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
       head.append(acts);
 
       const meta = ui.h('div', 'companion-item-meta');
-      meta.append(badge(ui, ENTITY_LABELS[entry.entity] ?? entry.entity, 'accent'));
-      if (entry.protected) meta.append(badge(ui, '已锁定保护', 'warn'));
+      meta.append(ui.chip(ENTITY_LABELS[entry.entity] ?? entry.entity, 'accent'));
+      if (entry.protected) meta.append(ui.chip('已锁定', 'warn'));
       meta.append(
-        ui.h('span', null, `印证 ${entry.reinforcement.toFixed(1)}`),
-        ui.h('span', null, `反驳 ${entry.disputation.toFixed(1)}`),
-        ui.h('span', null, `提及 ${entry.mentionCount} 次`),
-        ui.h('span', null, `更新于 ${fmtTime(entry.updatedAt)}`),
+        ui.h('span', null, `印证 ${entry.reinforcement.toFixed(1)} · 反驳 ${entry.disputation.toFixed(1)} · 提及 ${entry.mentionCount} 次 · ${fmtTime(entry.updatedAt)}`),
       );
       item.append(head, meta);
 
       if (editingPersonaId === entry.id) {
-        const editRow = ui.h('div', 'companion-edit-row');
+        const editBar = ui.rowbar();
+        editBar.style.marginTop = '6px';
+        editBar.style.marginBottom = '0';
         const input = ui.input({ value: entry.text });
-        const saveBtn = ui.button('保存修改', {
+        input.style.flex = '1 1 240px';
+        const saveBtn = ui.button('保存', {
           size: 'sm',
           variant: 'primary',
           onClick: () => {
@@ -400,7 +413,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
             void callAction({ type: 'editPersona', id: entry.id, text: nextText }, [saveBtn, input]).then((ok) => {
               if (ok && !signal.aborted) {
                 editingPersonaId = null;
-                statusLine.textContent = '已更新长期印象（已自动保存旧版至历史记录）。';
+                ui.toast('已更新长期印象（旧版已留存）', 'ok');
                 renderPersona();
               }
             });
@@ -410,31 +423,28 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
           size: 'sm',
           onClick: () => { editingPersonaId = null; renderPersona(); },
         });
-        editRow.append(input, saveBtn, cancelBtn);
-        item.append(editRow);
+        editBar.append(input, saveBtn, cancelBtn);
+        item.append(editBar);
       }
 
       if (expandedVersionId === entry.id && entry.versionHistory.length > 0) {
         const vList = ui.h('div', 'companion-version-list');
         entry.versionHistory.forEach((v, idx) => {
           const vRow = ui.h('div', 'companion-version-item');
-          const vInfo = ui.h('div', null, `v${idx + 1} (${fmtTime(v.replacedAt)}${v.reason ? ` · ${v.reason}` : ''})：${v.text}`);
-          const restoreBtn = ui.button('恢复此版本', {
-            size: 'sm',
-            onClick: () => {
-              void ui.confirm({
-                title: '恢复此历史版本？',
-                body: `当前版本会被保留在历史记录中，内容将切换为：\n\n「${v.text}」`,
-              }).then((yes) => {
-                if (yes) {
-                  void callAction({ type: 'restorePersonaVersion', id: entry.id, versionIndex: idx }, [restoreBtn]).then((ok) => {
-                    if (ok && !signal.aborted) statusLine.textContent = '已恢复历史版本。';
-                  });
-                }
-              });
-            },
+          vRow.append(ui.h('span', null, `v${idx + 1} (${fmtTime(v.replacedAt)}${v.reason ? ` · ${v.reason}` : ''})：${v.text}`));
+          const restoreBtn = outlineButton(ui, '恢复', () => {
+            void ui.confirm({
+              title: '恢复此历史版本？',
+              body: `当前版本会被保留在历史记录中，内容将切换为：\n\n「${v.text}」`,
+            }).then((yes) => {
+              if (yes) {
+                void callAction({ type: 'restorePersonaVersion', id: entry.id, versionIndex: idx }, [restoreBtn]).then((ok) => {
+                  if (ok && !signal.aborted) ui.toast('已恢复历史版本', 'ok');
+                });
+              }
+            });
           });
-          vRow.append(vInfo, restoreBtn);
+          vRow.append(restoreBtn);
           vList.append(vRow);
         });
         item.append(vList);
@@ -451,7 +461,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     const all = snap?.reflections ?? [];
     const filtered = all.filter((r) => reflStatus === 'all' || r.status === reflStatus);
     if (!filtered.length) {
-      reflList.append(ui.placeholder(all.length ? '该状态下暂无反思' : '暂无近期相处反思'));
+      reflList.append(emptyInline(ui, all.length ? '该状态下暂无反思' : '暂无近期相处反思'));
       reflPager.replaceChildren();
       return;
     }
@@ -462,8 +472,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     for (const r of slice) {
       const item = ui.h('div', 'companion-item-row');
       const head = ui.h('div', 'companion-item-head');
-      head.append(ui.h('div', 'companion-item-text', r.text));
-      const supBtn = ui.button('永久压制', {
+      const supBtn = ui.button('压制', {
         size: 'sm',
         variant: 'danger',
         onClick: () => {
@@ -476,15 +485,13 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
           });
         },
       });
-      head.append(supBtn);
-      const st = STATUS_LABELS[r.status] ?? { label: r.status, tone: 'default' as const };
+      head.append(ui.h('div', 'companion-item-text', r.text), supBtn);
+      const st = STATUS_LABELS[r.status] ?? { label: r.status };
       const meta = ui.h('div', 'companion-item-meta');
       meta.append(
-        badge(ui, st.label, st.tone),
-        badge(ui, ENTITY_LABELS[r.entity] ?? r.entity),
-        ui.h('span', null, `用户依据 ${r.userFactCount} · AI自述 ${r.aiFactCount}`),
-        ui.h('span', null, `印证 ${r.reinforcement.toFixed(1)} / 反驳 ${r.disputation.toFixed(1)}`),
-        ui.h('span', null, `对话浮现 ${r.surfacedCount} 次`),
+        ui.chip(st.label, st.tone),
+        ui.chip(ENTITY_LABELS[r.entity] ?? r.entity),
+        ui.h('span', null, `用户 ${r.userFactCount} · AI ${r.aiFactCount} · 印证 ${r.reinforcement.toFixed(1)} / 反驳 ${r.disputation.toFixed(1)} · 浮现 ${r.surfacedCount} 次`),
       );
       item.append(head, meta);
       reflList.append(item);
@@ -502,7 +509,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
       return true;
     });
     if (!filtered.length) {
-      factList.append(ui.placeholder(all.length ? '没有匹配筛选条件的原子事实' : '暂无活跃原子事实'));
+      factList.append(emptyInline(ui, all.length ? '没有匹配筛选条件的原子事实' : '暂无活跃原子事实'));
       factPager.replaceChildren();
       return;
     }
@@ -518,10 +525,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
       const acts = ui.h('div', 'companion-item-actions');
       const editBtn = ui.button(editingFactId === f.id ? '收起' : '编辑', {
         size: 'sm',
-        onClick: () => {
-          editingFactId = editingFactId === f.id ? null : f.id;
-          renderFacts();
-        },
+        onClick: () => { editingFactId = editingFactId === f.id ? null : f.id; renderFacts(); },
       });
       const archBtn = ui.button('归档', {
         size: 'sm',
@@ -532,16 +536,19 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
 
       const meta = ui.h('div', 'companion-item-meta');
       meta.append(
-        badge(ui, f.source === 'user' ? '对方说' : 'AI 自述', f.source === 'user' ? 'accent' : 'default'),
-        badge(ui, `重要度 ${f.importance}/5`),
-        ui.h('span', null, f.eventTime ? `日期 ${f.eventTime}` : `记录于 ${fmtTime(f.createdAt)}`),
+        ui.chip(f.source === 'user' ? '对方说' : 'AI 自述', f.source === 'user' ? 'accent' : undefined),
+        ui.chip(`重要度 ${f.importance}/5`),
+        ui.h('span', null, f.eventTime ? `日期 ${f.eventTime}` : fmtTime(f.createdAt)),
       );
-      if (f.absorbedBy) meta.append(badge(ui, '已纳入反思'));
+      if (f.absorbedBy) meta.append(ui.chip('已纳入反思'));
       item.append(head, meta);
 
       if (editingFactId === f.id) {
-        const editRow = ui.h('div', 'companion-edit-row');
+        const editBar = ui.rowbar();
+        editBar.style.marginTop = '6px';
+        editBar.style.marginBottom = '0';
         const input = ui.input({ value: f.text });
+        input.style.flex = '1 1 240px';
         const saveBtn = ui.button('保存', {
           size: 'sm',
           variant: 'primary',
@@ -551,7 +558,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
             void callAction({ type: 'editFact', id: f.id, text: nextText }, [saveBtn, input]).then((ok) => {
               if (ok && !signal.aborted) {
                 editingFactId = null;
-                statusLine.textContent = '已修正原子事实。';
+                ui.toast('已修正原子事实', 'ok');
                 renderFacts();
               }
             });
@@ -561,8 +568,8 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
           size: 'sm',
           onClick: () => { editingFactId = null; renderFacts(); },
         });
-        editRow.append(input, saveBtn, cancelBtn);
-        item.append(editRow);
+        editBar.append(input, saveBtn, cancelBtn);
+        item.append(editBar);
       }
 
       factList.append(item);
@@ -574,18 +581,14 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
   function renderContradictions(): void {
     contraList.replaceChildren();
     const items = snap?.contradictions ?? [];
-    if (!items.length) {
-      contraList.append(ui.placeholder('当前没有待处理的记忆矛盾'));
-      return;
-    }
+    contraRow.hidden = items.length === 0;
     for (const c of items) {
       const item = ui.h('div', 'companion-item-row');
       const head = ui.h('div', 'companion-item-head');
       const desc = ui.h('div', 'companion-item-text', `旧：「${c.existingText}」\n新：「${c.candidateText}」`);
       const acts = ui.h('div', 'companion-item-actions');
-      const keepOld = ui.button('保留旧的', {
-        size: 'sm',
-        onClick: () => void callAction({ type: 'resolveContradiction', id: c.id, keep: 'existing' }, [keepOld, takeNew]),
+      const keepOld = outlineButton(ui, '保留旧的', () => {
+        void callAction({ type: 'resolveContradiction', id: c.id, keep: 'existing' }, [keepOld, takeNew]);
       });
       const takeNew = ui.button('采纳新的', {
         size: 'sm',
@@ -595,10 +598,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
       acts.append(keepOld, takeNew);
       head.append(desc, acts);
       const meta = ui.h('div', 'companion-item-meta');
-      meta.append(
-        badge(ui, ENTITY_LABELS[c.entity] ?? c.entity, 'warn'),
-        ui.h('span', null, c.reason || '新旧印象冲突'),
-      );
+      meta.append(ui.chip(ENTITY_LABELS[c.entity] ?? c.entity, 'warn'), ui.h('span', null, c.reason || '新旧印象冲突'));
       item.append(head, meta);
       contraList.append(item);
     }
@@ -612,15 +612,10 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     memEnabled.setChecked(next.config.enabled);
     memPowerful.setChecked(next.config.powerfulMemory);
     memPassive.setChecked(next.config.passiveTurnRecall);
-    if (editingPersonaId && !next.persona.some((e) => e.id === editingPersonaId)) {
-      editingPersonaId = null;
-    }
-    if (editingFactId && !next.facts.some((f) => f.id === editingFactId)) {
-      editingFactId = null;
-    }
+    if (editingPersonaId && !next.persona.some((e) => e.id === editingPersonaId)) editingPersonaId = null;
+    if (editingFactId && !next.facts.some((f) => f.id === editingFactId)) editingFactId = null;
     renderStats();
     renderPinned();
-    // Avoid clobbering active inline edit input during background polls; always re-render after explicit actions
     if (forceRender || !editingPersonaId) renderPersona();
     renderReflections();
     if (forceRender || !editingFactId) renderFacts();
@@ -628,14 +623,17 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
   }
 
   return {
-    el: sheet.el,
+    el: wrap,
     async sync(): Promise<void> {
       if (inFlightActions > 0) return;
       try {
         const next = await invokePanel<MemoryWorkshopSnapshot>(BRAIN_PAGE, 'memory', 'snapshot', [], opts);
         if (!signal.aborted && inFlightActions === 0) applySnapshot(next);
       } catch (err) {
-        if (!signal.aborted) statusLine.textContent = `记忆数据加载失败：${errText(err)}`;
+        if (!signal.aborted) {
+          statusLine.classList.add('bad');
+          statusLine.textContent = `记忆加载失败：${errText(err)}`;
+        }
       }
     },
   };

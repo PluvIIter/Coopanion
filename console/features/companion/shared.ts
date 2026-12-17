@@ -1,9 +1,13 @@
-/** Shared UI helpers for the dedicated 「情感与记忆」 page. */
+/** Shared native UI helpers for 「情感与记忆」 (`#/companion`) and 「辅助模型」 (`#/models`). */
 import type { WebUi } from 'cortico/web/shared/client-panel.ts';
 
 export const BRAIN_PAGE = 'world:companion-brain';
 
-export type RowBuilder = (label: string, control: HTMLElement, hint?: string | string[]) => HTMLElement;
+export type RowBuilder = (
+  label: string,
+  control: HTMLElement,
+  hint?: string | HTMLElement | readonly string[],
+) => HTMLElement;
 
 export function makeRowBuilder(ui: WebUi): RowBuilder {
   return (label, control, hint) => {
@@ -11,9 +15,14 @@ export function makeRowBuilder(ui: WebUi): RowBuilder {
     r.append(ui.h('div', 'companion-label', label));
     const ctrl = ui.h('div', 'companion-control');
     ctrl.append(control);
-    const hints = Array.isArray(hint) ? hint : hint ? [hint] : [];
-    for (const h of hints) {
-      if (h) ctrl.append(ui.h('div', 'companion-hint-line', h));
+    if (hint) {
+      if (typeof hint === 'string') {
+        ctrl.append(ui.h('p', 'home-note', hint));
+      } else if (Array.isArray(hint)) {
+        for (const h of hint) if (h) ctrl.append(ui.h('p', 'home-note', h));
+      } else {
+        ctrl.append(hint as HTMLElement);
+      }
     }
     r.append(ctrl);
     return r;
@@ -37,9 +46,20 @@ export function fmtTime(iso: string | null | undefined): string {
   });
 }
 
-export function badge(ui: WebUi, text: string, tone: 'default' | 'accent' | 'warn' | 'danger' = 'default'): HTMLElement {
-  const cls = tone === 'default' ? 'companion-badge' : `companion-badge is-${tone}`;
-  return ui.h('span', cls, text);
+/** Compact left-aligned empty state for form rows (avoids centered 30px `.placeholder` voids). */
+export function emptyInline(ui: WebUi, text: string): HTMLElement {
+  return ui.h('div', 'companion-empty-inline', text);
+}
+
+/** Outlined secondary button for standalone actions inside rowbars. */
+export function outlineButton(
+  ui: WebUi,
+  label: string,
+  onClick: () => void,
+): HTMLButtonElement {
+  const btn = ui.button(label, { size: 'sm', onClick });
+  btn.classList.add('companion-btn-outline');
+  return btn;
 }
 
 /** Runs an async action while locking the triggering button(s) against double-click. */

@@ -76,11 +76,12 @@ const fromFeature = (feature: FrameworkFeature, group: Entry['group'], basic = f
 
 /** The rail's entries in order. */
 export const ENTRIES: readonly Entry[] = [
-  fromPage(homePage), fromPage(petPage), fromPage(companionPage), fromPage(tiersPage),
+  fromPage(homePage), fromPage(petPage), fromPage(companionPage),
   fromPage(dressPage), fromPage(voicePage),
   fromFeature(promptsFeature, 'primary', true), fromPage(usagePage), fromPage(chatPage),
-  // 模型供应商 keeps the providers page's own name
+  // 模型供应商 keeps the providers page's own name; 辅助模型 sits alongside it in advanced mode
   fromFeature(providersFeature, 'integrations'),
+  { route: tiersPage.route, label: tiersPage.label, icon: tiersPage.icon, basic: false, group: 'integrations', page: tiersPage },
   fromFeature(traceFeature, 'diagnostics'), fromFeature(coreFeature, 'diagnostics'),
   fromFeature(worldsFeature, 'world-root', true),
 ];

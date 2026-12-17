@@ -82,7 +82,7 @@ const zh = {
   panHint: '声音偏向 Coo 所在的一侧，关闭后居中播放。',
   speechTitle: '说话声',
   speech: '念出气泡文字',
-  speechHint: '每个字念成一个短音节，代替「说话」类音效；「说话」类关掉时不出声。',
+  speechHint: '每个字念成一个短音节，代替「说话」类音效；「说话」类关掉时不出声。若在「语音」页开启真实人声播报（TTS），将优先播放人声。',
   speechPitch: '音高',
   speechSpeed: '语速',
   speechPitchLevels: { low: '低', mid: '中', high: '高', custom: '自定义' } as Record<string, string>,

@@ -335,9 +335,17 @@ async function mount(ctx: PageContext): Promise<void> {
     requestMode('advanced');
     ctx.router.navigate(['providers']);
   }, opts);
+  const tiersLink = ui.h('a', 'home-link', '辅助模型（记忆 / 向量）');
+  tiersLink.href = '#/models';
+  tiersLink.addEventListener('click', (e) => {
+    if (readMode() === 'advanced') return;
+    e.preventDefault();
+    requestMode('advanced');
+    ctx.router.navigate(['models']);
+  }, opts);
   const links = ui.rowbar();
   links.classList.add('home-links');
-  links.append(getKey, regionLink, ui.h('span', 'grow'), otherLink);
+  links.append(getKey, regionLink, ui.h('span', 'grow'), tiersLink, otherLink);
   model.body.append(need, picker, keyRow, urlRow, geminiRow, quota, links, modelMsg);
   root.append(model.el);
 
