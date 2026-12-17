@@ -140,6 +140,12 @@ class CoreHost extends EventEmitter {
         void this.opts.vision.captureClip(msg).then((res) => {
           try { child.send({ type: 'companion:vision-clip', id: msg.id, ...res }); } catch { /* channel closing */ }
         });
+      } else if (msg?.type === 'companion:tts-chunk' && this.opts.tts) {
+        this.opts.tts.enqueueChunk(msg);
+      } else if (msg?.type === 'companion:tts-stop' && this.opts.tts) {
+        this.opts.tts.stop(msg.generationId);
+      } else if (msg?.type === 'companion:tts-dispose' && this.opts.tts) {
+        this.opts.tts.dispose();
       } else if (msg?.type === 'companion:language') {
         this.emit('language', msg.language);
       } else if (msg?.type === 'companion:auto-update' && typeof msg.enabled === 'boolean') {

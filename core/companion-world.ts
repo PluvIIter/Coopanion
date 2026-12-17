@@ -35,6 +35,7 @@ import {
 } from 'companion-proactive';
 import type { CompanionBrainBridge } from './persona.ts';
 import type { ScreenVisionConfig, ScreenVisionController } from './screen-vision.ts';
+import type { TtsConfig, TtsEngine } from './tts-engine.ts';
 
 export const COMPANION_BRAIN_ID = 'companion-brain';
 
@@ -124,6 +125,8 @@ export interface CompanionBrainAssembly {
   focusBus?: FocusSignalBus;
   /** Optional read-only screen vision & rolling video buffer controller (Phase 2B). */
   vision?: ScreenVisionController;
+  /** Optional low-latency streaming TTS engine (Phase 2D). */
+  tts?: TtsEngine;
   /** Optional Layer 0 auxiliary tiers RPC (decouples `#/models` from `NoticeWorld`). */
   tiers?: {
     get: () => unknown;
@@ -286,10 +289,13 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     }
 
     if (sawTouch && userUtterances.length === 0) {
+      this.a.tts?.interrupt();
       this.proactive.noteUserEngagement();
     }
 
     if (userUtterances.length > 0) {
+      // Instant 0ms TTS interruption the moment the user speaks or types
+      this.a.tts?.interrupt();
       // If a deferred proactive event was already rendered into this exact batch alongside user input,
       // arm directive-only validation (`mixedWithUser: true`) so user replies are NEVER blocked by proactive anti-repeat
       // and are still recorded as `engaged: true`!
@@ -350,6 +356,8 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       this.proactive.confirmPendingDelivery(clean);
     }
     this.memory.recordAssistantTurn(clean, toolName, !isPureProactive);
+    // Stream natural voice synthesis non-blockingly when TTS is enabled
+    this.a.tts?.speak(script);
   }
 
   /** Resets per-batch proactive state cleanly at turn/batch end and triggers due extraction AFTER assistant finishes replying. */
@@ -464,6 +472,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         { id: 'expression', title: '表达与防崩', getMethods: ['snapshot'] },
         { id: 'proactive', title: '主动陪伴', getMethods: ['status'] },
         ...(this.a.vision ? [{ id: 'vision', title: '屏幕视觉', getMethods: ['status'] }] : []),
+        ...(this.a.tts ? [{ id: 'tts', title: '语音合成', getMethods: ['status'] }] : []),
         ...(this.a.tiers ? [{ id: 'tiers', title: '辅助模型', getMethods: ['get'] }] : []),
       ],
       invoke: async (panel, method, args) => this.invokePanel(panel, method, args),
@@ -616,6 +625,24 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           frameCount: res.frames?.length ?? 0,
           error: res.error,
         };
+      }
+      throw new Error(`no method ${method}`);
+    }
+    if (panel === 'tts' && this.a.tts) {
+      if (method === 'status') return this.a.tts.getStatus();
+      if (method === 'save') {
+        const st = this.a.tts.updateConfig((args[0] ?? {}) as Partial<TtsConfig> & { apiKey?: string; clearApiKey?: boolean });
+        await this.a.tts.flush();
+        return st;
+      }
+      if (method === 'preview') {
+        const sample = typeof args[0] === 'string' ? args[0] : undefined;
+        const draft = args[1] && typeof args[1] === 'object' ? (args[1] as Partial<TtsConfig> & { apiKey?: string }) : undefined;
+        return this.a.tts.preview(sample, draft);
+      }
+      if (method === 'stop') {
+        this.a.tts.interrupt();
+        return this.a.tts.getStatus();
       }
       throw new Error(`no method ${method}`);
     }

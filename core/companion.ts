@@ -97,6 +97,7 @@ import { setManualProxy } from './system-proxy.ts';
 import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
 import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
+import { createElectronTtsTransport, TtsEngine } from './tts-engine.ts';
 import { pomodoroWorldDefinition } from './plugins/pomodoro-world.ts';
 import { webSearchWorldDefinition, type ProviderCredentialSnapshot } from './plugins/web-search-world.ts';
 import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
@@ -560,6 +561,7 @@ export async function main(): Promise<void> {
   desktopSensors.start();
   const focusBus = new FocusSignalBus();
   const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport());
+  const ttsEngine = new TtsEngine({ deployDir, transport: createElectronTtsTransport() });
   const isVoiceActive = () => {
     const voice = (pet as DesktopPetWorld | null)?.voiceState() as {
       enabled?: boolean;
@@ -574,6 +576,7 @@ export async function main(): Promise<void> {
     tiers: tiersRpc,
     focusBus,
     vision: screenVision,
+    tts: ttsEngine,
     canDeliverProactive: () => {
       const petSt = (pet as DesktopPetWorld | null)?.petState();
       return !(bus?.isPaused() ?? true)
@@ -769,6 +772,7 @@ export async function main(): Promise<void> {
     try {
       desktopSensors.stop();
       screenVision.stop();
+      await ttsEngine.stop();
       const report = await bot.shutdown(reason);
       await Promise.all([tierStore.flush(), screenVision.flush()]);
       await coo?.flushCommits(5_000);

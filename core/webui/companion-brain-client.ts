@@ -195,12 +195,44 @@ const visionPanel: WebUiPanel = {
   },
 };
 
+const ttsPanel: WebUiPanel = {
+  mount(ctx) {
+    const card = ctx.ui.sheet({
+      title: '语音合成 (TTS)',
+      desc: '低延迟流式切句并发语音合成（支持 OpenAI 兼容中转 / 本地 GPT-SoVITS・Fish-Speech 网关与免费 Edge-TTS）。',
+    });
+    const summary = ctx.ui.msgline('正在加载语音合成状态…');
+    card.body.append(jumpBar(ctx, summary, '打开「情感与记忆」配置', '#/companion'));
+    ctx.root.appendChild(card.el);
+
+    const refresh = async () => {
+      try {
+        const st = await ctx.invoke<{
+          config?: { mode?: string; openai?: { voice?: string }; edge?: { voice?: string } };
+        }>('status');
+        if (ctx.signal.aborted) return;
+        const m = st?.config?.mode;
+        summary.textContent = m === 'openai_compat'
+          ? `OpenAI 兼容接口（音色：${st?.config?.openai?.voice || '默认'}）`
+          : m === 'edge_tts'
+            ? `免费 Edge-TTS（音色：${st?.config?.edge?.voice || '晓晓'}）`
+            : '语音合成已关闭（使用桌宠默认音效）';
+      } catch {
+        if (!ctx.signal.aborted) summary.textContent = '语音合成模块已挂载，可点击右侧按钮进行试听与配置。';
+      }
+    };
+    void refresh();
+    ctx.interval(() => { if (!ctx.root.ownerDocument.hidden) void refresh(); }, 10000);
+  },
+};
+
 const bundle: WebUiClientBundle = {
   panels: {
     memory: memoryPanel,
     expression: expressionPanel,
     proactive: proactivePanel,
     vision: visionPanel,
+    tts: ttsPanel,
     tiers: tiersPanel,
   },
 };

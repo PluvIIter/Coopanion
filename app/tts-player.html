@@ -1,0 +1,87 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>TTS Audio Player</title></head>
+<body>
+<script>
+(() => {
+  const api = window.ttsPlayer;
+  if (!api) return;
+
+  let currentGen = 0;
+  let nextSeq = 0;
+  let playing = false;
+  let currentAudio = null;
+  let currentUrl = null;
+  const pending = new Map();
+
+  function cleanupAudio() {
+    if (currentAudio) {
+      try { currentAudio.pause(); currentAudio.src = ''; } catch {}
+      currentAudio = null;
+    }
+    if (currentUrl) {
+      try { URL.revokeObjectURL(currentUrl); } catch {}
+      currentUrl = null;
+    }
+    playing = false;
+  }
+
+  function base64ToBlobUrl(b64, mime) {
+    const raw = atob(b64);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    return URL.createObjectURL(new Blob([bytes], { type: mime || 'audio/mpeg' }));
+  }
+
+  function pump() {
+    if (playing) return;
+    const item = pending.get(nextSeq);
+    if (!item) return;
+    pending.delete(nextSeq);
+    nextSeq += 1;
+
+    playing = true;
+    const gen = currentGen;
+    const url = base64ToBlobUrl(item.audioBase64, item.mime);
+    currentUrl = url;
+    const audio = new Audio(url);
+    audio.volume = Math.max(0.05, Math.min(1, Number(item.volume) || 0.85));
+    currentAudio = audio;
+
+    const done = () => {
+      if (gen !== currentGen) return;
+      cleanupAudio();
+      pump();
+    };
+    audio.onended = done;
+    audio.onerror = done;
+    audio.play().catch(done);
+  }
+
+  api.onStop((payload) => {
+    const gen = Number(payload?.generationId) || (currentGen + 1);
+    if (gen >= currentGen) {
+      currentGen = gen;
+      nextSeq = 0;
+      pending.clear();
+      cleanupAudio();
+    }
+  });
+
+  api.onChunk((chunk) => {
+    if (!chunk || typeof chunk.audioBase64 !== 'string') return;
+    const gen = Number(chunk.generationId) || 0;
+    if (gen < currentGen) return;
+    if (gen > currentGen) {
+      currentGen = gen;
+      nextSeq = 0;
+      pending.clear();
+      cleanupAudio();
+    }
+    pending.set(Number(chunk.seq) || 0, chunk);
+    pump();
+  });
+})();
+</script>
+</body>
+</html>
