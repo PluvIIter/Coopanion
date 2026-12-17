@@ -634,8 +634,6 @@ body.desk .floor{display:none}
 @keyframes hs-out{to{transform:translateY(8px) scale(.6); opacity:0}}
 :where(:root[data-motion="low"]) {.head-slider{animation:none}}
 
-.fireworks{position:absolute; pointer-events:none}
-
 /* ---------- motion levels: motion-level.js writes data-motion on the root (the settings window's 动态效果, `window.motion`) ---------- */
 /* medium and low: nothing overshoots, and the decoration goes: the dialog's card hops and Persona icons' gestures, the chosen
    pill's bump, the hover buttons' icon tricks and the dress button's show, the bump after a send; the look wheel settles without overshoot */

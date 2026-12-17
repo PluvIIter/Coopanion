@@ -69,14 +69,15 @@ afterEach(() => {
   vi.useRealTimers();
   rmSync(root, { recursive: true, force: true });
 });
-const start = (enabled = AUTO_UPDATE_DEFAULT) => {
+const start = (enabled = true) => {
   controller = manageUpdates(updater, { enabled, tell: (step) => steps.push(step) });
   return controller;
 };
 
 describe('automatic updates', () => {
-  it('downloads by default and installs once on quit, preserving the restart choice', async () => {
-    const run = start();
+  it('defaults to disabled in custom builds and installs once on quit when enabled, preserving the restart choice', async () => {
+    expect(AUTO_UPDATE_DEFAULT).toBe(false);
+    const run = start(true);
     await expect.poll(() => run.hasUpdate()).toBe(true);
     expect(steps.map((s) => s.phase)).toEqual(['downloading', 'ready']);
     expect(run.installOnQuit(true)).toBe(true);

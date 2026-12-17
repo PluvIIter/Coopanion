@@ -1,23 +1,133 @@
 /**
  * Console panel bundle for `world:companion-brain` (`memory`, `expression`, `proactive`),
  * built by `scripts/stage.ts` into `build/panels/companion-brain/`.
+ *
+ * Displays live real-time metrics from each subsystem AND provides a direct one-click
+ * navigation button into the dedicated 「情感与记忆」 (`#/companion`) sidebar page.
  */
 import type { WebUiClientBundle, WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 
-function summaryPanel(title: string, desc: string): WebUiPanel {
-  return {
-    mount(ctx) {
-      const card = ctx.ui.sheet({ title, desc });
-      ctx.root.appendChild(card.el);
+function jumpBar(
+  ctx: Parameters<WebUiPanel['mount']>[0],
+  summaryEl: HTMLElement,
+  buttonLabel: string,
+  targetHash: string,
+): HTMLElement {
+  const bar = ctx.ui.h('div', 'companion-panel-jump');
+  const goBtn = ctx.ui.button(buttonLabel, {
+    size: 'sm',
+    variant: 'primary',
+    onClick: () => {
+      const win = ctx.root.ownerDocument.defaultView;
+      if (win) win.location.hash = targetHash;
     },
-  };
+  });
+  bar.append(summaryEl, goBtn);
+  return bar;
 }
+
+const memoryPanel: WebUiPanel = {
+  mount(ctx) {
+    const card = ctx.ui.sheet({
+      title: '记忆工坊',
+      desc: '四层科学记忆引擎（日志 → 原子事实 → 反思 → 长期印象 / 常驻事项 / Git 快照）。',
+    });
+    const summary = ctx.ui.msgline('正在加载实时记忆概览…');
+    card.body.append(jumpBar(ctx, summary, '打开「情感与记忆」管理页', '#/companion'));
+    ctx.root.appendChild(card.el);
+
+    const refresh = async () => {
+      try {
+        const snap = await ctx.invoke<{
+          config?: { enabled?: boolean; powerfulMemory?: boolean };
+          stats?: {
+            journalCount?: number;
+            activeFacts?: number;
+            livePinned?: number;
+            activeReflections?: number;
+            activePersona?: number;
+            openContradictions?: number;
+          };
+        }>('snapshot');
+        if (ctx.signal.aborted) return;
+        const s = snap?.stats;
+        const on = snap?.config?.enabled !== false ? '运行中' : '已暂停';
+        summary.textContent = s
+          ? `状态：${on} · 日志 ${s.journalCount ?? 0} · 事实 ${s.activeFacts ?? 0} · 常驻 ${s.livePinned ?? 0} · 反思 ${s.activeReflections ?? 0} · 印象 ${s.activePersona ?? 0} · 待审矛盾 ${s.openContradictions ?? 0}`
+          : `状态：${on}`;
+      } catch {
+        if (!ctx.signal.aborted) summary.textContent = '记忆工坊已挂载，可点击右侧按钮进入完整管理页。';
+      }
+    };
+    void refresh();
+    ctx.interval(() => void refresh(), 8000);
+  },
+};
+
+const expressionPanel: WebUiPanel = {
+  mount(ctx) {
+    const card = ctx.ui.sheet({
+      title: '表达与防崩',
+      desc: '64 条内置中英文反套话规则、口头禅雷达、用户禁令与代码核验行为自省。',
+    });
+    const summary = ctx.ui.msgline('正在加载表达守护状态…');
+    card.body.append(jumpBar(ctx, summary, '打开「情感与记忆」配置', '#/companion'));
+    ctx.root.appendChild(card.el);
+
+    const refresh = async () => {
+      try {
+        const snap = await ctx.invoke<{
+          directives?: unknown[];
+          avoidPhrases?: unknown[];
+          behaviorNotes?: unknown[];
+          slopStats?: { activeTotal?: number; builtinTotal?: number; customTotal?: number };
+        }>('snapshot');
+        if (ctx.signal.aborted) return;
+        summary.textContent = `反套话启用 ${snap?.slopStats?.activeTotal ?? 0} 条 · 用户禁令 ${snap?.directives?.length ?? 0} 条 · 规避口头禅 ${snap?.avoidPhrases?.length ?? 0} 个 · 自省提醒 ${snap?.behaviorNotes?.length ?? 0} 条`;
+      } catch {
+        if (!ctx.signal.aborted) summary.textContent = '表达守卫已挂载，可点击右侧按钮进行管理。';
+      }
+    };
+    void refresh();
+    ctx.interval(() => void refresh(), 8000);
+  },
+};
+
+const proactivePanel: WebUiPanel = {
+  mount(ctx) {
+    const card = ctx.ui.sheet({
+      title: '主动陪伴',
+      desc: '免打扰时段、全屏避让、隐私边界、指数退避冷却与三层防复读门控。',
+    });
+    const summary = ctx.ui.msgline('正在加载主动陪伴状态…');
+    card.body.append(jumpBar(ctx, summary, '打开「情感与记忆」配置', '#/companion'));
+    ctx.root.appendChild(card.el);
+
+    const refresh = async () => {
+      try {
+        const st = await ctx.invoke<{
+          config?: { enabled?: boolean; privacyMode?: boolean };
+          unansweredStreak?: number;
+          effectiveCooldownMinutes?: number;
+        }>('status');
+        if (ctx.signal.aborted) return;
+        const on = st?.config?.enabled ? '已开启' : '已关闭';
+        const priv = st?.config?.privacyMode ? '隐私模式开' : '前台标题感知开';
+        summary.textContent = `主动陪伴：${on}（${priv}）· 连续未回复 ${st?.unansweredStreak ?? 0} 次 · 当前冷却 ${st?.effectiveCooldownMinutes ?? 0} 分钟`;
+      } catch {
+        if (!ctx.signal.aborted) summary.textContent = '主动陪伴引擎已挂载，可点击右侧按钮进行管理。';
+      }
+    };
+    void refresh();
+    ctx.interval(() => void refresh(), 8000);
+  },
+};
 
 const bundle: WebUiClientBundle = {
   panels: {
-    memory: summaryPanel('记忆工坊', '四层科学记忆工坊（常驻事项、长期印象、矛盾仲裁与即时整理）请在「习惯 → 情感与记忆」页操作。'),
-    expression: summaryPanel('表达与防崩', '反套话重写、口头禅雷达、行为自省与用户禁令请在「习惯 → 情感与记忆」页配置。'),
-    proactive: summaryPanel('主动陪伴', '主动搭话门控、隐私模式与免打扰时段请在「习惯 → 情感与记忆」页配置。'),
+    memory: memoryPanel,
+    expression: expressionPanel,
+    proactive: proactivePanel,
   },
 };
 

@@ -135,8 +135,43 @@ const alarmsPanel: WebUiPanel = {
 const tiersSummaryPanel: WebUiPanel = {
   mount(ctx) {
     const { ui, root } = ctx;
-    const card = ui.sheet({ title: '辅助模型与向量', desc: '辅助模型（记忆整理 / 轻量判定 / 在线向量）请在「习惯 → 辅助模型」页进行配置与测试。' });
+    const card = ui.sheet({
+      title: '辅助模型与在线向量',
+      desc: '记忆整理（memory）、轻量判定（recognition）与可选在线向量模型（embedding）配置与草稿连通测试。',
+    });
+    const summary = ui.msgline('正在加载辅助模型配置…');
+    const bar = ui.h('div', 'companion-panel-jump');
+    const goBtn = ui.button('打开「辅助模型」配置页', {
+      size: 'sm',
+      variant: 'primary',
+      onClick: () => {
+        const win = root.ownerDocument.defaultView;
+        if (win) win.location.hash = '#/models';
+      },
+    });
+    bar.append(summary, goBtn);
+    card.body.append(bar);
     root.appendChild(card.el);
+
+    const refresh = async () => {
+      try {
+        const view = await ctx.invoke<{
+          primary?: { available?: boolean; model?: string };
+          memory?: { mode?: string; model?: string };
+          recognition?: { mode?: string; model?: string };
+          embedding?: { enabled?: boolean; model?: string };
+        }>('get');
+        if (ctx.signal.aborted) return;
+        const mem = view?.memory?.mode === 'custom' ? `自定义(${view.memory.model || '未填'})` : '跟随主模型';
+        const rec = view?.recognition?.mode === 'custom' ? `自定义(${view.recognition.model || '未填'})` : '跟随主模型';
+        const emb = view?.embedding?.enabled ? `在线向量(${view.embedding.model || '未填'})` : '纯 BM25';
+        summary.textContent = `记忆整理：${mem} · 轻量判定：${rec} · 检索模式：${emb}`;
+      } catch {
+        if (!ctx.signal.aborted) summary.textContent = '可点击右侧按钮前往「辅助模型」页配置与测试。';
+      }
+    };
+    void refresh();
+    ctx.interval(() => void refresh(), 8000);
   },
 };
 

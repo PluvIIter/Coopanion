@@ -1,0 +1,60 @@
+/**
+ * Dedicated top-level sidebar page: 「情感与记忆」 (`#/companion`)
+ * Hosts the four full-featured emotional companion tabs cleanly separated from 「习惯」:
+ * 1. 记忆工坊 (Memory Workshop)
+ * 2. 表达与防崩 (Expression Guard)
+ * 3. 主动陪伴 (Proactive Engine)
+ * 4. 工作区快照与回滚 (Git Snapshots)
+ */
+import type { Page, PageContext } from '../../base/page.ts';
+import { sectionTabs } from '../../base/ui/section-tabs.ts';
+import { intro } from '../intro.ts';
+import { buildExpressionTab } from './expression-tab.ts';
+import { buildMemoryTab } from './memory-tab.ts';
+import { buildProactiveTab } from './proactive-tab.ts';
+import { makeRowBuilder } from './shared.ts';
+import { buildSnapshotsTab } from './snapshots-tab.ts';
+
+async function mount(ctx: PageContext): Promise<void> {
+  const { ui, root, signal } = ctx;
+  root.classList.add('home', 'companion-brain-page');
+
+  const heading = intro(ui, '情感与记忆', {
+    desc: '四层科学记忆工坊、去 AI 味表达防崩体系、多级门控主动陪伴与工作区 Git 安全快照。',
+  });
+  root.append(heading);
+
+  const row = makeRowBuilder(ui);
+  const memoryTab = buildMemoryTab(ctx, row);
+  const expressionTab = buildExpressionTab(ctx, row);
+  const proactiveTab = buildProactiveTab(ctx, row);
+  const snapshotsTab = buildSnapshotsTab(ctx, row, () => memoryTab.sync());
+
+  root.append(memoryTab.el, expressionTab.el, proactiveTab.el, snapshotsTab.el);
+
+  heading.append(sectionTabs(root.ownerDocument, signal, root, [
+    { value: 'memory', label: '记忆工坊', el: memoryTab.el },
+    { value: 'expression', label: '表达与防崩', el: expressionTab.el },
+    { value: 'proactive', label: '主动陪伴', el: proactiveTab.el },
+    { value: 'snapshots', label: '快照与回滚', el: snapshotsTab.el },
+  ]).el);
+
+  const syncAll = async () => {
+    await Promise.all([
+      memoryTab.sync(),
+      expressionTab.sync(),
+      proactiveTab.sync(),
+      snapshotsTab.sync(),
+    ]);
+  };
+
+  await syncAll();
+  ctx.lifecycle.interval(() => void syncAll(), 6000);
+}
+
+export const companionPage: Page = {
+  route: 'companion',
+  label: '情感与记忆',
+  icon: 'sparkles',
+  mount,
+};

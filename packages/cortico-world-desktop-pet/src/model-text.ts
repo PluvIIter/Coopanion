@@ -42,9 +42,6 @@ type NotAsked = 'unavailable' | 'timeout' | 'no';
  */
 export type NoPortrait = 'tab' | 'hidden' | 'no-body' | 'capture' | 'timeout' | 'gone';
 
-/** The `pet_act` word for the fireworks behind the bot, taken only in the turn the New Year event reaches it. */
-export const FIREWORKS_WORD = 'fireworks_2027';
-
 const zh = {
   /** Locale of the weekday in an event's time stamp. */
   dateLocale: 'zh-CN',
@@ -80,12 +77,6 @@ const zh = {
   /** The body as the prompt and the figure events describe it: name, looks, picked options. */
   body: (name: string, about: string, picks: string[]) => `${name},${about}${picks.length ? `(${picks.join(',')})` : ''}`,
   pick: (axis: string, option: string) => `${axis}:${option}`,
-
-  /** The `[holiday]` events, by the holidays of `HOLIDAYS` in world.ts. */
-  holiday: {
-    christmas: '[holiday] 今天是圣诞节。',
-    newYear2027: `[holiday] 今天是 2027 年元旦。想庆祝的话,可以用你们熟悉的方式说声新年快乐,也可以继续眼前的事。这一轮可以让身后升起写着「2027」的烟花,动作词是 ${FIREWORKS_WORD},只能放一次。`,
-  },
 
   /** Follows the across share in `at` for a body that stands off the floor: how far down it is (0% the top). */
   downAt: (y: string) => `,纵向 ${y}`,
@@ -232,11 +223,6 @@ const en: typeof zh = {
   lookNow: (body) => `You now look like this: ${body}.`,
   body: (name, about, picks) => `${name}, ${about}${picks.length ? ` (${picks.join(', ')})` : ''}`,
   pick: (axis, option) => `${axis}: ${option}`,
-
-  holiday: {
-    christmas: '[holiday] Today is Christmas Day.',
-    newYear2027: `[holiday] Today is New Year's Day 2027. If you feel like celebrating together, say happy New Year in the way you two know, or carry on with what you were doing. During this turn you can have fireworks rise behind you that spell out 2027, with the action word ${FIREWORKS_WORD}; they play once.`,
-  },
 
   downAt: (y) => ` (${y} down)`,
   walkArrived: (at) => `Arrived at ${at} across the screen.`,
