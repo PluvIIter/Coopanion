@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
-import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
+import { describeTools, type WorldContext, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
 import { CompanionEnvStore, FileWriteQueue, stripThinkingBlocks, truncateToTokens } from 'companion-runtime';
 
 export const WEB_SEARCH_WORLD_ID = 'web-search';
@@ -146,22 +146,26 @@ function isPrivateIpv4(a: number, b: number): boolean {
     || (a === 100 && b >= 64 && b <= 127);
 }
 
-/** Rejects private/loopback hosts for `web_fetch` SSRF protection (while allowing valid public IPv6 literals). */
+/** Rejects private/loopback hosts for `web_fetch` SSRF protection (strips trailing dots & blocks special-use IPv6 prefixes). */
 export function isPublicHttpUrl(raw: string): boolean {
   let u: URL;
   try { u = new URL(raw); } catch { return false; }
   const proto = u.protocol.toLowerCase();
   if (proto !== 'http:' && proto !== 'https:') return false;
   if (u.username || u.password) return false;
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  // Strip brackets and trailing DNS root dots (`localhost.` / `host.local.`) so FQDN form never bypasses local checks
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!host || host === 'localhost' || host.endsWith('.localhost') || /\.(local|lan|internal|home\.arpa)$/.test(host)) return false;
   const v4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
   if (v4) {
     return !isPrivateIpv4(Number(v4[1]), Number(v4[2]));
   }
   if (host.includes(':')) {
-    if (host === '::' || host === '::1' || /^f[cd]/i.test(host) || /^fe[89ab]/i.test(host)) return false;
-    // Block IPv4-mapped IPv6 (`::ffff:127.0.0.1` or normalized `::ffff:7f00:1`)
+    // Reject loopback, unspecified, ULA (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8)
+    if (host === '::' || host === '::1' || /^f[cd]/i.test(host) || /^fe[89a-f]/i.test(host) || /^ff/i.test(host)) return false;
+    // Block NAT64 (64:ff9b::/96, 64:ff9b:1::/48), discard (100::/64), and 6to4 (2002::/16) which can tunnel private IPv4
+    if (/^64:ff9b:/i.test(host) || /^100:/i.test(host) || /^2002:/i.test(host)) return false;
+    // Block IPv4-mapped IPv6 (`::ffff:127.0.0.1` or normalized `::ffff:7f00:1`) unless the mapped IPv4 is public
     if (host.startsWith('::ffff:')) {
       const tail = host.slice('::ffff:'.length);
       const mappedV4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(tail);
@@ -173,6 +177,8 @@ export function isPublicHttpUrl(raw: string): boolean {
       }
       return false;
     }
+    // Block deprecated IPv4-compatible (`::127.0.0.1` / `::7f00:1`) and any `::` leading unspecified/0000::/8 prefix
+    if (host.startsWith('::') || /^0{1,4}:/.test(host)) return false;
     return /^[0-9a-f:]+$/.test(host);
   }
   return host.includes('.');
@@ -182,11 +188,13 @@ function stripModelsPrefix(model: string): string {
   return model.trim().replace(/^models\//i, '');
 }
 
-function geminiSearchThinkingConfig(model: string): Record<string, unknown> {
+/** Returns `thinkingConfig` ONLY for Gemini 2.5 / 3 / 4 thinking-capable models (omitted for 2.0 / 1.5 models which reject it with 400). */
+function geminiSearchThinkingConfig(model: string): Record<string, unknown> | undefined {
   const bare = stripModelsPrefix(model);
   if (/(?:^|\/)gemini-2\.5-pro/i.test(bare)) return { thinkingBudget: 128 };
-  if (/(?:^|\/)gemini-2\./i.test(bare)) return { thinkingBudget: 0 };
-  return { thinkingLevel: 'low' };
+  if (/(?:^|\/)gemini-2\.5/i.test(bare)) return { thinkingBudget: 0 };
+  if (/(?:^|\/)gemini-[34]/i.test(bare)) return { thinkingLevel: 'low' };
+  return undefined;
 }
 
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
@@ -296,13 +304,20 @@ export class WebSearchWorld implements World {
   private config: WebSearchConfig;
   private readonly fetchImpl: typeof fetch;
 
-  constructor(private readonly a: WebSearchWorldAssembly) {
+  constructor(
+    private readonly a: WebSearchWorldAssembly,
+    private readonly worldCtx?: Pick<WorldContext<WorldSection>, 'cfg' | 'persist' | 'restart'>,
+  ) {
     const dir = join(a.deployDir, 'plugins');
     mkdirSync(dir, { recursive: true });
     this.cfgFile = join(dir, 'web-search.json');
     this.envStore = a.envStore ?? new CompanionEnvStore(a.deployDir);
     this.fetchImpl = a.fetchImpl ?? fetch;
     this.config = this.loadConfig();
+  }
+
+  private isEnabled(): boolean {
+    return this.worldCtx ? this.worldCtx.cfg.enabled : this.config.enabled;
   }
 
   private loadConfig(): WebSearchConfig {
@@ -413,7 +428,7 @@ export class WebSearchWorld implements World {
     const primG = this.a.readGeminiEndpoint();
     const primD = this.a.readDeepSeekEndpoint();
     return {
-      config: structuredClone(this.config),
+      config: { ...structuredClone(this.config), enabled: this.isEnabled() },
       primaryGeminiReady: Boolean(primG?.baseUrl && primG.model && primG.apiKey),
       primaryGeminiModel: primG?.model ?? '',
       primaryDeepSeekReady: Boolean(primD?.baseUrl && primD.model && primD.apiKey),
@@ -428,12 +443,15 @@ export class WebSearchWorld implements World {
   }
 
   updateConfig(patch: WebSearchConfigPatch): { status: WebSearchStatusView; toolsChanged: boolean } {
-    const prevEnabled = this.config.enabled;
+    const prevEnabled = this.isEnabled();
     const next = this.mergeConfig(this.config, patch, true);
     if (patch.secrets) this.updateSecrets(patch.secrets);
     this.config = next;
+    if (typeof patch.enabled === 'boolean' && this.worldCtx && patch.enabled !== this.worldCtx.cfg.enabled) {
+      this.worldCtx.persist({ enabled: patch.enabled });
+    }
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
-    return { status: this.getStatus(), toolsChanged: prevEnabled !== next.enabled };
+    return { status: this.getStatus(), toolsChanged: prevEnabled !== this.isEnabled() };
   }
 
   private resolveGeminiCreds(cfg = this.config, draftSecrets?: WebSearchConfigPatch['secrets']): ProviderCredentialSnapshot | null {
@@ -506,6 +524,7 @@ export class WebSearchWorld implements World {
     }
     const modelId = stripModelsPrefix(creds.model);
     const url = `${creds.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(modelId)}:generateContent`;
+    const thinking = geminiSearchThinkingConfig(modelId);
     const body = {
       contents: [{
         role: 'user',
@@ -514,7 +533,7 @@ export class WebSearchWorld implements World {
       tools: [{ googleSearch: {} }],
       generationConfig: {
         maxOutputTokens: 2048,
-        thinkingConfig: geminiSearchThinkingConfig(modelId),
+        ...(thinking ? { thinkingConfig: thinking } : {}),
       },
     };
     const res = await this.fetchImpl(url, {
@@ -738,6 +757,7 @@ export class WebSearchWorld implements World {
           const prompt = focus?.trim()
             ? `请阅读网页 ${cleanUrl}，围绕「${focus.trim()}」提取关键要点（不超过 500 字）。`
             : `请阅读网页 ${cleanUrl} 并用简明中文总结核心内容（不超过 500 字）。`;
+          const thinking = geminiSearchThinkingConfig(modelId);
           const res = await this.fetchImpl(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': creds.apiKey },
@@ -746,7 +766,7 @@ export class WebSearchWorld implements World {
               tools: [{ urlContext: {} }],
               generationConfig: {
                 maxOutputTokens: 2048,
-                thinkingConfig: geminiSearchThinkingConfig(modelId),
+                ...(thinking ? { thinkingConfig: thinking } : {}),
               },
             }),
             signal: sig,
@@ -812,7 +832,7 @@ export class WebSearchWorld implements World {
   }
 
   tools(): ToolDef[] {
-    if (!this.config.enabled) return [];
+    if (!this.isEnabled()) return [];
     return [
       {
         ...WEB_SEARCH_TOOL_DECL,
@@ -847,7 +867,10 @@ export class WebSearchWorld implements World {
         if (method === 'save') {
           const { status, toolsChanged } = this.updateConfig((args[0] ?? {}) as WebSearchConfigPatch);
           await Promise.all([this.writer.flush(), this.envStore.flush()]);
-          if (toolsChanged) void this.a.reloadPrefix().catch(() => {});
+          if (toolsChanged) {
+            if (this.worldCtx) await this.worldCtx.restart().catch(() => {});
+            else void this.a.reloadPrefix().catch(() => {});
+          }
           return status;
         }
         if (method === 'test') {
@@ -887,7 +910,7 @@ export function webSearchWorldDefinition(assembly: WebSearchWorldAssembly): Worl
     id: WEB_SEARCH_WORLD_ID,
     label: '联网搜索',
     defaults: () => ({ enabled: true }),
-    create: () => new WebSearchWorld(assembly),
+    create: (ctx) => new WebSearchWorld(assembly, ctx),
     describe: DESCRIBE,
   };
 }

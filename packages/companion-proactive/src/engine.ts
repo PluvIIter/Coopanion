@@ -699,6 +699,10 @@ export class ProactiveEngine {
     const candidate = this.selectCandidate(nowMs, opts.force, scene);
     if (!candidate) return { ok: false, reasonCode: 'no_candidate', scene: scene.scene };
 
+    // Re-check after async AI classification in case a concurrent triggerNow() entered in-flight
+    if (this.inFlight || this.hasPendingDelivery()) {
+      return { ok: false, reasonCode: 'in_flight', scene: scene.scene };
+    }
     this.inFlight = true;
     const expectedSeq = this.engagementSeq;
     try {

@@ -477,6 +477,13 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           description: '动态注入四层科学记忆（常驻承诺、长期印象、反思）与表达守则（用户禁令、口头禅规避、行为提醒）。',
           path: ENV_PROMPT_PATH,
           role: 'envPrompt',
+          vars: [
+            {
+              name: 'brain.section',
+              description: '当前待注入的长期记忆与表达守则段落；无条目时为空。',
+              multiline: true,
+            },
+          ],
         },
       ],
       panels: [

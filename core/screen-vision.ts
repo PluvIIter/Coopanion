@@ -318,10 +318,14 @@ export class ScreenVisionController {
       sensitivePatterns: patch.sensitivePatterns !== undefined ? sanitizePatterns(patch.sensitivePatterns) : this.config.sensitivePatterns,
     };
     this.config = next;
-    // Explicit user config change resets error backoff so re-enabling retries immediately
+    // Explicit user config change resets error backoff & forces re-sync if recorder wasn't actually running
+    const shouldForceResync = !this.recorderRunning || this.recorderError !== null;
     this.consecutiveErrors = 0;
     this.retryAfterMs = 0;
     this.recorderError = null;
+    if (shouldForceResync && next.rollingVideoEnabled) {
+      this.lastRecorderKey = '';
+    }
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
     const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}`;
     return { config: this.getConfig(), toolsChanged: prevTools !== nextTools };

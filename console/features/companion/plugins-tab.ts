@@ -260,7 +260,7 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
     size: 'sm',
     variant: 'primary',
     onClick: () => {
-      if (dExtraIn.value.trim()) {
+      if (currentEngine === 'deepseek_search' && dExtraIn.value.trim()) {
         try {
           const parsed = JSON.parse(dExtraIn.value.trim());
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -288,7 +288,7 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
   const testSearchBtn = ui.button('测试联网搜索', {
     size: 'sm',
     onClick: () => {
-      if (dExtraIn.value.trim()) {
+      if (currentEngine === 'deepseek_search' && dExtraIn.value.trim()) {
         try {
           const parsed = JSON.parse(dExtraIn.value.trim());
           if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {

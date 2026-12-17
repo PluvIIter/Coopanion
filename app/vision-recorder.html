@@ -12,6 +12,7 @@
   let canvasEl = null;
   // Staggered dual-recorder slots (A & B offset by durationSec/2) rotated strictly by actual slot age
   const slots = [null, null]; // each: { rec, chunks, startedAt, mime }
+  const slotRestartTimers = [null, null];
   let staggerTimer = null;
   let rotateTimer = null;
   let frameTimer = null;
@@ -76,6 +77,10 @@
   }
 
   function stopSlotImmediate(idx) {
+    if (slotRestartTimers[idx]) {
+      clearTimeout(slotRestartTimers[idx]);
+      slotRestartTimers[idx] = null;
+    }
     const s = slots[idx];
     slots[idx] = null;
     if (!s) return;
@@ -147,7 +152,7 @@
   }
 
   function startSlot(idx, seq) {
-    if (!stream || seq !== configSeq) return;
+    if (!stream || seq !== configSeq) return false;
     stopSlotImmediate(idx);
     const mime = pickMime();
     const chunks = [];
@@ -169,10 +174,35 @@
       };
       rec.start(1000);
       slots[idx] = { rec, chunks, startedAt, mime };
+      return true;
     } catch (err) {
       stopStreamAndTimers();
       api.reportState({ running: false, error: String(err) });
+      return false;
     }
+  }
+
+  /** Restarts a consumed slot while preserving dual-slot half-cycle stagger when the sibling slot is young. */
+  function scheduleSlotRestartAfterCapture(idx, seq) {
+    if (seq !== configSeq || !stream) return;
+    const otherIdx = idx === 0 ? 1 : 0;
+    const sibling = slots[otherIdx];
+    const halfMs = Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2));
+    if (sibling && sibling.rec.state === 'recording') {
+      const siblingAge = Date.now() - sibling.startedAt;
+      if (siblingAge < halfMs * 0.6) {
+        if (slotRestartTimers[idx]) clearTimeout(slotRestartTimers[idx]);
+        const delayMs = Math.max(1_000, halfMs - siblingAge);
+        slotRestartTimers[idx] = setTimeout(() => {
+          slotRestartTimers[idx] = null;
+          void enqueueOp(() => {
+            if (seq === configSeq && stream && !slots[idx]) startSlot(idx, seq);
+          });
+        }, delayMs);
+        return;
+      }
+    }
+    startSlot(idx, seq);
   }
 
   /** Rotates ONLY slots whose actual recording age has reached `durationSec`, preserving true stagger even after on-demand `captureClip`. */
@@ -261,7 +291,7 @@
         return;
       }
 
-      startSlot(0, seq);
+      if (!startSlot(0, seq)) return;
       grabKeyframe();
       const halfMs = Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2));
       const frameStepMs = Math.max(2_000, Math.round((cfg.durationSec * 1000) / 5));
@@ -319,13 +349,13 @@
           if (bestIdx >= 0 && bestElapsedMs >= 2500) {
             video = await finishSlot(bestIdx);
             storeClipIfBetter(video);
-            if (seq === configSeq && stream) startSlot(bestIdx, seq);
+            if (seq === configSeq && stream) scheduleSlotRestartAfterCapture(bestIdx, seq);
           } else if (lastCompletedClip && now - lastCompletedClip.capturedAt <= cfg.durationSec * 2500) {
             video = lastCompletedClip;
           } else if (bestIdx >= 0) {
             video = await finishSlot(bestIdx);
             storeClipIfBetter(video);
-            if (seq === configSeq && stream) startSlot(bestIdx, seq);
+            if (seq === configSeq && stream) scheduleSlotRestartAfterCapture(bestIdx, seq);
           }
         }
 

@@ -175,4 +175,16 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
 
     await brain.stop();
   });
+
+  it('declares envPrompt template vars matching envPromptVars()', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-brain-vars-'));
+    dirs.push(dir);
+    const tierStore = new TierSettingsStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
+    const client = new AuxiliaryModelClient({ store: tierStore, primaryInvoker: async () => ({ text: '', model: '', promptTokens: 0, completionTokens: 0 }) });
+    const brain = new CompanionBrainWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
+
+    const doc = brain.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
+    const declared = (doc?.vars ?? []).map((v) => v.name);
+    expect(declared).toEqual(Object.keys(brain.envPromptVars()));
+  });
 });

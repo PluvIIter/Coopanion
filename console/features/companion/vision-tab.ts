@@ -277,7 +277,11 @@ export function buildVisionTab(ctx: PageContext, row: RowBuilder): VisionTabHand
       banner.textContent = `按需截屏：${st.config.screenVisionEnabled ? '已开启' : '已关闭'} · 环形录屏异常（${st.recorderError}）`;
     } else {
       const recText = st.config.rollingVideoEnabled
-        ? (st.recorderActive ? `环形录屏运行中（${st.config.videoDurationSec}s @ ${st.config.videoFps}fps）` : `环形录屏暂挂（${st.pausedReason ?? '等待就绪'}）`)
+        ? (st.recorderActive
+            ? (st.recorderRunning === false
+                ? `环形录屏启动中（${st.config.videoDurationSec}s @ ${st.config.videoFps}fps）`
+                : `环形录屏运行中（${st.config.videoDurationSec}s @ ${st.config.videoFps}fps）`)
+            : `环形录屏暂挂（${st.pausedReason ?? '等待就绪'}）`)
         : '环形录屏已关闭';
       banner.textContent = `按需截屏：${st.config.screenVisionEnabled ? '已开启' : '已关闭'} · ${recText}`;
     }

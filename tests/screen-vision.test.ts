@@ -211,6 +211,11 @@ describe('Phase 2B: ScreenVisionController & CompanionBrainWorld visual tools', 
     stormVision.syncRecorderState({ privacyMode: false, isAway: false, windowInfo: gameWin });
     expect(configureCalls).toBe(1);
 
+    // Explicit user config save after recorder error clears lastRecorderKey so next sync retries configureRecorder
+    stormVision.updateConfig({ screenVisionEnabled: true });
+    stormVision.syncRecorderState({ privacyMode: false, isAway: false, windowInfo: gameWin });
+    expect(configureCalls).toBe(2);
+
     // Disabling rollingVideoEnabled sends `enabled: false` once and clears `isRecorderNeededOrRunning()` so 1 Hz polling stops
     stormVision.updateConfig({ rollingVideoEnabled: false });
     stormVision.syncRecorderState({ privacyMode: false, isAway: false, windowInfo: gameWin });

@@ -192,4 +192,77 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     expect(nextDay.week.focusedMinutes).toBe(25);
     await pomo.stop();
   });
+
+  it('blocks trailing-dot localhost & non-global IPv6 SSRF, omits thinkingConfig on Gemini 2.0, and syncs enabled via worldCtx', async () => {
+    // Trailing-dot FQDN & special IPv6 ranges must all be rejected
+    expect(isPublicHttpUrl('http://localhost.:17788/api/status')).toBe(false);
+    expect(isPublicHttpUrl('http://printer.local./status')).toBe(false);
+    expect(isPublicHttpUrl('http://[::7f00:1]/')).toBe(false);
+    expect(isPublicHttpUrl('http://[64:ff9b::7f00:1]/')).toBe(false);
+    expect(isPublicHttpUrl('http://[2002:7f00:1::]/')).toBe(false);
+    expect(isPublicHttpUrl('http://[ff02::1]/')).toBe(false);
+    expect(isPublicHttpUrl('http://[fe80::1]/')).toBe(false);
+    expect(isPublicHttpUrl('http://[fc00::1]/')).toBe(false);
+
+    const dir = mkdtempSync(join(tmpdir(), 'companion-r3-2c-'));
+    dirs.push(dir);
+    let currentModel = 'gemini-2.0-flash';
+    const capturedGenConfigs: Array<Record<string, unknown>> = [];
+    const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      capturedGenConfigs.push((body.generationConfig ?? {}) as Record<string, unknown>);
+      return new Response(JSON.stringify({
+        candidates: [{ content: { parts: [{ text: 'ok' }] } }],
+      }), { status: 200 });
+    }) as typeof fetch;
+
+    const searchCfg = { enabled: true };
+    let searchRestarts = 0;
+    const search = new WebSearchWorld({
+      deployDir: dir,
+      readGeminiEndpoint: () => ({ baseUrl: 'https://relay.gemini.test/v1beta', model: currentModel, apiKey: 'gk-test' }),
+      readDeepSeekEndpoint: () => null,
+      reloadPrefix: async () => {},
+      fetchImpl: fakeFetch,
+    }, {
+      cfg: searchCfg,
+      persist: (patch) => { Object.assign(searchCfg, patch); },
+      restart: async () => { searchRestarts += 1; },
+    });
+
+    // Gemini 2.0 omits thinkingConfig; Gemini 2.5 Flash sets budget 0; Gemini 2.5 Pro sets budget 128
+    await search.search('test 2.0');
+    expect(capturedGenConfigs[0]).not.toHaveProperty('thinkingConfig');
+    currentModel = 'gemini-2.5-flash';
+    await search.search('test 2.5 flash');
+    expect(capturedGenConfigs[1]?.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    currentModel = 'gemini-2.5-pro';
+    await search.search('test 2.5 pro');
+    expect(capturedGenConfigs[2]?.thinkingConfig).toEqual({ thinkingBudget: 128 });
+
+    // Toggling enabled via panel RPC syncs to Cortico worldCtx.persist + worldCtx.restart
+    await search.webUi().invoke!('search', 'save', [{ enabled: false }]);
+    expect(searchCfg.enabled).toBe(false);
+    expect(searchRestarts).toBe(1);
+    expect(search.tools()).toEqual([]);
+    await search.stop();
+
+    // Same single-source-of-truth enabled sync for PomodoroWorld
+    const pomoCfg = { enabled: true };
+    let pomoRestarts = 0;
+    const pomo = new PomodoroWorld({
+      deployDir: dir,
+      focusBus: new FocusSignalBus(),
+      reloadPrefix: async () => {},
+    }, {
+      cfg: pomoCfg,
+      persist: (patch) => { Object.assign(pomoCfg, patch); },
+      restart: async () => { pomoRestarts += 1; },
+    });
+    await pomo.webUi().invoke!('pomodoro', 'save', [{ enabled: false }]);
+    expect(pomoCfg.enabled).toBe(false);
+    expect(pomoRestarts).toBe(1);
+    expect(pomo.tools()).toEqual([]);
+    await pomo.stop();
+  });
 });

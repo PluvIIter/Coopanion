@@ -602,9 +602,11 @@ export class TtsEngine {
             try { abort.abort(); } catch { /* ignore */ }
           }
         } finally {
-          this.activeWorkers = Math.max(0, this.activeWorkers - 1);
-          if (gen === this.generationId && this.activeWorkers === 0 && this.pendingSentences.length === 0) {
-            this.synthesizing = false;
+          if (gen === this.generationId) {
+            this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+            if (this.activeWorkers === 0 && this.pendingSentences.length === 0) {
+              this.synthesizing = false;
+            }
           }
         }
       })();
@@ -714,6 +716,7 @@ export class TtsEngine {
     this.readyChunks.clear();
     this.nextEnqueueSeq = 0;
     this.nextEmitSeq = 0;
+    this.activeWorkers = 0;
     this.lastChunkEmittedAt = 0;
     this.synthesizing = false;
     this.playbackActive = false;

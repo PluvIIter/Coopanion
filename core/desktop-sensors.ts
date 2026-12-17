@@ -386,6 +386,8 @@ export function createDesktopSensors(): DesktopSensors {
 
     // 2. DirectInput / legacy winmm `joyGetPosEx` (always polled so signatures stay current and never spike on release)
     if (api.joyGetPosEx) {
+      // Center deadzone (±4096 around 32768) + centered quantization prevents ±1 LSB resting ADC noise from resetting AFK
+      const quantAxis = (raw: number): number => (Math.abs(raw - 32768) < 4096 ? 16 : ((raw + 1024) >>> 11));
       const joyBuf = Buffer.alloc(52);
       for (let i = 0; i < 4; i++) {
         try {
@@ -393,13 +395,12 @@ export function createDesktopSensors(): DesktopSensors {
           joyBuf.writeUInt32LE(52, 0); // dwSize
           joyBuf.writeUInt32LE(JOY_RETURNALL, 4); // dwFlags
           if (api.joyGetPosEx(i, joyBuf) === 0) {
-            // Unsigned quantized analog axes to avoid resting stick drift noise, keep exact button bitmask (offset 32)
-            const x = joyBuf.readUInt32LE(8) >>> 11;
-            const y = joyBuf.readUInt32LE(12) >>> 11;
-            const z = joyBuf.readUInt32LE(16) >>> 11;
-            const r = joyBuf.readUInt32LE(20) >>> 11;
-            const u = joyBuf.readUInt32LE(24) >>> 11;
-            const v = joyBuf.readUInt32LE(28) >>> 11;
+            const x = quantAxis(joyBuf.readUInt32LE(8));
+            const y = quantAxis(joyBuf.readUInt32LE(12));
+            const z = quantAxis(joyBuf.readUInt32LE(16));
+            const r = quantAxis(joyBuf.readUInt32LE(20));
+            const u = quantAxis(joyBuf.readUInt32LE(24));
+            const v = quantAxis(joyBuf.readUInt32LE(28));
             const buttons = joyBuf.readUInt32LE(32);
             const pov = joyBuf.readUInt32LE(40);
             const sig = `${x}:${y}:${z}:${r}:${u}:${v}:${buttons}:${pov}`;

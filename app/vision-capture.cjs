@@ -33,6 +33,9 @@ function createVisionCapture(opts = {}) {
   let disposed = false;
   let lastConfig = null;
   let activeSourceId = null;
+  let activeDisplayId = null;
+  let pendingDisplayId = null;
+  let pendingDisplayHits = 0;
   let displayFollowTimer = null;
   let configSeq = 0;
   let state = { running: false, error: null };
@@ -99,11 +102,23 @@ function createVisionCapture(opts = {}) {
     }
   }
 
+  function getCursorDisplayId() {
+    try {
+      const pt = screen.getCursorScreenPoint();
+      const d = screen.getDisplayNearestPoint(pt) || screen.getPrimaryDisplay();
+      return d ? String(d.id) : null;
+    } catch {
+      return null;
+    }
+  }
+
   function clearDisplayFollowTimer() {
     if (displayFollowTimer) {
       clearInterval(displayFollowTimer);
       displayFollowTimer = null;
     }
+    pendingDisplayId = null;
+    pendingDisplayHits = 0;
   }
 
   function destroyRecorder(error = null) {
@@ -112,6 +127,7 @@ function createVisionCapture(opts = {}) {
     win = null;
     winReady = false;
     activeSourceId = null;
+    activeDisplayId = null;
     setState({ running: false, error });
     if (target && !target.isDestroyed()) {
       try { target.destroy(); } catch { /* ignore */ }
@@ -125,15 +141,42 @@ function createVisionCapture(opts = {}) {
 
   function ensureDisplayFollowTimer() {
     if (displayFollowTimer) return;
-    // Only active while rolling video is ON; switches recorder cleanly if user moves to another monitor
+    // Only active while rolling video is ON; switches recorder cleanly after sustained multi-monitor focus change
     displayFollowTimer = setInterval(() => {
       if (disposed || !win || win.isDestroyed() || !winReady || !lastConfig?.enabled) {
         clearDisplayFollowTimer();
         return;
       }
+      // Skip desktopCapturer enumeration completely on single-monitor setups or while a clip capture is in flight
+      let displays;
+      try { displays = screen.getAllDisplays(); } catch { return; }
+      if (!Array.isArray(displays) || displays.length <= 1 || pendingClips.size > 0) {
+        pendingDisplayId = null;
+        pendingDisplayHits = 0;
+        return;
+      }
+      const curDisplayId = getCursorDisplayId();
+      if (!curDisplayId || curDisplayId === activeDisplayId) {
+        pendingDisplayId = null;
+        pendingDisplayHits = 0;
+        return;
+      }
+      // Debounce across 2 consecutive ticks (10s) so brief cursor crossings never flush the 15s RAM ring buffer
+      if (curDisplayId === pendingDisplayId) {
+        pendingDisplayHits += 1;
+      } else {
+        pendingDisplayId = curDisplayId;
+        pendingDisplayHits = 1;
+      }
+      if (pendingDisplayHits < 2) return;
       const seq = configSeq;
+      const targetDisplayId = curDisplayId;
       void pickActiveSourceId().then((nextId) => {
         if (disposed || seq !== configSeq || !win || win.isDestroyed() || !winReady || !lastConfig?.enabled) return;
+        if (pendingClips.size > 0) return;
+        activeDisplayId = targetDisplayId;
+        pendingDisplayId = null;
+        pendingDisplayHits = 0;
         if (nextId && nextId !== activeSourceId) {
           activeSourceId = nextId;
           try { win.webContents.send('vision:config', { ...lastConfig, sourceId: nextId }); } catch { /* ignore */ }
@@ -158,6 +201,9 @@ function createVisionCapture(opts = {}) {
       return;
     }
     activeSourceId = sourceId;
+    activeDisplayId = getCursorDisplayId();
+    pendingDisplayId = null;
+    pendingDisplayHits = 0;
     try {
       win.webContents.send('vision:config', { ...cfg, sourceId });
       ensureDisplayFollowTimer();
@@ -207,6 +253,7 @@ function createVisionCapture(opts = {}) {
         win = null;
         winReady = false;
         activeSourceId = null;
+        activeDisplayId = null;
         if (state.running) setState({ running: false, error: state.error });
       });
       void w.loadFile(join(__dirname, 'vision-recorder.html')).catch(() => {

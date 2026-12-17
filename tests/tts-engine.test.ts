@@ -177,4 +177,50 @@ describe('Phase 2D: Streaming TTS Engine', () => {
     await engine.stop();
     await failEngine.stop();
   });
+
+  it('never deadlocks or corrupts worker count when interrupt() + speak() happen while 2 workers are in-flight', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-tts-r3-'));
+    dirs.push(dir);
+    const emitted: Array<{ generationId: number; seq: number; text: string }> = [];
+    const transport: TtsPlaybackTransport = {
+      enqueueChunk: (c) => emitted.push({
+        generationId: c.generationId,
+        seq: c.seq,
+        text: Buffer.from(c.audioBase64, 'base64').toString('utf8'),
+      }),
+      stop: () => {},
+      dispose: () => {},
+    };
+
+    const engine = new TtsEngine({
+      deployDir: dir,
+      transport,
+      edgeSynthesizer: async (text, opts) => {
+        // Simulate old workers that ignore abort for a brief moment before resolving/rejecting
+        await new Promise<void>((resolve) => {
+          const t = setTimeout(resolve, text.includes('旧') ? 35 : 10);
+          opts.signal?.addEventListener('abort', () => {
+            clearTimeout(t);
+            // Delay settlement slightly to verify old-gen finally does not decrement new-gen activeWorkers
+            setTimeout(resolve, 20);
+          }, { once: true });
+        });
+        return { bytes: Buffer.from(text), mime: 'audio/mpeg' };
+      },
+    });
+    engine.updateConfig({ mode: 'edge_tts' });
+
+    // Start 2 concurrent workers (fills maxWorkers = 2)
+    engine.speak('旧第一句。旧第二句。');
+    // Immediately interrupt and speak a new generation while both old workers are still settling
+    engine.interrupt();
+    engine.speak('新第三句。新第四句。');
+    await new Promise((r) => setTimeout(r, 90));
+
+    expect(emitted.map((e) => e.text)).toEqual(['新第三句。', '新第四句。']);
+    expect(emitted[0]!.generationId).toBe(emitted[1]!.generationId);
+    expect(engine.getStatus().speaking).toBe(false);
+
+    await engine.stop();
+  });
 });

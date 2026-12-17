@@ -179,6 +179,7 @@ function connect() {
     ws = null;
     stopMic();
     talkKeyDown = false;
+    setExternalTtsSpeaking(false);
     // a key let go of while the World was away never reports its release
     pauseHeld = false;
     // the World gave up on these steps when the page went; it asks again once the page is back
@@ -490,6 +491,7 @@ function applyPrefs(p) {
   if (typeof p.passWhenFullscreen === 'boolean') host?.passWhenFullscreen?.(p.passWhenFullscreen);
   if (typeof p.overTaskbar === 'boolean') host?.overTaskbar?.(p.overTaskbar);
   if (typeof p.hideFromCapture === 'boolean') host?.hideFromCapture?.(p.hideFromCapture);
+  if (typeof p.externalTtsSpeaking === 'boolean') setExternalTtsSpeaking(p.externalTtsSpeaking);
   if (typeof p.clickThrough === 'boolean') { prefs.clickThrough = p.clickThrough; host?.clickThrough?.(p.clickThrough); }
   if (Array.isArray(p.hoverButtons)) prefs.hoverButtons = p.hoverButtons.filter((id) => typeof id === 'string' && id in ACTIONS);
   if (p.bot) { prefs.bot = p.bot; if (!menu.hidden && !menu.querySelector('.m-rail.confirm')) renderMenuRail(); }
@@ -832,8 +834,8 @@ function stepDialog(dt) {
     if (it.i < 0 || it.beatDone) {
       if (it.beatDone) {
         if (held) it.holdUntil += dt;
-        // Keep the final speech bubble visible while external TTS voice is still reading aloud
-        if (externalTtsSpeaking && !it.rush && it.i === it.beats.length - 1) {
+        // Keep the final speech bubble visible while external TTS voice is still reading aloud (only when no next bubble/ask is queued!)
+        if (externalTtsSpeaking && !it.rush && queue.length === 0 && it.i === it.beats.length - 1) {
           it.holdUntil = Math.max(it.holdUntil, T + 0.5);
         }
         // a question or guide card waiting behind the line ends a fixed hold where the automatic one would

@@ -433,6 +433,7 @@ async function mount(ctx: PageContext): Promise<void> {
     // only an endpoint already in use or saved on disk has a key to keep
     if (!key && !canKeepSavedKey()) { keyInput.focus(); return; }
     save.disabled = true;
+    const seq = pickSeq;
     try {
       testing();
       const r = await connectVendor(call, vendor, key, modelInput.value, region, {
@@ -446,21 +447,26 @@ async function mount(ctx: PageContext): Promise<void> {
           urlContext: urlContextSw.checked,
         } : {}),
       });
-      if (r.ok) {
-        keyInput.value = '';
-        savedHasSecret = true;
-        keyInput.placeholder = S.keepKey;
-        urlDirty = false;
-        protoDirty = false;
-        reasoningDirty = false;
-        geminiDirty = false;
+      if (signal.aborted) return;
+      if (seq === pickSeq) {
+        if (r.ok) {
+          keyInput.value = '';
+          savedHasSecret = true;
+          keyInput.placeholder = S.keepKey;
+          urlDirty = false;
+          protoDirty = false;
+          reasoningDirty = false;
+          geminiDirty = false;
+        }
+        showTest(r);
+        if (r.ok) modelMsg.textContent = S.started;
       }
-      showTest(r);
-      if (r.ok) modelMsg.textContent = S.started;
       await refreshModel();
     } catch (err) {
-      modelMsg.textContent = '';
-      problem(save, errText(err));
+      if (seq === pickSeq) {
+        modelMsg.textContent = '';
+        problem(save, errText(err));
+      }
     } finally {
       save.disabled = false;
     }

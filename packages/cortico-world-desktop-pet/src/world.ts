@@ -414,6 +414,8 @@ export class DesktopPetWorld implements World {
   private windowHost: WindowHost | null = null;
   /** The tray's "click through": every click passes through the pet window. Not saved: it lasts until the Core stops. */
   private clickThrough = false;
+  /** Mirrored external TTS audio playback state so reconnecting pet pages resync cleanly. */
+  private externalTtsSpeaking = false;
   private readonly store: RuntimeStore;
   private funasr: SherpaAsr | null = null;
   private whisper: SherpaAsr | null = null;
@@ -663,6 +665,7 @@ export class DesktopPetWorld implements World {
 
   /** Drives live lip-sync & bubble hold on the pet page while external TTS audio is actively playing. */
   setExternalTtsSpeaking(speaking: boolean): void {
+    this.externalTtsSpeaking = speaking;
     this.server.sendPet({ t: 'tts-speaking', speaking });
   }
 
@@ -1049,6 +1052,7 @@ export class DesktopPetWorld implements World {
       passWhenFullscreen: this.cfg.window.passWhenFullscreen,
       overTaskbar: this.cfg.window.overTaskbar,
       hideFromCapture: this.cfg.window.hideFromCapture || this.opts.forceHideFromCapture?.() === true,
+      externalTtsSpeaking: this.externalTtsSpeaking,
       clickThrough: this.clickThrough,
       language: this.appLanguage,
       user: this.userName,
