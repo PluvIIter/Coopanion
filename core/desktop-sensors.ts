@@ -99,6 +99,11 @@ function loadWin32(): Win32Api | null {
     const koffi = requireKoffi();
     const user32 = koffi.load('user32.dll');
     const kernel32 = koffi.load('kernel32.dll');
+    // Opt into Per-Monitor V2 DPI awareness so GetWindowRect / GetMonitorInfoW return matching physical pixels on multi-DPI setups
+    try {
+      const setDpi = user32.func('int __stdcall SetProcessDpiAwarenessContext(intptr_t value)') as (ctx: number) => number;
+      setDpi(-4); // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    } catch { /* ignore on older Windows builds or if already set */ }
     let queryNotif: Win32Api['SHQueryUserNotificationState'];
     try {
       const shell32 = koffi.load('shell32.dll');
@@ -347,9 +352,18 @@ export function createDesktopSensors(): DesktopSensors {
     }
   };
 
+  const recordActiveSecond = (nowMs: number) => {
+    const bucket = Math.floor(nowMs / 1000);
+    if (bucket === lastSampledBucket) return;
+    lastSampledBucket = bucket;
+    activeSeconds.push(nowMs);
+    while (activeSeconds.length > 0 && nowMs - activeSeconds[0]! > 120_000) {
+      activeSeconds.shift();
+    }
+  };
+
   const pollGamepads = (api: Win32Api, nowMs: number): boolean => {
     let sawChange = false;
-    let xinputConnected = false;
 
     // 1. XInput (Xbox / Steam Input / DS4Windows controllers 0..3)
     if (api.XInputGetState) {
@@ -357,7 +371,6 @@ export function createDesktopSensors(): DesktopSensors {
       for (let i = 0; i < 4; i++) {
         try {
           if (api.XInputGetState(i, stateBuf) === 0) {
-            xinputConnected = true;
             const packet = stateBuf.readUInt32LE(0);
             const prev = lastXInputPackets.get(i);
             if (prev !== undefined && prev !== packet) {
@@ -371,10 +384,10 @@ export function createDesktopSensors(): DesktopSensors {
       }
     }
 
-    // 2. DirectInput / legacy winmm `joyGetPosEx` fallback when no XInput controller is connected
-    if (!xinputConnected && api.joyGetPosEx) {
+    // 2. DirectInput / legacy winmm `joyGetPosEx` (runs whenever XInput saw no change so idle virtual Xbox pads never mask a DualSense/Switch/fightstick)
+    if (!sawChange && api.joyGetPosEx) {
       const joyBuf = Buffer.alloc(52);
-      for (let i = 0; i < 2; i++) {
+      for (let i = 0; i < 4; i++) {
         try {
           joyBuf.fill(0);
           joyBuf.writeUInt32LE(52, 0); // dwSize
@@ -385,9 +398,11 @@ export function createDesktopSensors(): DesktopSensors {
             const y = joyBuf.readUInt32LE(12) >> 11;
             const z = joyBuf.readUInt32LE(16) >> 11;
             const r = joyBuf.readUInt32LE(20) >> 11;
+            const u = joyBuf.readUInt32LE(24) >> 11;
+            const v = joyBuf.readUInt32LE(28) >> 11;
             const buttons = joyBuf.readUInt32LE(32);
             const pov = joyBuf.readUInt32LE(40);
-            const sig = `${x}:${y}:${z}:${r}:${buttons}:${pov}`;
+            const sig = `${x}:${y}:${z}:${r}:${u}:${v}:${buttons}:${pov}`;
             const prev = lastJoySignatures.get(i);
             if (prev !== undefined && prev !== sig) {
               sawChange = true;
@@ -402,6 +417,7 @@ export function createDesktopSensors(): DesktopSensors {
 
     if (sawChange) {
       lastGamepadActivityAt = nowMs;
+      recordActiveSecond(nowMs);
     }
     return sawChange;
   };
@@ -412,13 +428,9 @@ export function createDesktopSensors(): DesktopSensors {
     const nowMs = Date.now();
     const kbIdle = readKbMouseIdleMs(api);
     const padMoved = pollGamepads(api, nowMs);
-    const bucket = Math.floor(nowMs / 1000);
-    if (bucket !== lastSampledBucket && ((kbIdle !== null && kbIdle < 1200) || padMoved)) {
-      lastSampledBucket = bucket;
-      activeSeconds.push(nowMs);
-      while (activeSeconds.length > 0 && nowMs - activeSeconds[0]! > 120_000) {
-        activeSeconds.shift();
-      }
+    const padRecent = lastGamepadActivityAt > 0 && nowMs - lastGamepadActivityAt < 1200;
+    if ((kbIdle !== null && kbIdle < 1200) || padMoved || padRecent) {
+      recordActiveSecond(nowMs);
     }
   };
 

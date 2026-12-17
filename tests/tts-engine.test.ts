@@ -96,4 +96,78 @@ describe('Phase 2D: Streaming TTS Engine', () => {
     await engine.stop();
     await edgeEngine.stop();
   });
+
+  it('preserves bold text, splits English sentences, queues sequential pet_say with append, aborts sibling worker on error, and validates pitch/baseUrl', async () => {
+    expect(cleanTtsText('请看 **重要提示** 和 *挥手* 吧')).toBe('请看 重要提示 和 吧');
+    const enChunks = splitSentencesForStreaming('Nice dodge there! Watch out for the second phase. Stay calm and heal up.');
+    expect(enChunks.length).toBeGreaterThanOrEqual(2);
+
+    const dir = mkdtempSync(join(tmpdir(), 'companion-tts-audit-'));
+    dirs.push(dir);
+    const emitted: Array<{ generationId: number; seq: number; text: string }> = [];
+    const stops: number[] = [];
+    const playbackHolder: { cb: ((p: boolean) => void) | null } = { cb: null };
+    const transport: TtsPlaybackTransport = {
+      enqueueChunk: (c) => emitted.push({
+        generationId: c.generationId,
+        seq: c.seq,
+        text: Buffer.from(c.audioBase64, 'base64').toString('utf8'),
+      }),
+      stop: (g) => stops.push(g),
+      onPlaybackState: (cb) => { playbackHolder.cb = cb; return () => { playbackHolder.cb = null; }; },
+      dispose: () => {},
+    };
+
+    const engine = new TtsEngine({
+      deployDir: dir,
+      transport,
+      edgeSynthesizer: async (text) => {
+        await new Promise((r) => setTimeout(r, 15));
+        return { bytes: Buffer.from(text), mime: 'audio/mpeg' };
+      },
+    });
+    expect(() => engine.updateConfig({ edge: { voice: 'zh-CN-XiaoxiaoNeural', pitch: 'bad-pitch' } })).toThrow(/音调/);
+    expect(() => engine.updateConfig({ openai: { baseUrl: 'ftp://bad.test', model: 'tts-1', voice: 'nova', format: 'mp3' } })).toThrow(/接口地址/);
+
+    engine.updateConfig({ mode: 'edge_tts' });
+    // Sequential `pet_say` with `{ append: true }` shares generationId without cutting off the first utterance!
+    engine.speak('第一条气泡。', { append: true });
+    engine.speak('第二条气泡。', { append: true });
+    await new Promise((r) => setTimeout(r, 80));
+    expect(emitted).toHaveLength(2);
+    expect(emitted[0]!.generationId).toBe(emitted[1]!.generationId);
+    expect(emitted.map((e) => e.seq)).toEqual([0, 1]);
+    expect(emitted.map((e) => e.text)).toEqual(['第一条气泡。', '第二条气泡。']);
+
+    // Playback state keeps `speaking` true until audio finishes
+    playbackHolder.cb?.(true);
+    expect(engine.getStatus().speaking).toBe(true);
+    playbackHolder.cb?.(false);
+    expect(engine.getStatus().speaking).toBe(false);
+
+    // Worker failure aborts sibling worker cleanly
+    let siblingAborted = false;
+    let callIdx = 0;
+    const failEngine = new TtsEngine({
+      deployDir: dir,
+      transport,
+      edgeSynthesizer: async (_text, opts) => {
+        const idx = callIdx++;
+        if (idx === 0) throw new Error('upstream 500');
+        await new Promise<void>((resolve, reject) => {
+          const t = setTimeout(resolve, 200);
+          opts.signal?.addEventListener('abort', () => { clearTimeout(t); siblingAborted = true; reject(new Error('aborted')); }, { once: true });
+        });
+        return { bytes: Buffer.from('x'), mime: 'audio/mpeg' };
+      },
+    });
+    failEngine.updateConfig({ mode: 'edge_tts' });
+    failEngine.speak('第一句出错。第二句应当被立即取消。');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(siblingAborted).toBe(true);
+    expect(failEngine.getStatus().lastError).toContain('upstream 500');
+
+    await engine.stop();
+    await failEngine.stop();
+  });
 });

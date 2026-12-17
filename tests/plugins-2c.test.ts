@@ -138,4 +138,53 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
 
     await pomo.stop();
   });
+
+  it('blocks SSRF redirects on web_fetch, preserves Tavily default URL on empty string, and prevents skipped Pomodoro focus from crediting stats', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-audit-2c-'));
+    dirs.push(dir);
+    const redirectFetch = (async (url: string | URL | Request) => {
+      if (String(url) === 'https://evil.example/bounce') {
+        return new Response('', { status: 302, headers: { location: 'http://127.0.0.1:48911/secret' } });
+      }
+      return new Response('should not reach', { status: 200 });
+    }) as typeof fetch;
+
+    const search = new WebSearchWorld({
+      deployDir: dir,
+      readGeminiEndpoint: () => null,
+      readDeepSeekEndpoint: () => null,
+      reloadPrefix: async () => {},
+      fetchImpl: redirectFetch,
+    });
+    // Empty tavily baseUrl preserves official default instead of clearing to ""
+    search.updateConfig({ engine: 'tavily', tavily: { baseUrl: '' } });
+    expect(search.getStatus().config.tavily.baseUrl).toBe('https://api.tavily.com');
+    // Redirect to loopback is blocked
+    const bounced = await search.fetchPage('https://evil.example/bounce');
+    expect(bounced.ok).toBe(false);
+    expect(bounced.text).toContain('重定向');
+    await search.stop();
+
+    // Skipping Pomodoro focus must NOT credit completedFocus/focusedMinutes, and stopTimer clears task
+    let now = new Date(2026, 11, 17, 16, 0, 0).getTime();
+    const bus = new FocusSignalBus();
+    const pomo = new PomodoroWorld({ deployDir: dir, focusBus: bus, reloadPrefix: async () => {}, now: () => now });
+    pomo.startFocus(25, '旧任务');
+    pomo.skipPhase();
+    expect(pomo.getStatus().today.completedFocus).toBe(0);
+    expect(pomo.getStatus().today.focusedMinutes).toBe(0);
+    pomo.stopTimer();
+    expect(pomo.getStatus().task).toBe('');
+
+    // Complete 1 round today, advance 1 day -> weekly stats still include yesterday's round
+    pomo.startFocus(25, '真实专注');
+    now += 26 * 60_000;
+    pomo.tick();
+    now += 24 * 3600_000;
+    const nextDay = pomo.getStatus();
+    expect(nextDay.today.completedFocus).toBe(0);
+    expect(nextDay.week.completedFocus).toBe(1);
+    expect(nextDay.week.focusedMinutes).toBe(25);
+    await pomo.stop();
+  });
 });

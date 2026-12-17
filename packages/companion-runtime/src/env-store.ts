@@ -1,0 +1,121 @@
+/**
+ * Unified single-owner secret store for `<deployDir>/.env.companion`.
+ *
+ * All subsystems that persist companion secrets (auxiliary model tiers, web search engines, TTS)
+ * MUST share one `CompanionEnvStore` instance so concurrent updates never clobber sibling keys
+ * and in-memory reads (`has`, `get`) are immediately consistent before disk flush completes.
+ */
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { FileWriteQueue } from './fs-utils.ts';
+
+function parseDotEnv(raw: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const eq = trimmed.indexOf('=');
+    if (eq <= 0) continue;
+    const key = trimmed.slice(0, eq).trim();
+    const val = trimmed.slice(eq + 1).trim();
+    if (key) out[key] = val;
+  }
+  return out;
+}
+
+function serializeDotEnv(map: Record<string, string>): string {
+  const lines = Object.entries(map)
+    .filter(([, v]) => v.length > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`);
+  return lines.length > 0 ? `${lines.join('\n')}\n` : '';
+}
+
+function sanitizeEnvValue(raw: string): string {
+  const cleaned = raw.trim();
+  if (/[\r\n]/.test(cleaned)) {
+    throw new Error('密钥不能包含换行符');
+  }
+  return cleaned;
+}
+
+export class CompanionEnvStore {
+  readonly filePath: string;
+  private cache: Record<string, string> | null = null;
+  private readonly writer = new FileWriteQueue();
+
+  constructor(dir: string) {
+    this.filePath = join(dir, '.env.companion');
+  }
+
+  private ensureLoaded(): Record<string, string> {
+    if (this.cache) return this.cache;
+    if (!existsSync(this.filePath)) {
+      this.cache = {};
+      return this.cache;
+    }
+    try {
+      this.cache = parseDotEnv(readFileSync(this.filePath, 'utf8'));
+    } catch {
+      this.cache = {};
+    }
+    return this.cache;
+  }
+
+  /** Reads a secret from `.env.companion` (falling back to `process.env[key]` when unset). */
+  get(key: string): string {
+    const fileVal = this.ensureLoaded()[key];
+    if (fileVal) return fileVal;
+    const fromEnv = process.env[key];
+    return fromEnv ? fromEnv.trim() : '';
+  }
+
+  /** True when `key` has a non-empty value in `.env.companion` or `process.env`. */
+  has(key: string): boolean {
+    return this.get(key).length > 0;
+  }
+
+  /** Updates or deletes a single key and queues an atomic mode-0600 write. */
+  set(key: string, value: string | null | undefined): void {
+    this.setMany({ [key]: value ?? null });
+  }
+
+  /**
+   * Atomically updates multiple keys in memory and queues one serialized disk write.
+   * Passing `null` or `''` deletes the key.
+   */
+  setMany(patch: Record<string, string | null | undefined>): boolean {
+    // Validate all incoming values up-front before mutating state
+    const cleanedEntries: Array<[string, string]> = [];
+    for (const [key, rawVal] of Object.entries(patch)) {
+      if (!key.trim()) continue;
+      if (rawVal === null || rawVal === undefined || rawVal === '') {
+        cleanedEntries.push([key, '']);
+      } else {
+        cleanedEntries.push([key, sanitizeEnvValue(rawVal)]);
+      }
+    }
+    const next = { ...this.ensureLoaded() };
+    let dirty = false;
+    for (const [key, cleaned] of cleanedEntries) {
+      if (cleaned) {
+        if (next[key] !== cleaned) {
+          next[key] = cleaned;
+          dirty = true;
+        }
+      } else if (key in next) {
+        delete next[key];
+        dirty = true;
+      }
+    }
+    if (!dirty) return false;
+    this.cache = next;
+    void this.writer.writeAtomic(this.filePath, serializeDotEnv(next), { secret: true }).catch(() => {});
+    return true;
+  }
+
+  /** Awaits all queued writes to `.env.companion`. */
+  flush(): Promise<void> {
+    return this.writer.flush();
+  }
+}

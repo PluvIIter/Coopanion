@@ -85,6 +85,7 @@ import type { contextStageConfigGroup } from '../vendor/cortico/bots/cormini/per
 import type { CorminiConfig } from '../vendor/cortico/bots/cormini/index.ts';
 import {
   AuxiliaryModelClient,
+  CompanionEnvStore,
   TierSettingsStore,
   type ChatTierDraftOverride,
   type EmbeddingTierDraftOverride,
@@ -98,8 +99,8 @@ import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
 import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
 import { createElectronTtsTransport, TtsEngine } from './tts-engine.ts';
-import { pomodoroWorldDefinition } from './plugins/pomodoro-world.ts';
-import { webSearchWorldDefinition, type ProviderCredentialSnapshot } from './plugins/web-search-world.ts';
+import { POMODORO_WORLD_ID, pomodoroWorldDefinition } from './plugins/pomodoro-world.ts';
+import { WEB_SEARCH_WORLD_ID, webSearchWorldDefinition, type ProviderCredentialSnapshot } from './plugins/web-search-world.ts';
 import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
 
 /** The active endpoint's key is set in the process environment or the endpoint's `.env`; a ChatGPT plan's endpoint is signed in. */
@@ -131,7 +132,7 @@ function readSearchProviderCreds(config: CoreConfig | null, family: 'gemini' | '
   const candidates: string[] = [];
   if (config.activeProvider) candidates.push(config.activeProvider);
   if (family === 'gemini') candidates.push('gemini');
-  else candidates.push('deepseek', 'qwen', 'openrouter');
+  else candidates.push('deepseek', 'qwen', 'qwen-intl', 'openrouter');
 
   const seen = new Set<string>();
   for (const name of candidates) {
@@ -139,12 +140,17 @@ function readSearchProviderCreds(config: CoreConfig | null, family: 'gemini' | '
     seen.add(name);
     const entry = config.providers[name];
     if (!entry || !entry.baseUrl || !entry.spec?.model) continue;
+    if (entry.kind === CHATGPT_PROVIDER.id) continue;
     const proto = typeof (entry.options as Record<string, unknown> | undefined)?.protocol === 'string'
       ? String((entry.options as Record<string, unknown>).protocol)
       : '';
-    const isGemini = name === 'gemini' || proto === 'gemini' || /generativelanguage\.googleapis\.com/i.test(entry.baseUrl);
+    // Respect explicit protocol override first (e.g. Gemini routed via OpenAI-Chat relay), else infer by name/host
+    const isGemini = proto
+      ? proto === 'gemini'
+      : (name === 'gemini' || /generativelanguage\.googleapis\.com/i.test(entry.baseUrl));
+    const isAnthropic = proto === 'anthropic' || (!proto && (name === 'anthropic' || /api\.anthropic\.com/i.test(entry.baseUrl)));
     if (family === 'gemini' && !isGemini) continue;
-    if (family === 'deepseek' && isGemini) continue;
+    if (family === 'deepseek' && (isGemini || isAnthropic)) continue;
     const apiKey = entry.secret ? secretReader(join(providersRoot(), name, '.env'))(entry.secret) : '';
     if (!apiKey) continue;
     return { baseUrl: entry.baseUrl, model: entry.spec.model, apiKey };
@@ -498,6 +504,41 @@ export async function main(): Promise<void> {
   const language = () => appLanguage(config?.language);
   /** Figure pack directories besides the data directory's `figures/`, from the main process (the Steam Workshop's, app/steam.cjs). */
   const packRoots = (process.env.COOPANION_PACK_ROOTS ?? '').split(delimiter).filter(Boolean);
+  const home = deploymentRoot();
+  // the system's language, as the Electron main process read it; Chinese when the Core runs without it
+  const system = process.env.COOPANION_SYSTEM_LANGUAGE;
+  seed(home, isLanguage(system) ? system : 'zh');
+  const deployDir = join(home, DEPLOYMENT);
+  let resolvedMemoryDir: string | null = null;
+  const envStore = new CompanionEnvStore(deployDir);
+  const tierStore = new TierSettingsStore(deployDir, () => readPrimaryProvider(config), envStore);
+  const auxClient = new AuxiliaryModelClient({
+    store: tierStore,
+    primaryInvoker: createPrimaryLlmInvoker(() => core),
+  });
+  const tiersRpc = {
+    get: () => tierStore.getPublicView(),
+    save: async (patch: unknown) => {
+      const view = tierStore.update((patch && typeof patch === 'object' ? patch : {}) as Parameters<TierSettingsStore['update']>[0]);
+      await tierStore.flush();
+      return view;
+    },
+    test: (tier: unknown, draft: unknown) => {
+      if (tier !== 'memory' && tier !== 'recognition' && tier !== 'embedding') {
+        throw new Error(`未知的模型槽位: ${String(tier)}`);
+      }
+      const draftObj = draft && typeof draft === 'object'
+        ? (draft as ChatTierDraftOverride | EmbeddingTierDraftOverride)
+        : undefined;
+      return auxClient.testConnectivity(tier as TierName, { draft: draftObj });
+    },
+  };
+  const desktopSensors = createDesktopSensors();
+  desktopSensors.start();
+  const focusBus = new FocusSignalBus();
+  const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport());
+  const ttsEngine = new TtsEngine({ deployDir, envStore, transport: createElectronTtsTransport() });
+
   const DESKTOP_PET = desktopPetDefinition({
     // `displayName` of the live config: a rename reaches the menu header, the chat page and computer use's question without a restart
     botName: () => config?.displayName ?? DISPLAY_NAME,
@@ -528,40 +569,14 @@ export async function main(): Promise<void> {
     onClickThroughChange: (on) => process.send?.({ type: 'companion:click-through', on }),
     onBotChange: () => (notice as NoticeWorld | null)?.acceptCurrent(),
     onSkin: (skin) => followPetLook(join(deploymentRoot(), DEPLOYMENT), skin, (pet as DesktopPetWorld | null)?.packs() ?? [], language()),
-  });
-  const home = deploymentRoot();
-  // the system's language, as the Electron main process read it; Chinese when the Core runs without it
-  const system = process.env.COOPANION_SYSTEM_LANGUAGE;
-  seed(home, isLanguage(system) ? system : 'zh');
-  const deployDir = join(home, DEPLOYMENT);
-  let resolvedMemoryDir: string | null = null;
-  const tierStore = new TierSettingsStore(deployDir, () => readPrimaryProvider(config));
-  const auxClient = new AuxiliaryModelClient({
-    store: tierStore,
-    primaryInvoker: createPrimaryLlmInvoker(() => core),
-  });
-  const tiersRpc = {
-    get: () => tierStore.getPublicView(),
-    save: async (patch: unknown) => {
-      const view = tierStore.update((patch && typeof patch === 'object' ? patch : {}) as Parameters<TierSettingsStore['update']>[0]);
-      await tierStore.flush();
-      return view;
+    suppressTalkSound: () => ttsEngine.getConfig().mode !== 'off',
+    forceHideFromCapture: () => {
+      const vc = screenVision.getConfig();
+      return vc.screenVisionEnabled || vc.rollingVideoEnabled;
     },
-    test: (tier: unknown, draft: unknown) => {
-      if (tier !== 'memory' && tier !== 'recognition' && tier !== 'embedding') {
-        throw new Error(`未知的模型槽位: ${String(tier)}`);
-      }
-      const draftObj = draft && typeof draft === 'object'
-        ? (draft as ChatTierDraftOverride | EmbeddingTierDraftOverride)
-        : undefined;
-      return auxClient.testConnectivity(tier as TierName, { draft: draftObj });
-    },
-  };
-  const desktopSensors = createDesktopSensors();
-  desktopSensors.start();
-  const focusBus = new FocusSignalBus();
-  const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport());
-  const ttsEngine = new TtsEngine({ deployDir, transport: createElectronTtsTransport() });
+    onBubbleSkipped: () => ttsEngine.interrupt(),
+    onTalkKeyDown: () => ttsEngine.interrupt(),
+  });
   const isVoiceActive = () => {
     const voice = (pet as DesktopPetWorld | null)?.voiceState() as {
       enabled?: boolean;
@@ -576,7 +591,9 @@ export async function main(): Promise<void> {
     tiers: tiersRpc,
     focusBus,
     vision: screenVision,
+    onVisionConfigChange: () => (pet as DesktopPetWorld | null)?.refresh(),
     tts: ttsEngine,
+    onTtsConfigChange: () => (pet as DesktopPetWorld | null)?.refresh(),
     canDeliverProactive: () => {
       const petSt = (pet as DesktopPetWorld | null)?.petState();
       return !(bus?.isPaused() ?? true)
@@ -678,6 +695,7 @@ export async function main(): Promise<void> {
   };
   const WEB_SEARCH = webSearchWorldDefinition({
     deployDir,
+    envStore,
     readGeminiEndpoint: () => readSearchProviderCreds(config, 'gemini'),
     readDeepSeekEndpoint: () => readSearchProviderCreds(config, 'deepseek'),
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
@@ -698,7 +716,9 @@ export async function main(): Promise<void> {
   extensions.webUiAssets.push(...bundledWebUiAssets([
     { id: DESKTOP_PET.id, packageName: 'cortico-world-desktop-pet' },
   ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION),
-  ...appWebUiAsset(COMPANION_BRAIN_ID, join(APP_ROOT, 'build', 'panels', 'companion-brain'), APP_VERSION));
+  ...appWebUiAsset(COMPANION_BRAIN_ID, join(APP_ROOT, 'build', 'panels', 'companion-brain'), APP_VERSION),
+  ...appWebUiAsset(WEB_SEARCH_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'web-search'), APP_VERSION),
+  ...appWebUiAsset(POMODORO_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'pomodoro'), APP_VERSION));
   const definition = withWorlds(definitionBase, [...bundled, ...extensions.worlds]);
 
   const loaded = loadDeployment(definition, deployDir, repoRoot(), join(repoRoot(), 'bots', 'cormini'), providersRoot());
@@ -774,7 +794,7 @@ export async function main(): Promise<void> {
       screenVision.stop();
       await ttsEngine.stop();
       const report = await bot.shutdown(reason);
-      await Promise.all([tierStore.flush(), screenVision.flush()]);
+      await Promise.all([tierStore.flush(), screenVision.flush(), envStore.flush()]);
       await coo?.flushCommits(5_000);
       process.exit(report.complete ? 0 : 1);
     } catch (error) {

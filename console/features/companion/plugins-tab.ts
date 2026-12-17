@@ -64,22 +64,32 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
     desc: '支持 Gemini 原生 Google Search + URL Context、DeepSeek / 中转站联网参数搜索、Tavily、博查与自建 SearXNG。关闭后零上下文 Token 占用。',
   });
 
+  let lastSearchStatus: WebSearchStatusView | null = null;
   let searchDigest = '';
   let searchInFlight = 0;
   let searchDirty = false;
+  let clearSecretSlot: 'gemini' | 'deepseek' | 'tavily' | 'bocha' | null = null;
   let currentEngine: WebSearchEngine = 'gemini_google';
 
   const searchBanner = ui.h('div', 'companion-banner');
   const searchMsg = ui.msgline('');
   const searchTestMsg = ui.msgline('');
 
-  const saveSearch = async (patch: Record<string, unknown>, lockEls: Array<{ disabled: boolean }> = []): Promise<boolean> => {
+  const saveSearch = async (
+    patch: Record<string, unknown>,
+    lockEls: Array<{ disabled: boolean }> = [],
+    clearDirty = false,
+  ): Promise<boolean> => {
     searchInFlight += 1;
     try {
       const next = await runLocked(ui, lockEls, () =>
         invokePanel<WebSearchStatusView>(SEARCH_PAGE, 'search', 'save', [patch], opts),
       );
       if (signal.aborted) return false;
+      if (clearDirty) {
+        searchDirty = false;
+        clearSecretSlot = null;
+      }
       applySearch(next, true);
       return true;
     } catch (err) {
@@ -87,6 +97,7 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
         const msg = `保存搜索插件失败：${errText(err)}`;
         searchMsg.textContent = msg;
         ui.toast(msg, 'bad');
+        if (lastSearchStatus) applySearch(lastSearchStatus, true);
       }
       return false;
     } finally {
@@ -97,12 +108,28 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
   const searchEnabledSw = ui.checkbox('启用联网搜索与网页直读插件（暴露 web_search / web_fetch 工具）', {
     onChange: (on) => void saveSearch({ enabled: on }),
   });
+  const hydrateExtFieldsForEngine = (eng: WebSearchEngine, st: WebSearchStatusView | null) => {
+    if (eng === 'tavily') {
+      extUrlIn.value = st?.config.tavily.baseUrl ?? 'https://api.tavily.com';
+      extKeyIn.value = '';
+      extKeyIn.placeholder = st?.hasSecrets.tavily ? '已保存 Tavily Key（留空保持不变）' : 'Tavily API Key';
+    } else if (eng === 'bocha') {
+      extUrlIn.value = st?.config.bocha.baseUrl ?? 'https://api.bochaai.com/v1/web-search';
+      extKeyIn.value = '';
+      extKeyIn.placeholder = st?.hasSecrets.bocha ? '已保存博查 Key（留空保持不变）' : '博查 API Key';
+    } else if (eng === 'searxng') {
+      extUrlIn.value = st?.config.searxng.baseUrl ?? '';
+      extKeyIn.value = '';
+    }
+  };
   const engineSel = ui.select({
     value: 'gemini_google',
     options: ENGINE_OPTIONS,
     onChange: (v) => {
       currentEngine = v as WebSearchEngine;
+      clearSecretSlot = null;
       searchDirty = true;
+      hydrateExtFieldsForEngine(currentEngine, lastSearchStatus);
       updateEngineVisibility();
     },
   });
@@ -120,7 +147,7 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
   });
   const gBaseUrlIn = ui.input({ placeholder: 'https://generativelanguage.googleapis.com/v1beta', onInput: () => { searchDirty = true; } });
   const gModelIn = ui.input({ placeholder: 'gemini-2.5-flash', onInput: () => { searchDirty = true; } });
-  const gKeyIn = ui.input({ type: 'password', placeholder: '独立 Gemini API Key（复用主模型时留空）', onInput: () => { searchDirty = true; } });
+  const gKeyIn = ui.input({ type: 'password', placeholder: '独立 Gemini API Key（复用主模型时留空）', onInput: () => { clearSecretSlot = null; searchDirty = true; } });
 
   // DeepSeek Search fields
   const dUsePrimarySw = ui.checkbox('优先复用已配置的 DeepSeek / 兼容主模型端点', {
@@ -129,16 +156,39 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
   const dModeSel = ui.select({ value: 'enable_search', options: DS_MODE_OPTIONS, onChange: () => { searchDirty = true; } });
   const dBaseUrlIn = ui.input({ placeholder: 'https://dashscope.aliyuncs.com/compatible-mode/v1 或中转地址', onInput: () => { searchDirty = true; } });
   const dModelIn = ui.input({ placeholder: 'deepseek-chat / deepseek-v4-pro / qwen-plus', onInput: () => { searchDirty = true; } });
-  const dKeyIn = ui.input({ type: 'password', placeholder: '独立 DeepSeek / 中转 API Key', onInput: () => { searchDirty = true; } });
+  const dKeyIn = ui.input({ type: 'password', placeholder: '独立 DeepSeek / 中转 API Key', onInput: () => { clearSecretSlot = null; searchDirty = true; } });
+  const dExtraIn = ui.input({ placeholder: '可选额外 JSON 参数（如 {"search_options":{"forced_search":true}}）', onInput: () => { searchDirty = true; } });
 
   // Tavily / Bocha / SearXNG fields
   const extUrlIn = ui.input({ placeholder: '接口地址', onInput: () => { searchDirty = true; } });
-  const extKeyIn = ui.input({ type: 'password', placeholder: 'API Key（保存在 .env.companion）', onInput: () => { searchDirty = true; } });
+  const extKeyIn = ui.input({ type: 'password', placeholder: 'API Key（保存在 .env.companion）', onInput: () => { clearSecretSlot = null; searchDirty = true; } });
+
+  const clearSearchKeyBtn = ui.button('清除已保存 Key', {
+    size: 'sm',
+    onClick: () => {
+      const slot = currentEngine === 'gemini_google'
+        ? 'gemini'
+        : currentEngine === 'deepseek_search'
+          ? 'deepseek'
+          : currentEngine === 'tavily'
+            ? 'tavily'
+            : currentEngine === 'bocha'
+              ? 'bocha'
+              : null;
+      if (!slot) return;
+      clearSecretSlot = slot;
+      searchDirty = true;
+      if (slot === 'gemini') { gKeyIn.value = ''; gKeyIn.placeholder = '已标记清除，点击保存后生效'; }
+      else if (slot === 'deepseek') { dKeyIn.value = ''; dKeyIn.placeholder = '已标记清除，点击保存后生效'; }
+      else { extKeyIn.value = ''; extKeyIn.placeholder = '已标记清除，点击保存后生效'; }
+    },
+  });
+  clearSearchKeyBtn.hidden = true;
 
   const gBox = ui.h('div', 'companion-switchbox');
   gBox.append(gUsePrimarySw.el, gUrlCtxSw.el, gBaseUrlIn, gModelIn, gKeyIn);
   const dBox = ui.h('div', 'companion-switchbox');
-  dBox.append(dUsePrimarySw.el, dModeSel, dBaseUrlIn, dModelIn, dKeyIn);
+  dBox.append(dUsePrimarySw.el, dModeSel, dBaseUrlIn, dModelIn, dKeyIn, dExtraIn);
   const extBox = ui.h('div', 'companion-switchbox');
   extBox.append(extUrlIn, extKeyIn);
 
@@ -162,42 +212,69 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
     if (currentEngine === 'tavily') extUrlIn.placeholder = 'https://api.tavily.com';
     else if (currentEngine === 'bocha') extUrlIn.placeholder = 'https://api.bochaai.com/v1/web-search';
     else if (currentEngine === 'searxng') extUrlIn.placeholder = 'http://127.0.0.1:8080 或你的 SearXNG 地址';
+    const hasKeyNow = currentEngine === 'gemini_google'
+      ? Boolean(lastSearchStatus?.hasSecrets.gemini && !gUsePrimarySw.checked)
+      : currentEngine === 'deepseek_search'
+        ? Boolean(lastSearchStatus?.hasSecrets.deepseek && !dUsePrimarySw.checked)
+        : currentEngine === 'tavily'
+          ? Boolean(lastSearchStatus?.hasSecrets.tavily)
+          : currentEngine === 'bocha'
+            ? Boolean(lastSearchStatus?.hasSecrets.bocha)
+            : false;
+    clearSearchKeyBtn.hidden = !hasKeyNow;
+  };
+
+  const buildSearchPatch = (): Partial<WebSearchConfig> & { secrets?: Record<string, string | null> } => {
+    const secrets: Record<string, string | null> = {};
+    if (clearSecretSlot) secrets[clearSecretSlot] = null;
+    if (gKeyIn.value.trim()) secrets.gemini = gKeyIn.value.trim();
+    if (dKeyIn.value.trim()) secrets.deepseek = dKeyIn.value.trim();
+    if (extKeyIn.value.trim()) {
+      if (currentEngine === 'tavily') secrets.tavily = extKeyIn.value.trim();
+      if (currentEngine === 'bocha') secrets.bocha = extKeyIn.value.trim();
+    }
+    return {
+      engine: currentEngine,
+      maxResults: Math.max(1, Math.min(10, Math.round(Number(maxResIn.value) || 5))),
+      gemini: {
+        usePrimaryEndpoint: gUsePrimarySw.checked,
+        baseUrl: gBaseUrlIn.value.trim(),
+        model: gModelIn.value.trim(),
+        enableUrlContext: gUrlCtxSw.checked,
+      },
+      deepseek: {
+        usePrimaryEndpoint: dUsePrimarySw.checked,
+        baseUrl: dBaseUrlIn.value.trim(),
+        model: dModelIn.value.trim(),
+        searchMode: dModeSel.value as DeepSeekSearchMode,
+        extraBodyJson: dExtraIn.value.trim(),
+      },
+      ...(currentEngine === 'tavily' ? { tavily: { baseUrl: extUrlIn.value.trim() } } : {}),
+      ...(currentEngine === 'bocha' ? { bocha: { baseUrl: extUrlIn.value.trim() } } : {}),
+      ...(currentEngine === 'searxng' ? { searxng: { baseUrl: extUrlIn.value.trim() } } : {}),
+      ...(Object.keys(secrets).length ? { secrets } : {}),
+    };
   };
 
   const saveSearchBtn = ui.button('保存搜索配置', {
     size: 'sm',
     variant: 'primary',
     onClick: () => {
-      const secrets: Record<string, string> = {};
-      if (gKeyIn.value.trim()) secrets.gemini = gKeyIn.value.trim();
-      if (dKeyIn.value.trim()) secrets.deepseek = dKeyIn.value.trim();
-      if (extKeyIn.value.trim()) {
-        if (currentEngine === 'tavily') secrets.tavily = extKeyIn.value.trim();
-        if (currentEngine === 'bocha') secrets.bocha = extKeyIn.value.trim();
+      if (dExtraIn.value.trim()) {
+        try {
+          const parsed = JSON.parse(dExtraIn.value.trim());
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            searchMsg.textContent = '额外 JSON 参数必须是 JSON 对象，例如 {"search_options":{}}';
+            return;
+          }
+        } catch {
+          searchMsg.textContent = '额外 JSON 参数格式无效，请检查括号与引号。';
+          return;
+        }
       }
-      const patch: Partial<WebSearchConfig> & { secrets?: Record<string, string> } = {
-        engine: currentEngine,
-        maxResults: Number(maxResIn.value) || 5,
-        gemini: {
-          usePrimaryEndpoint: gUsePrimarySw.checked,
-          baseUrl: gBaseUrlIn.value.trim(),
-          model: gModelIn.value.trim(),
-          enableUrlContext: gUrlCtxSw.checked,
-        },
-        deepseek: {
-          usePrimaryEndpoint: dUsePrimarySw.checked,
-          baseUrl: dBaseUrlIn.value.trim(),
-          model: dModelIn.value.trim(),
-          searchMode: dModeSel.value as DeepSeekSearchMode,
-        },
-        ...(currentEngine === 'tavily' ? { tavily: { baseUrl: extUrlIn.value.trim() } } : {}),
-        ...(currentEngine === 'bocha' ? { bocha: { baseUrl: extUrlIn.value.trim() } } : {}),
-        ...(currentEngine === 'searxng' ? { searxng: { baseUrl: extUrlIn.value.trim() } } : {}),
-        ...(Object.keys(secrets).length ? { secrets } : {}),
-      };
-      void saveSearch(patch, [saveSearchBtn]).then((ok) => {
+      const patch = buildSearchPatch();
+      void saveSearch(patch, [saveSearchBtn], true).then((ok) => {
         if (ok && !signal.aborted) {
-          searchDirty = false;
           gKeyIn.value = '';
           dKeyIn.value = '';
           extKeyIn.value = '';
@@ -214,7 +291,9 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
       searchTestMsg.textContent = '正在执行实时联网搜索测试…';
       searchInFlight += 1;
       void runLocked(ui, [testSearchBtn, saveSearchBtn], () =>
-        invokePanel<{ ok: boolean; text: string; sources?: unknown[]; latencyMs?: number }>(SEARCH_PAGE, 'search', 'test', [testQueryIn.value], opts),
+        invokePanel<{ ok: boolean; text: string; sources?: unknown[]; latencyMs?: number }>(
+          SEARCH_PAGE, 'search', 'test', [testQueryIn.value, buildSearchPatch()], opts,
+        ),
       ).then((r) => {
         if (signal.aborted) return;
         searchTestMsg.textContent = r.ok
@@ -232,7 +311,7 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
   engineRowBox.append(engineSel, ui.h('span', null, '最多来源数'), maxResIn);
   const searchActBox = ui.h('div', 'companion-switchbox');
   const testBar = ui.h('div', 'companion-inline');
-  testBar.append(saveSearchBtn, testQueryIn, testSearchBtn);
+  testBar.append(saveSearchBtn, clearSearchKeyBtn, testQueryIn, testSearchBtn);
   searchActBox.append(testBar, searchMsg, searchTestMsg);
 
   searchSheet.body.append(
@@ -249,6 +328,7 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
     const digest = JSON.stringify(st);
     if (!force && digest === searchDigest) return;
     searchDigest = digest;
+    lastSearchStatus = st;
     searchEnabledSw.setChecked(st.config.enabled);
     if (!searchDirty) {
       currentEngine = st.config.engine;
@@ -263,16 +343,9 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
       dModeSel.value = st.config.deepseek.searchMode;
       dBaseUrlIn.value = st.config.deepseek.baseUrl;
       dModelIn.value = st.config.deepseek.model;
+      dExtraIn.value = st.config.deepseek.extraBodyJson ?? '';
       dKeyIn.placeholder = st.hasSecrets.deepseek ? '已保存独立 DeepSeek Key（留空保持不变）' : '独立 DeepSeek / 中转 API Key';
-      if (currentEngine === 'tavily') {
-        extUrlIn.value = st.config.tavily.baseUrl;
-        extKeyIn.placeholder = st.hasSecrets.tavily ? '已保存 Tavily Key（留空保持不变）' : 'Tavily API Key';
-      } else if (currentEngine === 'bocha') {
-        extUrlIn.value = st.config.bocha.baseUrl;
-        extKeyIn.placeholder = st.hasSecrets.bocha ? '已保存博查 Key（留空保持不变）' : '博查 API Key';
-      } else if (currentEngine === 'searxng') {
-        extUrlIn.value = st.config.searxng.baseUrl;
-      }
+      hydrateExtFieldsForEngine(currentEngine, st);
       updateEngineVisibility();
     }
     searchBanner.className = `companion-banner ${st.config.enabled ? 'is-ok' : 'is-warn'}`;
@@ -292,6 +365,8 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
     desc: '专注期自动向主体发出 FocusSignal 锁定深度工作免打扰；专注结束自动释放并温柔提醒休息。也支持直接对桌宠口头说“帮我开个 25 分钟番茄钟”。',
   });
 
+  let lastPomoStatus: PomodoroStatusView | null = null;
+  let lastPomoSyncedAt = 0;
   let pomoDigest = '';
   let pomoInFlight = 0;
   let pomoDirty = false;
@@ -300,19 +375,26 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
   const pomoStatsLine = ui.h('div', 'companion-hint-line');
   const pomoMsg = ui.msgline('');
 
-  const callPomo = async (method: string, args: unknown[] = [], lockEls: Array<{ disabled: boolean }> = []): Promise<boolean> => {
+  const callPomo = async (
+    method: string,
+    args: unknown[] = [],
+    lockEls: Array<{ disabled: boolean }> = [],
+    clearDirty = false,
+  ): Promise<boolean> => {
     pomoInFlight += 1;
     try {
       const next = await runLocked(ui, lockEls, () =>
         invokePanel<PomodoroStatusView>(POMO_PAGE, 'pomodoro', method, args, opts),
       );
       if (signal.aborted) return false;
+      if (clearDirty) pomoDirty = false;
       applyPomo(next, true);
       return true;
     } catch (err) {
       if (!signal.aborted) {
         pomoMsg.textContent = `操作失败：${errText(err)}`;
         ui.toast(pomoMsg.textContent, 'bad');
+        if (lastPomoStatus) applyPomo(lastPomoStatus, true);
       }
       return false;
     } finally {
@@ -359,15 +441,31 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
   const savePomoBtn = ui.button('保存时长参数', {
     size: 'sm',
     onClick: () => {
-      const patch: Partial<PomodoroConfig> = {
-        focusMinutes: Number(focusMinIn.value) || 25,
-        shortBreakMinutes: Number(shortMinIn.value) || 5,
-        longBreakMinutes: Number(longMinIn.value) || 15,
-        roundsBeforeLongBreak: Number(roundsIn.value) || 4,
+      const checkInt = (raw: string, min: number, max: number, label: string): number | null => {
+        const n = Number(raw.trim());
+        if (!Number.isInteger(n) || n < min || n > max) {
+          pomoMsg.textContent = `${label}须为 ${min}–${max} 的整数`;
+          return null;
+        }
+        return n;
       };
-      void callPomo('save', [patch], [savePomoBtn]).then((ok) => {
+      const focusMinutes = checkInt(focusMinIn.value, 5, 120, '专注时长');
+      if (focusMinutes === null) return;
+      const shortBreakMinutes = checkInt(shortMinIn.value, 1, 30, '短休时长');
+      if (shortBreakMinutes === null) return;
+      const longBreakMinutes = checkInt(longMinIn.value, 5, 60, '长休时长');
+      if (longBreakMinutes === null) return;
+      const roundsBeforeLongBreak = checkInt(roundsIn.value, 2, 8, '长休周期');
+      if (roundsBeforeLongBreak === null) return;
+      const patch: Partial<PomodoroConfig> = {
+        focusMinutes,
+        shortBreakMinutes,
+        longBreakMinutes,
+        roundsBeforeLongBreak,
+      };
+      pomoMsg.textContent = '';
+      void callPomo('save', [patch], [savePomoBtn], true).then((ok) => {
         if (ok && !signal.aborted) {
-          pomoDirty = false;
           pomoMsg.textContent = '已保存番茄时钟参数。';
         }
       });
@@ -394,10 +492,25 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
     row('时长配置', durBox),
   );
 
+  function renderPomoBanner(st: PomodoroStatusView): void {
+    const isIdle = st.phase === 'idle';
+    const isRunning = st.phase === 'focus' || st.phase === 'short_break' || st.phase === 'long_break';
+    const elapsedSec = isRunning ? Math.floor((Date.now() - lastPomoSyncedAt) / 1000) : 0;
+    const displayRem = Math.max(0, st.remainingSeconds - elapsedSec);
+    pomoBanner.className = `companion-banner ${st.phase === 'focus' ? 'is-ok' : !st.config.enabled ? 'is-warn' : ''}`;
+    pomoBanner.textContent = !st.config.enabled
+      ? '番茄时钟插件已关闭'
+      : isIdle
+        ? `空闲中 · 点击「开始专注」开启 ${st.config.focusMinutes} 分钟番茄`
+        : `${PHASE_LABELS[st.phase]} · 剩余 ${fmtClock(displayRem)}${st.task ? ` · ${st.task}` : ''}`;
+  }
+
   function applyPomo(st: PomodoroStatusView, force = false): void {
     const digest = JSON.stringify(st);
     if (!force && digest === pomoDigest) return;
     pomoDigest = digest;
+    lastPomoStatus = st;
+    lastPomoSyncedAt = Date.now();
     pomoEnabledSw.setChecked(st.config.enabled);
     pomoLockSw.setChecked(st.config.lockDeepWorkOnFocus);
     pomoAnnounceSw.setChecked(st.config.announceTransitions);
@@ -418,14 +531,18 @@ export function buildPluginsTab(ctx: PageContext, row: RowBuilder): PluginsTabHa
     stopBtn.hidden = isIdle;
     startBtn.disabled = !st.config.enabled;
 
-    pomoBanner.className = `companion-banner ${st.phase === 'focus' ? 'is-ok' : !st.config.enabled ? 'is-warn' : ''}`;
-    pomoBanner.textContent = !st.config.enabled
-      ? '番茄时钟插件已关闭'
-      : isIdle
-        ? `空闲中 · 点击「开始专注」开启 ${st.config.focusMinutes} 分钟番茄`
-        : `${PHASE_LABELS[st.phase]} · 剩余 ${fmtClock(st.remainingSeconds)}${st.task ? ` · ${st.task}` : ''}`;
-    pomoStatsLine.textContent = `今日已完成 ${st.today.completedFocus} 个番茄（累计专注 ${st.today.focusedMinutes} 分钟）· 本轮周期 ${st.roundInCycle} / ${st.config.roundsBeforeLongBreak}`;
+    renderPomoBanner(st);
+    const weekInfo = st.week ? ` · 近 7 天 ${st.week.completedFocus} 轮（${st.week.focusedMinutes} 分钟）` : '';
+    pomoStatsLine.textContent = `今日已完成 ${st.today.completedFocus} 个番茄（累计专注 ${st.today.focusedMinutes} 分钟）${weekInfo} · 本轮周期 ${st.roundInCycle} / ${st.config.roundsBeforeLongBreak}`;
   }
+
+  // Smooth local 1-second UI countdown tick while a Pomodoro phase is actively running
+  ctx.lifecycle.interval(() => {
+    if (!lastPomoStatus || ctx.root.ownerDocument.hidden) return;
+    if (lastPomoStatus.phase === 'focus' || lastPomoStatus.phase === 'short_break' || lastPomoStatus.phase === 'long_break') {
+      renderPomoBanner(lastPomoStatus);
+    }
+  }, 1_000);
 
   wrap.append(searchSheet.el, pomoSheet.el);
 

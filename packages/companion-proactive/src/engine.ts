@@ -14,6 +14,7 @@ import type { ExpressionGuard } from 'companion-expression';
 import type { MemoryEngine } from 'companion-memory';
 import { AntiRepeatLedger } from './anti-repeat.ts';
 import {
+  aiSceneCacheKey,
   classifyScene,
   classifyUnknownAppWithAi,
   FocusSignalBus,
@@ -183,6 +184,8 @@ export class ProactiveEngine {
   readonly focusBus: FocusSignalBus;
   private readonly now: () => number;
   private readonly aiSceneCache = new Map<string, { scene: Exclude<ActivityScene, 'away'>; expiresAtMs: number }>();
+  private readonly aiSceneNegativeCache = new Map<string, number>();
+  private aiClassifyInFlight = false;
 
   /** Monotonic counter bumped on every user message/speech/touch to detect round preemption. */
   private engagementSeq = 0;
@@ -206,6 +209,11 @@ export class ProactiveEngine {
     this.config = this.loadConfig();
     this.ledger = new AntiRepeatLedger(deps.dir);
     this.focusBus = deps.focusBus ?? new FocusSignalBus();
+    this.focusBus.onEvent((event) => {
+      if (event.kind === 'break_started') {
+        this.nextAttemptAt = 0;
+      }
+    });
     const startMs = this.now();
     this.launchedAt = startMs;
     this.lastUserActivityAt = startMs;
@@ -481,7 +489,7 @@ export class ProactiveEngine {
       && this.config.gameCompanionEnabled
       && scene?.scene === 'entertainment_game'
     ) {
-      const gameCooldownMs = force ? 0 : Math.max(this.config.gameMinIntervalMinutes, 10) * 60_000;
+      const gameCooldownMs = force ? 0 : this.config.gameMinIntervalMinutes * 60_000;
       if (!this.isTopicRejected('companion:game', nowMs, force) && this.ledger.check('game', 'companion:game', nowMs, gameCooldownMs).allowed) {
         const what = scene.title || scene.processName || '正在玩游戏或看娱乐内容';
         const paceNote = scene.intensity === 'intense'
@@ -559,23 +567,47 @@ export class ProactiveEngine {
         return { ok: false, reasonCode: 'user_away', scene: 'away' };
       }
 
-      // 0b. Optional AI classification for unknown apps when fallback hit (cached 6h per processName)
+      // 0b. Quiet hours gate BEFORE any optional AI scene classifier LLM call
+      const hour = new Date(nowMs).getHours();
+      if (isWithinQuietHours(hour, this.config.quietStartHour, this.config.quietEndHour)) {
+        return { ok: false, reasonCode: 'quiet_hours', scene: scene.scene };
+      }
+
+      // 0c. Optional AI classification for unknown apps ONLY when past earliest possible cooldown (guarded + negative-cached)
       if (
         this.config.sceneAwareEnabled
         && this.config.aiSceneClassifierEnabled
         && !this.config.privacyMode
+        && !this.aiClassifyInFlight
         && scene.source === 'fallback'
-        && windowInfo.processName
       ) {
-        const key = windowInfo.processName.toLowerCase();
-        const aiScene = await classifyUnknownAppWithAi(this.deps.client, windowInfo, opts.signal);
-        if (aiScene) {
-          this.aiSceneCache.set(key, { scene: aiScene, expiresAtMs: this.now() + 6 * 3600_000 });
-          scene = { ...scene, scene: aiScene, source: 'ai_cache', reason: `AI 智能归类（${windowInfo.processName}）` };
+        const key = aiSceneCacheKey(windowInfo);
+        const negUntil = key ? (this.aiSceneNegativeCache.get(key) ?? 0) : Infinity;
+        const sinceLastAny = nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt);
+        const earliestCooldownMs = this.config.gameCompanionEnabled
+          ? Math.min(this.computeEffectiveCooldownMinutes(scene), this.config.gameMinIntervalMinutes) * 60_000
+          : this.computeEffectiveCooldownMinutes(scene) * 60_000;
+        const mayTriggerSoon = nowMs >= this.nextAttemptAt && (sinceLastAny >= earliestCooldownMs || (this.config.startupGreeting && !this.greetingSentThisSession && this.engagementSeq === 0 && this.lastProactiveAt === 0 && nowMs - this.launchedAt >= 15_000));
+        if (key && negUntil <= nowMs && mayTriggerSoon) {
+          this.aiClassifyInFlight = true;
+          try {
+            const aiScene = await classifyUnknownAppWithAi(this.deps.client, windowInfo, opts.signal);
+            if (aiScene) {
+              this.aiSceneNegativeCache.delete(key);
+              this.aiSceneCache.set(key, { scene: aiScene, expiresAtMs: this.now() + 6 * 3600_000 });
+              scene = { ...scene, scene: aiScene, source: 'ai_cache', reason: `AI 智能归类（${windowInfo.processName}）` };
+            } else {
+              this.aiSceneNegativeCache.set(key, this.now() + 30 * 60_000);
+            }
+          } catch {
+            this.aiSceneNegativeCache.set(key, this.now() + 30 * 60_000);
+          } finally {
+            this.aiClassifyInFlight = false;
+          }
         }
       }
 
-      // 0c. Scene-aware admission vs legacy fullscreen/busy rules
+      // 0d. Scene-aware admission vs legacy fullscreen/busy rules
       if (this.config.sceneAwareEnabled) {
         if (scene.scene === 'deep_work' && this.config.workQuietEnabled) {
           return { ok: false, reasonCode: 'deep_work_quiet', scene: 'deep_work' };
@@ -603,10 +635,6 @@ export class ProactiveEngine {
         }
       }
 
-      const hour = new Date(nowMs).getHours();
-      if (isWithinQuietHours(hour, this.config.quietStartHour, this.config.quietEndHour)) {
-        return { ok: false, reasonCode: 'quiet_hours', scene: scene.scene };
-      }
       // Startup greeting fires shortly after launch (>= 15s warm-up) ONLY if no outreach has succeeded yet,
       // no rejection backoff is active, and today's greeting has neither been sent nor rejected
       let startupGreetingReady = false;

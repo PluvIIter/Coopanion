@@ -71,6 +71,11 @@ export interface RollingClipResult {
   error?: string;
 }
 
+export interface VisionRecorderStateEvent {
+  running: boolean;
+  error: string | null;
+}
+
 export interface ScreenVisionTransport {
   captureScreenshot(opts: { maxWidth: number; maxHeight: number; quality: number }): Promise<ScreenshotCaptureResult>;
   configureRecorder(cfg: {
@@ -82,6 +87,7 @@ export interface ScreenVisionTransport {
     jpegQuality: number;
   }): void;
   captureClip(opts: { wantVideo: boolean; maxFrames: number }): Promise<RollingClipResult>;
+  onStateChange?(listener: (state: VisionRecorderStateEvent) => void): () => void;
   dispose(): void;
 }
 
@@ -122,9 +128,20 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
   let seq = 0;
   const pendingShot = new Map<number, { resolve: (r: ScreenshotCaptureResult) => void; timer: ReturnType<typeof setTimeout> }>();
   const pendingClip = new Map<number, { resolve: (r: RollingClipResult) => void; timer: ReturnType<typeof setTimeout> }>();
+  const stateListeners = new Set<(state: VisionRecorderStateEvent) => void>();
 
   const onMessage = (msg: Record<string, unknown>) => {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'companion:vision-state') {
+      const ev: VisionRecorderStateEvent = {
+        running: Boolean(msg.running),
+        error: typeof msg.error === 'string' && msg.error.trim() ? msg.error.trim() : null,
+      };
+      for (const fn of stateListeners) {
+        try { fn(ev); } catch { /* ignore */ }
+      }
+      return;
+    }
     const id = typeof msg.id === 'number' ? msg.id : -1;
     if (msg.type === 'companion:vision-screenshot' && pendingShot.has(id)) {
       const entry = pendingShot.get(id)!;
@@ -192,8 +209,14 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
       });
     },
 
+    onStateChange(listener) {
+      stateListeners.add(listener);
+      return () => { stateListeners.delete(listener); };
+    },
+
     dispose() {
       process.off('message', onMessage);
+      stateListeners.clear();
       for (const [, e] of pendingShot) { clearTimeout(e.timer); e.resolve({ ok: false, error: '已关闭' }); }
       for (const [, e] of pendingClip) { clearTimeout(e.timer); e.resolve({ ok: false, error: '已关闭' }); }
       pendingShot.clear();
@@ -208,6 +231,9 @@ export class ScreenVisionController {
   private config: ScreenVisionConfig;
   private lastRecorderKey = '';
   private pausedReason: string | null = null;
+  private recorderRunning = false;
+  private recorderError: string | null = null;
+  private unsubState: (() => void) | null = null;
 
   constructor(
     dir: string,
@@ -216,6 +242,14 @@ export class ScreenVisionController {
     mkdirSync(dir, { recursive: true });
     this.cfgFile = join(dir, 'vision_config.json');
     this.config = this.loadConfig();
+    this.unsubState = transport.onStateChange?.((st) => {
+      this.recorderRunning = st.running;
+      this.recorderError = st.error;
+      if (st.error) {
+        // Invalidate cache so next explicit enable/sync can retry cleanly
+        this.lastRecorderKey = '';
+      }
+    }) ?? null;
   }
 
   private loadConfig(): ScreenVisionConfig {
@@ -240,14 +274,23 @@ export class ScreenVisionController {
     };
   }
 
+  /** True when rolling video is configured ON or a recorder state transition is still active (avoids idle polling when OFF). */
+  isRecorderNeededOrRunning(): boolean {
+    return this.config.rollingVideoEnabled || this.recorderRunning || this.lastRecorderKey !== '';
+  }
+
   getStatus(): {
     config: ScreenVisionConfig;
     recorderActive: boolean;
+    recorderRunning: boolean;
+    recorderError: string | null;
     pausedReason: string | null;
   } {
     return {
       config: this.getConfig(),
-      recorderActive: this.config.rollingVideoEnabled && this.pausedReason === null,
+      recorderActive: this.config.rollingVideoEnabled && this.pausedReason === null && !this.recorderError,
+      recorderRunning: this.recorderRunning,
+      recorderError: this.recorderError,
       pausedReason: this.pausedReason,
     };
   }
@@ -299,6 +342,10 @@ export class ScreenVisionController {
     const key = JSON.stringify(payload);
     if (key !== this.lastRecorderKey) {
       this.lastRecorderKey = key;
+      if (!shouldRun) {
+        this.recorderRunning = false;
+        this.recorderError = null;
+      }
       this.transport.configureRecorder(payload);
     }
   }
@@ -392,7 +439,11 @@ export class ScreenVisionController {
   }
 
   stop(): void {
+    this.unsubState?.();
+    this.unsubState = null;
     this.lastRecorderKey = '';
+    this.recorderRunning = false;
+    this.recorderError = null;
     this.transport.configureRecorder({
       enabled: false,
       durationSec: this.config.videoDurationSec,

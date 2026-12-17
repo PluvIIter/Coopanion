@@ -46,6 +46,11 @@ export interface PomodoroStatusView {
   totalSeconds: number;
   roundInCycle: number;
   today: PomodoroDailyStats;
+  week: {
+    completedFocus: number;
+    focusedMinutes: number;
+    days: PomodoroDailyStats[];
+  };
 }
 
 export interface PomodoroWorldAssembly {
@@ -133,6 +138,7 @@ const POMODORO_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
 interface PersistedPomodoro {
   config: PomodoroConfig;
   today: PomodoroDailyStats;
+  recentDays?: PomodoroDailyStats[];
 }
 
 export class PomodoroWorld implements World {
@@ -143,6 +149,7 @@ export class PomodoroWorld implements World {
   private host: WorldHost | null = null;
   private config: PomodoroConfig;
   private today: PomodoroDailyStats;
+  private recentDays: PomodoroDailyStats[];
 
   private phase: PomodoroPhase = 'idle';
   private pausedFrom: Exclude<PomodoroPhase, 'idle' | 'paused'> | null = null;
@@ -161,39 +168,72 @@ export class PomodoroWorld implements World {
     const loaded = this.loadPersisted();
     this.config = loaded.config;
     this.today = loaded.today;
+    this.recentDays = loaded.recentDays ?? [];
+  }
+
+  private pruneRecentDays(days: PomodoroDailyStats[], nowMs = this.now()): PomodoroDailyStats[] {
+    const cutoff = nowMs - 7 * 86_400_000;
+    const byDate = new Map<string, PomodoroDailyStats>();
+    for (const d of days) {
+      if (!d || typeof d.date !== 'string') continue;
+      const ts = Date.parse(`${d.date}T12:00:00`);
+      if (!Number.isFinite(ts) || ts < cutoff) continue;
+      byDate.set(d.date, {
+        date: d.date,
+        completedFocus: Math.max(0, Math.round(Number(d.completedFocus) || 0)),
+        focusedMinutes: Math.max(0, Math.round(Number(d.focusedMinutes) || 0)),
+      });
+    }
+    return [...byDate.values()].sort((a, b) => a.date.localeCompare(b.date)).slice(-7);
   }
 
   private loadPersisted(): PersistedPomodoro {
     const def = defaultPomodoroConfig();
-    const todayKey = localDayKey(this.now());
+    const nowMs = this.now();
+    const todayKey = localDayKey(nowMs);
     const emptyToday: PomodoroDailyStats = { date: todayKey, completedFocus: 0, focusedMinutes: 0 };
-    if (!existsSync(this.stateFile)) return { config: def, today: emptyToday };
+    if (!existsSync(this.stateFile)) return { config: def, today: emptyToday, recentDays: [] };
     try {
       const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8')) as Partial<PersistedPomodoro>;
+      const priorDays = Array.isArray(parsed.recentDays) ? parsed.recentDays : [];
+      if (parsed.today && parsed.today.date && parsed.today.completedFocus > 0) {
+        priorDays.push(parsed.today);
+      }
+      const recentDays = this.pruneRecentDays(priorDays, nowMs);
+      const todayFromHistory = recentDays.find((d) => d.date === todayKey);
       const today = parsed.today && parsed.today.date === todayKey
         ? {
           date: todayKey,
           completedFocus: Math.max(0, Math.round(Number(parsed.today.completedFocus) || 0)),
           focusedMinutes: Math.max(0, Math.round(Number(parsed.today.focusedMinutes) || 0)),
         }
-        : emptyToday;
+        : (todayFromHistory ? { ...todayFromHistory } : emptyToday);
       return {
         config: { ...def, ...(parsed.config ?? {}) },
         today,
+        recentDays,
       };
     } catch {
-      return { config: def, today: emptyToday };
+      return { config: def, today: emptyToday, recentDays: [] };
     }
   }
 
   private persist(): void {
-    const data: PersistedPomodoro = { config: this.config, today: this.today };
+    const merged = this.pruneRecentDays([...this.recentDays.filter((d) => d.date !== this.today.date), this.today]);
+    this.recentDays = merged;
+    const data: PersistedPomodoro = { config: this.config, today: this.today, recentDays: merged };
     void this.writer.writeAtomic(this.stateFile, `${JSON.stringify(data, null, 2)}\n`).catch(() => {});
   }
 
   private ensureToday(): void {
-    const key = localDayKey(this.now());
+    const nowMs = this.now();
+    const key = localDayKey(nowMs);
     if (this.today.date !== key) {
+      if (this.today.completedFocus > 0 || this.today.focusedMinutes > 0) {
+        this.recentDays = this.pruneRecentDays([...this.recentDays.filter((d) => d.date !== this.today.date), { ...this.today }], nowMs);
+      } else {
+        this.recentDays = this.pruneRecentDays(this.recentDays, nowMs);
+      }
       this.today = { date: key, completedFocus: 0, focusedMinutes: 0 };
     }
   }
@@ -230,16 +270,19 @@ export class PomodoroWorld implements World {
     this.completeCurrentPhase();
   }
 
-  private completeCurrentPhase(): void {
+  private completeCurrentPhase(skipped = false): void {
     const finished = this.phase;
     if (finished === 'focus') {
       this.ensureToday();
       const mins = Math.max(1, Math.round(this.totalDurationMs / 60_000));
-      this.today.completedFocus += 1;
-      this.today.focusedMinutes += mins;
-      this.roundInCycle += 1;
-      const isLong = this.roundInCycle >= this.config.roundsBeforeLongBreak;
-      if (isLong) this.roundInCycle = 0;
+      let isLong = false;
+      if (!skipped) {
+        this.today.completedFocus += 1;
+        this.today.focusedMinutes += mins;
+        this.roundInCycle += 1;
+        isLong = this.roundInCycle >= this.config.roundsBeforeLongBreak;
+        if (isLong) this.roundInCycle = 0;
+      }
       const nextPhase: 'short_break' | 'long_break' = isLong ? 'long_break' : 'short_break';
       const breakMins = isLong ? this.config.longBreakMinutes : this.config.shortBreakMinutes;
       this.phase = nextPhase;
@@ -247,15 +290,17 @@ export class PomodoroWorld implements World {
       this.targetEndsAt = this.now() + this.totalDurationMs;
       this.syncFocusLock();
       this.persist();
-      this.a.focusBus.notifyBreakStarted(POMODORO_WORLD_ID, `${isLong ? '长休息' : '短休息'}（${breakMins} 分钟）`);
-      this.announce(
-        `[番茄时钟] 一轮 ${mins} 分钟的专注${this.task ? `（「${this.task}」）` : ''}已经完成啦！今日已累计完成 ${this.today.completedFocus} 个番茄。现在进入 ${breakMins} 分钟${isLong ? '长休息' : '短休息'}，请用温暖轻松的语气夸夸对方并提醒起身喝口水、放松眼睛。`,
-      );
+      if (!skipped) {
+        this.a.focusBus.notifyBreakStarted(POMODORO_WORLD_ID, `${isLong ? '长休息' : '短休息'}（${breakMins} 分钟）`);
+        this.announce(
+          `[番茄时钟] 一轮 ${mins} 分钟的专注${this.task ? `（「${this.task}」）` : ''}已经完成啦！今日已累计完成 ${this.today.completedFocus} 个番茄。现在进入 ${breakMins} 分钟${isLong ? '长休息' : '短休息'}，请用温暖轻松的语气夸夸对方并提醒起身喝口水、放松眼睛。`,
+        );
+      }
       return;
     }
 
     if (finished === 'short_break' || finished === 'long_break') {
-      if (this.config.autoContinue) {
+      if (this.config.autoContinue && !skipped) {
         this.startFocus(this.config.focusMinutes, this.task);
         this.announce(`[番茄时钟] 休息结束，已自动开启下一轮 ${this.config.focusMinutes} 分钟专注。轻声提醒一声即可，不要打扰对方进入状态。`);
       } else {
@@ -265,7 +310,9 @@ export class PomodoroWorld implements World {
         this.totalDurationMs = 0;
         this.clearTimer();
         this.syncFocusLock();
-        this.announce('[番茄时钟] 休息时间结束啦。可以轻声问一句要不要继续下一轮专注，语气温和随意。');
+        if (!skipped) {
+          this.announce('[番茄时钟] 休息时间结束啦。可以轻声问一句要不要继续下一轮专注，语气温和随意。');
+        }
       }
     }
   }
@@ -284,7 +331,7 @@ export class PomodoroWorld implements World {
     const mins = clampInt(minutes, 5, 120, this.config.focusMinutes);
     this.phase = 'focus';
     this.pausedFrom = null;
-    if (task !== undefined) this.task = task.trim().slice(0, 80);
+    this.task = typeof task === 'string' ? task.trim().slice(0, 80) : '';
     this.totalDurationMs = mins * 60_000;
     this.targetEndsAt = this.now() + this.totalDurationMs;
     this.pausedRemainingMs = 0;
@@ -336,13 +383,14 @@ export class PomodoroWorld implements World {
       this.pausedFrom = null;
     }
     this.targetEndsAt = this.now();
-    this.completeCurrentPhase();
+    this.completeCurrentPhase(true);
     return this.getStatus();
   }
 
   stopTimer(): PomodoroStatusView {
     this.phase = 'idle';
     this.pausedFrom = null;
+    this.task = '';
     this.targetEndsAt = 0;
     this.totalDurationMs = 0;
     this.pausedRemainingMs = 0;
@@ -356,6 +404,9 @@ export class PomodoroWorld implements World {
     const remMs = this.phase === 'paused'
       ? this.pausedRemainingMs
       : (this.phase === 'idle' ? 0 : Math.max(0, this.targetEndsAt - this.now()));
+    const days = this.pruneRecentDays([...this.recentDays.filter((d) => d.date !== this.today.date), { ...this.today }]);
+    const weekCompleted = days.reduce((sum, d) => sum + d.completedFocus, 0);
+    const weekMinutes = days.reduce((sum, d) => sum + d.focusedMinutes, 0);
     return {
       config: { ...this.config },
       phase: this.phase,
@@ -365,6 +416,11 @@ export class PomodoroWorld implements World {
       totalSeconds: Math.round(this.totalDurationMs / 1000),
       roundInCycle: this.roundInCycle,
       today: { ...this.today },
+      week: {
+        completedFocus: weekCompleted,
+        focusedMinutes: weekMinutes,
+        days,
+      },
     };
   }
 

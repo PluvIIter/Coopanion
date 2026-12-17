@@ -273,6 +273,14 @@ export interface DesktopPetWorldOptions {
   replyLanguage?: () => string | null;
   /** Called with each answer to computer use's question, asked in the pet's bubble. */
   onCuaAnswer?: (answer: Answer) => void;
+  /** When true, suppresses built-in babble/syllable talk audio (e.g. while external TTS or mute mode is active). */
+  suppressTalkSound?: () => boolean;
+  /** When true, forces `hideFromCapture` so screen-vision captures never include the pet overlay. */
+  forceHideFromCapture?: () => boolean;
+  /** Called when the user clicks/skips an active speech bubble early (interrupts external TTS). */
+  onBubbleSkipped?: () => void;
+  /** Called when the user presses the voice talk key (immediately interrupts external TTS). */
+  onTalkKeyDown?: () => void;
 }
 
 type SherpaEngine = Exclude<AsrEngine, 'system' | 'api'>;
@@ -1004,12 +1012,14 @@ export class DesktopPetWorld implements World {
   /* ---------- page protocol ---------- */
 
   private snapshot(): Record<string, unknown> {
+    const suppressTalk = this.opts.suppressTalkSound?.() === true;
+    const baseSpeech = speechFor(this.cfg.speech);
     return {
       skin: this.cfg.skin,
       roam: this.quiet?.roam ?? this.cfg.roam,
       sound: this.quiet?.sound ?? this.cfg.sound,
-      sounds: this.cfg.sounds,
-      speech: speechFor(this.cfg.speech),
+      sounds: suppressTalk ? { ...this.cfg.sounds, talk: false } : this.cfg.sounds,
+      speech: suppressTalk ? { ...baseSpeech, enabled: false } : baseSpeech,
       theme: this.cfg.theme,
       rememberPosition: this.cfg.rememberPosition,
       // read by the page from `init` only
@@ -1033,7 +1043,7 @@ export class DesktopPetWorld implements World {
       hideWhenFullscreen: this.cfg.window.hideWhenFullscreen,
       passWhenFullscreen: this.cfg.window.passWhenFullscreen,
       overTaskbar: this.cfg.window.overTaskbar,
-      hideFromCapture: this.cfg.window.hideFromCapture,
+      hideFromCapture: this.cfg.window.hideFromCapture || this.opts.forceHideFromCapture?.() === true,
       clickThrough: this.clickThrough,
       language: this.appLanguage,
       user: this.userName,
@@ -1384,6 +1394,7 @@ export class DesktopPetWorld implements World {
       case 'commit': return this.commitSpeech();
       case 'cancel': return this.cancelSpeech();
       case 'skipped': {
+        this.opts.onBubbleSkipped?.();
         // the person ended a line early: the lines after it start now rather than when it was estimated to end
         const i = this.sayEnds.findIndex((l) => l.id === String(msg.id));
         if (i < 0) return;
@@ -1840,6 +1851,7 @@ export class DesktopPetWorld implements World {
     if (!on || !this.holdPreRollEnabled()) this.holdPreRoll.length = 0;
     if (this.talking === on) return;
     this.talking = on;
+    if (on) this.opts.onTalkKeyDown?.();
     this.voiceFrame({ type: 'gate', open: on });
     if (!on) this.releaseMicSoon();
     this.server.sendPet({ t: 'talk-key', down: on && this.cfg.asr.enabled && this.micWanted() });

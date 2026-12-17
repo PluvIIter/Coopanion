@@ -127,6 +127,9 @@ async function mount(ctx: PageContext): Promise<void> {
     gemini: 'Gemini API',
   };
   let urlDirty = false;
+  let protoDirty = false;
+  let reasoningDirty = false;
+  let geminiDirty = false;
   let savedHasSecret = false;
   let pickSeq = 0;
   const syncResetVisibility = () => {
@@ -146,7 +149,7 @@ async function mount(ctx: PageContext): Promise<void> {
       { value: 'anthropic', label: 'Anthropic Messages' },
       { value: 'gemini', label: 'Gemini API' },
     ],
-    onChange: () => { urlDirty = true; syncResetVisibility(); syncGeminiVisibility(); },
+    onChange: () => { protoDirty = true; syncResetVisibility(); syncGeminiVisibility(); },
   });
   const reasoningSelect = ui.select({
     value: 'high',
@@ -157,7 +160,7 @@ async function mount(ctx: PageContext): Promise<void> {
       { value: 'high', label: '高（标准）' },
       { value: 'max', label: '最高（深度）' },
     ],
-    onChange: () => { urlDirty = true; },
+    onChange: () => { reasoningDirty = true; },
   });
   const resetUrlBtn = ui.button('恢复默认', {
     size: 'sm',
@@ -165,6 +168,7 @@ async function mount(ctx: PageContext): Promise<void> {
       urlInput.value = '';
       protocolSelect.value = '';
       urlDirty = true;
+      protoDirty = true;
       syncResetVisibility();
       syncGeminiVisibility();
     },
@@ -187,7 +191,7 @@ async function mount(ctx: PageContext): Promise<void> {
       { value: 'default', label: '默认过滤' },
       { value: 'relaxed', label: '宽松（防误杀）' },
     ],
-    onChange: () => { urlDirty = true; },
+    onChange: () => { geminiDirty = true; },
   });
   const mediaResSelect = ui.select({
     value: 'default',
@@ -197,10 +201,10 @@ async function mount(ctx: PageContext): Promise<void> {
       { value: 'medium', label: '中（均衡）' },
       { value: 'high', label: '高（看清小字）' },
     ],
-    onChange: () => { urlDirty = true; },
+    onChange: () => { geminiDirty = true; },
   });
-  const googleSearchSw = ui.checkbox('直挂 Google 搜索', { onChange: () => { urlDirty = true; } });
-  const urlContextSw = ui.checkbox('直挂 URL 网页直读', { onChange: () => { urlDirty = true; } });
+  const googleSearchSw = ui.checkbox('直挂 Google 搜索', { onChange: () => { geminiDirty = true; } });
+  const urlContextSw = ui.checkbox('直挂 URL 网页直读', { onChange: () => { geminiDirty = true; } });
   const safetyField = ui.field('Gemini 安全过滤', safetySelect);
   safetyField.classList.add('home-geminiselect');
   const mediaResField = ui.field('画面清晰度', mediaResSelect);
@@ -263,6 +267,9 @@ async function mount(ctx: PageContext): Promise<void> {
     region = r ?? (active.vendor === v ? active.region : null) ?? defaultRegion(LANGUAGE);
     const site = siteOf(v, region);
     urlDirty = false;
+    protoDirty = false;
+    reasoningDirty = false;
+    geminiDirty = false;
     savedHasSecret = false;
     const seq = ++pickSeq;
     placeVendors();
@@ -302,17 +309,17 @@ async function mount(ctx: PageContext): Promise<void> {
         if (snap.exists && !inUse() && modelInput.value === v.model && snap.model) {
           modelInput.value = snap.model;
         }
-        if (!urlDirty) {
-          urlInput.value = snap.customBaseUrl;
-          protocolSelect.value = snap.protocol;
-          reasoningSelect.value = snap.reasoningEffort;
+        if (!urlDirty) urlInput.value = snap.customBaseUrl;
+        if (!protoDirty) protocolSelect.value = snap.protocol;
+        if (!reasoningDirty) reasoningSelect.value = snap.reasoningEffort;
+        if (!geminiDirty) {
           safetySelect.value = snap.safetyMode;
           mediaResSelect.value = snap.mediaResolution;
           googleSearchSw.setChecked(snap.googleSearch);
           urlContextSw.setChecked(snap.urlContext);
-          syncResetVisibility();
-          syncGeminiVisibility();
         }
+        syncResetVisibility();
+        syncGeminiVisibility();
       });
     }
   };
@@ -439,6 +446,9 @@ async function mount(ctx: PageContext): Promise<void> {
       if (r.ok) {
         keyInput.value = '';
         urlDirty = false;
+        protoDirty = false;
+        reasoningDirty = false;
+        geminiDirty = false;
       }
       showTest(r);
       if (r.ok) modelMsg.textContent = S.started;

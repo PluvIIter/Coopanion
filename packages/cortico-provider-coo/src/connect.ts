@@ -14,6 +14,7 @@ import {
   chatgptEntry,
   connectionVendor,
   endpointName,
+  isLikelyVisionModel,
   siteOf,
   vendorEntry,
   type GeminiMediaResolution,
@@ -159,10 +160,14 @@ export async function currentConnection(call: WebUiCall): Promise<Connection> {
   return { ready: !!mc?.ready, vendor: at?.vendor ?? null, region: at?.region ?? null, model: mc?.model ?? '' };
 }
 
-/** Tests the endpoint `name` as it is saved. */
-export async function testEndpoint(call: WebUiCall, name: string): Promise<ConnectResult> {
+/** Tests the endpoint `name` as it is saved, or probes an unsaved `draft` before committing it. */
+export async function testEndpoint(
+  call: WebUiCall,
+  name: string,
+  draft?: { entry: Record<string, unknown>; secretValue?: string },
+): Promise<ConnectResult> {
   try {
-    const r = await call<TestReply>(`/api/providers/${encodeURIComponent(name)}/test`, {});
+    const r = await call<TestReply>(`/api/providers/${encodeURIComponent(name)}/test`, draft ?? {});
     const ok = r?.ok !== false && !r?.error;
     return { ok, ms: typeof r?.elapsedMs === 'number' ? Math.round(r.elapsedMs) : null, why: ok ? null : r?.hint ?? r?.error ?? `HTTP ${r?.status ?? '?'}` };
   } catch (err) {
@@ -205,10 +210,14 @@ export async function connectVendor(
       const d = await call<Detail>(`/api/providers/${encodeURIComponent(name)}`);
       const entry: Record<string, unknown> = { ...d.entry };
       if (typed || opts?.reasoningEffort !== undefined) {
-        const nextSpec: Record<string, unknown> = { ...(d.entry.spec as Record<string, unknown> | undefined) };
+        const prevSpec = (d.entry.spec as Record<string, unknown> | undefined) ?? {};
+        const nextSpec: Record<string, unknown> = { ...prevSpec };
         if (typed) {
+          const prevModel = typeof prevSpec.model === 'string' ? prevSpec.model.trim() : '';
           nextSpec.model = typed;
-          entry.multimodal = (vendor.vision ?? []).includes(typed);
+          entry.multimodal = typed === prevModel && typeof d.entry.multimodal === 'boolean'
+            ? d.entry.multimodal
+            : isLikelyVisionModel(vendor, typed);
         }
         if (opts?.reasoningEffort !== undefined && REASONING_LEVELS.includes(opts.reasoningEffort)) {
           if (opts.reasoningEffort === 'off') {
@@ -255,7 +264,17 @@ export async function connectVendor(
         }
         entry.options = options;
       }
+      // Probe the candidate draft BEFORE saving so a mistyped relay URL or bad key never corrupts a live endpoint
+      const probe = await testEndpoint(call, name, { entry, ...(secretValue ? { secretValue } : {}) });
+      if (!probe.ok) return probe;
       await call(`/api/providers/${encodeURIComponent(name)}/save`, { name: d.name, entry, expectedRevision: d.revision, secretValue });
+      try {
+        await call(`/api/providers/${encodeURIComponent(name)}/activate`, {});
+        await call('/api/run/resume', {});
+      } catch (err) {
+        return { ok: false, ms: probe.ms, why: errText(err) };
+      }
+      return probe;
     } else {
       const overrides = (customUrl || explicitProtocol || opts?.reasoningEffort || hasNativeOptionPatch)
         ? {
@@ -354,7 +373,7 @@ export async function connectChatGPT(call: WebUiCall, open: (url: string) => voi
       const d = await call<Detail>(`/api/providers/${encodeURIComponent(name)}`);
       const spec = d.entry.spec as Record<string, unknown> | undefined;
       if (!state.models!.includes(String(spec?.model ?? ''))) {
-        const entry = { ...d.entry, spec: { ...spec, model: first }, multimodal: (CHATGPT.vision ?? []).includes(first) };
+        const entry = { ...d.entry, spec: { ...spec, model: first }, multimodal: isLikelyVisionModel(CHATGPT, first) };
         await call(`/api/providers/${encodeURIComponent(name)}/save`, { name: d.name, entry, expectedRevision: d.revision });
       }
     }

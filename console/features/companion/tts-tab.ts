@@ -57,7 +57,8 @@ export function buildTtsTab(ctx: PageContext, row: RowBuilder): TtsTabHandle {
   const previewMsg = ui.msgline('');
 
   const modeSeg = ui.segmented([
-    { value: 'off', label: '关闭（原版音效）' },
+    { value: 'off', label: '原版音效' },
+    { value: 'muted', label: '完全静音' },
     { value: 'edge_tts', label: '免费 Edge-TTS' },
     { value: 'openai_compat', label: 'OpenAI 兼容 / 本地网关' },
   ], {
@@ -256,13 +257,15 @@ export function buildTtsTab(ctx: PageContext, row: RowBuilder): TtsTabHandle {
       edgePitchIn.value = st.config.edge.pitch;
       updateVisibility();
     }
-    banner.className = `companion-banner ${st.lastError ? 'is-warn' : st.config.mode !== 'off' ? 'is-ok' : ''}`;
+    banner.className = `companion-banner ${st.lastError ? 'is-warn' : (st.config.mode === 'openai_compat' || st.config.mode === 'edge_tts') ? 'is-ok' : ''}`;
     if (st.lastError) {
       banner.textContent = `最近一次语音合成异常：${st.lastError}`;
     } else if (st.config.mode === 'openai_compat') {
       banner.textContent = `流式 TTS 已开启（OpenAI 兼容 · 音色 ${st.config.openai.voice || '默认'} · ${st.speaking ? '正在播报' : '待命中'}）`;
     } else if (st.config.mode === 'edge_tts') {
       banner.textContent = `流式 TTS 已开启（免费 Edge-TTS · 音色 ${st.config.edge.voice} · ${st.speaking ? '正在播报' : '待命中'}）`;
+    } else if (st.config.mode === 'muted') {
+      banner.textContent = '完全静音模式（已关闭 TTS 并静音桌宠说话气泡音效）';
     } else {
       banner.textContent = '流式 TTS 当前已关闭（桌宠保留原版音节音效）';
     }

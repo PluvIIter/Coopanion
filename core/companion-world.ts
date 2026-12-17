@@ -34,7 +34,7 @@ import {
   type ProactiveConfig,
 } from 'companion-proactive';
 import type { CompanionBrainBridge } from './persona.ts';
-import type { ScreenVisionConfig, ScreenVisionController } from './screen-vision.ts';
+import { isSensitiveWindow, type ScreenVisionConfig, type ScreenVisionController } from './screen-vision.ts';
 import type { TtsConfig, TtsEngine } from './tts-engine.ts';
 
 export const COMPANION_BRAIN_ID = 'companion-brain';
@@ -125,8 +125,12 @@ export interface CompanionBrainAssembly {
   focusBus?: FocusSignalBus;
   /** Optional read-only screen vision & rolling video buffer controller (Phase 2B). */
   vision?: ScreenVisionController;
+  /** Optional callback when screen vision / rolling video toggles change (syncs pet hideFromCapture). */
+  onVisionConfigChange?: () => void;
   /** Optional low-latency streaming TTS engine (Phase 2D). */
   tts?: TtsEngine;
+  /** Optional callback when TTS mode changes (mutes/unmutes desktop-pet babble sound). */
+  onTtsConfigChange?: () => void;
   /** Optional Layer 0 auxiliary tiers RPC (decouples `#/models` from `NoticeWorld`). */
   tiers?: {
     get: () => unknown;
@@ -213,12 +217,14 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           render: () => {
             // Drop silently if preempted by user engagement before delivery!
             if (!this.running || !this.proactive.hasPendingDelivery()) return null;
-            const visionHint = payload.kind === 'game_companion'
-              && this.a.vision?.getConfig().screenVisionEnabled
-              && this.a.vision?.getConfig().proactiveAttachVisual
-              ? '（你已开启屏幕视觉，可先调用 look_screen 或 look_recent_video 看一眼当前画面再自然搭话）'
-              : '';
-            return `[主动陪伴提示] 请直接经 pet_say 说出以下已通过禁令与防复读审核的台词${visionHint}（可保留你的自然语气与表情动作，但不要偏离主题或引入额外敏感话题）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`;
+            const vCfg = this.a.vision?.getConfig();
+            const enabledVisionTools: string[] = [];
+            if (vCfg?.screenVisionEnabled) enabledVisionTools.push('look_screen');
+            if (vCfg?.rollingVideoEnabled) enabledVisionTools.push('look_recent_video');
+            if (payload.kind === 'game_companion' && vCfg?.proactiveAttachVisual && enabledVisionTools.length > 0) {
+              return `[主动陪伴提示] 当前处于游戏/娱乐陪玩态。你可以先调用 ${enabledVisionTools.join(' 或 ')} 看一眼当前画面，再结合画面内容与下面已通过审校的参考台词，经 pet_say 自然搭一句简短的话（保留自然语气与表情，不要偏离主题或触发用户禁令）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`;
+            }
+            return `[主动陪伴提示] 请直接经 pet_say 说出以下已通过禁令与防复读审核的台词（可保留你的自然语气与表情动作，但不要偏离主题或引入额外敏感话题）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`;
           },
         }, { trigger: 'flush' });
         // Deferred commit: cooldown & anti-repeat are recorded ONLY when `pet_say` actually succeeds!
@@ -304,10 +310,14 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       for (const u of userUtterances) {
         this.onUserMessage(u.text, u.source, false);
       }
-      // Inject compact 1-line foreground context when enabled & not in strict privacyMode
+      // Inject compact 1-line foreground context when enabled, not in strict privacyMode, and NOT a sensitive window
       if (this.a.vision?.getConfig().foregroundContextEnabled && !this.proactive.getConfig().privacyMode) {
         const sc = this.proactive.assessCurrentScene();
-        if (sc.processName || sc.title) {
+        const sensitiveHit = isSensitiveWindow(
+          { title: sc.title, processName: sc.processName },
+          this.a.vision.getConfig().sensitivePatterns,
+        );
+        if (!sensitiveHit && (sc.processName || sc.title)) {
           const sceneText = sc.scene === 'entertainment_game' ? '游戏/娱乐' : sc.scene === 'deep_work' ? '工作/专注' : sc.scene === 'away' ? '离席' : '日常';
           const appLabel = [sc.title, sc.processName ? `(${sc.processName})` : ''].filter(Boolean).join(' ');
           injectInternal(`[当前前台] ${appLabel} · 场景：${sceneText}${sc.gamepadActive ? ' · 手柄活跃' : ''}`, 'foreground_context');
@@ -356,8 +366,8 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       this.proactive.confirmPendingDelivery(clean);
     }
     this.memory.recordAssistantTurn(clean, toolName, !isPureProactive);
-    // Stream natural voice synthesis non-blockingly when TTS is enabled
-    this.a.tts?.speak(script);
+    // Queue consecutive pet_say bubbles seamlessly within the same turn without self-interruption
+    this.a.tts?.speak(script, { append: true });
   }
 
   /** Resets per-batch proactive state cleanly at turn/batch end and triggers due extraction AFTER assistant finishes replying. */
@@ -585,6 +595,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       if (method === 'save') {
         const { toolsChanged } = this.a.vision.updateConfig((args[0] ?? {}) as Partial<ScreenVisionConfig>);
         this.syncVisionRecorder();
+        this.a.onVisionConfigChange?.();
         if (toolsChanged) this.triggerReloadAsync();
         return {
           ...this.a.vision.getStatus(),
@@ -633,6 +644,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       if (method === 'save') {
         const st = this.a.tts.updateConfig((args[0] ?? {}) as Partial<TtsConfig> & { apiKey?: string; clearApiKey?: boolean });
         await this.a.tts.flush();
+        this.a.onTtsConfigChange?.();
         return st;
       }
       if (method === 'preview') {
@@ -734,15 +746,17 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
 
   private syncVisionRecorder(): void {
     const vision = this.a.vision;
-    if (!vision) return;
+    if (!vision || !vision.isRecorderNeededOrRunning()) return;
     const privacyMode = this.proactive.getConfig().privacyMode;
-    const sc = this.proactive.assessCurrentScene();
     const winInfo = this.a.readForegroundWindow
       ? this.a.readForegroundWindow(!privacyMode)
-      : { title: sc.title, processName: sc.processName, processPath: null, fullscreen: sc.fullscreen, fullscreenKind: 'none' as const };
+      : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+    const cfg = this.proactive.getConfig();
+    const idleMs = this.a.getSystemIdleMs?.() ?? null;
+    const isAway = cfg.afkDeferEnabled && idleMs !== null && idleMs >= cfg.afkMinutes * 60_000;
     vision.syncRecorderState({
       privacyMode,
-      isAway: sc.scene === 'away',
+      isAway,
       windowInfo: winInfo,
     });
   }
@@ -752,9 +766,10 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     this.running = true;
     this.a.onActiveChange?.(this);
     this.syncVisionRecorder();
+    // 1 Hz check ONLY does work when rolling video is enabled (early-returns immediately when OFF) -> <=1s sensitive-window purge latency
     this.visionSyncTimer = setInterval(() => {
       if (this.running) this.syncVisionRecorder();
-    }, 5_000);
+    }, 1_000);
     this.visionSyncTimer.unref();
     const now0 = Date.now();
     this.nextHabitualCheckAt = this.lastHabitualAt > 0 ? this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS : now0 + 5 * 60_000;

@@ -153,4 +153,51 @@ describe('Phase 2B: ScreenVisionController & CompanionBrainWorld visual tools', 
     vision.stop();
     await tiers.flush();
   });
+
+  it('never leaks sensitive window titles in [当前前台] injection and surfaces recorder errors cleanly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-vision-priv-'));
+    dirs.push(dir);
+    const stateHolder: { cb: ((st: { running: boolean; error: string | null }) => void) | null } = { cb: null };
+    const transport: ScreenVisionTransport = {
+      captureScreenshot: async () => ({ ok: false, error: 'none' }),
+      configureRecorder: () => {},
+      captureClip: async () => ({ ok: false, error: 'none' }),
+      onStateChange: (cb) => { stateHolder.cb = cb; return () => { stateHolder.cb = null; }; },
+      dispose: () => {},
+    };
+    const vision = new ScreenVisionController(join(dir, 'vision'), transport);
+    const tiers = new TierSettingsStore(dir);
+    const client = new AuxiliaryModelClient({ store: tiers });
+    const world = new CompanionBrainWorld({
+      deployDir: dir,
+      getWorkspaceDir: () => join(dir, 'ws'),
+      client,
+      vision,
+      reloadPrefix: async () => {},
+      readForegroundWindow: () => ({
+        title: '1Password Vault - Bank Credentials',
+        processName: '1Password.exe',
+        processPath: null,
+        fullscreen: false,
+        fullscreenKind: 'none',
+      }),
+    });
+    await world.start({ push: () => {}, pushDeferred: () => {}, modelFacts: { accepts: () => false } } as never);
+    const injected: Array<{ text: string; kind?: string }> = [];
+    await world.handleDelivery(
+      [{ id: 'e2', type: 'desktop-pet.message', origin: 'external', text: '在吗', meta: { text: '在吗' }, ts: Date.now() } as never],
+      (text, kind) => injected.push({ text, kind }),
+    );
+    expect(injected.some((i) => i.kind === 'foreground_context')).toBe(false);
+
+    // Recorder error state propagates to getStatus()
+    vision.updateConfig({ rollingVideoEnabled: true });
+    stateHolder.cb?.({ running: false, error: '录屏权限被拒绝' });
+    expect(vision.getStatus().recorderError).toBe('录屏权限被拒绝');
+    expect(vision.getStatus().recorderActive).toBe(false);
+
+    await world.stop();
+    vision.stop();
+    await tiers.flush();
+  });
 });

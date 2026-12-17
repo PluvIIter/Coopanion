@@ -113,13 +113,18 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
   const saveMsgLine = ui.msgline('');
   const testResultLine = ui.msgline('');
 
-  const callSave = async (patch: Partial<ProactiveConfig>, lockEls: Array<{ disabled: boolean }> = []): Promise<boolean> => {
+  const callSave = async (
+    patch: Partial<ProactiveConfig>,
+    lockEls: Array<{ disabled: boolean }> = [],
+    clearDirty = false,
+  ): Promise<boolean> => {
     inFlightActions += 1;
     try {
       const next = await runLocked(ui, lockEls, () =>
         invokePanel<ProactiveStatusView>(BRAIN_PAGE, 'proactive', 'save', [patch], opts),
       );
       if (signal.aborted) return false;
+      if (clearDirty) timingDirty = false;
       applyStatus(next, true);
       return true;
     } catch (err) {
@@ -226,9 +231,8 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
         intensityWindowSeconds: rWin.value,
         gameCooldownMultiplier: rMult.value,
         gameMinIntervalMinutes: rGameMin.value,
-      }, [saveTimingBtn]).then((ok) => {
+      }, [saveTimingBtn], true).then((ok) => {
         if (ok && !signal.aborted) {
-          timingDirty = false;
           saveMsgLine.textContent = '已保存主动陪伴与场景感知参数。';
         }
       });

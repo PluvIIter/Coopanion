@@ -9,6 +9,8 @@ import { badge, BRAIN_PAGE, errText, runLocked, type RowBuilder } from './shared
 interface VisionStatusView {
   config: ScreenVisionConfig;
   recorderActive: boolean;
+  recorderRunning?: boolean;
+  recorderError?: string | null;
   pausedReason: string | null;
   modelAcceptsVideo: boolean;
   privacyMode: boolean;
@@ -45,13 +47,18 @@ export function buildVisionTab(ctx: PageContext, row: RowBuilder): VisionTabHand
   const saveMsg = ui.msgline('');
   const testMsg = ui.msgline('');
 
-  const callSave = async (patch: Partial<ScreenVisionConfig>, lockEls: Array<{ disabled: boolean }> = []): Promise<boolean> => {
+  const callSave = async (
+    patch: Partial<ScreenVisionConfig>,
+    lockEls: Array<{ disabled: boolean }> = [],
+    clearDirty = false,
+  ): Promise<boolean> => {
     inFlightActions += 1;
     try {
       const next = await runLocked(ui, lockEls, () =>
         invokePanel<VisionStatusView>(BRAIN_PAGE, 'vision', 'save', [patch], opts),
       );
       if (signal.aborted) return false;
+      if (clearDirty) paramsDirty = false;
       applyStatus(next, true);
       return true;
     } catch (err) {
@@ -119,9 +126,8 @@ export function buildVisionTab(ctx: PageContext, row: RowBuilder): VisionTabHand
         maxWidth: rW.value,
         maxHeight: rH.value,
         jpegQuality: rQ.value,
-      }, [saveParamsBtn]).then((ok) => {
+      }, [saveParamsBtn], true).then((ok) => {
         if (ok && !signal.aborted) {
-          paramsDirty = false;
           saveMsg.textContent = '已保存屏幕视觉与录屏参数。';
         }
       });
@@ -263,9 +269,12 @@ export function buildVisionTab(ctx: PageContext, row: RowBuilder): VisionTabHand
     }
 
     const anyOn = st.config.screenVisionEnabled || st.config.rollingVideoEnabled;
-    banner.className = `companion-banner ${st.privacyMode ? 'is-warn' : anyOn ? 'is-ok' : ''}`;
+    const hasErr = Boolean(st.config.rollingVideoEnabled && st.recorderError);
+    banner.className = `companion-banner ${st.privacyMode || hasErr ? 'is-warn' : anyOn ? 'is-ok' : ''}`;
     if (st.privacyMode) {
       banner.textContent = '隐私模式已开启：截屏、环形录屏与前台标题上下文均已强制锁定静默。';
+    } else if (hasErr) {
+      banner.textContent = `按需截屏：${st.config.screenVisionEnabled ? '已开启' : '已关闭'} · 环形录屏异常（${st.recorderError}）`;
     } else {
       const recText = st.config.rollingVideoEnabled
         ? (st.recorderActive ? `环形录屏运行中（${st.config.videoDurationSec}s @ ${st.config.videoFps}fps）` : `环形录屏暂挂（${st.pausedReason ?? '等待就绪'}）`)

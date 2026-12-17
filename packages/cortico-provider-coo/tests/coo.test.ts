@@ -424,16 +424,22 @@ describe('connecting a service through the WebUI routes', () => {
     expect(calls[1]![1]).toEqual({ name: 'qwen', entry: vendorEntry(qwen), secretValue: 'sk-1' });
   });
 
-  it("keeps an existing endpoint's own settings and only replaces its key", async () => {
+  it("keeps an existing endpoint's own settings, probes draft before saving, and only replaces its key", async () => {
     const { call, calls } = fakeConsole(['qwen'], true);
     await connectVendor(call, qwen, 'sk-2');
-    expect(calls[2]).toEqual(['/api/providers/qwen/save', { name: 'qwen', entry: { kind: 'coo', spec: { model: 'mine' } }, expectedRevision: 'r1', secretValue: 'sk-2' }]);
+    expect(calls[2]).toEqual(['/api/providers/qwen/test', { entry: { kind: 'coo', spec: { model: 'mine' } }, secretValue: 'sk-2' }]);
+    expect(calls[3]).toEqual(['/api/providers/qwen/save', { name: 'qwen', entry: { kind: 'coo', spec: { model: 'mine' } }, expectedRevision: 'r1', secretValue: 'sk-2' }]);
+
+    // Failed draft probe must NOT overwrite an existing working endpoint
+    const fail = fakeConsole(['qwen'], false);
+    expect(await connectVendor(fail.call, qwen, 'bad-key')).toEqual({ ok: false, ms: null, why: '密钥无效' });
+    expect(fail.calls.some(([p]) => p.endsWith('/save'))).toBe(false);
   });
 
   it('sets the model typed in, keeps the saved key when none is typed, and starts a new endpoint on it', async () => {
     const saved = fakeConsole(['qwen'], true);
     await connectVendor(saved.call, qwen, '', 'qwen3.8-plus');
-    expect(saved.calls[2]).toEqual(['/api/providers/qwen/save', {
+    expect(saved.calls[3]).toEqual(['/api/providers/qwen/save', {
       name: 'qwen', entry: { kind: 'coo', spec: { model: 'qwen3.8-plus' }, multimodal: false }, expectedRevision: 'r1', secretValue: undefined,
     }]);
     const fresh = fakeConsole([], true);
@@ -464,19 +470,19 @@ describe('connecting a service through the WebUI routes', () => {
       options: { protocol: 'gemini' },
     });
 
-    // Updating an existing endpoint to an OpenAI-Chat relay (OneAPI / NewAPI) sets `options.protocol = 'chat'`
+    // Updating an existing endpoint to an OpenAI-Chat relay (OneAPI / NewAPI) sets `options.protocol = 'chat'` and preserves multimodal on gemini-2.5-pro
     const saved = fakeConsole(['gemini'], true);
     expect(await connectVendor(saved.call, gemini, '', 'gemini-2.5-pro', 'intl', {
       baseUrl: 'https://oneapi.example.com/v1/',
       protocol: 'chat',
     })).toEqual({ ok: true, ms: 42, why: null });
-    expect(saved.calls[2]).toEqual(['/api/providers/gemini/save', {
+    expect(saved.calls[3]).toEqual(['/api/providers/gemini/save', {
       name: 'gemini',
       entry: {
         kind: 'coo',
         baseUrl: 'https://oneapi.example.com/v1',
         spec: { model: 'gemini-2.5-pro' },
-        multimodal: false,
+        multimodal: true,
         options: { protocol: 'chat' },
       },
       expectedRevision: 'r1',
@@ -486,7 +492,7 @@ describe('connecting a service through the WebUI routes', () => {
     // Clearing custom baseUrl + protocol resets back to official URL & clears protocol override
     const reset = fakeConsole(['gemini'], true);
     await connectVendor(reset.call, gemini, '', '', 'intl', { baseUrl: '', protocol: '' });
-    expect(reset.calls[2]).toEqual(['/api/providers/gemini/save', {
+    expect(reset.calls[3]).toEqual(['/api/providers/gemini/save', {
       name: 'gemini',
       entry: { kind: 'coo', baseUrl: siteOf(gemini, 'intl').baseUrl, spec: { model: 'mine' }, options: {} },
       expectedRevision: 'r1',

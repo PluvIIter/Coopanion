@@ -77,33 +77,26 @@ const panel = spawnSync(process.execPath, [join(pet, 'scripts', 'build-webui.mjs
 if (panel.status !== 0) process.exit(panel.status ?? 1);
 
 const esbuild = await import('esbuild');
-const PANELS_OUT = join(ROOT, 'build', 'panels', 'coopanion');
-rmSync(PANELS_OUT, { recursive: true, force: true });
-await esbuild.build({
-  entryPoints: [{ in: join(ROOT, 'core', 'webui', 'client.ts'), out: 'webui' }],
-  outdir: PANELS_OUT,
-  bundle: true,
-  format: 'esm',
-  target: 'es2022',
-  platform: 'browser',
-  minify: true,
-  sourcemap: true,
-  logLevel: 'warning',
-});
-
-const BRAIN_PANELS_OUT = join(ROOT, 'build', 'panels', 'companion-brain');
-rmSync(BRAIN_PANELS_OUT, { recursive: true, force: true });
-await esbuild.build({
-  entryPoints: [{ in: join(ROOT, 'core', 'webui', 'companion-brain-client.ts'), out: 'webui' }],
-  outdir: BRAIN_PANELS_OUT,
-  bundle: true,
-  format: 'esm',
-  target: 'es2022',
-  platform: 'browser',
-  minify: true,
-  sourcemap: true,
-  logLevel: 'warning',
-});
+const PANEL_BUNDLES = [
+  { entry: join(ROOT, 'core', 'webui', 'client.ts'), outDir: join(ROOT, 'build', 'panels', 'coopanion') },
+  { entry: join(ROOT, 'core', 'webui', 'companion-brain-client.ts'), outDir: join(ROOT, 'build', 'panels', 'companion-brain') },
+  { entry: join(ROOT, 'core', 'webui', 'web-search-client.ts'), outDir: join(ROOT, 'build', 'panels', 'web-search') },
+  { entry: join(ROOT, 'core', 'webui', 'pomodoro-client.ts'), outDir: join(ROOT, 'build', 'panels', 'pomodoro') },
+];
+for (const b of PANEL_BUNDLES) {
+  rmSync(b.outDir, { recursive: true, force: true });
+  await esbuild.build({
+    entryPoints: [{ in: b.entry, out: 'webui' }],
+    outdir: b.outDir,
+    bundle: true,
+    format: 'esm',
+    target: 'es2022',
+    platform: 'browser',
+    minify: true,
+    sourcemap: true,
+    logLevel: 'warning',
+  });
+}
 
 // the settings window: one ES module bundle (the CSS it imports becomes index.css), its stylesheet, the page.
 // The version and the build's channel (COOPANION_CHANNEL as scripts/pack.ts writes it into the app, github

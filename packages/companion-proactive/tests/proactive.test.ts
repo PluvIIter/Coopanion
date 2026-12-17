@@ -450,4 +450,78 @@ describe('companion-proactive gate chain', () => {
     await expression.flush();
     await tierStore.flush();
   });
+
+  it('respects custom ignore rules, does not auto-tag javaw.exe as game, honors gameMinIntervalMinutes < 10, and gates AI classifier behind quiet hours', async () => {
+    const baseInput: InputActivitySnapshot = {
+      idleMs: 1_000, keyboardMouseIdleMs: 1_000, gamepadIdleMs: null, gamepadActive: false,
+      intensity: 'medium', activeTicksInWindow: 15, windowSec: 30,
+    };
+    const baseWin = (patch: Partial<ForegroundWindowInfo>): ForegroundWindowInfo => ({
+      title: 'App', processName: 'unknown.exe', processPath: null, fullscreen: false, fullscreenKind: 'none', ...patch,
+    });
+
+    // `ignore` rule returns casual immediately without falling through to built-in rules
+    expect(classifyScene({
+      windowInfo: baseWin({ processName: 'Code.exe', title: 'notes.md' }),
+      input: baseInput,
+      afkDeferEnabled: true, afkMinutes: 3, privacyMode: false,
+      rules: [{ id: 'r1', pattern: 'Code.exe', mode: 'ignore' }],
+      focusLock: null,
+    })).toMatchObject({ scene: 'casual', source: 'user_rule' });
+
+    // `javaw.exe` (Java desktop apps) is NOT blindly tagged as entertainment_game
+    expect(classifyScene({
+      windowInfo: baseWin({ processName: 'javaw.exe', title: 'DBeaver' }),
+      input: baseInput,
+      afkDeferEnabled: true, afkMinutes: 3, privacyMode: false, rules: [], focusLock: null,
+    }).scene).toBe('casual');
+
+    // `gameMinIntervalMinutes = 4` fires after 5 min (not clamped to 10!) and quiet hours block AI classifier LLM calls
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-audit-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 2, 0, 0).getTime(); // 02:00 AM (quiet hours 23..8)
+    let llmCalls = 0;
+    const tierStore = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const client = new AuxiliaryModelClient({
+      store: tierStore,
+      fetchImpl: (async () => {
+        llmCalls += 1;
+        return new Response(JSON.stringify({ choices: [{ message: { content: '稳住这波操作！' } }] }), { status: 200 });
+      }) as unknown as typeof fetch,
+    });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+    let curWin = baseWin({ processName: 'mysteryapp.exe', title: 'Mystery' });
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory, expression, client,
+      deliver: () => true,
+      readForegroundWindow: () => curWin,
+      readInputActivity: () => ({ ...baseInput, gamepadActive: curWin.processName === 'eldenring.exe', intensity: 'intense' }),
+      now: () => now,
+    });
+    engine.updateConfig({
+      startupGreeting: false, aiSceneClassifierEnabled: true, quietStartHour: 23, quietEndHour: 8,
+      intervalMinutes: 10, gameCooldownMultiplier: 0.4, gameMinIntervalMinutes: 4,
+    });
+
+    // At 02:00 AM during quiet hours -> zero AI scene classifier calls!
+    now += 60 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('quiet_hours');
+    expect(llmCalls).toBe(0);
+
+    // Move to 15:00 PM in game -> after 5 min (> gameMinIntervalMinutes 4), game_companion triggers cleanly
+    now = new Date(2026, 11, 17, 15, 0, 0).getTime();
+    engine.noteUserEngagement();
+    curWin = baseWin({ processName: 'eldenring.exe', title: 'ELDEN RING', fullscreen: true, fullscreenKind: 'd3d_game' });
+    now += 5 * 60_000;
+    const res = await engine.maybeTrigger();
+    expect(res.ok).toBe(true);
+    expect(res.topicKey).toBe('companion:game');
+
+    await engine.flush();
+    await memory.stop();
+    await expression.flush();
+    await tierStore.flush();
+  });
 });

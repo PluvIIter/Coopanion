@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import {
   AuxiliaryModelClient,
   BackgroundQueue,
+  CompanionEnvStore,
   dotProduct,
   estimateTokens,
   extractJson,
@@ -202,6 +203,28 @@ describe('BackgroundQueue', () => {
       expect(await client.chatJson({ tier: 'memory', messages: [{ role: 'user', content: 'hi' }], maxCompletionTokens: 32, timeoutMs: 2000 })).toBeNull();
       expect(await client.embed({ texts: ['hello'], timeoutMs: 2000 })).toBeNull();
       await store.flush();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('shares a single CompanionEnvStore across TierSettingsStore and sibling subsystems without wiping keys', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-env-shared-'));
+    try {
+      const envStore = new CompanionEnvStore(dir);
+      const tierStore = new TierSettingsStore(dir, undefined, envStore);
+      // Simulate TTS / Search saving keys first, then TierSettingsStore saving memory key
+      envStore.set('COMPANION_TTS_API_KEY', 'sk-tts-1');
+      envStore.set('COMPANION_SEARCH_TAVILY_API_KEY', 'tvly-1');
+      tierStore.update({ memory: { mode: 'custom', baseUrl: 'https://m.test/v1', model: 'm', apiKey: 'sk-mem-1' } });
+      expect(envStore.has('COMPANION_TTS_API_KEY')).toBe(true);
+      expect(envStore.has('COMPANION_SEARCH_TAVILY_API_KEY')).toBe(true);
+      expect(tierStore.getPublicView().memory.hasApiKey).toBe(true);
+      await tierStore.flush();
+      const raw = readFileSync(join(dir, '.env.companion'), 'utf8');
+      expect(raw).toContain('COMPANION_TTS_API_KEY=sk-tts-1');
+      expect(raw).toContain('COMPANION_SEARCH_TAVILY_API_KEY=tvly-1');
+      expect(raw).toContain('COMPANION_MEMORY_API_KEY=sk-mem-1');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

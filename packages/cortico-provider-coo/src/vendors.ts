@@ -165,7 +165,7 @@ export const VENDORS: readonly Vendor[] = [
     },
     model: 'kimi-k3',
     vision: ['kimi-k3'], contextWindows: { 'kimi-k3': 1_048_576 },
-    effort: { none: 'low' },
+    effort: { none: 'low', medium: 'low' },
     assistantTextRequired: true,
   },
   {
@@ -181,11 +181,11 @@ export const VENDORS: readonly Vendor[] = [
     model: 'glm-5.3-flash', models: ['glm-5.3', 'glm-4.6v-flashx', 'glm-4.6v-flash'],
     vision: ['glm-5.3-flash', 'glm-4.6v-flashx', 'glm-4.6v-flash'], contextWindows: { 'glm-5.3': 1_000_000, 'glm-4.6v-flashx': 128_000 },
     modelEffort: {
-      'glm-5.3': { none: 'low' },
-      'glm-5.3-flash': { none: 'low' },
-      'glm-5.3-flashx': { none: 'low' },
-      'glm-4.6v-flashx': { none: null, low: null, high: null, max: null },
-      'glm-4.6v-flash': { none: null, low: null, high: null, max: null },
+      'glm-5.3': { none: 'low', medium: 'low' },
+      'glm-5.3-flash': { none: 'low', medium: 'low' },
+      'glm-5.3-flashx': { none: 'low', medium: 'low' },
+      'glm-4.6v-flashx': { none: null, low: null, medium: null, high: null, max: null },
+      'glm-4.6v-flash': { none: null, low: null, medium: null, high: null, max: null },
     },
     toolOutputText: true,
   },
@@ -235,7 +235,7 @@ export const VENDORS: readonly Vendor[] = [
     sites: { global: { baseUrl: 'https://qianfan.baidubce.com/v2', protocol: 'chat', keyUrl: 'https://console.bce.baidu.com/iam/#/iam/apikey/list' } },
     model: 'glm-5.3-flash', models: ['deepseek-v4.1-flash', 'ernie-4.5-turbo-vl', 'glm-5.1'],
     vision: ['glm-5.3-flash', 'deepseek-v4.1-flash', 'ernie-4.5-turbo-vl'], contextWindows: { 'glm-5.3-flash': 1_000_000 },
-    effort: { none: null, low: null, high: null, max: null },
+    effort: { none: null, low: null, medium: null, high: null, max: null },
     toolOutputText: true,
   },
   {
@@ -381,13 +381,30 @@ export function connectionVendor(connection: { name?: string; module?: string; b
   return null;
 }
 
+/**
+ * Checks whether a model name is multimodal: matches the vendor's curated `vision` list first,
+ * then falls back to known multimodal families (handling custom / unlisted / relay-prefixed IDs
+ * such as `gemini-2.5-pro`, `google/gemini-2.5-flash`, `gpt-4o`, `claude-sonnet-4-5`, `qwen2.5-vl`).
+ */
+const LIKELY_VISION_MODEL_RE = /^(?:gemini-|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|gpt-6|o3|o4|claude-3|claude-4|claude-5|claude-sonnet|claude-opus|claude-haiku|grok-2-vision|grok-3|grok-4|doubao-seed|kimi-k|step-|minimax-m3|deepseek-flash|deepseek-v4\.1-flash|qwen.*-vl|glm-4v|glm-4\.6v|glm-5\.3-flash|ernie-.*-vl)/i;
+
+export function isLikelyVisionModel(vendor: Vendor, model: string): boolean {
+  const clean = model.trim();
+  if (!clean) return false;
+  const listed = vendor.vision ?? [];
+  if (listed.includes(clean)) return true;
+  const bare = clean.replace(/^(?:models\/|[^/]+\/)/, '');
+  if (bare !== clean && listed.includes(bare)) return true;
+  return LIKELY_VISION_MODEL_RE.test(bare);
+}
+
 /** A new ChatGPT plan endpoint with `model`; it has no key, the sign-in writes the account's tokens to its `.env`. */
 export function chatgptEntry(model = CHATGPT.model) {
   return {
     kind: CHATGPT_MODULE,
     baseUrl: siteOf(CHATGPT, 'cn').baseUrl,
     spec: { model, thinking: true, reasoningEffort: 'high', maxTokens: 8192 },
-    multimodal: (CHATGPT.vision ?? []).includes(model),
+    multimodal: isLikelyVisionModel(CHATGPT, model),
     pricing: [],
     options: {},
   };
@@ -437,7 +454,7 @@ export function vendorEntry(
       ...(reasoningEffort ? { reasoningEffort } : {}),
       maxTokens: 8192,
     },
-    multimodal: (v.vision ?? []).includes(model),
+    multimodal: isLikelyVisionModel(v, model),
     pricing: [],
     options,
   };

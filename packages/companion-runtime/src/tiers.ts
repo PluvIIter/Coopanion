@@ -14,6 +14,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { CompanionEnvStore } from './env-store.ts';
 import { FileWriteQueue } from './fs-utils.ts';
 
 export type ChatTierName = 'memory' | 'recognition';
@@ -100,28 +101,6 @@ export function defaultTierSettings(): CompanionTiersSettings {
   };
 }
 
-function parseDotEnv(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith('#')) continue;
-    const eq = trimmed.indexOf('=');
-    if (eq <= 0) continue;
-    const key = trimmed.slice(0, eq).trim();
-    const val = trimmed.slice(eq + 1).trim();
-    if (key) out[key] = val;
-  }
-  return out;
-}
-
-function serializeDotEnv(map: Record<string, string>): string {
-  return Object.entries(map)
-    .filter(([, v]) => v.length > 0)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}=${v}`)
-    .join('\n') + '\n';
-}
-
 function sanitizeBaseUrl(url: unknown): string {
   if (typeof url !== 'string') return '';
   const trimmed = url.trim().replace(/\/+$/, '');
@@ -191,18 +170,18 @@ export interface TierPublicView {
  */
 export class TierSettingsStore {
   private readonly configFile: string;
-  private readonly secretFile: string;
+  private readonly envStore: CompanionEnvStore;
   private settings: CompanionTiersSettings;
-  private secretCache: Record<string, string> | null = null;
   private readonly writer = new FileWriteQueue();
   private readonly listeners = new Set<(next: CompanionTiersSettings) => void>();
 
   constructor(
     dir: string,
     private readonly readPrimary?: () => PrimaryChatProviderSnapshot | null,
+    envStore?: CompanionEnvStore,
   ) {
     this.configFile = join(dir, 'companion-tiers.json');
-    this.secretFile = join(dir, '.env.companion');
+    this.envStore = envStore ?? new CompanionEnvStore(dir);
     this.settings = this.load();
   }
 
@@ -221,42 +200,20 @@ export class TierSettingsStore {
     }
   }
 
-  private readSecrets(): Record<string, string> {
-    if (this.secretCache) return this.secretCache;
-    if (!existsSync(this.secretFile)) {
-      this.secretCache = {};
-      return this.secretCache;
-    }
-    try {
-      this.secretCache = parseDotEnv(readFileSync(this.secretFile, 'utf8'));
-    } catch {
-      this.secretCache = {};
-    }
-    return this.secretCache;
-  }
-
   /** Reads the saved secret from `.env.companion`, falling back to `process.env` only when unset on disk. */
   getSecret(tier: TierName): string {
-    const envKey = SECRET_ENV_KEYS[tier];
-    const fileVal = this.readSecrets()[envKey];
-    if (fileVal) return fileVal;
-    const fromEnv = process.env[envKey];
-    return fromEnv ? fromEnv.trim() : '';
+    return this.envStore.get(SECRET_ENV_KEYS[tier]);
   }
 
   setSecret(tier: TierName, apiKey: string): void {
     const envKey = SECRET_ENV_KEYS[tier];
     const cleaned = sanitizeSecret(apiKey);
-    const nextSecrets = { ...this.readSecrets() };
-    if (cleaned) nextSecrets[envKey] = cleaned;
-    else delete nextSecrets[envKey];
-    this.secretCache = nextSecrets;
-    void this.writer.writeAtomic(this.secretFile, serializeDotEnv(nextSecrets), { secret: true }).catch(() => {});
+    this.envStore.set(envKey, cleaned || null);
   }
 
   /** Awaits all queued asynchronous config/secret writes (used by RPC save, shutdown, and tests). */
-  flush(): Promise<void> {
-    return this.writer.flush();
+  async flush(): Promise<void> {
+    await Promise.all([this.writer.flush(), this.envStore.flush()]);
   }
 
   getSettings(): CompanionTiersSettings {
@@ -305,26 +262,20 @@ export class TierSettingsStore {
     this.settings = next;
     void this.writer.writeAtomic(this.configFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
 
-    // Batch secret updates into a single non-blocking atomic write of `.env.companion`
-    let secretsDirty = false;
-    const nextSecrets = { ...this.readSecrets() };
+    // Batch secret updates through the shared single-owner `.env.companion` store
+    const secretPatch: Record<string, string | null> = {};
     for (const tier of ['memory', 'recognition', 'embedding'] as const) {
       const p = patch[tier];
       if (!p) continue;
       const envKey = SECRET_ENV_KEYS[tier];
       if (p.clearApiKey) {
-        if (envKey in nextSecrets) {
-          delete nextSecrets[envKey];
-          secretsDirty = true;
-        }
+        secretPatch[envKey] = null;
       } else if (typeof p.apiKey === 'string' && p.apiKey.trim()) {
-        nextSecrets[envKey] = sanitizeSecret(p.apiKey);
-        secretsDirty = true;
+        secretPatch[envKey] = sanitizeSecret(p.apiKey);
       }
     }
-    if (secretsDirty) {
-      this.secretCache = nextSecrets;
-      void this.writer.writeAtomic(this.secretFile, serializeDotEnv(nextSecrets), { secret: true }).catch(() => {});
+    if (Object.keys(secretPatch).length > 0) {
+      this.envStore.setMany(secretPatch);
     }
 
     const snap = this.getSettings();

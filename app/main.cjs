@@ -320,6 +320,8 @@ const core = new CoreHost({
     COOPANION_SELF_UPDATE: SELF_UPDATE ? '1' : '0',
   },
 });
+visionCapture.setOnStateChange((st) => core.send({ type: 'companion:vision-state', ...st }));
+ttsPlayer.setOnPlaybackState((st) => core.send({ type: 'companion:tts-playback', ...st }));
 
 let settings = null;
 /** True while a same-port Core restart reload should leave unsaved edits intact. */

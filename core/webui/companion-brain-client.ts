@@ -177,12 +177,13 @@ const visionPanel: WebUiPanel = {
         const st = await ctx.invoke<{
           config?: { screenVisionEnabled?: boolean; rollingVideoEnabled?: boolean; videoDurationSec?: number; videoFps?: number };
           recorderActive?: boolean;
+          recorderError?: string | null;
           modelAcceptsVideo?: boolean;
         }>('status');
         if (ctx.signal.aborted) return;
         const shot = st?.config?.screenVisionEnabled ? '按需截屏开' : '按需截屏关';
         const rec = st?.config?.rollingVideoEnabled
-          ? (st.recorderActive ? `环形录屏运行中(${st.config.videoDurationSec ?? 15}s @ ${st.config.videoFps ?? 2}fps)` : '环形录屏已暂停')
+          ? (st.recorderError ? `环形录屏异常(${st.recorderError})` : st.recorderActive ? `环形录屏运行中(${st.config.videoDurationSec ?? 15}s @ ${st.config.videoFps ?? 2}fps)` : '环形录屏已暂停')
           : '环形录屏关';
         const mode = st?.modelAcceptsVideo ? '原生视频直传' : '自动关键帧降级';
         summary.textContent = `${shot} · ${rec} · 当前模型：${mode}`;
@@ -216,7 +217,9 @@ const ttsPanel: WebUiPanel = {
           ? `OpenAI 兼容接口（音色：${st?.config?.openai?.voice || '默认'}）`
           : m === 'edge_tts'
             ? `免费 Edge-TTS（音色：${st?.config?.edge?.voice || '晓晓'}）`
-            : '语音合成已关闭（使用桌宠默认音效）';
+            : m === 'muted'
+              ? '完全静音（桌宠对话音效已关闭）'
+              : '语音合成已关闭（使用桌宠默认音效）';
       } catch {
         if (!ctx.signal.aborted) summary.textContent = '语音合成模块已挂载，可点击右侧按钮进行试听与配置。';
       }

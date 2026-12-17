@@ -3,23 +3,28 @@
  *
  * Features:
  * - Clean provider abstraction:
- *   1. `off`: disabled (falls back to desktop-pet's original syllable beeps or silent).
- *   2. `openai_compat`: universal OpenAI-compatible `POST <baseUrl>/audio/speech` (supports OpenAI,
+ *   1. `off`: disabled (falls back to desktop-pet's original syllable/babble sound).
+ *   2. `muted`: completely silent (external TTS off AND suppresses desktop-pet's built-in talk babble).
+ *   3. `openai_compat`: universal OpenAI-compatible `POST <baseUrl>/audio/speech` (supports OpenAI,
  *      relay APIs, and local self-hosted GPT-SoVITS / Fish-Speech / CosyVoice / Kokoro gateways).
- *   3. `edge_tts`: built-in zero-key Microsoft Edge neural TTS over WebSocket (`ws`).
+ *   4. `edge_tts`: built-in zero-key Microsoft Edge neural TTS over WebSocket (`ws`) routed through
+ *      `https.globalAgent` (honors system & manual HTTP/HTTPS/SOCKS5 proxies).
  * - Punctuation-driven streaming sentence splitting + bounded concurrent pre-synthesis (concurrency = 2)
  *   so the first clause starts playing within ~300–600ms while later sentences synthesize in parallel.
+ * - Multi-bubble append queue (`speak(text, { append: true })`): sequential `pet_say` bubbles within
+ *   the same turn queue seamlessly without cutting each other off.
  * - Instant interruption (`interrupt()`): aborts all in-flight HTTP/WS synthesis & stops audio playback immediately.
- * - Stage markup stripping (`【...】`, `<...>`, `*...*`, Markdown, URLs) so only natural speech is read aloud.
- * - API keys stored exclusively in `<deployDir>/.env.companion` (mode 0600 on POSIX).
+ * - Stage markup stripping (`【...】`, `<...>`, `*...*`, Markdown, URLs) while preserving `**bold**` speech.
+ * - API keys stored via the shared single-owner `CompanionEnvStore` (`<deployDir>/.env.companion`, mode 0600).
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import https from 'node:https';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import { FileWriteQueue } from 'companion-runtime';
+import { CompanionEnvStore, FileWriteQueue } from 'companion-runtime';
 
-export type TtsMode = 'off' | 'openai_compat' | 'edge_tts';
+export type TtsMode = 'off' | 'muted' | 'openai_compat' | 'edge_tts';
 export type TtsAudioFormat = 'mp3' | 'wav' | 'opus';
 
 export interface TtsConfig {
@@ -41,6 +46,7 @@ export interface TtsConfig {
 export interface TtsPlaybackTransport {
   enqueueChunk(chunk: { generationId: number; seq: number; mime: string; audioBase64: string; volume: number }): void;
   stop(generationId: number): void;
+  onPlaybackState?(listener: (playing: boolean) => void): () => void;
   dispose(): void;
 }
 
@@ -52,8 +58,9 @@ export interface TtsStatusView {
 }
 
 const TTS_SECRET_KEY = 'COMPANION_TTS_API_KEY';
-const VALID_MODES = new Set<TtsMode>(['off', 'openai_compat', 'edge_tts']);
+const VALID_MODES = new Set<TtsMode>(['off', 'muted', 'openai_compat', 'edge_tts']);
 const VALID_FORMATS = new Set<TtsAudioFormat>(['mp3', 'wav', 'opus']);
+const EDGE_PITCH_RE = /^[+-]?\d+(?:Hz|%|st)$/i;
 const FORMAT_MIMES: Record<TtsAudioFormat, string> = {
   mp3: 'audio/mpeg',
   wav: 'audio/wav',
@@ -89,52 +96,59 @@ function clampFloat(val: unknown, min: number, max: number, fallback: number): n
   return Math.max(min, Math.min(max, Math.round(n * 100) / 100));
 }
 
-function sanitizeBaseUrl(raw: unknown, fallback: string): string {
-  if (typeof raw !== 'string') return fallback;
+function validateHttpUrl(raw: unknown, opts: { allowEmpty?: boolean; strict?: boolean; fallback?: string } = {}): string {
+  if (typeof raw !== 'string') return opts.fallback ?? '';
   const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
+  if (!trimmed) {
+    if (opts.allowEmpty) return '';
+    return opts.fallback ?? '';
+  }
   try {
     const u = new URL(trimmed);
     const proto = u.protocol.toLowerCase();
-    if (proto !== 'http:' && proto !== 'https:') return fallback;
-    if (u.username || u.password) return fallback;
+    if (proto !== 'http:' && proto !== 'https:') {
+      if (opts.strict) throw new Error('TTS 接口地址必须以 http:// 或 https:// 开头');
+      return opts.fallback ?? '';
+    }
+    if (u.username || u.password) {
+      if (opts.strict) throw new Error('TTS 接口地址不能包含内嵌账号密码');
+      return opts.fallback ?? '';
+    }
     return trimmed;
-  } catch {
+  } catch (err) {
+    if (opts.strict) {
+      throw err instanceof Error && err.message.startsWith('TTS ')
+        ? err
+        : new Error(`无效的 TTS 接口地址：${trimmed}`);
+    }
+    return opts.fallback ?? '';
+  }
+}
+
+function normalizeEdgePitch(raw: unknown, fallback: string, strict = false): string {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return '+0Hz';
+  if (!EDGE_PITCH_RE.test(trimmed)) {
+    if (strict) throw new Error('音调格式无效，请使用如 +0Hz、+5Hz、-10% 或 +2st');
     return fallback;
   }
+  return trimmed;
 }
 
-function parseDotEnv(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const t = line.trim();
-    if (!t || t.startsWith('#')) continue;
-    const eq = t.indexOf('=');
-    if (eq <= 0) continue;
-    out[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
-  }
-  return out;
-}
-
-function serializeDotEnv(map: Record<string, string>): string {
-  return Object.entries(map)
-    .filter(([, v]) => v.length > 0)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}=${v}`)
-    .join('\n') + '\n';
-}
-
-/** Strips stage action tags, Markdown formatting, and URLs so TTS reads only natural spoken text. */
+/** Strips stage action tags, Markdown formatting, and URLs while preserving `**bold**` spoken words. */
 export function cleanTtsText(raw: string): string {
   return raw
-    .replace(/【[^】]*】/g, ' ')
-    .replace(/<[^>]*>/g, ' ')
-    .replace(/＜[^＞]*＞/g, ' ')
-    .replace(/\*[^*\n]{1,40}\*/g, ' ')
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/gi, ' ')
+    .replace(/\*\*([^*\n]+)\*\*/g, '$1')
+    .replace(/__([^_\n]+)__/g, '$1')
+    .replace(/【[^】]*】/g, ' ')
+    .replace(/<[^>]*>/g, ' ')
+    .replace(/＜[^＞]*＞/g, ' ')
+    .replace(/\*[^*\n]{1,40}\*/g, ' ')
     .replace(/[#_~>]+/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -142,12 +156,15 @@ export function cleanTtsText(raw: string): string {
 
 /**
  * Splits cleaned speech into low-latency chunks for streaming concurrent synthesis.
- * Keeps the first chunk short (breaking on a comma if > 24 chars) to minimize time-to-first-audio.
+ * Handles Chinese & English sentence boundaries and keeps the first chunk short to minimize TTFA.
  */
 export function splitSentencesForStreaming(text: string): string[] {
   const clean = cleanTtsText(text);
   if (!clean) return [];
-  const rawParts = clean.split(/(?<=[。！？!?；;\n])/u).map((s) => s.trim()).filter(Boolean);
+  const rawParts = clean
+    .split(/(?<=[。！？!?；;\n])|(?<=[.!?])\s+(?=[A-Z0-9\u4e00-\u9fff])/u)
+    .map((s) => s.trim())
+    .filter(Boolean);
   const out: string[] = [];
 
   for (const part of rawParts) {
@@ -203,10 +220,19 @@ function speedToEdgeRate(speed: number): string {
   return `${pct >= 0 ? '+' : ''}${pct}%`;
 }
 
-/** Synthesizes a single sentence via Microsoft Edge neural TTS WebSocket (zero API key required). */
+export interface EdgeTtsOptions {
+  voice: string;
+  speed: number;
+  pitch: string;
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  agent?: https.Agent;
+}
+
+/** Synthesizes a single sentence via Microsoft Edge neural TTS WebSocket (zero API key required, honors `https.globalAgent` proxy). */
 export function synthesizeEdgeTts(
   text: string,
-  opts: { voice: string; speed: number; pitch: string; signal?: AbortSignal; timeoutMs?: number },
+  opts: EdgeTtsOptions,
 ): Promise<{ bytes: Buffer; mime: string }> {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) {
@@ -219,6 +245,7 @@ export function synthesizeEdgeTts(
     const wsUrl = `${EDGE_WS_BASE}?TrustedClientToken=${EDGE_TRUSTED_TOKEN}&Sec-MS-GEC=${secGec}&Sec-MS-GEC-Version=${EDGE_SEC_MS_GEC_VERSION}&ConnectionId=${connId}`;
 
     const ws = new WebSocket(wsUrl, {
+      agent: opts.agent ?? https.globalAgent,
       headers: {
         Origin: 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold',
         'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0',
@@ -228,18 +255,21 @@ export function synthesizeEdgeTts(
 
     const audioChunks: Buffer[] = [];
     let settled = false;
-    const finish = (err: Error | null, data?: Buffer) => {
+    const finish = (err: Error | null, data?: Buffer, hardTerminate = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', onAbort);
-      try { ws.close(); } catch { /* ignore */ }
+      try {
+        if (hardTerminate) ws.terminate();
+        else ws.close();
+      } catch { /* ignore */ }
       if (err) reject(err);
       else resolve({ bytes: data ?? Buffer.alloc(0), mime: 'audio/mpeg' });
     };
-    const onAbort = () => finish(new Error('已中断语音合成'));
+    const onAbort = () => finish(new Error('已中断语音合成'), undefined, true);
     opts.signal?.addEventListener('abort', onAbort, { once: true });
-    const timer = setTimeout(() => finish(new Error('Edge-TTS 合成超时')), opts.timeoutMs ?? 15_000);
+    const timer = setTimeout(() => finish(new Error('Edge-TTS 合成超时'), undefined, true), opts.timeoutMs ?? 15_000);
 
     ws.on('open', () => {
       const ts = new Date().toUTCString();
@@ -256,9 +286,10 @@ export function synthesizeEdgeTts(
         });
       const reqId = randomUUID().replace(/-/g, '');
       const lang = opts.voice.split('-').slice(0, 2).join('-') || 'zh-CN';
+      const safePitch = normalizeEdgePitch(opts.pitch, '+0Hz');
       const ssml = `<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='${escapeXml(lang)}'>`
         + `<voice name='${escapeXml(opts.voice)}'>`
-        + `<prosody pitch='${escapeXml(opts.pitch || '+0Hz')}' rate='${escapeXml(speedToEdgeRate(opts.speed))}'>`
+        + `<prosody pitch='${escapeXml(safePitch)}' rate='${escapeXml(speedToEdgeRate(opts.speed))}'>`
         + `${escapeXml(text)}`
         + `</prosody></voice></speak>`;
       const ssmlMsg = `X-RequestId:${reqId}\r\nContent-Type:application/ssml+xml\r\nX-Timestamp:${ts}Z\r\nPath:ssml\r\n\r\n${ssml}`;
@@ -285,7 +316,7 @@ export function synthesizeEdgeTts(
       }
     });
 
-    ws.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err))));
+    ws.on('error', (err) => finish(err instanceof Error ? err : new Error(String(err)), undefined, true));
     ws.on('close', () => {
       if (!settled) {
         const buf = Buffer.concat(audioChunks);
@@ -298,6 +329,17 @@ export function synthesizeEdgeTts(
 
 /** Electron parent-process IPC playback transport for low-latency gapless audio playback. */
 export function createElectronTtsTransport(): TtsPlaybackTransport {
+  const playbackListeners = new Set<(playing: boolean) => void>();
+  const onMessage = (msg: Record<string, unknown>) => {
+    if (msg && typeof msg === 'object' && msg.type === 'companion:tts-playback') {
+      const playing = Boolean(msg.playing);
+      for (const fn of playbackListeners) {
+        try { fn(playing); } catch { /* ignore */ }
+      }
+    }
+  };
+  process.on('message', onMessage);
+
   return {
     enqueueChunk(chunk) {
       if (!process.send) return;
@@ -311,7 +353,13 @@ export function createElectronTtsTransport(): TtsPlaybackTransport {
         process.send({ type: 'companion:tts-stop', generationId });
       } catch { /* channel closing */ }
     },
+    onPlaybackState(listener) {
+      playbackListeners.add(listener);
+      return () => { playbackListeners.delete(listener); };
+    },
     dispose() {
+      process.off('message', onMessage);
+      playbackListeners.clear();
       if (!process.send) return;
       try {
         process.send({ type: 'companion:tts-dispose' });
@@ -322,34 +370,46 @@ export function createElectronTtsTransport(): TtsPlaybackTransport {
 
 export class TtsEngine {
   private readonly cfgFile: string;
-  private readonly envFile: string;
+  private readonly envStore: CompanionEnvStore;
   private readonly writer = new FileWriteQueue();
+  private readonly transport: TtsPlaybackTransport;
   private readonly fetchImpl: typeof fetch;
   private readonly edgeSynthesizer: typeof synthesizeEdgeTts;
   private config: TtsConfig;
+
   private generationId = 0;
+  private activeGen = 0;
   private activeAbort: AbortController | null = null;
-  private speaking = false;
+  private pendingSentences: Array<{ seq: number; text: string }> = [];
+  private nextEnqueueSeq = 0;
+  private nextEmitSeq = 0;
+  private readyChunks = new Map<number, { bytes: Buffer; mime: string }>();
+  private activeWorkers = 0;
+  private synthesizing = false;
+  private playbackActive = false;
   private lastError: string | null = null;
   private activeTasks = new Set<Promise<void>>();
+  private unsubPlayback: (() => void) | null = null;
 
   constructor(opts: {
     deployDir: string;
     transport: TtsPlaybackTransport;
+    envStore?: CompanionEnvStore;
     fetchImpl?: typeof fetch;
     edgeSynthesizer?: typeof synthesizeEdgeTts;
   }) {
     const dir = join(opts.deployDir, 'tts');
     mkdirSync(dir, { recursive: true });
     this.cfgFile = join(dir, 'tts_config.json');
-    this.envFile = join(opts.deployDir, '.env.companion');
+    this.envStore = opts.envStore ?? new CompanionEnvStore(opts.deployDir);
     this.transport = opts.transport;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.edgeSynthesizer = opts.edgeSynthesizer ?? synthesizeEdgeTts;
     this.config = this.loadConfig();
+    this.unsubPlayback = opts.transport.onPlaybackState?.((playing) => {
+      this.playbackActive = playing;
+    }) ?? null;
   }
-
-  private readonly transport: TtsPlaybackTransport;
 
   private loadConfig(): TtsConfig {
     const def = defaultTtsConfig();
@@ -363,35 +423,26 @@ export class TtsEngine {
         openai: {
           ...def.openai,
           ...(parsed.openai ?? {}),
+          baseUrl: validateHttpUrl(parsed.openai?.baseUrl, { allowEmpty: true, fallback: def.openai.baseUrl }),
           format: parsed.openai?.format && VALID_FORMATS.has(parsed.openai.format) ? parsed.openai.format : def.openai.format,
         },
-        edge: { ...def.edge, ...(parsed.edge ?? {}) },
+        edge: {
+          ...def.edge,
+          ...(parsed.edge ?? {}),
+          pitch: normalizeEdgePitch(parsed.edge?.pitch, def.edge.pitch, false),
+        },
       };
     } catch {
       return def;
     }
   }
 
-  private readEnvMap(): Record<string, string> {
-    if (!existsSync(this.envFile)) return {};
-    try { return parseDotEnv(readFileSync(this.envFile, 'utf8')); } catch { return {}; }
-  }
-
   private getApiKey(): string {
-    const fromFile = this.readEnvMap()[TTS_SECRET_KEY];
-    if (fromFile) return fromFile;
-    return (process.env[TTS_SECRET_KEY] ?? '').trim();
+    return this.envStore.get(TTS_SECRET_KEY);
   }
 
   private setApiKey(apiKey: string | null): void {
-    const next = { ...this.readEnvMap() };
-    if (apiKey === null || apiKey === '') {
-      delete next[TTS_SECRET_KEY];
-    } else {
-      if (/[\r\n]/.test(apiKey)) throw new Error('TTS API Key 不能包含换行符');
-      next[TTS_SECRET_KEY] = apiKey.trim();
-    }
-    void this.writer.writeAtomic(this.envFile, serializeDotEnv(next), { secret: true }).catch(() => {});
+    this.envStore.set(TTS_SECRET_KEY, apiKey);
   }
 
   getConfig(): TtsConfig {
@@ -402,25 +453,32 @@ export class TtsEngine {
     return {
       config: this.getConfig(),
       hasApiKey: this.getApiKey().length > 0,
-      speaking: this.speaking,
+      speaking: this.synthesizing || this.playbackActive,
       lastError: this.lastError,
     };
   }
 
   updateConfig(patch: Partial<TtsConfig> & { apiKey?: string; clearApiKey?: boolean }): TtsStatusView {
+    const nextBaseUrl = patch.openai?.baseUrl !== undefined
+      ? validateHttpUrl(patch.openai.baseUrl, { allowEmpty: true, strict: true, fallback: this.config.openai.baseUrl })
+      : this.config.openai.baseUrl;
+    const nextPitch = patch.edge?.pitch !== undefined
+      ? normalizeEdgePitch(patch.edge.pitch, this.config.edge.pitch, true)
+      : this.config.edge.pitch;
+
     const next: TtsConfig = {
       mode: patch.mode && VALID_MODES.has(patch.mode) ? patch.mode : this.config.mode,
       volume: clampFloat(patch.volume, 0.1, 1.0, this.config.volume),
       speed: clampFloat(patch.speed, 0.5, 2.0, this.config.speed),
       openai: {
-        baseUrl: patch.openai?.baseUrl !== undefined ? sanitizeBaseUrl(patch.openai.baseUrl, this.config.openai.baseUrl) : this.config.openai.baseUrl,
+        baseUrl: nextBaseUrl,
         model: typeof patch.openai?.model === 'string' ? patch.openai.model.trim() : this.config.openai.model,
         voice: typeof patch.openai?.voice === 'string' ? patch.openai.voice.trim() : this.config.openai.voice,
         format: patch.openai?.format && VALID_FORMATS.has(patch.openai.format) ? patch.openai.format : this.config.openai.format,
       },
       edge: {
         voice: typeof patch.edge?.voice === 'string' && patch.edge.voice.trim() ? patch.edge.voice.trim() : this.config.edge.voice,
-        pitch: typeof patch.edge?.pitch === 'string' && patch.edge.pitch.trim() ? patch.edge.pitch.trim() : this.config.edge.pitch,
+        pitch: nextPitch,
       },
     };
     if (patch.clearApiKey) this.setApiKey(null);
@@ -428,7 +486,7 @@ export class TtsEngine {
 
     this.config = next;
     this.lastError = null;
-    if (next.mode === 'off') this.interrupt();
+    if (next.mode === 'off' || next.mode === 'muted') this.interrupt();
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
     return this.getStatus();
   }
@@ -449,7 +507,7 @@ export class TtsEngine {
       });
     }
     if (cfg.mode === 'openai_compat') {
-      const base = cfg.openai.baseUrl.replace(/\/+$/, '');
+      const base = validateHttpUrl(cfg.openai.baseUrl, { allowEmpty: true, strict: true });
       if (!base) throw new Error('请先填写 OpenAI 兼容 TTS 接口地址');
       const endpoint = base.endsWith('/audio/speech') ? base : `${base}/audio/speech`;
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -478,78 +536,95 @@ export class TtsEngine {
       const mime = res.headers.get('content-type')?.split(';')[0]?.trim() || FORMAT_MIMES[cfg.openai.format];
       return { bytes, mime };
     }
-    throw new Error('TTS 语音合成当前已关闭');
+    throw new Error('TTS 语音合成当前已关闭或静音');
+  }
+
+  private flushReadyChunks(gen: number, volume: number): void {
+    while (this.readyChunks.has(this.nextEmitSeq)) {
+      if (gen !== this.generationId) return;
+      const item = this.readyChunks.get(this.nextEmitSeq)!;
+      this.readyChunks.delete(this.nextEmitSeq);
+      this.transport.enqueueChunk({
+        generationId: gen,
+        seq: this.nextEmitSeq,
+        mime: item.mime,
+        audioBase64: item.bytes.toString('base64'),
+        volume,
+      });
+      this.nextEmitSeq += 1;
+    }
+  }
+
+  private pumpSynthesis(gen: number, abort: AbortController, cfg: TtsConfig, apiKey: string): void {
+    const maxConcurrency = 2;
+    const toSpawn = Math.min(maxConcurrency - this.activeWorkers, this.pendingSentences.length);
+    for (let i = 0; i < toSpawn; i++) {
+      this.activeWorkers += 1;
+      const workerTask = (async () => {
+        try {
+          while (!abort.signal.aborted && gen === this.generationId) {
+            const next = this.pendingSentences.shift();
+            if (!next) break;
+            const audio = await this.synthesizeSentence(next.text, cfg, apiKey, abort.signal);
+            if (abort.signal.aborted || gen !== this.generationId) break;
+            this.readyChunks.set(next.seq, audio);
+            this.flushReadyChunks(gen, cfg.volume);
+          }
+        } catch (err) {
+          if (!abort.signal.aborted && gen === this.generationId) {
+            this.lastError = err instanceof Error ? err.message : String(err);
+            console.warn('[tts-engine] synthesis failed:', this.lastError);
+            // Abort sibling worker immediately so no orphaned request keeps running after a failure
+            this.pendingSentences = [];
+            this.readyChunks.clear();
+            try { abort.abort(); } catch { /* ignore */ }
+          }
+        } finally {
+          this.activeWorkers = Math.max(0, this.activeWorkers - 1);
+          if (gen === this.generationId && this.activeWorkers === 0 && this.pendingSentences.length === 0) {
+            this.synthesizing = false;
+          }
+        }
+      })();
+      this.activeTasks.add(workerTask);
+      void workerTask.finally(() => this.activeTasks.delete(workerTask));
+    }
   }
 
   /**
    * Speaks `rawText` through the streaming sentence-split concurrent synthesis pipeline.
-   * Immediately queues synthesized chunks in strict order to the playback transport.
+   * Pass `{ append: true }` for consecutive `pet_say` bubbles within the same turn so they queue
+   * smoothly instead of interrupting each other.
    */
-  speak(rawText: string): void {
-    if (this.config.mode === 'off') return;
+  speak(rawText: string, opts: { append?: boolean } = {}): void {
+    if (this.config.mode === 'off' || this.config.mode === 'muted') return;
     const sentences = splitSentencesForStreaming(rawText);
     if (sentences.length === 0) return;
 
-    this.interrupt();
+    const canAppend = Boolean(
+      opts.append
+      && this.activeAbort
+      && !this.activeAbort.signal.aborted
+      && this.activeGen === this.generationId
+      && (this.synthesizing || this.playbackActive || this.pendingSentences.length > 0),
+    );
+
+    if (!canAppend) {
+      this.interrupt();
+      this.activeGen = this.generationId;
+      this.activeAbort = new AbortController();
+      this.nextEnqueueSeq = 0;
+      this.nextEmitSeq = 0;
+      this.lastError = null;
+    }
+
     const gen = this.generationId;
-    const abort = new AbortController();
-    this.activeAbort = abort;
-    this.speaking = true;
-    this.lastError = null;
-    const cfg = this.getConfig();
-    const apiKey = this.getApiKey();
-
-    const task = (async () => {
-      try {
-        const concurrency = 2;
-        const results = new Map<number, { bytes: Buffer; mime: string }>();
-        let nextToEmit = 0;
-        let cursor = 0;
-
-        const flushReady = () => {
-          while (results.has(nextToEmit)) {
-            const item = results.get(nextToEmit)!;
-            results.delete(nextToEmit);
-            if (gen !== this.generationId || abort.signal.aborted) return;
-            this.transport.enqueueChunk({
-              generationId: gen,
-              seq: nextToEmit,
-              mime: item.mime,
-              audioBase64: item.bytes.toString('base64'),
-              volume: cfg.volume,
-            });
-            nextToEmit += 1;
-          }
-        };
-
-        const worker = async () => {
-          while (!abort.signal.aborted && gen === this.generationId) {
-            const idx = cursor++;
-            if (idx >= sentences.length) break;
-            const sentence = sentences[idx]!;
-            const audio = await this.synthesizeSentence(sentence, cfg, apiKey, abort.signal);
-            if (abort.signal.aborted || gen !== this.generationId) break;
-            results.set(idx, audio);
-            flushReady();
-          }
-        };
-
-        await Promise.all(Array.from({ length: Math.min(concurrency, sentences.length) }, () => worker()));
-      } catch (err) {
-        if (!abort.signal.aborted && gen === this.generationId) {
-          this.lastError = err instanceof Error ? err.message : String(err);
-          console.warn('[tts-engine] synthesis failed:', this.lastError);
-        }
-      } finally {
-        if (gen === this.generationId) {
-          this.speaking = false;
-          if (this.activeAbort === abort) this.activeAbort = null;
-        }
-      }
-    })();
-
-    this.activeTasks.add(task);
-    void task.finally(() => this.activeTasks.delete(task));
+    const abort = this.activeAbort!;
+    for (const s of sentences) {
+      this.pendingSentences.push({ seq: this.nextEnqueueSeq++, text: s });
+    }
+    this.synthesizing = true;
+    this.pumpSynthesis(gen, abort, this.getConfig(), this.getApiKey());
   }
 
   /** Synthesizes a preview clip (supporting unsaved UI drafts) for the Console "试听音色" button. */
@@ -558,21 +633,33 @@ export class TtsEngine {
     draft?: Partial<TtsConfig> & { apiKey?: string },
   ): Promise<{ ok: boolean; mime?: string; audioBase64?: string; latencyMs: number; error?: string }> {
     const started = Date.now();
-    const cfg: TtsConfig = draft
-      ? {
-        mode: draft.mode && VALID_MODES.has(draft.mode) ? draft.mode : this.config.mode,
-        volume: clampFloat(draft.volume, 0.1, 1.0, this.config.volume),
-        speed: clampFloat(draft.speed, 0.5, 2.0, this.config.speed),
-        openai: { ...this.config.openai, ...(draft.openai ?? {}) },
-        edge: { ...this.config.edge, ...(draft.edge ?? {}) },
-      }
-      : this.getConfig();
-    if (cfg.mode === 'off') {
-      return { ok: false, latencyMs: 0, error: '请先选择一种语音引擎（OpenAI 兼容接口或免费 Edge-TTS）再试听' };
-    }
-    const apiKey = typeof draft?.apiKey === 'string' && draft.apiKey.trim() ? draft.apiKey.trim() : this.getApiKey();
-    const clean = cleanTtsText(sampleText) || '你好呀，语音试听正常。';
     try {
+      const cfg: TtsConfig = draft
+        ? {
+          mode: draft.mode && VALID_MODES.has(draft.mode) ? draft.mode : this.config.mode,
+          volume: clampFloat(draft.volume, 0.1, 1.0, this.config.volume),
+          speed: clampFloat(draft.speed, 0.5, 2.0, this.config.speed),
+          openai: {
+            ...this.config.openai,
+            ...(draft.openai ?? {}),
+            baseUrl: draft.openai?.baseUrl !== undefined
+              ? validateHttpUrl(draft.openai.baseUrl, { allowEmpty: true, strict: true })
+              : this.config.openai.baseUrl,
+          },
+          edge: {
+            ...this.config.edge,
+            ...(draft.edge ?? {}),
+            pitch: draft.edge?.pitch !== undefined
+              ? normalizeEdgePitch(draft.edge.pitch, this.config.edge.pitch, true)
+              : this.config.edge.pitch,
+          },
+        }
+        : this.getConfig();
+      if (cfg.mode === 'off' || cfg.mode === 'muted') {
+        return { ok: false, latencyMs: 0, error: '请先选择一种语音引擎（OpenAI 兼容接口或免费 Edge-TTS）再试听' };
+      }
+      const apiKey = typeof draft?.apiKey === 'string' && draft.apiKey.trim() ? draft.apiKey.trim() : this.getApiKey();
+      const clean = cleanTtsText(sampleText) || '你好呀，语音试听正常。';
       const abort = new AbortController();
       const { bytes, mime } = await this.synthesizeSentence(clean, cfg, apiKey, abort.signal);
       return {
@@ -597,17 +684,24 @@ export class TtsEngine {
       try { this.activeAbort.abort(); } catch { /* ignore */ }
       this.activeAbort = null;
     }
-    this.speaking = false;
+    this.pendingSentences = [];
+    this.readyChunks.clear();
+    this.nextEnqueueSeq = 0;
+    this.nextEmitSeq = 0;
+    this.synthesizing = false;
+    this.playbackActive = false;
     this.transport.stop(this.generationId);
   }
 
   async stop(): Promise<void> {
+    this.unsubPlayback?.();
+    this.unsubPlayback = null;
     this.interrupt();
     this.transport.dispose();
-    await Promise.all([...this.activeTasks, this.writer.flush()]);
+    await Promise.allSettled([...this.activeTasks, this.writer.flush(), this.envStore.flush()]);
   }
 
-  flush(): Promise<void> {
-    return this.writer.flush();
+  async flush(): Promise<void> {
+    await Promise.all([this.writer.flush(), this.envStore.flush()]);
   }
 }

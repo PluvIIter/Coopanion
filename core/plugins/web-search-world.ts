@@ -17,7 +17,7 @@ import { join } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import { FileWriteQueue, stripThinkingBlocks, truncateToTokens } from 'companion-runtime';
+import { CompanionEnvStore, FileWriteQueue, stripThinkingBlocks, truncateToTokens } from 'companion-runtime';
 
 export const WEB_SEARCH_WORLD_ID = 'web-search';
 
@@ -39,6 +39,8 @@ export interface WebSearchConfig {
     baseUrl: string;
     model: string;
     searchMode: DeepSeekSearchMode;
+    /** Optional JSON object merged into DeepSeek/relay request body (e.g. provider-specific search flags; `temperature` is stripped). */
+    extraBodyJson?: string;
   };
   tavily: {
     baseUrl: string;
@@ -59,6 +61,8 @@ export interface ProviderCredentialSnapshot {
 
 export interface WebSearchWorldAssembly {
   deployDir: string;
+  /** Shared single-owner `.env.companion` store (created automatically if omitted in standalone tests). */
+  envStore?: CompanionEnvStore;
   /** Reads the user's active or saved Gemini provider credentials (supports custom relay URLs). */
   readGeminiEndpoint: () => ProviderCredentialSnapshot | null;
   /** Reads the user's active or saved DeepSeek / OpenAI-compatible search credentials. */
@@ -94,6 +98,7 @@ export function defaultWebSearchConfig(): WebSearchConfig {
       baseUrl: 'https://api.deepseek.com/v1',
       model: 'deepseek-chat',
       searchMode: 'enable_search',
+      extraBodyJson: '',
     },
     tavily: {
       baseUrl: 'https://api.tavily.com',
@@ -107,10 +112,10 @@ export function defaultWebSearchConfig(): WebSearchConfig {
   };
 }
 
-function sanitizeHttpUrl(raw: unknown, fallback = ''): string {
+function sanitizeHttpUrl(raw: unknown, fallback = '', allowEmpty = false): string {
   if (typeof raw !== 'string') return fallback;
   const trimmed = raw.trim().replace(/\/+$/, '');
-  if (!trimmed) return '';
+  if (!trimmed) return allowEmpty ? '' : fallback;
   try {
     const u = new URL(trimmed);
     const proto = u.protocol.toLowerCase();
@@ -143,24 +148,39 @@ export function isPublicHttpUrl(raw: string): boolean {
   return host.includes('.');
 }
 
-function parseDotEnv(raw: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const line of raw.split(/\r?\n/)) {
-    const t = line.trim();
-    if (!t || t.startsWith('#')) continue;
-    const eq = t.indexOf('=');
-    if (eq <= 0) continue;
-    out[t.slice(0, eq).trim()] = t.slice(eq + 1).trim();
-  }
-  return out;
-}
+const MAX_FETCH_BYTES = 2 * 1024 * 1024;
+const MAX_REDIRECT_HOPS = 3;
 
-function serializeDotEnv(map: Record<string, string>): string {
-  return Object.entries(map)
-    .filter(([, v]) => v.length > 0)
-    .sort(([a], [b]) => a.localeCompare(b))
-    .map(([k, v]) => `${k}=${v}`)
-    .join('\n') + '\n';
+async function readLimitedText(res: Response, maxBytes = MAX_FETCH_BYTES): Promise<string> {
+  const lenHeader = Number(res.headers?.get?.('content-length') ?? '');
+  if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
+    throw new Error(`网页体积超过限制（>${Math.round(maxBytes / 1024 / 1024)} MB）`);
+  }
+  const body = res.body;
+  if (!body || typeof body.getReader !== 'function') {
+    const raw = await res.text();
+    return raw.length > maxBytes ? raw.slice(0, maxBytes) : raw;
+  }
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      if (total + value.byteLength > maxBytes) {
+        chunks.push(value.subarray(0, Math.max(0, maxBytes - total)));
+        await reader.cancel().catch(() => {});
+        break;
+      }
+      chunks.push(value);
+      total += value.byteLength;
+    }
+  } finally {
+    try { reader.releaseLock(); } catch { /* ignore */ }
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
 }
 
 function stripHtmlToText(html: string): string {
@@ -222,10 +242,14 @@ export interface WebSearchStatusView {
   };
 }
 
+export type WebSearchConfigPatch = Partial<WebSearchConfig> & {
+  secrets?: Partial<Record<keyof typeof SECRET_KEYS, string | null>>;
+};
+
 export class WebSearchWorld implements World {
   readonly id = WEB_SEARCH_WORLD_ID;
   private readonly cfgFile: string;
-  private readonly envFile: string;
+  private readonly envStore: CompanionEnvStore;
   private readonly writer = new FileWriteQueue();
   private config: WebSearchConfig;
   private readonly fetchImpl: typeof fetch;
@@ -234,7 +258,7 @@ export class WebSearchWorld implements World {
     const dir = join(a.deployDir, 'plugins');
     mkdirSync(dir, { recursive: true });
     this.cfgFile = join(dir, 'web-search.json');
-    this.envFile = join(a.deployDir, '.env.companion');
+    this.envStore = a.envStore ?? new CompanionEnvStore(a.deployDir);
     this.fetchImpl = a.fetchImpl ?? fetch;
     this.config = this.loadConfig();
   }
@@ -249,54 +273,85 @@ export class WebSearchWorld implements World {
         ...parsed,
         engine: parsed.engine && VALID_ENGINES.has(parsed.engine) ? parsed.engine : def.engine,
         maxResults: Math.max(1, Math.min(10, Math.round(Number(parsed.maxResults) || def.maxResults))),
-        gemini: { ...def.gemini, ...(parsed.gemini ?? {}) },
+        gemini: {
+          ...def.gemini,
+          ...(parsed.gemini ?? {}),
+          baseUrl: sanitizeHttpUrl(parsed.gemini?.baseUrl, def.gemini.baseUrl, false),
+        },
         deepseek: {
           ...def.deepseek,
           ...(parsed.deepseek ?? {}),
+          baseUrl: sanitizeHttpUrl(parsed.deepseek?.baseUrl, def.deepseek.baseUrl, false),
           searchMode: parsed.deepseek?.searchMode && VALID_DS_MODES.has(parsed.deepseek.searchMode)
             ? parsed.deepseek.searchMode
             : def.deepseek.searchMode,
+          extraBodyJson: typeof parsed.deepseek?.extraBodyJson === 'string' ? parsed.deepseek.extraBodyJson.trim() : '',
         },
-        tavily: { ...def.tavily, ...(parsed.tavily ?? {}) },
-        bocha: { ...def.bocha, ...(parsed.bocha ?? {}) },
-        searxng: { ...def.searxng, ...(parsed.searxng ?? {}) },
+        tavily: { baseUrl: sanitizeHttpUrl(parsed.tavily?.baseUrl, def.tavily.baseUrl, false) },
+        bocha: { baseUrl: sanitizeHttpUrl(parsed.bocha?.baseUrl, def.bocha.baseUrl, false) },
+        searxng: { baseUrl: sanitizeHttpUrl(parsed.searxng?.baseUrl, '', true) },
       };
     } catch {
       return def;
     }
   }
 
-  private readEnvMap(): Record<string, string> {
-    if (!existsSync(this.envFile)) return {};
-    try {
-      return parseDotEnv(readFileSync(this.envFile, 'utf8'));
-    } catch {
-      return {};
-    }
-  }
-
-  private getSecret(slot: keyof typeof SECRET_KEYS): string {
-    const envKey = SECRET_KEYS[slot];
-    const fromFile = this.readEnvMap()[envKey];
-    if (fromFile) return fromFile;
-    return (process.env[envKey] ?? '').trim();
+  private getSecret(slot: keyof typeof SECRET_KEYS, draftSecrets?: WebSearchConfigPatch['secrets']): string {
+    const draftVal = draftSecrets?.[slot];
+    if (draftVal === null) return '';
+    if (typeof draftVal === 'string' && draftVal.trim()) return draftVal.trim();
+    return this.envStore.get(SECRET_KEYS[slot]);
   }
 
   private updateSecrets(patch: Partial<Record<keyof typeof SECRET_KEYS, string | null>>): void {
-    const entries = Object.entries(patch).filter(([, v]) => v !== undefined);
-    if (entries.length === 0) return;
-    const next = { ...this.readEnvMap() };
-    for (const [slot, val] of entries) {
+    const envPatch: Record<string, string | null> = {};
+    for (const [slot, val] of Object.entries(patch)) {
+      if (val === undefined) continue;
       const envKey = SECRET_KEYS[slot as keyof typeof SECRET_KEYS];
       if (!envKey) continue;
-      if (val === null || val === '') {
-        delete next[envKey];
-      } else {
-        if (/[\r\n]/.test(val)) throw new Error('API Key 不能包含换行符');
-        next[envKey] = val.trim();
-      }
+      envPatch[envKey] = val === null || val === '' ? null : val;
     }
-    void this.writer.writeAtomic(this.envFile, serializeDotEnv(next), { secret: true }).catch(() => {});
+    if (Object.keys(envPatch).length > 0) {
+      this.envStore.setMany(envPatch);
+    }
+  }
+
+  private mergeConfig(base: WebSearchConfig, patch?: Partial<WebSearchConfig>): WebSearchConfig {
+    if (!patch) return base;
+    const def = defaultWebSearchConfig();
+    return {
+      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : base.enabled,
+      engine: patch.engine && VALID_ENGINES.has(patch.engine) ? patch.engine : base.engine,
+      maxResults: patch.maxResults !== undefined
+        ? Math.max(1, Math.min(10, Math.round(Number(patch.maxResults) || base.maxResults)))
+        : base.maxResults,
+      gemini: {
+        usePrimaryEndpoint: typeof patch.gemini?.usePrimaryEndpoint === 'boolean' ? patch.gemini.usePrimaryEndpoint : base.gemini.usePrimaryEndpoint,
+        baseUrl: patch.gemini?.baseUrl !== undefined ? sanitizeHttpUrl(patch.gemini.baseUrl, def.gemini.baseUrl, false) : base.gemini.baseUrl,
+        model: typeof patch.gemini?.model === 'string' ? patch.gemini.model.trim() : base.gemini.model,
+        enableUrlContext: typeof patch.gemini?.enableUrlContext === 'boolean' ? patch.gemini.enableUrlContext : base.gemini.enableUrlContext,
+      },
+      deepseek: {
+        usePrimaryEndpoint: typeof patch.deepseek?.usePrimaryEndpoint === 'boolean' ? patch.deepseek.usePrimaryEndpoint : base.deepseek.usePrimaryEndpoint,
+        baseUrl: patch.deepseek?.baseUrl !== undefined ? sanitizeHttpUrl(patch.deepseek.baseUrl, def.deepseek.baseUrl, false) : base.deepseek.baseUrl,
+        model: typeof patch.deepseek?.model === 'string' ? patch.deepseek.model.trim() : base.deepseek.model,
+        searchMode: patch.deepseek?.searchMode && VALID_DS_MODES.has(patch.deepseek.searchMode)
+          ? patch.deepseek.searchMode
+          : base.deepseek.searchMode,
+        extraBodyJson: typeof patch.deepseek?.extraBodyJson === 'string'
+          ? patch.deepseek.extraBodyJson.trim()
+          : (base.deepseek.extraBodyJson ?? ''),
+      },
+      tavily: {
+        baseUrl: patch.tavily?.baseUrl !== undefined ? sanitizeHttpUrl(patch.tavily.baseUrl, def.tavily.baseUrl, false) : base.tavily.baseUrl,
+      },
+      bocha: {
+        baseUrl: patch.bocha?.baseUrl !== undefined ? sanitizeHttpUrl(patch.bocha.baseUrl, def.bocha.baseUrl, false) : base.bocha.baseUrl,
+      },
+      searxng: {
+        baseUrl: patch.searxng?.baseUrl !== undefined ? sanitizeHttpUrl(patch.searxng.baseUrl, '', true) : base.searxng.baseUrl,
+      },
+    };
   }
 
   getStatus(): WebSearchStatusView {
@@ -317,90 +372,65 @@ export class WebSearchWorld implements World {
     };
   }
 
-  updateConfig(patch: Partial<WebSearchConfig> & {
-    secrets?: Partial<Record<keyof typeof SECRET_KEYS, string | null>>;
-  }): { status: WebSearchStatusView; toolsChanged: boolean } {
+  updateConfig(patch: WebSearchConfigPatch): { status: WebSearchStatusView; toolsChanged: boolean } {
     const prevEnabled = this.config.enabled;
-    const next: WebSearchConfig = {
-      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : this.config.enabled,
-      engine: patch.engine && VALID_ENGINES.has(patch.engine) ? patch.engine : this.config.engine,
-      maxResults: patch.maxResults !== undefined
-        ? Math.max(1, Math.min(10, Math.round(Number(patch.maxResults) || this.config.maxResults)))
-        : this.config.maxResults,
-      gemini: {
-        usePrimaryEndpoint: typeof patch.gemini?.usePrimaryEndpoint === 'boolean' ? patch.gemini.usePrimaryEndpoint : this.config.gemini.usePrimaryEndpoint,
-        baseUrl: patch.gemini?.baseUrl !== undefined ? sanitizeHttpUrl(patch.gemini.baseUrl, this.config.gemini.baseUrl) : this.config.gemini.baseUrl,
-        model: typeof patch.gemini?.model === 'string' ? patch.gemini.model.trim() : this.config.gemini.model,
-        enableUrlContext: typeof patch.gemini?.enableUrlContext === 'boolean' ? patch.gemini.enableUrlContext : this.config.gemini.enableUrlContext,
-      },
-      deepseek: {
-        usePrimaryEndpoint: typeof patch.deepseek?.usePrimaryEndpoint === 'boolean' ? patch.deepseek.usePrimaryEndpoint : this.config.deepseek.usePrimaryEndpoint,
-        baseUrl: patch.deepseek?.baseUrl !== undefined ? sanitizeHttpUrl(patch.deepseek.baseUrl, this.config.deepseek.baseUrl) : this.config.deepseek.baseUrl,
-        model: typeof patch.deepseek?.model === 'string' ? patch.deepseek.model.trim() : this.config.deepseek.model,
-        searchMode: patch.deepseek?.searchMode && VALID_DS_MODES.has(patch.deepseek.searchMode)
-          ? patch.deepseek.searchMode
-          : this.config.deepseek.searchMode,
-      },
-      tavily: {
-        baseUrl: patch.tavily?.baseUrl !== undefined ? sanitizeHttpUrl(patch.tavily.baseUrl, this.config.tavily.baseUrl) : this.config.tavily.baseUrl,
-      },
-      bocha: {
-        baseUrl: patch.bocha?.baseUrl !== undefined ? sanitizeHttpUrl(patch.bocha.baseUrl, this.config.bocha.baseUrl) : this.config.bocha.baseUrl,
-      },
-      searxng: {
-        baseUrl: patch.searxng?.baseUrl !== undefined ? sanitizeHttpUrl(patch.searxng.baseUrl, '') : this.config.searxng.baseUrl,
-      },
-    };
+    const next = this.mergeConfig(this.config, patch);
     if (patch.secrets) this.updateSecrets(patch.secrets);
     this.config = next;
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
     return { status: this.getStatus(), toolsChanged: prevEnabled !== next.enabled };
   }
 
-  private resolveGeminiCreds(): ProviderCredentialSnapshot | null {
-    if (this.config.gemini.usePrimaryEndpoint) {
+  private resolveGeminiCreds(cfg = this.config, draftSecrets?: WebSearchConfigPatch['secrets']): ProviderCredentialSnapshot | null {
+    if (cfg.gemini.usePrimaryEndpoint) {
       const p = this.a.readGeminiEndpoint();
       if (p?.baseUrl && p.model && p.apiKey) return p;
     }
-    const baseUrl = this.config.gemini.baseUrl;
-    const model = this.config.gemini.model;
-    const apiKey = this.getSecret('gemini');
+    const baseUrl = cfg.gemini.baseUrl;
+    const model = cfg.gemini.model;
+    const apiKey = this.getSecret('gemini', draftSecrets);
     if (baseUrl && model && apiKey) return { baseUrl, model, apiKey };
     return null;
   }
 
-  private resolveDeepSeekCreds(): ProviderCredentialSnapshot | null {
-    if (this.config.deepseek.usePrimaryEndpoint) {
+  private resolveDeepSeekCreds(cfg = this.config, draftSecrets?: WebSearchConfigPatch['secrets']): ProviderCredentialSnapshot | null {
+    if (cfg.deepseek.usePrimaryEndpoint) {
       const p = this.a.readDeepSeekEndpoint();
       if (p?.baseUrl && p.model && p.apiKey) return p;
     }
-    const baseUrl = this.config.deepseek.baseUrl;
-    const model = this.config.deepseek.model;
-    const apiKey = this.getSecret('deepseek');
+    const baseUrl = cfg.deepseek.baseUrl;
+    const model = cfg.deepseek.model;
+    const apiKey = this.getSecret('deepseek', draftSecrets);
     if (baseUrl && model && apiKey) return { baseUrl, model, apiKey };
     return null;
   }
 
-  /** Executes a live web search using the active configured engine. */
-  async search(query: string, maxResults = this.config.maxResults, signal?: AbortSignal): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
+  /** Executes a live web search using the active (or draft) configured engine. */
+  async search(
+    query: string,
+    maxResults = this.config.maxResults,
+    signal?: AbortSignal,
+    draft?: WebSearchConfigPatch,
+  ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
     const q = query.trim();
     if (!q) return { ok: false, text: '搜索关键词不能为空', sources: [] };
+    const cfg = draft ? this.mergeConfig(this.config, draft) : this.config;
     const limit = Math.max(1, Math.min(10, Math.round(maxResults)));
     const timeoutSig = AbortSignal.timeout(22_000);
     const sig = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
 
     try {
-      switch (this.config.engine) {
+      switch (cfg.engine) {
         case 'gemini_google':
-          return await this.searchGeminiGoogle(q, limit, sig);
+          return await this.searchGeminiGoogle(q, limit, sig, cfg, draft?.secrets);
         case 'deepseek_search':
-          return await this.searchDeepSeek(q, limit, sig);
+          return await this.searchDeepSeek(q, limit, sig, cfg, draft?.secrets);
         case 'tavily':
-          return await this.searchTavily(q, limit, sig);
+          return await this.searchTavily(q, limit, sig, cfg, draft?.secrets);
         case 'bocha':
-          return await this.searchBocha(q, limit, sig);
+          return await this.searchBocha(q, limit, sig, cfg, draft?.secrets);
         case 'searxng':
-          return await this.searchSearxng(q, limit, sig);
+          return await this.searchSearxng(q, limit, sig, cfg);
       }
     } catch (err) {
       return { ok: false, text: `联网搜索失败：${err instanceof Error ? err.message : String(err)}`, sources: [] };
@@ -408,8 +438,14 @@ export class WebSearchWorld implements World {
   }
 
   /** Isolated pure Gemini request with `tools: [{ googleSearch: {} }]` (zero custom function mixing!). */
-  private async searchGeminiGoogle(query: string, limit: number, signal: AbortSignal): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
-    const creds = this.resolveGeminiCreds();
+  private async searchGeminiGoogle(
+    query: string,
+    limit: number,
+    signal: AbortSignal,
+    cfg: WebSearchConfig,
+    draftSecrets?: WebSearchConfigPatch['secrets'],
+  ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
+    const creds = this.resolveGeminiCreds(cfg, draftSecrets);
     if (!creds) {
       return { ok: false, text: '未检测到可用的 Gemini 端点或密钥：请在主页连接 Gemini，或在联网搜索插件中填写独立 Gemini 接口与 API Key。', sources: [] };
     }
@@ -469,12 +505,18 @@ export class WebSearchWorld implements World {
   }
 
   /** DeepSeek / Bailian / Volcengine / OpenRouter / Relay OpenAI-compatible search call (zero temperature). */
-  private async searchDeepSeek(query: string, _limit: number, signal: AbortSignal): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
-    const creds = this.resolveDeepSeekCreds();
+  private async searchDeepSeek(
+    query: string,
+    limit: number,
+    signal: AbortSignal,
+    cfg: WebSearchConfig,
+    draftSecrets?: WebSearchConfigPatch['secrets'],
+  ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
+    const creds = this.resolveDeepSeekCreds(cfg, draftSecrets);
     if (!creds) {
       return { ok: false, text: '未检测到可用的 DeepSeek 联网端点：请在插件设置中填写支持联网的接口地址、模型名与 API Key。', sources: [] };
     }
-    const mode = this.config.deepseek.searchMode;
+    const mode = cfg.deepseek.searchMode;
     const modelName = mode === 'online_suffix' && !creds.model.endsWith(':online')
       ? `${creds.model}:online`
       : creds.model;
@@ -490,6 +532,17 @@ export class WebSearchWorld implements World {
     };
     if (mode === 'enable_search') body.enable_search = true;
     else if (mode === 'web_search_options') body.web_search_options = {};
+    if (cfg.deepseek.extraBodyJson) {
+      try {
+        const extra = JSON.parse(cfg.deepseek.extraBodyJson) as unknown;
+        if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
+          for (const [k, v] of Object.entries(extra as Record<string, unknown>)) {
+            if (k === 'temperature' || k === 'messages' || k === 'model') continue;
+            body[k] = v;
+          }
+        }
+      } catch { /* ignore malformed extra JSON */ }
+    }
 
     const sendReq = async (payload: Record<string, unknown>) => this.fetchImpl(endpoint, {
       method: 'POST',
@@ -520,9 +573,13 @@ export class WebSearchWorld implements World {
     const msg = data.choices?.[0]?.message;
     const answer = stripThinkingBlocks(msg?.content ?? '').trim();
     const sources: Array<{ title: string; url: string }> = [];
+    const seen = new Set<string>();
     for (const ann of msg?.annotations ?? []) {
       const u = ann.url_citation?.url?.trim();
-      if (u) sources.push({ title: ann.url_citation?.title?.trim() || u, url: u });
+      if (!u || seen.has(u)) continue;
+      seen.add(u);
+      sources.push({ title: ann.url_citation?.title?.trim() || u, url: u });
+      if (sources.length >= limit) break;
     }
     if (!answer) return { ok: false, text: 'DeepSeek 搜索未返回内容。', sources: [] };
     const lines = [answer];
@@ -532,10 +589,16 @@ export class WebSearchWorld implements World {
     return { ok: true, text: truncateToTokens(lines.join('\n'), 900), sources };
   }
 
-  private async searchTavily(query: string, limit: number, signal: AbortSignal): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
-    const apiKey = this.getSecret('tavily');
+  private async searchTavily(
+    query: string,
+    limit: number,
+    signal: AbortSignal,
+    cfg: WebSearchConfig,
+    draftSecrets?: WebSearchConfigPatch['secrets'],
+  ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
+    const apiKey = this.getSecret('tavily', draftSecrets);
     if (!apiKey) return { ok: false, text: '请先在联网搜索插件中配置 Tavily API Key。', sources: [] };
-    const endpoint = `${this.config.tavily.baseUrl.replace(/\/+$/, '')}/search`;
+    const endpoint = `${cfg.tavily.baseUrl.replace(/\/+$/, '')}/search`;
     const res = await this.fetchImpl(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -554,10 +617,16 @@ export class WebSearchWorld implements World {
     return { ok: true, text: truncateToTokens(lines.join('\n').trim() || '未找到相关结果。', 900), sources };
   }
 
-  private async searchBocha(query: string, limit: number, signal: AbortSignal): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
-    const apiKey = this.getSecret('bocha');
+  private async searchBocha(
+    query: string,
+    limit: number,
+    signal: AbortSignal,
+    cfg: WebSearchConfig,
+    draftSecrets?: WebSearchConfigPatch['secrets'],
+  ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
+    const apiKey = this.getSecret('bocha', draftSecrets);
     if (!apiKey) return { ok: false, text: '请先在联网搜索插件中配置博查（Bocha）API Key。', sources: [] };
-    const res = await this.fetchImpl(this.config.bocha.baseUrl, {
+    const res = await this.fetchImpl(cfg.bocha.baseUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({ query, count: limit, summary: true }),
@@ -573,8 +642,13 @@ export class WebSearchWorld implements World {
     return { ok: true, text: truncateToTokens(lines.join('\n\n') || '未找到相关结果。', 900), sources };
   }
 
-  private async searchSearxng(query: string, limit: number, signal: AbortSignal): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
-    const base = this.config.searxng.baseUrl.replace(/\/+$/, '');
+  private async searchSearxng(
+    query: string,
+    limit: number,
+    signal: AbortSignal,
+    cfg: WebSearchConfig,
+  ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
+    const base = cfg.searxng.baseUrl.replace(/\/+$/, '');
     if (!base) return { ok: false, text: '请先在联网搜索插件中配置 SearXNG 实例地址。', sources: [] };
     const url = `${base}/search?format=json&q=${encodeURIComponent(query)}`;
     const res = await this.fetchImpl(url, { signal });
@@ -627,14 +701,36 @@ export class WebSearchWorld implements World {
       }
     }
 
-    // 2. Fallback direct HTTP GET + HTML text extraction
+    // 2. Fallback direct HTTP GET with strict per-hop SSRF redirect validation, content-type check, and 2 MB body cap
     try {
-      const res = await this.fetchImpl(cleanUrl, {
-        headers: { 'User-Agent': 'Coopanion/1.0 (+desktop-companion)' },
-        signal: sig,
-      });
-      if (!res.ok) return { ok: false, text: `读取网页失败（HTTP ${res.status}）` };
-      const raw = await res.text();
+      let currentUrl = cleanUrl;
+      let res: Response | null = null;
+      for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+        res = await this.fetchImpl(currentUrl, {
+          headers: { 'User-Agent': 'Coopanion/1.0 (+desktop-companion)' },
+          redirect: 'manual',
+          signal: sig,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const loc = res.headers?.get?.('location');
+          if (!loc) return { ok: false, text: `读取网页失败（HTTP ${res.status} 无重定向目标）` };
+          if (hop === MAX_REDIRECT_HOPS) return { ok: false, text: '读取网页失败：重定向次数过多' };
+          let nextUrl: string;
+          try { nextUrl = new URL(loc, currentUrl).toString(); } catch { return { ok: false, text: '读取网页失败：重定向地址无效' }; }
+          if (!isPublicHttpUrl(nextUrl)) {
+            return { ok: false, text: '已拦截跳转至内网/本地地址的重定向请求。' };
+          }
+          currentUrl = nextUrl;
+          continue;
+        }
+        break;
+      }
+      if (!res || !res.ok) return { ok: false, text: `读取网页失败（HTTP ${res?.status ?? '?'}）` };
+      const ct = (res.headers?.get?.('content-type') ?? '').toLowerCase();
+      if (ct && !/(?:^text\/|application\/(?:json|xml|xhtml\+xml)|charset=)/.test(ct)) {
+        return { ok: false, text: `不支持的非文本网页内容类型（${ct.split(';')[0]}）` };
+      }
+      const raw = await readLimitedText(res, MAX_FETCH_BYTES);
       const plain = stripHtmlToText(raw);
       if (!plain) return { ok: false, text: '网页未提取到可读文本内容。' };
       return { ok: true, text: truncateToTokens(plain, 900) };
@@ -681,15 +777,16 @@ export class WebSearchWorld implements World {
         if (panel !== 'search') throw new Error(`no panel ${panel}`);
         if (method === 'status') return this.getStatus();
         if (method === 'save') {
-          const { status, toolsChanged } = this.updateConfig((args[0] ?? {}) as Parameters<WebSearchWorld['updateConfig']>[0]);
-          await this.writer.flush();
+          const { status, toolsChanged } = this.updateConfig((args[0] ?? {}) as WebSearchConfigPatch);
+          await Promise.all([this.writer.flush(), this.envStore.flush()]);
           if (toolsChanged) void this.a.reloadPrefix().catch(() => {});
           return status;
         }
         if (method === 'test') {
           const q = typeof args[0] === 'string' && args[0].trim() ? args[0].trim() : '今天北京天气';
+          const draft = args[1] && typeof args[1] === 'object' ? (args[1] as WebSearchConfigPatch) : undefined;
           const started = Date.now();
-          const res = await this.search(q, 3);
+          const res = await this.search(q, 3, undefined, draft);
           return { ...res, latencyMs: Date.now() - started };
         }
         throw new Error(`no method ${method}`);
@@ -699,7 +796,7 @@ export class WebSearchWorld implements World {
 
   async start(_host: WorldHost): Promise<void> {}
   async stop(): Promise<void> {
-    await this.writer.flush();
+    await Promise.all([this.writer.flush(), this.envStore.flush()]);
   }
 }
 

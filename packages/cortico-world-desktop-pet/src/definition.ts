@@ -98,6 +98,14 @@ export interface DesktopPetAssembly {
   language?(): Language;
   /** Called with each answer to computer use's question in the pet's bubble. */
   onCuaAnswer?(answer: Answer): void;
+  /** Suppresses built-in babble/syllable talk audio while external TTS or mute mode is active. */
+  suppressTalkSound?(): boolean;
+  /** Forces `hideFromCapture` while read-only screen vision or rolling video is active. */
+  forceHideFromCapture?(): boolean;
+  /** Called when the user skips an active speech bubble early. */
+  onBubbleSkipped?(): void;
+  /** Called when the user activates the voice talk key. */
+  onTalkKeyDown?(): void;
 }
 
 /** The definition, with what an embedding app lends the World. */
@@ -133,6 +141,10 @@ export function desktopPetDefinition(assembly: DesktopPetAssembly = {}): WorldDe
         replyLanguage: () => assembly.replyLanguage?.() ?? null,
         language: () => assembly.language?.() ?? 'zh',
         onCuaAnswer: (answer) => assembly.onCuaAnswer?.(answer),
+        suppressTalkSound: assembly.suppressTalkSound,
+        forceHideFromCapture: assembly.forceHideFromCapture,
+        onBubbleSkipped: assembly.onBubbleSkipped,
+        onTalkKeyDown: assembly.onTalkKeyDown,
       });
       assembly.onCreate?.(world);
       return world;

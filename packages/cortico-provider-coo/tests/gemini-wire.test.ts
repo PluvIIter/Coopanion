@@ -85,9 +85,29 @@ describe('geminiRequest', () => {
     expect(thinkingConfig({ model: 'gemini-4-hydrogen', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingLevel: 'xhigh' });
     expect(thinkingConfig({ model: 'gemini-4-carbon', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingLevel: 'high' });
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: false })).toEqual({ includeThoughts: false, thinkingBudget: 0 });
+    expect(thinkingConfig({ model: 'gemini-2.5-pro', thinking: false })).toEqual({ includeThoughts: false, thinkingBudget: 128 });
+    expect(thinkingConfig({ model: 'google/gemini-2.5-flash', thinking: true, reasoningEffort: 'high' })).toEqual({ includeThoughts: true, thinkingBudget: 16384 });
+    expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingBudget: 24576 });
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true })).toEqual({ includeThoughts: true, thinkingBudget: -1 });
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingBudget: 8192 });
     expect(thinkingConfig({ model: 'gemini-4-hydrogen', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingLevel: 'medium' });
+  });
+
+  it('skips native googleSearch/urlContext on companion-aux.* roles and json_schema responses, and uses only 4 universal safety categories', () => {
+    const auxBody = geminiRequest(
+      { model: 'gemini-4-hydrogen' },
+      { context: [message('user', 'extract')], role: 'companion-aux.memory' },
+      { native: { safetyMode: 'relaxed', googleSearch: true, urlContext: true } },
+    );
+    expect(auxBody.tools).toBeUndefined();
+    expect((auxBody.safetySettings as Array<{ category: string }>).map((s) => s.category)).not.toContain('HARM_CATEGORY_CIVIC_INTEGRITY');
+
+    const jsonBody = geminiRequest(
+      { model: 'gemini-4-hydrogen', text: { format: { type: 'json_schema', name: 'x', schema: { type: 'object' } } } },
+      { context: [message('user', 'json')] },
+      { native: { googleSearch: true, urlContext: true } },
+    );
+    expect(jsonBody.tools).toBeUndefined();
   });
 
   it('attaches Gemini native safetySettings, mediaResolution, googleSearch, urlContext, and captures groundingMetadata', () => {

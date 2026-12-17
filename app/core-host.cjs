@@ -184,6 +184,9 @@ class CoreHost extends EventEmitter {
       if (this.child !== child) return;
       this.child = null;
       this.port = null;
+      // Ensure orphaned hidden MediaRecorder or runaway TTS audio never survives a Core crash or restart
+      void this.opts.vision?.configureRecorder({ enabled: false });
+      this.opts.tts?.stop(Date.now());
       if (this.stopping || this.shutdownAsked) {
         this.shutdownAsked = false;
         this.state = 'stopped';

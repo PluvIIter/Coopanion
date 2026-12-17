@@ -12,4 +12,7 @@ contextBridge.exposeInMainWorld('ttsPlayer', {
     ipcRenderer.on('tts:stop', fn);
     return () => ipcRenderer.removeListener('tts:stop', fn);
   },
+  reportPlayback: (playing) => {
+    ipcRenderer.send('tts:playback-state', { playing: Boolean(playing) });
+  },
 });

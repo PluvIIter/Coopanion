@@ -49,3 +49,5 @@ export {
   BackgroundQueue,
   type BackgroundJob,
 } from './queue.ts';
+
+export { CompanionEnvStore } from './env-store.ts';

@@ -141,18 +141,30 @@ const DEEP_WORK_EXES = new Set([
 
 const ENTERTAINMENT_EXES = new Set([
   'steam.exe', 'steamwebhelper.exe', 'epicgameslauncher.exe', 'wegame.exe', 'tgp_daemon.exe',
-  'hoyoplay.exe', 'launcher.exe', 'battle.net.exe', 'riotclientux.exe', 'goggalaxy.exe',
+  'hoyoplay.exe', 'battle.net.exe', 'riotclientux.exe', 'goggalaxy.exe',
   'potplayermini64.exe', 'potplayermini.exe', 'vlc.exe', 'mpv.exe', 'iina', 'plex.exe', 'kodi.exe',
   'bilibili.exe', 'iqiyi.exe', 'qqlive.exe', 'youku.exe', 'douyu.exe', 'huya.exe',
   'yuanshen.exe', 'genshinimpact.exe', 'starrail.exe', 'zenlesszonezero.exe', 'wuthering waves.exe',
   'eldenring.exe', 'cyberpunk2077.exe', 'b1-win64-shipping.exe', 'league of legends.exe', 'valorant.exe',
-  'cs2.exe', 'dota2.exe', 'r5apex.exe', 'overwatch.exe', 'minecraft.exe', 'javaw.exe', 'baldursgate3.exe', 'bg3.exe', 'bg3_dx11.exe',
+  'cs2.exe', 'dota2.exe', 'r5apex.exe', 'overwatch.exe', 'minecraft.exe', 'baldursgate3.exe', 'bg3.exe', 'bg3_dx11.exe',
 ]);
 
 const BROWSER_EXES = new Set([
   'chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.exe', 'arc.exe', 'opera.exe', 'vivaldi.exe',
+  'zen.exe', 'floorp.exe', 'waterfox.exe',
   '360chrome.exe', '360se.exe', 'qqbrowser.exe', 'safari', 'google chrome', 'microsoft edge',
 ]);
+
+/** Cache key for AI scene classification: browsers key by `(process, title)` so one tab never poisons the whole browser. */
+export function aiSceneCacheKey(info: ForegroundWindowInfo): string | null {
+  const procLower = info.processName?.trim().toLowerCase() ?? '';
+  if (!procLower) return null;
+  if (BROWSER_EXES.has(procLower) || /(?:browser|chrome|edge|firefox|safari)/i.test(procLower)) {
+    const titleKey = info.title?.trim().toLowerCase().slice(0, 64) ?? '';
+    return titleKey ? `${procLower}::${titleKey}` : null;
+  }
+  return procLower;
+}
 
 const BROWSER_ENTERTAINMENT_TITLE_RE = /(?:哔哩哔哩|bilibili|youtube|twitch|斗鱼|虎牙|netflix|爱奇艺|优酷|腾讯视频|芒果tv|acfun|niconico|disney\+|steam\s*商店|steam\s*community|poki|4399|小游戏|直播间|番剧|电影|动漫)/i;
 const BROWSER_WORK_TITLE_RE = /(?:github|gitlab|bitbucket|jira|confluence|linear|飞书文档|飞书云文档|腾讯文档|石墨文档|语雀|google docs|google sheets|google slides|notion|figma|stack overflow|mdn web docs|localhost:\d|127\.0\.0\.1:\d|控制台|pull request|merge request|腾讯云|阿里云|aws management)/i;
@@ -233,7 +245,9 @@ export function classifyScene(params: ClassifySceneParams): SceneAssessment {
       const needle = rule.pattern.toLowerCase();
       if (!needle) continue;
       if (hay.includes(needle)) {
-        if (rule.mode === 'ignore') break;
+        if (rule.mode === 'ignore') {
+          return build('casual', 'user_rule', `已忽略自定义规则「${rule.pattern}」，按日常态处理`);
+        }
         return build(rule.mode, 'user_rule', `命中自定义规则「${rule.pattern}」`);
       }
     }
@@ -273,8 +287,9 @@ export function classifyScene(params: ClassifySceneParams): SceneAssessment {
       }
     }
     // Level 3a: Cached AI classification for previously seen unknown apps
-    if (procLower && params.aiCache) {
-      const cached = params.aiCache.get(procLower);
+    const cacheKey = aiSceneCacheKey(windowInfo);
+    if (cacheKey && params.aiCache) {
+      const cached = params.aiCache.get(cacheKey);
       if (cached && cached.expiresAtMs > nowMs) {
         return build(cached.scene, 'ai_cache', `AI 智能归类缓存（${procName}）`);
       }

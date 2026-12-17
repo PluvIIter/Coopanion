@@ -10,9 +10,16 @@
   let currentGen = 0;
   let nextSeq = 0;
   let playing = false;
+  let reportedPlaying = false;
   let currentAudio = null;
   let currentUrl = null;
   const pending = new Map();
+
+  function setReportedPlaying(next) {
+    if (reportedPlaying === next) return;
+    reportedPlaying = next;
+    api.reportPlayback?.(next);
+  }
 
   function cleanupAudio() {
     if (currentAudio) {
@@ -36,11 +43,15 @@
   function pump() {
     if (playing) return;
     const item = pending.get(nextSeq);
-    if (!item) return;
+    if (!item) {
+      if (pending.size === 0) setReportedPlaying(false);
+      return;
+    }
     pending.delete(nextSeq);
     nextSeq += 1;
 
     playing = true;
+    setReportedPlaying(true);
     const gen = currentGen;
     const url = base64ToBlobUrl(item.audioBase64, item.mime);
     currentUrl = url;
@@ -65,6 +76,7 @@
       nextSeq = 0;
       pending.clear();
       cleanupAudio();
+      setReportedPlaying(false);
     }
   });
 

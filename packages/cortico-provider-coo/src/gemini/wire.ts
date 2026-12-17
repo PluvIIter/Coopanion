@@ -29,7 +29,6 @@ const RELAXED_SAFETY_SETTINGS = [
   { category: 'HARM_CATEGORY_HATE_SPEECH', threshold: 'BLOCK_NONE' },
   { category: 'HARM_CATEGORY_SEXUALLY_EXPLICIT', threshold: 'BLOCK_NONE' },
   { category: 'HARM_CATEGORY_DANGEROUS_CONTENT', threshold: 'BLOCK_NONE' },
-  { category: 'HARM_CATEGORY_CIVIC_INTEGRITY', threshold: 'BLOCK_NONE' },
 ] as const;
 
 const MEDIA_RESOLUTION_WIRE: Record<Exclude<GeminiMediaResolution, 'default'>, string> = {
@@ -209,20 +208,33 @@ export function geminiInput(request: Request, options: GenerateOptions, opts: { 
   return { contents, ...(systems.length ? { systemInstruction: { role: 'user', parts: [{ text: systems.join('\n') }] } } : {}) };
 }
 
-const legacy = (model: string): boolean => /^gemini-2\./.test(model);
+const legacy = (model: string): boolean => /(?:^|\/)gemini-2\./i.test(model);
+
+/** Gemini 2.5 Pro cannot disable thinking completely (minimum budget is 128 tokens). */
+const GEMINI_25_PRO = /(?:^|\/)gemini-2\.5-pro/i;
 
 /** Flash-Lite models take `minimal`, which the other Gemini 3 models reject. */
-const MINIMAL = /flash-lite/;
+const MINIMAL = /flash-lite/i;
 
 /** Models whose top level is `xhigh`; the others top out at `high`. */
-const XHIGH = /^gemini-4-(hydrogen|neon)/;
+const XHIGH = /(?:^|\/)gemini-4-(hydrogen|neon)/i;
 
 /** Gemini 3 and 4 levels. They cannot turn thinking off: `thinking: false` sends the lowest level the model takes. */
 export function thinkingConfig(spec: ModelSpec): Record<string, unknown> {
   if (legacy(spec.model)) {
-    const budget = !spec.thinking ? 0 : spec.reasoningEffort === 'high' || spec.reasoningEffort === 'max' ? 24576
-      : spec.reasoningEffort === 'medium' ? 8192 : spec.reasoningEffort === 'low' ? 1024 : -1;
-    return { includeThoughts: budget !== 0, thinkingBudget: budget };
+    const offBudget = GEMINI_25_PRO.test(spec.model) ? 128 : 0;
+    const budget = !spec.thinking
+      ? offBudget
+      : spec.reasoningEffort === 'max'
+        ? 24576
+        : spec.reasoningEffort === 'high'
+          ? 16384
+          : spec.reasoningEffort === 'medium'
+            ? 8192
+            : spec.reasoningEffort === 'low'
+              ? 1024
+              : -1;
+    return { includeThoughts: budget !== 0 && spec.thinking !== false, thinkingBudget: budget };
   }
   const level = !spec.thinking ? (MINIMAL.test(spec.model) ? 'minimal' : 'low') : spec.reasoningEffort === 'max' || spec.reasoningEffort === 'xhigh' ? (XHIGH.test(spec.model) ? 'xhigh' : 'high') : spec.reasoningEffort ?? 'low';
   return { includeThoughts: true, thinkingLevel: level };
@@ -274,8 +286,10 @@ export function geminiRequest(
       })),
     });
   }
-  if (opts.native?.googleSearch) wireTools.push({ googleSearch: {} });
-  if (opts.native?.urlContext) wireTools.push({ urlContext: {} });
+  // Never attach native Google Search / URL Context on background auxiliary calls or structured JSON schema outputs
+  const isAuxOrJson = Boolean(options.role?.startsWith('companion-aux.')) || format?.type === 'json_schema';
+  if (!isAuxOrJson && opts.native?.googleSearch) wireTools.push({ googleSearch: {} });
+  if (!isAuxOrJson && opts.native?.urlContext) wireTools.push({ urlContext: {} });
   if (wireTools.length) body.tools = wireTools;
   const config = toolConfig(request.tool_choice);
   if (config) body.toolConfig = config;

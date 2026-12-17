@@ -82,8 +82,21 @@ const cooOptions = (entry: LLMProviderEntry): CooOptions => (entry.options ?? {}
 /** The longest Anthropic model list read; listing stops there. */
 const MODELS_MAX = 2000;
 
+/** Resolves the vendor for an entry by official base URL first, then by its standard vendor secret name (supports custom relay URLs). */
+function vendorOfEntry(entry: LLMProviderEntry): ReturnType<typeof vendorOf> {
+  const byUrl = vendorOf(entry.baseUrl);
+  if (byUrl) return byUrl;
+  if (entry.secret) {
+    return VENDORS.find((v) => v.secret && v.secret === entry.secret) ?? null;
+  }
+  return null;
+}
+
 export const protocolOf = (entry: LLMProviderEntry): Protocol =>
-  cooOptions(entry).protocol ?? locate(entry.baseUrl)?.site.protocol ?? 'responses';
+  cooOptions(entry).protocol
+  ?? locate(entry.baseUrl)?.site.protocol
+  ?? (vendorOfEntry(entry) ? siteOf(vendorOfEntry(entry)!, 'cn').protocol : undefined)
+  ?? 'responses';
 
 /** The Messages API states an oversized prompt as `prompt is too long`, the Gemini API as a token count over the maximum. */
 function contextOverflow(error: { status: number; body: string }): boolean {
@@ -135,7 +148,7 @@ function normalize(entry: LLMProviderEntry): LLMProviderEntry {
 function takes(entry: LLMProviderEntry, mime: string): boolean {
   return entry.multimodal === true && (mime.startsWith('image/')
     || (protocolOf(entry) === 'gemini' && geminiInlineMime(mime) !== null)
-    || (protocolOf(entry) === 'responses' && vendorOf(entry.baseUrl)?.audioInput === true && responsesAudioMime(mime) !== null));
+    || (protocolOf(entry) === 'responses' && vendorOfEntry(entry)?.audioInput === true && responsesAudioMime(mime) !== null));
 }
 
 export const COO = {
@@ -164,7 +177,7 @@ export const COO = {
     if (plainRemote(entry.baseUrl)) throw new Error(cooText(language).httpRemote);
   },
   accepts: (entry, _spec, mime) => takes(entry, mime),
-  prices: (entry, _request, at) => vendorPrices(vendorOf(entry.baseUrl)?.id, at.startedAt),
+  prices: (entry, _request, at) => vendorPrices(vendorOfEntry(entry)?.id, at.startedAt),
   contextOverflow,
   create(name: string, entry: LLMProviderEntry, host): ProviderInstance {
     if (plainRemote(entry.baseUrl)) {
