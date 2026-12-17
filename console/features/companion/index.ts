@@ -11,6 +11,7 @@ import { sectionTabs } from '../../base/ui/section-tabs.ts';
 import { intro } from '../intro.ts';
 import { buildExpressionTab } from './expression-tab.ts';
 import { buildMemoryTab } from './memory-tab.ts';
+import { buildPluginsTab } from './plugins-tab.ts';
 import { buildProactiveTab } from './proactive-tab.ts';
 import { makeRowBuilder } from './shared.ts';
 import { buildSnapshotsTab } from './snapshots-tab.ts';
@@ -30,15 +31,17 @@ async function mount(ctx: PageContext): Promise<void> {
   const expressionTab = buildExpressionTab(ctx, row);
   const proactiveTab = buildProactiveTab(ctx, row);
   const visionTab = buildVisionTab(ctx, row);
+  const pluginsTab = buildPluginsTab(ctx, row);
   const snapshotsTab = buildSnapshotsTab(ctx, row, () => memoryTab.sync());
 
-  root.append(memoryTab.el, expressionTab.el, proactiveTab.el, visionTab.el, snapshotsTab.el);
+  root.append(memoryTab.el, expressionTab.el, proactiveTab.el, visionTab.el, pluginsTab.el, snapshotsTab.el);
 
   heading.append(sectionTabs(root.ownerDocument, signal, root, [
     { value: 'memory', label: '记忆工坊', el: memoryTab.el },
     { value: 'expression', label: '表达与防崩', el: expressionTab.el },
     { value: 'proactive', label: '主动陪伴', el: proactiveTab.el },
     { value: 'vision', label: '屏幕视觉', el: visionTab.el },
+    { value: 'plugins', label: '搜索与番茄钟', el: pluginsTab.el },
     { value: 'snapshots', label: '快照与回滚', el: snapshotsTab.el },
   ]).el);
 
@@ -51,6 +54,7 @@ async function mount(ctx: PageContext): Promise<void> {
       expressionTab.sync(),
       proactiveTab.sync(),
       visionTab.sync(),
+      pluginsTab.sync(),
     ]);
   };
 

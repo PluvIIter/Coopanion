@@ -1,0 +1,141 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { FocusSignalBus } from 'companion-proactive';
+import { PomodoroWorld } from '../core/plugins/pomodoro-world.ts';
+import { isPublicHttpUrl, WebSearchWorld } from '../core/plugins/web-search-world.ts';
+
+describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('supports isolated Gemini Google Search, URL Context, DeepSeek search (no temperature), SSRF blocking, and zero tools when disabled', async () => {
+    expect(isPublicHttpUrl('http://127.0.0.1:8080/admin')).toBe(false);
+    expect(isPublicHttpUrl('http://192.168.1.10/secret')).toBe(false);
+    expect(isPublicHttpUrl('http://localhost/x')).toBe(false);
+    expect(isPublicHttpUrl('https://eldenring.wiki.fextralife.com/Messmer')).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), 'companion-search-2c-'));
+    dirs.push(dir);
+    const seenBodies: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      const u = String(url);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      seenBodies.push({ url: u, body });
+
+      if (u.includes(':generateContent')) {
+        const tools = body.tools as Array<Record<string, unknown>> | undefined;
+        if (tools?.some((t) => 'urlContext' in t)) {
+          return new Response(JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '网页核心摘要：梅瑟莫弱出血与冻伤。' }] } }],
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          candidates: [{
+            content: { parts: [{ text: '打法要点：第一阶段注意躲避火焰突刺。' }] },
+            groundingMetadata: {
+              webSearchQueries: ['梅瑟莫 打法'],
+              groundingChunks: [{ web: { uri: 'https://wiki.example/messmer', title: '梅瑟莫攻略' } }],
+            },
+          }],
+        }), { status: 200 });
+      }
+      if (u.includes('/chat/completions')) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: '<think>search</think>DeepSeek 联网结果：推荐先升幽影树庇佑。' } }],
+        }), { status: 200 });
+      }
+      return new Response('<html><body><p>Plain guide</p></body></html>', { status: 200 });
+    }) as typeof fetch;
+
+    const world = new WebSearchWorld({
+      deployDir: dir,
+      readGeminiEndpoint: () => ({ baseUrl: 'https://relay.gemini.test/v1beta', model: 'gemini-2.5-flash', apiKey: 'gk-test' }),
+      readDeepSeekEndpoint: () => ({ baseUrl: 'https://dashscope.test/compatible-mode/v1', model: 'deepseek-v4-pro', apiKey: 'dk-test' }),
+      reloadPrefix: async () => {},
+      fetchImpl: fakeFetch,
+    });
+
+    // 1. Gemini Google Search sends pure `{ googleSearch: {} }` over custom relay URL
+    const gRes = await world.search('梅瑟莫怎么打');
+    expect(gRes.ok).toBe(true);
+    expect(gRes.text).toContain('第一阶段');
+    expect(gRes.sources).toEqual([{ title: '梅瑟莫攻略', url: 'https://wiki.example/messmer' }]);
+    expect(seenBodies[0]!.url).toBe('https://relay.gemini.test/v1beta/models/gemini-2.5-flash:generateContent');
+    expect(seenBodies[0]!.body.tools).toEqual([{ googleSearch: {} }]);
+
+    // 2. web_fetch uses Gemini urlContext & blocks SSRF
+    expect((await world.fetchPage('http://127.0.0.1:48911')).ok).toBe(false);
+    const pageRes = await world.fetchPage('https://wiki.example/messmer', '弱点');
+    expect(pageRes.ok).toBe(true);
+    expect(pageRes.text).toContain('弱出血与冻伤');
+
+    // 3. DeepSeek Search sends `enable_search: true` with ZERO `temperature`
+    world.updateConfig({ engine: 'deepseek_search' });
+    const dRes = await world.search('幽影树庇佑');
+    expect(dRes.ok).toBe(true);
+    expect(dRes.text).toContain('幽影树庇佑');
+    expect(dRes.text).not.toContain('<think>');
+    const dsReq = seenBodies.at(-1)!;
+    expect(dsReq.body.enable_search).toBe(true);
+    expect(dsReq.body).not.toHaveProperty('temperature');
+
+    // 4. Disabled plugin exposes 0 tools (zero context token overhead)
+    world.updateConfig({ enabled: false });
+    expect(world.tools()).toEqual([]);
+
+    await world.stop();
+  });
+
+  it('runs Pomodoro lifecycle, publishes/releases FocusSignalBus lock, tracks daily stats, and removes tools when disabled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-pomo-2c-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
+    const bus = new FocusSignalBus();
+    const events: string[] = [];
+    const pushed: string[] = [];
+    bus.onEvent((ev) => events.push(`${ev.source}:${ev.kind}`));
+
+    const pomo = new PomodoroWorld({
+      deployDir: dir,
+      focusBus: bus,
+      reloadPrefix: async () => {},
+      now: () => now,
+    });
+    await pomo.start({ pushDeferred: (ev: { render: () => string | null }) => { const t = ev.render(); if (t) pushed.push(t); } } as never);
+
+    expect(pomo.tools().map((t) => t.name)).toContain('pomodoro_start');
+
+    // Start 25m focus -> locks deep_work on FocusSignalBus
+    pomo.startFocus(25, '写设计文档');
+    expect(bus.getActiveLock(now)?.locked).toBe(true);
+    expect(bus.getActiveLock(now)?.label).toContain('写设计文档');
+
+    // Pause -> releases lock temporarily; resume -> re-locks
+    pomo.pause();
+    expect(bus.getActiveLock(now)).toBeNull();
+    pomo.resume();
+    expect(bus.getActiveLock(now)?.locked).toBe(true);
+
+    // Complete 25m focus -> releases lock, enters short_break, increments daily stats, notifies break
+    now += 26 * 60_000;
+    pomo.tick();
+    const st = pomo.getStatus();
+    expect(st.phase).toBe('short_break');
+    expect(st.today.completedFocus).toBe(1);
+    expect(st.today.focusedMinutes).toBe(25);
+    expect(bus.getActiveLock(now)).toBeNull();
+    expect(events).toContain('pomodoro:break_started');
+    expect(pushed.some((t) => t.includes('写设计文档'))).toBe(true);
+
+    // Disabling plugin stops timer & unloads all tools
+    pomo.updateConfig({ enabled: false });
+    expect(pomo.tools()).toEqual([]);
+    expect(pomo.getStatus().phase).toBe('idle');
+
+    await pomo.stop();
+  });
+});

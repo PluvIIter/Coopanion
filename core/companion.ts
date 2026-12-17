@@ -92,10 +92,13 @@ import {
   type PrimaryLlmInvoker,
   type TierName,
 } from 'companion-runtime';
+import { FocusSignalBus } from 'companion-proactive';
 import { setManualProxy } from './system-proxy.ts';
 import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
 import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
+import { pomodoroWorldDefinition } from './plugins/pomodoro-world.ts';
+import { webSearchWorldDefinition, type ProviderCredentialSnapshot } from './plugins/web-search-world.ts';
 import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
 
 /** The active endpoint's key is set in the process environment or the endpoint's `.env`; a ChatGPT plan's endpoint is signed in. */
@@ -119,6 +122,33 @@ function readPrimaryProvider(config: CoreConfig | null): PrimaryChatProviderSnap
     providerName: config.activeProvider,
     ...(entry.baseUrl ? { baseUrl: entry.baseUrl } : {}),
   };
+}
+
+/** Resolves saved provider credentials (baseUrl, model, apiKey) matching a search engine family (Gemini or DeepSeek/OpenAI-compat). */
+function readSearchProviderCreds(config: CoreConfig | null, family: 'gemini' | 'deepseek'): ProviderCredentialSnapshot | null {
+  if (!config) return null;
+  const candidates: string[] = [];
+  if (config.activeProvider) candidates.push(config.activeProvider);
+  if (family === 'gemini') candidates.push('gemini');
+  else candidates.push('deepseek', 'qwen', 'openrouter');
+
+  const seen = new Set<string>();
+  for (const name of candidates) {
+    if (seen.has(name)) continue;
+    seen.add(name);
+    const entry = config.providers[name];
+    if (!entry || !entry.baseUrl || !entry.spec?.model) continue;
+    const proto = typeof (entry.options as Record<string, unknown> | undefined)?.protocol === 'string'
+      ? String((entry.options as Record<string, unknown>).protocol)
+      : '';
+    const isGemini = name === 'gemini' || proto === 'gemini' || /generativelanguage\.googleapis\.com/i.test(entry.baseUrl);
+    if (family === 'gemini' && !isGemini) continue;
+    if (family === 'deepseek' && isGemini) continue;
+    const apiKey = entry.secret ? secretReader(join(providersRoot(), name, '.env'))(entry.secret) : '';
+    if (!apiKey) continue;
+    return { baseUrl: entry.baseUrl, model: entry.spec.model, apiKey };
+  }
+  return null;
 }
 
 /** Native multi-provider bridge for `inherit` auxiliary tiers via Cortico's own `ProviderRegistry`. */
@@ -528,6 +558,7 @@ export async function main(): Promise<void> {
   };
   const desktopSensors = createDesktopSensors();
   desktopSensors.start();
+  const focusBus = new FocusSignalBus();
   const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport());
   const isVoiceActive = () => {
     const voice = (pet as DesktopPetWorld | null)?.voiceState() as {
@@ -541,6 +572,7 @@ export async function main(): Promise<void> {
     getWorkspaceDir: () => resolvedMemoryDir,
     client: auxClient,
     tiers: tiersRpc,
+    focusBus,
     vision: screenVision,
     canDeliverProactive: () => {
       const petSt = (pet as DesktopPetWorld | null)?.petState();
@@ -641,7 +673,18 @@ export async function main(): Promise<void> {
       };
     },
   };
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, COMPANION_BRAIN] as WorldDefinition<WorldSection>[];
+  const WEB_SEARCH = webSearchWorldDefinition({
+    deployDir,
+    readGeminiEndpoint: () => readSearchProviderCreds(config, 'gemini'),
+    readDeepSeekEndpoint: () => readSearchProviderCreds(config, 'deepseek'),
+    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+  });
+  const POMODORO = pomodoroWorldDefinition({
+    deployDir,
+    focusBus,
+    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+  });
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, COMPANION_BRAIN, WEB_SEARCH, POMODORO] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {

@@ -1,0 +1,489 @@
+/**
+ * Built-in Pluggable World Plugin: `world:pomodoro` (Phase 2C)
+ *
+ * Completely decoupled from Core via `FocusSignalBus`:
+ * - When `enabled === false`, `tools()` returns `[]`, timer stops, and any focus lock is released (0 overhead).
+ * - During `focus` phase (when `lockDeepWorkOnFocus === true`), publishes a `FocusSignal` to `focusBus`
+ *   so the Proactive Engine automatically enters `deep_work` quiet mode without hardcoding Pomodoro logic in Core.
+ * - On focus completion, releases the focus lock, increments daily focus stats, and pushes a gentle
+ *   `pomodoro.transition` event so the pet congratulates the user and reminds them to stretch/rest.
+ */
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { Language } from 'cortico/core/language.ts';
+import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
+import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
+import { FileWriteQueue } from 'companion-runtime';
+import type { FocusSignalBus } from 'companion-proactive';
+
+export const POMODORO_WORLD_ID = 'pomodoro';
+
+export type PomodoroPhase = 'idle' | 'focus' | 'short_break' | 'long_break' | 'paused';
+
+export interface PomodoroConfig {
+  enabled: boolean;
+  focusMinutes: number;
+  shortBreakMinutes: number;
+  longBreakMinutes: number;
+  roundsBeforeLongBreak: number;
+  autoContinue: boolean;
+  lockDeepWorkOnFocus: boolean;
+  announceTransitions: boolean;
+}
+
+export interface PomodoroDailyStats {
+  date: string;
+  completedFocus: number;
+  focusedMinutes: number;
+}
+
+export interface PomodoroStatusView {
+  config: PomodoroConfig;
+  phase: PomodoroPhase;
+  pausedFrom: Exclude<PomodoroPhase, 'idle' | 'paused'> | null;
+  task: string;
+  remainingSeconds: number;
+  totalSeconds: number;
+  roundInCycle: number;
+  today: PomodoroDailyStats;
+}
+
+export interface PomodoroWorldAssembly {
+  deployDir: string;
+  focusBus: FocusSignalBus;
+  reloadPrefix: () => Promise<void>;
+  now?: () => number;
+}
+
+export function defaultPomodoroConfig(): PomodoroConfig {
+  return {
+    enabled: true,
+    focusMinutes: 25,
+    shortBreakMinutes: 5,
+    longBreakMinutes: 15,
+    roundsBeforeLongBreak: 4,
+    autoContinue: false,
+    lockDeepWorkOnFocus: true,
+    announceTransitions: true,
+  };
+}
+
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function localDayKey(ms: number): string {
+  return new Intl.DateTimeFormat('en-CA').format(new Date(ms));
+}
+
+const POMODORO_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
+  {
+    name: 'pomodoro_start',
+    tags: ['act'],
+    description: 'Start a Pomodoro focus session (locks deep-work do-not-disturb while focusing). Call when the user asks to start a focus timer or pomodoro.',
+    parameters: {
+      type: 'object',
+      properties: {
+        minutes: { type: 'integer', minimum: 5, maximum: 120, description: 'Optional custom focus duration in minutes.' },
+        task: { type: 'string', description: 'Optional brief focus goal or task label.' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'pomodoro_pause',
+    tags: ['act'],
+    description: 'Pause the currently running Pomodoro timer and temporarily release the focus lock.',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'pomodoro_resume',
+    tags: ['act'],
+    description: 'Resume a paused Pomodoro timer.',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'pomodoro_extend',
+    tags: ['act'],
+    description: 'Extend the current Pomodoro timer by the specified number of minutes.',
+    parameters: {
+      type: 'object',
+      properties: {
+        minutes: { type: 'integer', minimum: 1, maximum: 60, description: 'Minutes to add (e.g. 5).' },
+      },
+      required: ['minutes'],
+    },
+  },
+  {
+    name: 'pomodoro_stop',
+    tags: ['act'],
+    description: 'Stop and reset the active Pomodoro timer, releasing any focus lock.',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+  {
+    name: 'pomodoro_status',
+    tags: ['read'],
+    description: 'Check current Pomodoro phase, remaining time, and today\'s completed focus rounds.',
+    parameters: { type: 'object', properties: {}, required: [] },
+  },
+];
+
+interface PersistedPomodoro {
+  config: PomodoroConfig;
+  today: PomodoroDailyStats;
+}
+
+export class PomodoroWorld implements World {
+  readonly id = POMODORO_WORLD_ID;
+  private readonly stateFile: string;
+  private readonly writer = new FileWriteQueue();
+  private readonly now: () => number;
+  private host: WorldHost | null = null;
+  private config: PomodoroConfig;
+  private today: PomodoroDailyStats;
+
+  private phase: PomodoroPhase = 'idle';
+  private pausedFrom: Exclude<PomodoroPhase, 'idle' | 'paused'> | null = null;
+  private task = '';
+  private targetEndsAt = 0;
+  private totalDurationMs = 0;
+  private pausedRemainingMs = 0;
+  private roundInCycle = 0;
+  private timer: ReturnType<typeof setInterval> | null = null;
+
+  constructor(private readonly a: PomodoroWorldAssembly) {
+    this.now = a.now ?? Date.now;
+    const dir = join(a.deployDir, 'plugins');
+    mkdirSync(dir, { recursive: true });
+    this.stateFile = join(dir, 'pomodoro.json');
+    const loaded = this.loadPersisted();
+    this.config = loaded.config;
+    this.today = loaded.today;
+  }
+
+  private loadPersisted(): PersistedPomodoro {
+    const def = defaultPomodoroConfig();
+    const todayKey = localDayKey(this.now());
+    const emptyToday: PomodoroDailyStats = { date: todayKey, completedFocus: 0, focusedMinutes: 0 };
+    if (!existsSync(this.stateFile)) return { config: def, today: emptyToday };
+    try {
+      const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8')) as Partial<PersistedPomodoro>;
+      const today = parsed.today && parsed.today.date === todayKey
+        ? {
+          date: todayKey,
+          completedFocus: Math.max(0, Math.round(Number(parsed.today.completedFocus) || 0)),
+          focusedMinutes: Math.max(0, Math.round(Number(parsed.today.focusedMinutes) || 0)),
+        }
+        : emptyToday;
+      return {
+        config: { ...def, ...(parsed.config ?? {}) },
+        today,
+      };
+    } catch {
+      return { config: def, today: emptyToday };
+    }
+  }
+
+  private persist(): void {
+    const data: PersistedPomodoro = { config: this.config, today: this.today };
+    void this.writer.writeAtomic(this.stateFile, `${JSON.stringify(data, null, 2)}\n`).catch(() => {});
+  }
+
+  private ensureToday(): void {
+    const key = localDayKey(this.now());
+    if (this.today.date !== key) {
+      this.today = { date: key, completedFocus: 0, focusedMinutes: 0 };
+    }
+  }
+
+  private syncFocusLock(): void {
+    if (this.config.enabled && this.config.lockDeepWorkOnFocus && this.phase === 'focus') {
+      const label = this.task ? `番茄专注中：${this.task}` : '番茄时钟专注中';
+      this.a.focusBus.setFocusLock(POMODORO_WORLD_ID, true, { label, expiresAtMs: this.targetEndsAt + 60_000 });
+    } else {
+      this.a.focusBus.setFocusLock(POMODORO_WORLD_ID, false);
+    }
+  }
+
+  private ensureTimer(): void {
+    if (this.timer) return;
+    this.timer = setInterval(() => this.tick(), 1_000);
+    this.timer.unref();
+  }
+
+  private clearTimer(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+  }
+
+  /** Exposed for deterministic unit tests as well as the 1s interval timer. */
+  tick(): void {
+    if (this.phase !== 'focus' && this.phase !== 'short_break' && this.phase !== 'long_break') {
+      this.clearTimer();
+      return;
+    }
+    if (this.now() < this.targetEndsAt) return;
+    this.completeCurrentPhase();
+  }
+
+  private completeCurrentPhase(): void {
+    const finished = this.phase;
+    if (finished === 'focus') {
+      this.ensureToday();
+      const mins = Math.max(1, Math.round(this.totalDurationMs / 60_000));
+      this.today.completedFocus += 1;
+      this.today.focusedMinutes += mins;
+      this.roundInCycle += 1;
+      const isLong = this.roundInCycle >= this.config.roundsBeforeLongBreak;
+      if (isLong) this.roundInCycle = 0;
+      const nextPhase: 'short_break' | 'long_break' = isLong ? 'long_break' : 'short_break';
+      const breakMins = isLong ? this.config.longBreakMinutes : this.config.shortBreakMinutes;
+      this.phase = nextPhase;
+      this.totalDurationMs = breakMins * 60_000;
+      this.targetEndsAt = this.now() + this.totalDurationMs;
+      this.syncFocusLock();
+      this.persist();
+      this.a.focusBus.notifyBreakStarted(POMODORO_WORLD_ID, `${isLong ? '长休息' : '短休息'}（${breakMins} 分钟）`);
+      this.announce(
+        `[番茄时钟] 一轮 ${mins} 分钟的专注${this.task ? `（「${this.task}」）` : ''}已经完成啦！今日已累计完成 ${this.today.completedFocus} 个番茄。现在进入 ${breakMins} 分钟${isLong ? '长休息' : '短休息'}，请用温暖轻松的语气夸夸对方并提醒起身喝口水、放松眼睛。`,
+      );
+      return;
+    }
+
+    if (finished === 'short_break' || finished === 'long_break') {
+      if (this.config.autoContinue) {
+        this.startFocus(this.config.focusMinutes, this.task);
+        this.announce(`[番茄时钟] 休息结束，已自动开启下一轮 ${this.config.focusMinutes} 分钟专注。轻声提醒一声即可，不要打扰对方进入状态。`);
+      } else {
+        this.phase = 'idle';
+        this.pausedFrom = null;
+        this.targetEndsAt = 0;
+        this.totalDurationMs = 0;
+        this.clearTimer();
+        this.syncFocusLock();
+        this.announce('[番茄时钟] 休息时间结束啦。可以轻声问一句要不要继续下一轮专注，语气温和随意。');
+      }
+    }
+  }
+
+  private announce(text: string): void {
+    if (!this.config.announceTransitions || !this.host) return;
+    this.host.pushDeferred({
+      type: 'pomodoro.transition',
+      origin: 'internal',
+      render: () => text,
+    }, { trigger: 'flush' });
+  }
+
+  startFocus(minutes?: number, task?: string): PomodoroStatusView {
+    if (!this.config.enabled) throw new Error('番茄时钟插件已关闭');
+    const mins = clampInt(minutes, 5, 120, this.config.focusMinutes);
+    this.phase = 'focus';
+    this.pausedFrom = null;
+    if (task !== undefined) this.task = task.trim().slice(0, 80);
+    this.totalDurationMs = mins * 60_000;
+    this.targetEndsAt = this.now() + this.totalDurationMs;
+    this.pausedRemainingMs = 0;
+    this.ensureTimer();
+    this.syncFocusLock();
+    return this.getStatus();
+  }
+
+  pause(): PomodoroStatusView {
+    if (this.phase !== 'focus' && this.phase !== 'short_break' && this.phase !== 'long_break') {
+      return this.getStatus();
+    }
+    this.pausedFrom = this.phase;
+    this.pausedRemainingMs = Math.max(1_000, this.targetEndsAt - this.now());
+    this.phase = 'paused';
+    this.clearTimer();
+    this.syncFocusLock();
+    return this.getStatus();
+  }
+
+  resume(): PomodoroStatusView {
+    if (this.phase !== 'paused' || !this.pausedFrom) return this.getStatus();
+    this.phase = this.pausedFrom;
+    this.pausedFrom = null;
+    this.targetEndsAt = this.now() + Math.max(1_000, this.pausedRemainingMs);
+    this.pausedRemainingMs = 0;
+    this.ensureTimer();
+    this.syncFocusLock();
+    return this.getStatus();
+  }
+
+  extend(minutes: number): PomodoroStatusView {
+    const addMs = clampInt(minutes, 1, 60, 5) * 60_000;
+    if (this.phase === 'paused') {
+      this.pausedRemainingMs += addMs;
+      this.totalDurationMs += addMs;
+    } else if (this.phase !== 'idle') {
+      this.targetEndsAt += addMs;
+      this.totalDurationMs += addMs;
+      this.syncFocusLock();
+    }
+    return this.getStatus();
+  }
+
+  skipPhase(): PomodoroStatusView {
+    if (this.phase === 'idle') return this.getStatus();
+    if (this.phase === 'paused' && this.pausedFrom) {
+      this.phase = this.pausedFrom;
+      this.pausedFrom = null;
+    }
+    this.targetEndsAt = this.now();
+    this.completeCurrentPhase();
+    return this.getStatus();
+  }
+
+  stopTimer(): PomodoroStatusView {
+    this.phase = 'idle';
+    this.pausedFrom = null;
+    this.targetEndsAt = 0;
+    this.totalDurationMs = 0;
+    this.pausedRemainingMs = 0;
+    this.clearTimer();
+    this.syncFocusLock();
+    return this.getStatus();
+  }
+
+  getStatus(): PomodoroStatusView {
+    this.ensureToday();
+    const remMs = this.phase === 'paused'
+      ? this.pausedRemainingMs
+      : (this.phase === 'idle' ? 0 : Math.max(0, this.targetEndsAt - this.now()));
+    return {
+      config: { ...this.config },
+      phase: this.phase,
+      pausedFrom: this.pausedFrom,
+      task: this.task,
+      remainingSeconds: Math.ceil(remMs / 1000),
+      totalSeconds: Math.round(this.totalDurationMs / 1000),
+      roundInCycle: this.roundInCycle,
+      today: { ...this.today },
+    };
+  }
+
+  updateConfig(patch: Partial<PomodoroConfig>): { status: PomodoroStatusView; toolsChanged: boolean } {
+    const prevEnabled = this.config.enabled;
+    this.config = {
+      enabled: typeof patch.enabled === 'boolean' ? patch.enabled : this.config.enabled,
+      focusMinutes: clampInt(patch.focusMinutes, 5, 120, this.config.focusMinutes),
+      shortBreakMinutes: clampInt(patch.shortBreakMinutes, 1, 30, this.config.shortBreakMinutes),
+      longBreakMinutes: clampInt(patch.longBreakMinutes, 5, 60, this.config.longBreakMinutes),
+      roundsBeforeLongBreak: clampInt(patch.roundsBeforeLongBreak, 2, 8, this.config.roundsBeforeLongBreak),
+      autoContinue: typeof patch.autoContinue === 'boolean' ? patch.autoContinue : this.config.autoContinue,
+      lockDeepWorkOnFocus: typeof patch.lockDeepWorkOnFocus === 'boolean' ? patch.lockDeepWorkOnFocus : this.config.lockDeepWorkOnFocus,
+      announceTransitions: typeof patch.announceTransitions === 'boolean' ? patch.announceTransitions : this.config.announceTransitions,
+    };
+    if (!this.config.enabled) this.stopTimer();
+    else this.syncFocusLock();
+    this.persist();
+    return { status: this.getStatus(), toolsChanged: prevEnabled !== this.config.enabled };
+  }
+
+  private formatStatusText(): string {
+    const st = this.getStatus();
+    const m = Math.floor(st.remainingSeconds / 60);
+    const s = st.remainingSeconds % 60;
+    const clock = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    const phaseLabel = st.phase === 'focus' ? '专注中' : st.phase === 'short_break' ? '短休息' : st.phase === 'long_break' ? '长休息' : st.phase === 'paused' ? '已暂停' : '空闲';
+    return `番茄时钟状态：${phaseLabel}${st.phase !== 'idle' ? `（剩余 ${clock}${st.task ? `，目标：${st.task}` : ''}）` : ''}；今日已完成 ${st.today.completedFocus} 个番茄（累计专注 ${st.today.focusedMinutes} 分钟）。`;
+  }
+
+  envPromptVars(): Record<string, string> {
+    return {};
+  }
+
+  tools(): ToolDef[] {
+    if (!this.config.enabled) return [];
+    const handlers: Record<string, ToolDef['handler']> = {
+      pomodoro_start: async (args) => {
+        const mins = typeof args.minutes === 'number' ? args.minutes : undefined;
+        const task = typeof args.task === 'string' ? args.task : undefined;
+        this.startFocus(mins, task);
+        return this.formatStatusText();
+      },
+      pomodoro_pause: async () => { this.pause(); return this.formatStatusText(); },
+      pomodoro_resume: async () => { this.resume(); return this.formatStatusText(); },
+      pomodoro_extend: async (args) => {
+        const mins = typeof args.minutes === 'number' ? args.minutes : 5;
+        this.extend(mins);
+        return this.formatStatusText();
+      },
+      pomodoro_stop: async () => { this.stopTimer(); return this.formatStatusText(); },
+      pomodoro_status: async () => this.formatStatusText(),
+    };
+    return POMODORO_TOOL_DECLS.map((decl) => ({ ...decl, handler: handlers[decl.name]! }));
+  }
+
+  webUi(_language: Language = 'zh'): WorldWebUiDecl {
+    return {
+      label: '番茄时钟',
+      panels: [{ id: 'pomodoro', title: '番茄时钟', getMethods: ['status'] }],
+      invoke: async (panel, method, args) => {
+        if (panel !== 'pomodoro') throw new Error(`no panel ${panel}`);
+        if (method === 'status') return this.getStatus();
+        if (method === 'save') {
+          const { status, toolsChanged } = this.updateConfig((args[0] ?? {}) as Partial<PomodoroConfig>);
+          await this.writer.flush();
+          if (toolsChanged) void this.a.reloadPrefix().catch(() => {});
+          return status;
+        }
+        if (method === 'start') {
+          const arg = (args[0] ?? {}) as { minutes?: number; task?: string };
+          return this.startFocus(arg.minutes, arg.task);
+        }
+        if (method === 'pause') return this.pause();
+        if (method === 'resume') return this.resume();
+        if (method === 'stop') return this.stopTimer();
+        if (method === 'skip') return this.skipPhase();
+        if (method === 'extend') return this.extend(Number(args[0]) || 5);
+        throw new Error(`no method ${method}`);
+      },
+    };
+  }
+
+  async start(host: WorldHost): Promise<void> {
+    this.host = host;
+  }
+
+  async stop(): Promise<void> {
+    this.clearTimer();
+    this.a.focusBus.setFocusLock(POMODORO_WORLD_ID, false);
+    this.host = null;
+    await this.writer.flush();
+  }
+}
+
+const DESCRIBE: WorldDescribe = {
+  tools: describeTools(POMODORO_TOOL_DECLS, {
+    pomodoro_start: { zh: '开启一轮番茄专注计时（专注期自动锁定深度工作免打扰）。', en: 'Start a Pomodoro focus timer.' },
+    pomodoro_pause: { zh: '暂停当前番茄计时并临时解除免打扰锁。', en: 'Pause the active Pomodoro timer.' },
+    pomodoro_resume: { zh: '继续暂停中的番茄计时。', en: 'Resume a paused Pomodoro timer.' },
+    pomodoro_extend: { zh: '为当前番茄计时延长指定分钟数。', en: 'Extend the active Pomodoro timer.' },
+    pomodoro_stop: { zh: '停止并重置当前番茄计时。', en: 'Stop and reset the Pomodoro timer.' },
+    pomodoro_status: { zh: '查询当前番茄时钟状态与今日完成统计。', en: 'Check Pomodoro status and daily stats.' },
+  }),
+  events: [
+    {
+      type: 'pomodoro.transition',
+      description: { zh: '番茄专注完成或休息结束时的温和切换提示。', en: 'Pomodoro phase transition notification.' },
+      trigger: 'flush',
+    },
+  ],
+};
+
+export function pomodoroWorldDefinition(assembly: PomodoroWorldAssembly): WorldDefinition<WorldSection> {
+  return {
+    id: POMODORO_WORLD_ID,
+    label: '番茄时钟',
+    defaults: () => ({ enabled: true }),
+    create: () => new PomodoroWorld(assembly),
+    describe: DESCRIBE,
+  };
+}
