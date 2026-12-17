@@ -82,9 +82,9 @@ export function renderMemoryPrefix(store: MemoryStore, nowMs = Date.now()): Rend
     }
   }
 
-  // 2. Durable Persona (protected first, then highest effective score with gentle 5h mention cooldown rotation)
+  // 2. Durable Persona (protected first, then non-negative effective score with gentle 5h mention cooldown rotation)
   const activePersona = store.getPersona()
-    .filter((p) => !p.archived && !p.permanentlySuppressed)
+    .filter((p) => !p.archived && !p.permanentlySuppressed && (p.protected || evaluateEvidence(p, nowMs).netScore >= 0))
     .sort((a, b) => {
       if (!!a.protected !== !!b.protected) return a.protected ? -1 : 1;
       const scoreA = evaluateEvidence(a, nowMs).netScore - (a.protected ? 0 : recentlyMentionedPenalty(a.lastMentionedAt, nowMs));
@@ -115,9 +115,11 @@ export function renderMemoryPrefix(store: MemoryStore, nowMs = Date.now()): Rend
     }
   }
 
-  // 3. Reflections (confirmed + user-backed tentative only; strictly exclude permanentlySuppressed & unbacked AI-only)
+  // 3. Reflections (confirmed + user-backed tentative with non-negative net evidence only)
   const reflections = store.getReflections()
-    .filter((r) => !r.permanentlySuppressed && (r.status === 'confirmed' || (r.status === 'pending' && hasUserBacking(r))))
+    .filter((r) => !r.permanentlySuppressed
+      && (r.status === 'confirmed' || (r.status === 'pending' && hasUserBacking(r)))
+      && evaluateEvidence(r, nowMs).netScore >= 0)
     .sort((a, b) => {
       if (a.status !== b.status) return a.status === 'confirmed' ? -1 : 1;
       const scoreA = evaluateEvidence(a, nowMs).netScore - recentlyMentionedPenalty(a.lastSurfacedAt, nowMs);

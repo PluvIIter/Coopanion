@@ -1,5 +1,6 @@
 export {
   BUILTIN_SLOP_RULES,
+  hasReDoSRisk,
   loadBuiltinSlopRules,
   SLOP_REPEAT_THRESHOLD,
   SlopFilter,

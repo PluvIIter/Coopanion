@@ -142,6 +142,11 @@ export class MemoryStore {
         } catch { /* skip corrupt tail line */ }
       }
       const trimmed = out.length > MAX_JOURNAL_IN_MEMORY ? out.slice(-MAX_JOURNAL_IN_MEMORY) : out;
+      // Compact oversized on-disk journal asynchronously so startup reads stay bounded
+      if (lines.length > MAX_JOURNAL_IN_MEMORY * 2) {
+        const compacted = trimmed.map((r) => JSON.stringify(r)).join('\n') + (trimmed.length ? '\n' : '');
+        void this.writer.writeAtomic(file, compacted);
+      }
       return { rows: trimmed, maxSeq };
     } catch {
       return { rows: [], maxSeq: 0 };
@@ -178,6 +183,10 @@ export class MemoryStore {
     if (this.journal.length > MAX_JOURNAL_IN_MEMORY) {
       const drop = this.journal.length - MAX_JOURNAL_IN_MEMORY;
       this.journal.splice(0, drop);
+      if (this.journal.length > 0 && seq % 500 === 0) {
+        const compacted = this.journal.map((r) => JSON.stringify(r)).join('\n') + '\n';
+        void this.writer.writeAtomic(this.path('journal.ndjson'), compacted);
+      }
     }
     return full;
   }
@@ -241,22 +250,27 @@ export class MemoryStore {
     if (commitMsg) this.projectMarkdown(commitMsg);
   }
 
-  savePinned(commitMsg = 'Update pinned memory facts'): void {
+  savePinned(commitMsg = 'Update pinned memory facts', nowMs = Date.now()): void {
+    // Prune expired entries on save so `pinned_facts.json` never grows unbounded
+    this.pinned = this.pinned.filter((p) => {
+      const exp = Date.parse(p.expiresAt);
+      return Number.isFinite(exp) && exp > nowMs;
+    });
     const snap = `${JSON.stringify(this.pinned, null, 2)}\n`;
     void this.writer.writeAtomic(this.path('pinned_facts.json'), snap);
     this.projectMarkdown(commitMsg);
   }
 
-  saveReflections(commitMsg = 'Update memory reflections'): void {
+  saveReflections(commitMsg = 'Update memory reflections', opts?: { project?: boolean }): void {
     const snap = JSON.stringify(this.reflections);
     void this.writer.writeAtomic(this.path('reflections.json'), snap);
-    this.projectMarkdown(commitMsg);
+    if (opts?.project !== false) this.projectMarkdown(commitMsg);
   }
 
-  savePersona(commitMsg = 'Update long-term persona memory'): void {
+  savePersona(commitMsg = 'Update long-term persona memory', opts?: { project?: boolean }): void {
     const snap = JSON.stringify(this.persona);
     void this.writer.writeAtomic(this.path('persona.json'), snap);
-    this.projectMarkdown(commitMsg);
+    if (opts?.project !== false) this.projectMarkdown(commitMsg);
   }
 
   saveContradictions(commitMsg?: string): void {
@@ -328,11 +342,77 @@ export class MemoryStore {
     return lines.join('\n');
   }
 
-  /** Asynchronously writes `MEMORY_SNAPSHOT.md` into the workspace and triggers optional Git commit hook. */
+  /** Serializes structured memory layers (without bulky embeddings) into `<workspace>/.companion-state/memory-state.json` for atomic Git snapshots. */
+  private renderWorkspaceStateSnapshot(): string {
+    const stripVec = <T extends { embedding?: number[] }>(arr: readonly T[]) =>
+      arr.map(({ embedding: _v, ...rest }) => rest);
+    return `${JSON.stringify({
+      version: 1,
+      savedAt: new Date().toISOString(),
+      pinned: this.pinned,
+      facts: stripVec(this.facts),
+      factsArchive: stripVec(this.factsArchive),
+      reflections: stripVec(this.reflections),
+      persona: stripVec(this.persona),
+      contradictions: this.contradictions,
+    }, null, 2)}\n`;
+  }
+
+  /**
+   * Restores all 4 structured memory layers from `<workspace>/.companion-state/memory-state.json`
+   * after a Git workspace rollback. If the target historical commit predates the state file (e.g.
+   * initial `start-*` tag), resets durable layers to empty so rolled-back state matches Git exactly.
+   */
+  async restoreFromWorkspaceSnapshot(): Promise<boolean> {
+    const ws = this.resolveWorkspaceDir();
+    if (!ws) return false;
+    const stateFile = join(ws, '.companion-state', 'memory-state.json');
+    if (existsSync(stateFile)) {
+      try {
+        const parsed = JSON.parse(readFileSync(stateFile, 'utf8')) as {
+          pinned?: PinnedFactRecord[];
+          facts?: FactRecord[];
+          factsArchive?: FactRecord[];
+          reflections?: ReflectionRecord[];
+          persona?: PersonaEntry[];
+          contradictions?: ContradictionItem[];
+        };
+        this.pinned = Array.isArray(parsed.pinned) ? parsed.pinned : [];
+        this.facts = Array.isArray(parsed.facts) ? parsed.facts : [];
+        this.factsArchive = Array.isArray(parsed.factsArchive) ? parsed.factsArchive : [];
+        this.reflections = Array.isArray(parsed.reflections) ? parsed.reflections : [];
+        this.persona = Array.isArray(parsed.persona) ? parsed.persona : [];
+        this.contradictions = Array.isArray(parsed.contradictions) ? parsed.contradictions : [];
+      } catch {
+        return false;
+      }
+    } else {
+      // Rolling back to a commit before any memory state snapshot existed restores an empty structured memory state
+      this.pinned = [];
+      this.facts = [];
+      this.factsArchive = [];
+      this.reflections = [];
+      this.persona = [];
+      this.contradictions = [];
+    }
+    this.writer.writeAtomic(this.path('pinned_facts.json'), `${JSON.stringify(this.pinned, null, 2)}\n`);
+    this.writer.writeAtomic(this.path('facts.json'), JSON.stringify(this.facts));
+    this.writer.writeAtomic(this.path('facts_archive.json'), JSON.stringify(this.factsArchive));
+    this.writer.writeAtomic(this.path('reflections.json'), JSON.stringify(this.reflections));
+    this.writer.writeAtomic(this.path('persona.json'), JSON.stringify(this.persona));
+    this.writer.writeAtomic(this.path('contradictions.json'), `${JSON.stringify(this.contradictions, null, 2)}\n`);
+    await this.writer.flush();
+    return true;
+  }
+
+  /** Asynchronously writes `MEMORY_SNAPSHOT.md` + `.companion-state/memory-state.json` into the workspace and triggers optional Git commit hook. */
   projectMarkdown(commitMessage: string): void {
     const ws = this.resolveWorkspaceDir();
     if (!ws) return;
     const content = this.renderMarkdownSnapshot();
+    const stateJson = this.renderWorkspaceStateSnapshot();
+    const statePath = join(ws, '.companion-state', 'memory-state.json');
+    void this.writer.writeAtomic(statePath, stateJson).catch(() => {});
     void this.writer.writeAtomic(join(ws, MEMORY_SNAPSHOT_FILE), content).then(() => {
       if (this.onProjectionChanged) {
         void Promise.resolve(this.onProjectionChanged(commitMessage)).catch(() => {});
@@ -343,8 +423,12 @@ export class MemoryStore {
   getWorkshopSnapshot(nowMs = Date.now()): MemoryWorkshopSnapshot {
     const livePinned = this.getLivePinned(nowMs).map((p) => ({ ...p, history: [...p.history] }));
     const activeFacts = this.facts.filter((f) => !f.archived);
-    const activeReflections = this.reflections
-      .filter((r) => !r.permanentlySuppressed && r.status !== 'archived' && r.status !== 'denied' && r.status !== 'promoted')
+    const nonPromotedReflections = this.reflections
+      .filter((r) => !r.permanentlySuppressed && r.status !== 'archived' && r.status !== 'denied' && r.status !== 'promoted');
+    const promotedReflections = this.reflections
+      .filter((r) => !r.permanentlySuppressed && r.status === 'promoted')
+      .slice(-30);
+    const visibleReflections = [...nonPromotedReflections, ...promotedReflections]
       .map(({ embedding: _vec, ...rest }) => ({ ...rest }));
     const activePersona = this.persona
       .filter((p) => !p.archived && !p.permanentlySuppressed)
@@ -358,7 +442,7 @@ export class MemoryStore {
         activeFacts: activeFacts.length,
         archivedFacts: this.factsArchive.length,
         livePinned: livePinned.length,
-        activeReflections: activeReflections.length,
+        activeReflections: nonPromotedReflections.length,
         activePersona: activePersona.length,
         openContradictions: openContradictions.length,
         lastSynthesisAt: this.cursors.lastSynthesisAt,
@@ -367,7 +451,7 @@ export class MemoryStore {
       },
       pinned: livePinned,
       persona: activePersona,
-      reflections: activeReflections,
+      reflections: visibleReflections,
       facts: activeFacts.slice(-100).reverse().map(({ embedding: _vec, ...rest }) => ({ ...rest })),
       contradictions: openContradictions,
     };

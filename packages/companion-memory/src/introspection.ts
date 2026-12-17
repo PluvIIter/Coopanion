@@ -71,11 +71,12 @@ export function renderAnnotatedMemoryBlock(
     const out: string[] = [];
     let used = 0;
     for (const p of livePinned) {
+      const body = `[${p.category}] ${truncateToTokens(p.text, 120)}（有效至 ${p.expiresAt.slice(0, 10)}）`;
+      const estCost = estimateTokens(`- [${seq + 1} RO] ${body}`) + 2;
+      if (used + estCost > PINNED_BUDGET_TOKENS) continue;
       const prefix = tag('pinned', p.id, null, p.text, true);
-      const line = `- ${prefix}[${p.category}] ${truncateToTokens(p.text, 120)}（有效至 ${p.expiresAt.slice(0, 10)}）`;
-      const cost = estimateTokens(line) + 2;
-      if (used + cost > PINNED_BUDGET_TOKENS) continue;
-      used += cost;
+      const line = `- ${prefix}${body}`;
+      used += estimateTokens(line) + 2;
       out.push(line);
     }
     if (out.length) sections.push(`### 常驻重要事项（只读参照）\n${out.join('\n')}`);
@@ -96,11 +97,12 @@ export function renderAnnotatedMemoryBlock(
       if (group.length === 0) continue;
       const gLines: string[] = [];
       for (const p of group) {
+        const body = truncateToTokens(p.text, 120);
+        const estCost = estimateTokens(`- [${seq + 1}${p.protected ? ' RO' : ''} · 00-00] ${body}`) + 2;
+        if (used + estCost > PERSONA_BUDGET_TOKENS) continue;
         const prefix = tag('persona', p.id, p.entity, p.text, !!p.protected, p.updatedAt);
-        const line = `- ${prefix}${truncateToTokens(p.text, 120)}`;
-        const cost = estimateTokens(line) + 2;
-        if (used + cost > PERSONA_BUDGET_TOKENS) continue;
-        used += cost;
+        const line = `- ${prefix}${body}`;
+        used += estimateTokens(line) + 2;
         gLines.push(line);
       }
       if (gLines.length) out.push(`**${entity}**\n${gLines.join('\n')}`);
@@ -119,11 +121,12 @@ export function renderAnnotatedMemoryBlock(
     const out: string[] = [];
     let used = 0;
     for (const r of reflections) {
+      const body = `[${r.entity}] ${truncateToTokens(r.text, 120)}`;
+      const estCost = estimateTokens(`- [${seq + 1} · 00-00] ${body}`) + 2;
+      if (used + estCost > REFLECTION_BUDGET_TOKENS) continue;
       const prefix = tag('reflection', r.id, r.entity, r.text, false, r.updatedAt);
-      const line = `- ${prefix}[${r.entity}] ${truncateToTokens(r.text, 120)}`;
-      const cost = estimateTokens(line) + 2;
-      if (used + cost > REFLECTION_BUDGET_TOKENS) continue;
-      used += cost;
+      const line = `- ${prefix}${body}`;
+      used += estimateTokens(line) + 2;
       out.push(line);
     }
     if (out.length) sections.push(`### 近期相处观察（Reflections）\n${out.join('\n')}`);
@@ -164,7 +167,6 @@ export async function runWeeklyMemoryIntrospection(
     if (signal?.aborted) break;
     const view = renderAnnotatedMemoryBlock(store, nowMs);
     if (view.editableCount < 2) break;
-    result.rounds += 1;
 
     const parsed = await client.chatJson<{
       actions?: Array<{
@@ -208,6 +210,7 @@ export async function runWeeklyMemoryIntrospection(
     });
 
     if (signal?.aborted || !parsed || !Array.isArray(parsed.actions)) break;
+    result.rounds += 1;
 
     const touched = new Set<number>();
     let roundApplied = 0;

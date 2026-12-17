@@ -141,6 +141,12 @@ const tiersSummaryPanel: WebUiPanel = {
     });
     const summary = ui.msgline('正在加载辅助模型配置…');
     const bar = ui.h('div', 'companion-panel-jump');
+    bar.style.display = 'flex';
+    bar.style.alignItems = 'center';
+    bar.style.justifyContent = 'space-between';
+    bar.style.gap = '12px';
+    bar.style.flexWrap = 'wrap';
+    bar.style.marginTop = '10px';
     const goBtn = ui.button('打开「辅助模型」配置页', {
       size: 'sm',
       variant: 'primary',

@@ -766,7 +766,8 @@
         "a tremor passed over $1 skin",
         "$1 back tightened all at once",
         "a shudder took hold without warning"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_009",
@@ -807,7 +808,8 @@
         "$1 showed before the mask returned",
         "$1 registered for an instant, then went",
         "$1 ghosted over the features"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_011",
@@ -827,7 +829,8 @@
         "landed in $1 and stayed",
         "swept over $1",
         "rippled through $1"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_012",
@@ -868,7 +871,8 @@
         "$1 rolled outward",
         "$1 sounded loud and clear",
         "$1 carried, then faded"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_014",
@@ -909,7 +913,8 @@
         "the $1 made the space feel small",
         "everything leaned toward $1",
         "the $1 was a weight on everything"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_016",
@@ -929,7 +934,8 @@
         "a tear rolled past $1 lashes",
         "a tear found its way down $1 face",
         "a tear escaped $1 eyes, unbidden"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_017",
@@ -970,7 +976,8 @@
         "like a cat watching a bird it hasn't pounced on yet",
         "like something that has chosen and is only waiting",
         "as if measuring the distance to strike"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_019",
@@ -1011,7 +1018,8 @@
         "a faint $1 rose in $2 chest",
         "a $1 caught in $2 throat and slipped free",
         "a $1 hummed up from $2 chest"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_021",
@@ -1031,7 +1039,8 @@
         "$1 throat closed up",
         "a thickness rose in $1 throat",
         "$1 throat clamped shut"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_022",
@@ -1051,7 +1060,8 @@
         "let out a long, slow breath",
         "let the tension leave with the breath",
         "let the breath slip free"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_023",
@@ -1071,7 +1081,8 @@
         "a hush settled and stayed",
         "the words ran out and nothing came after",
         "quiet filled the space"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_024",
@@ -1091,7 +1102,8 @@
         "$1 caught $2 and pulled $2 under",
         "$1 overtook $2",
         "$1 surged up and swallowed $2"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_025",
@@ -1153,7 +1165,8 @@
         "everything hung suspended",
         "the instant lost its grip for a moment",
         "the instant stretched well past its size"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_028",
@@ -1173,7 +1186,8 @@
         "$1 mouth gave a half-smile",
         "a smile pulled at $1 mouth",
         "$1 lips edged toward a smile"
-      ]
+      ],
+      "flags": "i"
     },
     {
       "id": "EN_029",

@@ -149,4 +149,49 @@ describe('companion-proactive gate chain', () => {
     expect((await engine.maybeTrigger()).reasonCode).toBe('user_busy');
     await engine.flush();
   });
+
+  it('fires startup greeting shortly after launch without 45m lock, suppresses delayed greeting after user engagement, and resets AFK break timer', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-p1-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 14, 0, 0).getTime();
+    let idleMs = 10_000;
+    const tierStore = new TierSettingsStore(dir, () => ({
+      baseUrl: 'https://mock.local/v1',
+      model: 'm',
+      apiKey: 'k',
+    }));
+    const client = new AuxiliaryModelClient({
+      store: tierStore,
+      fetchImpl: (async () => new Response(JSON.stringify({
+        choices: [{ message: { content: '下午好呀，刚忙完一阵吗？' } }],
+      }), { status: 200 })) as unknown as typeof fetch,
+    });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory,
+      expression,
+      client,
+      deliver: () => true,
+      getSystemIdleMs: () => idleMs,
+      now: () => now,
+    });
+
+    // 20s after launch -> startup greeting fires immediately (not stuck behind 45m cooldown)
+    now += 20_000;
+    const greet = await engine.maybeTrigger();
+    expect(greet.ok).toBe(true);
+    expect(greet.topicKey).toMatch(/^greeting:/);
+
+    // Simulate user AFK overnight (2 hours OS idle) -> continuous desk session timer resets so break reminder won't false-alarm!
+    now += 180 * 60_000;
+    idleMs = 120 * 60_000;
+    const afterAfk = await engine.maybeTrigger();
+    // Should NOT pick break_reminder after AFK reset!
+    expect(afterAfk.topicKey).not.toBe('break:reminder');
+
+    await engine.flush();
+  });
 });

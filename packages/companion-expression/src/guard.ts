@@ -228,19 +228,47 @@ export class ExpressionGuard {
     return this.directives.maybeExtractFromUserMessage(userMessage, client, signal);
   }
 
-  /** Runs periodic habitual phrase mining + code-verified behavior drift check in background. */
+  /** Runs daily local N-gram habitual phrase mining + LLM verdict classification. Returns true if prefix changed. */
+  async runHabitualMining(
+    assistantTurns: readonly HabitualTurn[],
+    constitutionText: string,
+    client: AuxiliaryModelClient | null,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (!this.config.habitualRadarEnabled) return false;
+    const before = this.renderPrefixBlock();
+    await this.habitual.recompute(assistantTurns, constitutionText, client, signal);
+    return this.renderPrefixBlock() !== before;
+  }
+
+  /** Runs weekly code-verified behavior drift review. Returns true if prefix changed. */
+  async runBehaviorReview(
+    assistantTurns: readonly HabitualTurn[],
+    constitutionText: string,
+    client: AuxiliaryModelClient | null,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
+    if (!this.config.behaviorNotesEnabled) return false;
+    const before = this.renderPrefixBlock();
+    await this.behavior.reviewBehavior(assistantTurns.map((t) => t.text), constitutionText, client, signal);
+    return this.renderPrefixBlock() !== before;
+  }
+
+  /** Runs both habitual phrase mining + code-verified behavior drift check (manual trigger / tests). */
   async runPeriodicReview(
     assistantTurns: readonly HabitualTurn[],
     constitutionText: string,
     client: AuxiliaryModelClient | null,
     signal?: AbortSignal,
-  ): Promise<void> {
+  ): Promise<boolean> {
+    const before = this.renderPrefixBlock();
     if (this.config.habitualRadarEnabled) {
       await this.habitual.recompute(assistantTurns, constitutionText, client, signal);
     }
     if (this.config.behaviorNotesEnabled) {
       await this.behavior.reviewBehavior(assistantTurns.map((t) => t.text), constitutionText, client, signal);
     }
+    return this.renderPrefixBlock() !== before;
   }
 
   getSnapshot(nowMs = Date.now()): ExpressionSnapshot {

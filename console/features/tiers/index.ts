@@ -19,7 +19,16 @@ import { sectionTabs } from '../../base/ui/section-tabs.ts';
 import { errText, makeRowBuilder, runLocked } from '../companion/shared.ts';
 import { intro } from '../intro.ts';
 
-const TIERS_PAGE = 'world:coopanion';
+const TIERS_PRIMARY_PAGE = 'world:companion-brain';
+const TIERS_FALLBACK_PAGE = 'world:coopanion';
+
+async function invokeTiers<T>(method: string, args: unknown[], opts: { signal: AbortSignal }): Promise<T> {
+  try {
+    return await invokePanel<T>(TIERS_PRIMARY_PAGE, 'tiers', method, args, opts);
+  } catch {
+    return await invokePanel<T>(TIERS_FALLBACK_PAGE, 'tiers', method, args, opts);
+  }
+}
 
 function validateUrl(raw: string): string | null {
   const trimmed = raw.trim();
@@ -184,7 +193,7 @@ async function mount(ctx: PageContext): Promise<void> {
       msgLine.textContent = '正在保存…';
       try {
         const next = await runLocked(ui, [saveBtn, testBtn], () =>
-          invokePanel<TierPublicView>(TIERS_PAGE, 'tiers', 'save', [{ [tierKey]: buildDraft() }], opts),
+          invokeTiers<TierPublicView>('save', [{ [tierKey]: buildDraft() }], opts),
         );
         if (signal.aborted) return;
         dirty = false;
@@ -207,7 +216,7 @@ async function mount(ctx: PageContext): Promise<void> {
         // Unsaved draft passes draft override (isolated from breaker); saved tier passes no draft so breaker can reset on success
         const testArgs = dirty ? [tierKey, buildDraft()] : [tierKey];
         const res = await runLocked(ui, [testBtn, saveBtn], () =>
-          invokePanel<ConnectivityResult>(TIERS_PAGE, 'tiers', 'test', testArgs, opts),
+          invokeTiers<ConnectivityResult>('test', testArgs, opts),
         );
         if (signal.aborted) return;
         msgLine.textContent = res.ok
@@ -366,7 +375,7 @@ async function mount(ctx: PageContext): Promise<void> {
       msgLine.textContent = '正在保存…';
       try {
         const next = await runLocked(ui, [saveBtn, testBtn], () =>
-          invokePanel<TierPublicView>(TIERS_PAGE, 'tiers', 'save', [{ embedding: built.draft }], opts),
+          invokeTiers<TierPublicView>('save', [{ embedding: built.draft }], opts),
         );
         if (signal.aborted) return;
         dirty = false;
@@ -387,7 +396,7 @@ async function mount(ctx: PageContext): Promise<void> {
       try {
         const testArgs = dirty ? ['embedding', built.draft] : ['embedding'];
         const res = await runLocked(ui, [testBtn, saveBtn], () =>
-          invokePanel<ConnectivityResult>(TIERS_PAGE, 'tiers', 'test', testArgs, opts),
+          invokeTiers<ConnectivityResult>('test', testArgs, opts),
         );
         if (signal.aborted) return;
         if (res.ok) {
@@ -459,7 +468,7 @@ async function mount(ctx: PageContext): Promise<void> {
 
   async function sync(): Promise<void> {
     try {
-      const view = await invokePanel<TierPublicView>(TIERS_PAGE, 'tiers', 'get', [], opts);
+      const view = await invokeTiers<TierPublicView>('get', [], opts);
       if (!signal.aborted) applyView(view);
     } catch (err) {
       if (!signal.aborted && !latestView) {

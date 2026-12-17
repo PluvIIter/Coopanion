@@ -120,7 +120,6 @@ un_wait_for_app:
     SetErrorLevel 2
     Abort
   ${EndIf}
-  !insertmacro reportUninstall
   SetOutPath $TEMP
   !insertmacro forProgramFiles removeProgramFile
   !insertmacro setInstallPaths

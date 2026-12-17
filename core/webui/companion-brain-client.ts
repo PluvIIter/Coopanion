@@ -14,6 +14,12 @@ function jumpBar(
   targetHash: string,
 ): HTMLElement {
   const bar = ctx.ui.h('div', 'companion-panel-jump');
+  bar.style.display = 'flex';
+  bar.style.alignItems = 'center';
+  bar.style.justifyContent = 'space-between';
+  bar.style.gap = '12px';
+  bar.style.flexWrap = 'wrap';
+  bar.style.marginTop = '10px';
   const goBtn = ctx.ui.button(buttonLabel, {
     size: 'sm',
     variant: 'primary',

@@ -323,6 +323,9 @@ input:where([type="checkbox"], [type="radio"]):where(:not(.pet-switch, .companio
 .companion-brain-page .companion-inline > input:not([type="number"]):not([type="checkbox"]):not([type="radio"]) {
   flex: 1 1 180px; min-width: 140px;
 }
+.companion-brain-page .companion-control > input:not([type="number"]):not([type="checkbox"]):not([type="radio"]) {
+  width: 100%; max-width: none;
+}
 .companion-num-input {
   width: 84px !important; flex: none !important;
 }

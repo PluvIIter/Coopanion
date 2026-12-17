@@ -27,6 +27,7 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
   });
 
   let snap: ExpressionSnapshot | null = null;
+  let lastSnapDigest = '';
   let slopQuery = '';
   let slopFilterMode = 'all';
   let slopPage = 0;
@@ -39,10 +40,15 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
         invokePanel<ExpressionSnapshot>(BRAIN_PAGE, 'expression', method, args, opts),
       );
       if (signal.aborted) return false;
-      applySnapshot(next);
+      applySnapshot(next, true);
       return true;
     } catch (err) {
-      if (!signal.aborted) statusLine.textContent = `操作失败：${errText(err)}`;
+      if (!signal.aborted) {
+        const msg = `操作失败：${errText(err)}`;
+        statusLine.textContent = msg;
+        ui.toast(msg, 'bad');
+        if (snap) applySnapshot(snap, true);
+      }
       return false;
     }
   };
@@ -65,19 +71,25 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
 
   /* ---------- User Directives ---------- */
   const dirRule = ui.input({ placeholder: '规则说明，例如：不要提醒我熬夜或催我睡觉' });
-  const dirKw = ui.input({ placeholder: '拦截关键词（逗号分隔，如：熬夜,早点睡）' });
+  const dirKw = ui.input({ placeholder: '主动搭话硬拦截关键词（逗号分隔，如：熬夜,早点睡）' });
+  const dirLocalMsg = ui.msgline('');
   const dirAddBtn = ui.button('添加禁令', {
     size: 'sm',
     variant: 'primary',
     onClick: () => {
       const rule = dirRule.value.trim();
-      if (!rule) return;
+      if (!rule) { dirLocalMsg.textContent = '请填写禁令规则说明。'; return; }
       const keywords = dirKw.value.split(/[,，\s]+/).map((s) => s.trim()).filter(Boolean);
+      dirLocalMsg.textContent = '';
       void callExpr('addDirective', [{ rule, keywords }], [dirAddBtn, dirRule, dirKw]).then((ok) => {
         if (ok && !signal.aborted) {
           dirRule.value = '';
           dirKw.value = '';
-          statusLine.textContent = '已添加用户禁令。';
+          const note = keywords.length === 0
+            ? '已添加禁令（未填关键词：仅在对话前缀生效，不会触发主动搭话硬拦截）。'
+            : '已添加用户禁令（对话与主动搭话双重生效）。';
+          dirLocalMsg.textContent = note;
+          ui.toast(note, 'ok');
         }
       });
     },
@@ -86,7 +98,7 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
   dirAddRow.append(dirRule, dirKw, dirAddBtn);
   const dirList = ui.h('div', 'companion-card-list');
   const dirBox = ui.h('div');
-  dirBox.append(dirAddRow, dirList);
+  dirBox.append(dirAddRow, dirLocalMsg, dirList);
 
   /* ---------- Habitual Phrase Radar ---------- */
   const manualBanInput = ui.input({ placeholder: '手动加入禁用口头禅（例如：说实话、没关系啦）' });
@@ -136,6 +148,7 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
   const customRepl = ui.input({ placeholder: '自然替换候选，用 | 分隔（如：其实|换句话说|倒不如说）' });
   const customFlags = ui.input({ value: 'g', placeholder: '标志（默认 g 或 gi）' });
   customFlags.classList.add('companion-num-input');
+  const customLocalMsg = ui.msgline('');
   const customAddBtn = ui.button('新增自定义规则', {
     size: 'sm',
     variant: 'primary',
@@ -145,9 +158,10 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
       const replacements = customRepl.value.split('|').map((s) => s.trim()).filter(Boolean);
       const flags = customFlags.value.trim() || 'g';
       if (!name || !pattern || replacements.length === 0) {
-        statusLine.textContent = '请填写规则名称、正则表达式以及至少一个替换候选词。';
+        customLocalMsg.textContent = '请填写规则名称、正则表达式以及至少一个替换候选词。';
         return;
       }
+      customLocalMsg.textContent = '';
       void callExpr(
         'addSlopRule',
         [{ name, pattern, flags, replacements }],
@@ -157,7 +171,8 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
           customName.value = '';
           customPat.value = '';
           customRepl.value = '';
-          statusLine.textContent = `已新增自定义反套话规则「${name}」。`;
+          customLocalMsg.textContent = `已新增自定义反套话规则「${name}」。`;
+          ui.toast(`已新增自定义规则「${name}」`, 'ok');
         }
       });
     },
@@ -170,7 +185,7 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
   const slopList = ui.h('div', 'companion-card-list');
   const slopPager = ui.h('div', 'companion-pager');
   const slopBox = ui.h('div');
-  slopBox.append(slopStatsBanner, customFormGrid, customFormAct, slopToolbar, slopList, slopPager);
+  slopBox.append(slopStatsBanner, customFormGrid, customFormAct, customLocalMsg, slopToolbar, slopList, slopPager);
 
   /* ---------- Weekly Behavior Notes ---------- */
   const reviewMetaLine = ui.h('div', 'companion-hint-line');
@@ -411,7 +426,10 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
     }
   }
 
-  function applySnapshot(next: ExpressionSnapshot): void {
+  function applySnapshot(next: ExpressionSnapshot, force = false): void {
+    const digest = JSON.stringify(next);
+    if (!force && digest === lastSnapDigest) return;
+    lastSnapDigest = digest;
     snap = next;
     slopSw.setChecked(next.config.slopFilterEnabled);
     habitSw.setChecked(next.config.habitualRadarEnabled);

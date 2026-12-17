@@ -42,10 +42,16 @@ export class UserDirectivesStore {
 
   private load(): UserDirective[] {
     if (!existsSync(this.file)) return [];
-    try { return JSON.parse(readFileSync(this.file, 'utf8')) as UserDirective[]; } catch { return []; }
+    try {
+      const nowMs = Date.now();
+      const raw = JSON.parse(readFileSync(this.file, 'utf8')) as UserDirective[];
+      return Array.isArray(raw) ? raw.filter((d) => !d.expiresAt || Date.parse(d.expiresAt) > nowMs) : [];
+    } catch { return []; }
   }
 
   private save(): void {
+    const nowMs = Date.now();
+    this.items = this.items.filter((d) => !d.expiresAt || Date.parse(d.expiresAt) > nowMs);
     void this.writer.writeAtomic(this.file, `${JSON.stringify(this.items, null, 2)}\n`);
   }
 

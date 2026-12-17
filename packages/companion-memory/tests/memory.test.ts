@@ -391,4 +391,84 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
 
     await engine.stop();
   });
+
+  it('uses per-item BM25 fallback for un-embedded archived facts when embeddings are enabled, supports workspace state restore, and exposes priorLines in explicit recall', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-mem-p0-'));
+    dirs.push(dir);
+    const workspace = join(dir, 'workspace');
+
+    const fakeFetch = (async () => new Response(JSON.stringify({
+      data: [{ index: 0, embedding: [1, 0, 0] }],
+    }), { status: 200 })) as unknown as typeof fetch;
+
+    const tiers = new TierSettingsStore(dir);
+    tiers.update({
+      embedding: { enabled: true, baseUrl: 'https://embed.mock/v1', model: 'emb', apiKey: 'k' },
+    });
+    const client = new AuxiliaryModelClient({ store: tiers, fetchImpl: fakeFetch });
+    const engine = new MemoryEngine({
+      engineDir: join(dir, 'engine'),
+      workspaceDir: () => workspace,
+      client,
+    });
+
+    // Seed 1 embedded active fact + 1 un-embedded archived fact with distinctive rare keywords
+    engine.store.getFacts().push({
+      id: 'f_vec',
+      text: '今天天气晴朗去公园散步',
+      source: 'user',
+      importance: 3,
+      createdAt: '2026-12-10T00:00:00Z',
+      embedding: [0, 1, 0], // orthogonal to query [1, 0, 0]
+    });
+    engine.store.getFactsArchive().push({
+      id: 'f_arch_rare',
+      text: '对方在东京秋叶原买了一台二手徕卡胶片相机',
+      source: 'user',
+      importance: 4,
+      createdAt: '2026-11-01T00:00:00Z',
+    });
+    engine.store.saveFacts(undefined, { archiveChanged: true });
+
+    // P0 #7: Passive recall MUST still retrieve un-embedded `f_arch_rare` via per-item BM25 fallback!
+    const hint = await engine.buildPassiveTurnHint('好怀念在秋叶原淘徕卡胶片相机的那一天', Date.now(), 500);
+    expect(hint).toContain('秋叶原');
+    expect(hint).toContain('徕卡');
+
+    // Explicit recall_memory MUST include rendered active Persona entries so `priorLines` are reachable!
+    engine.store.getPersona().push({
+      id: 'p_ver',
+      entity: 'partner',
+      text: '现在改为每天喝手冲乌龙茶',
+      reinforcement: 2,
+      disputation: 0,
+      lastReinforcedAt: '2026-12-16T00:00:00Z',
+      lastDisputedAt: '2026-12-16T00:00:00Z',
+      createdAt: '2026-12-01T00:00:00Z',
+      updatedAt: '2026-12-16T00:00:00Z',
+      versionHistory: [{ text: '以前每天喝冰美式咖啡', replacedAt: '2026-12-15T00:00:00Z' }],
+      mentionCount: 0,
+    });
+    engine.store.savePersona('Seed versioned persona');
+    await engine.store.flush();
+    engine.commitRenderedPrefix(); // marks `p_ver` as rendered in prefix
+    const explicit = await engine.recall({ query: '乌龙茶' });
+    expect(explicit).toContain('现在改为每天喝手冲乌龙茶');
+    expect(explicit).toContain('以前每天喝冰美式咖啡');
+
+    // P0 #2: Mutate memory, then restore from `<workspace>/.companion-state/memory-state.json`
+    const savedStatePath = join(workspace, '.companion-state', 'memory-state.json');
+    expect(existsSync(savedStatePath)).toBe(true);
+    const snapshotBackup = readFileSync(savedStatePath, 'utf8');
+    await engine.applyWorkshopAction({ type: 'addPinned', text: '稍后要被回滚掉的临时事项', category: 'explicit', lifetimeDays: 3 });
+    expect(engine.store.getLivePinned()).toHaveLength(1);
+    // Simulate Git `read-tree --reset -u` restoring `.companion-state/memory-state.json` to the earlier commit
+    const { writeFileSync } = await import('node:fs');
+    writeFileSync(savedStatePath, snapshotBackup, 'utf8');
+    expect(await engine.restoreFromWorkspaceSnapshot()).toBe(true);
+    expect(engine.store.getLivePinned()).toHaveLength(0);
+    expect(engine.store.getPersona().some((p) => p.id === 'p_ver')).toBe(true);
+
+    await engine.stop();
+  });
 });

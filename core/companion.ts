@@ -93,6 +93,7 @@ import {
   type TierName,
 } from 'companion-runtime';
 import { setManualProxy } from './system-proxy.ts';
+import { normalizeProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
 import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
 
@@ -132,7 +133,14 @@ function createPrimaryLlmInvoker(getCore: () => Core<CoreConfig> | null): Primar
       ...(req.thinking ? { reasoningEffort: baseSpec.reasoningEffort ?? 'low' } : {}),
       maxTokens: req.maxCompletionTokens,
     };
-    const context = req.messages.map((m) => message(m.role, m.content));
+    const rawMessages = req.messages.map((m) => ({ role: m.role, content: m.content }));
+    if (req.jsonMode && rawMessages.length > 0 && !/json/i.test(rawMessages[0]!.content)) {
+      rawMessages[0] = {
+        role: rawMessages[0]!.role,
+        content: `${rawMessages[0]!.content}\n\nStrictly return a single valid JSON object without Markdown fences or extra prose.`,
+      };
+    }
+    const context = rawMessages.map((m) => message(m.role, m.content));
     const request = responseRequest(spec, context, []);
     const bound = c.providers.bind(name);
     const generation = await bound.respond(request, {
@@ -149,9 +157,28 @@ function createPrimaryLlmInvoker(getCore: () => Core<CoreConfig> | null): Primar
       .join('')
       .trim();
     const lastAttempt = generation.attempts.at(-1);
+    const resolvedModel = generation.response.model || spec.model;
+    if (lastAttempt && !req.diagnostic) {
+      try {
+        const m = lastAttempt.meters;
+        c.usageLog.append({
+          ts: new Date().toISOString(),
+          sessionId: 'companion-aux',
+          role: 'worlds.companion-brain',
+          label: `辅助模型 (${req.tier})`,
+          model: resolvedModel,
+          promptTokens: m.input ?? 0,
+          completionTokens: m.output ?? 0,
+          cacheHitTokens: m.cachedInput ?? 0,
+          cacheMissTokens: m.uncachedInput ?? Math.max(0, (m.input ?? 0) - (m.cachedInput ?? 0)),
+          reasoningTokens: m.reasoning ?? 0,
+          attempt: lastAttempt,
+        });
+      } catch { /* non-fatal usage ledger failure */ }
+    }
     return {
       text,
-      model: generation.response.model || spec.model,
+      model: resolvedModel,
       promptTokens: lastAttempt?.meters.input ?? 0,
       completionTokens: lastAttempt?.meters.output ?? 0,
     };
@@ -221,15 +248,21 @@ function companionGroup(language: Language): ConfigGroup {
 
 /** Watches `config.companion.proxyUrl` so changes apply immediately without restarting Core. */
 function watchManualProxy(config: UpdateConfig & { companion: { proxyUrl?: string } }): void {
-  let value = typeof config.companion.proxyUrl === 'string' ? config.companion.proxyUrl : '';
-  setManualProxy(value);
+  const apply = (raw: string) => {
+    if (raw && !normalizeProxyUrl(raw)) {
+      console.warn(`[proxy] 无效的手动代理地址「${raw}」（需以 http://、https://、socks5:// 或 socks5h:// 开头），已退回系统代理`);
+    }
+    setManualProxy(raw);
+  };
+  let value = typeof config.companion.proxyUrl === 'string' ? config.companion.proxyUrl.trim() : '';
+  apply(value);
   Object.defineProperty(config.companion, 'proxyUrl', {
     enumerable: true,
     configurable: true,
     get: () => value,
     set: (next: unknown) => {
       value = typeof next === 'string' ? next.trim() : '';
-      setManualProxy(value);
+      apply(value);
     },
   });
 }
@@ -475,25 +508,49 @@ export async function main(): Promise<void> {
     store: tierStore,
     primaryInvoker: createPrimaryLlmInvoker(() => core),
   });
+  const tiersRpc = {
+    get: () => tierStore.getPublicView(),
+    save: (patch: unknown) => tierStore.update((patch && typeof patch === 'object' ? patch : {}) as Parameters<TierSettingsStore['update']>[0]),
+    test: (tier: unknown, draft: unknown) => {
+      if (tier !== 'memory' && tier !== 'recognition' && tier !== 'embedding') {
+        throw new Error(`未知的模型槽位: ${String(tier)}`);
+      }
+      const draftObj = draft && typeof draft === 'object'
+        ? (draft as ChatTierDraftOverride | EmbeddingTierDraftOverride)
+        : undefined;
+      return auxClient.testConnectivity(tier as TierName, { draft: draftObj });
+    },
+  };
   const desktopSensors = createDesktopSensors();
   const COMPANION_BRAIN = companionBrainDefinition({
     deployDir,
     getWorkspaceDir: () => resolvedMemoryDir,
     client: auxClient,
-    canDeliverProactive: () =>
-      !(bus?.isPaused() ?? true)
-      && (core ? core.isWorldVisible(COMPANION_BRAIN_ID) : true)
-      && (pet as DesktopPetWorld | null)?.petState().connected === true,
+    tiers: tiersRpc,
+    canDeliverProactive: () => {
+      const petSt = (pet as DesktopPetWorld | null)?.petState();
+      return !(bus?.isPaused() ?? true)
+        && (core ? core.isWorldVisible(COMPANION_BRAIN_ID) : true)
+        && petSt?.connected === true
+        && petSt?.onDesktop === true;
+    },
     readActivitySummary: () => desktopSensors.readForegroundSummary(),
     isFullscreenActive: () => desktopSensors.isFullscreenActive(),
+    getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
     isUserBusy: () => {
-      const voice = (pet as DesktopPetWorld | null)?.voiceState() as { input?: { open?: boolean } } | undefined;
-      if (voice?.input?.open) return true;
+      const voice = (pet as DesktopPetWorld | null)?.voiceState() as {
+        enabled?: boolean;
+        input?: { mode?: string; open?: boolean; talking?: boolean };
+      } | undefined;
+      // Only treat voice as busy when ASR is enabled AND the user is actively speaking (never permanently busy in `always` mode)
+      if (voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true))) {
+        return true;
+      }
       const idleMs = desktopSensors.getSystemIdleMs();
       return idleMs !== null && idleMs < 5_000;
     },
     onSnapshotWritten: (msg) => coo?.commitProjection(msg),
-    listGitSnapshots: () => coo?.listGitSnapshots(30) ?? { available: false, commits: [], tags: [] },
+    listGitSnapshots: () => coo?.listGitSnapshots(30) ?? Promise.resolve({ available: false, commits: [], tags: [] }),
     rollbackGitSnapshot: (rev) => coo?.rollbackGitSnapshot(rev) ?? Promise.resolve({ ok: false, error: '工作区尚未初始化' }),
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     onActiveChange: (world) => { brain = world; },
@@ -509,19 +566,7 @@ export async function main(): Promise<void> {
     guiding: () => guiding,
     refreshTools: async () => { if (core?.loop.modulePrefixDrift().length) await core.loop.reloadSystemPrefix(); },
     onCreate: (world) => { notice = world; },
-    tiers: {
-      get: () => tierStore.getPublicView(),
-      save: (patch) => tierStore.update((patch && typeof patch === 'object' ? patch : {}) as Parameters<TierSettingsStore['update']>[0]),
-      test: (tier, draft) => {
-        if (tier !== 'memory' && tier !== 'recognition' && tier !== 'embedding') {
-          throw new Error(`未知的模型槽位: ${String(tier)}`);
-        }
-        const draftObj = draft && typeof draft === 'object'
-          ? (draft as ChatTierDraftOverride | EmbeddingTierDraftOverride)
-          : undefined;
-        return auxClient.testConnectivity(tier as TierName, { draft: draftObj });
-      },
-    },
+    tiers: tiersRpc,
     label: () => coreText(language()).noticeLabel,
   });
   /** Coopanion's config group; the console reads this object, retitled in place when the app language changes. */
@@ -563,7 +608,10 @@ export async function main(): Promise<void> {
         tickDelayMs: () => (cfg.tick.intervalMinutes === null ? null : cfg.tick.intervalMinutes * 60_000),
       });
       persona.snapshot(APP_VERSION);
-      persona.setBrainBridge(() => brain);
+      persona.setBrainBridge(
+        () => brain,
+        () => (core ? core.isWorldVisible(COMPANION_BRAIN_ID) : true),
+      );
       coo = persona;
       const primaryLlm: ResponseClient = {
         bind: () => core!.providers.bind(core!.activeProviderEntry().name),
@@ -628,7 +676,6 @@ export async function main(): Promise<void> {
     if (records.some((r) => r.item.type === 'message' && r.item.role === 'system')) syncLivePrefix();
   });
   hintFailures(bot.core, loaded.config, () => pet);
-  delete process.env.COOPANION_CORE_EXIT;
   // without a key every model call fails: hold events until the home page saves one and resumes
   const keyMissing = !hasKey(loaded.config);
   if (keyMissing) bot.core.bus.setPaused(true);
@@ -642,6 +689,8 @@ export async function main(): Promise<void> {
     if ((code === 'EADDRINUSE' || code === 'EACCES') && typeof last === 'number' && last >= from) await tell({ type: 'companion:ports-busy', from, to: last });
     throw err;
   });
+  // Hydrate `lastRenderedIds` immediately on normal restarts (existing session.load does not fire onAppend/onReset)
+  syncLivePrefix();
   process.send?.({ type: 'companion:ready', port, dataDir: loaded.dataDir, keyMissing, language: language() });
   const guideDeps: GuideDeps = {
     pet: () => pet,
@@ -665,6 +714,7 @@ export async function main(): Promise<void> {
     stopping = true;
     try {
       const report = await bot.shutdown(reason);
+      await coo?.flushCommits(5_000);
       process.exit(report.complete ? 0 : 1);
     } catch (error) {
       console.error(error);

@@ -2769,6 +2769,7 @@ export class DesktopPetWorld implements World {
         hint: this.talkHint(),
         hotkeyProblem: this.hotkeyProblem,
         open: this.gateOpen(),
+        talking: this.talking || this.wasSpeaking,
         devices: this.devices,
       },
       /** `asr.recording`, the range of its `maxMinutes`, and whether the current endpoint takes the recording. */

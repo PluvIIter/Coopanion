@@ -93,6 +93,8 @@ export interface ProactiveEngineDeps {
   readActivitySummary?: () => string | null;
   /** Optional check returning true when a fullscreen app/game is currently focused (suppresses proactive outreach). */
   isFullscreenActive?: () => boolean;
+  /** Optional OS keyboard/mouse idle duration in ms (resets continuous desk timer after AFK >= 15 min). */
+  getSystemIdleMs?: () => number | null;
   /** Optional check returning true when the user is currently typing or speaking into the mic (suppresses outreach). */
   isUserBusy?: () => boolean;
   now?: () => number;
@@ -124,6 +126,7 @@ export class ProactiveEngine {
   private engagementSeq = 0;
   private lastUserActivityAt: number;
   private lastProactiveAt = 0;
+  private readonly launchedAt: number;
   private sessionStartAt: number;
   private greetingSentThisSession = false;
   private unansweredStreak = 0;
@@ -136,8 +139,10 @@ export class ProactiveEngine {
     this.cfgFile = join(deps.dir, 'proactive_config.json');
     this.config = this.loadConfig();
     this.ledger = new AntiRepeatLedger(deps.dir);
-    this.lastUserActivityAt = this.now();
-    this.sessionStartAt = this.now();
+    const startMs = this.now();
+    this.launchedAt = startMs;
+    this.lastUserActivityAt = startMs;
+    this.sessionStartAt = startMs;
   }
 
   private loadConfig(): ProactiveConfig {
@@ -231,6 +236,8 @@ export class ProactiveEngine {
     this.engagementSeq += 1;
     this.lastUserActivityAt = cur;
     this.unansweredStreak = 0;
+    // Once the user initiates conversation on their own, never send a delayed "just opened the app" startup greeting later
+    this.greetingSentThisSession = true;
     this.pendingDelivery = null;
   }
 
@@ -269,11 +276,17 @@ export class ProactiveEngine {
       this.greetingSentThisSession = true;
     }
 
-    // 2. Live Pinned Commitments / Upcoming Plans expiring within 48h
+    // 2. Live Pinned Commitments / Upcoming Plans (honors explicit YYYY-MM-DD date in text if present, else expiresAt)
     const livePinned = this.deps.memory.store.getLivePinned(nowMs);
     const soonPin = livePinned.find((p) => {
-      const rem = Date.parse(p.expiresAt) - nowMs;
-      return rem > 0 && rem <= 48 * 3600_000 && this.ledger.check(p.text, `pin:${p.id}`, nowMs).allowed;
+      const explicitDate = p.text.match(/\b(20\d{2}-\d{2}-\d{2})\b/)?.[1];
+      let targetMs = Date.parse(p.expiresAt);
+      if (explicitDate) {
+        const parsedDay = Date.parse(`${explicitDate}T12:00:00`);
+        if (Number.isFinite(parsedDay)) targetMs = parsedDay;
+      }
+      const rem = targetMs - nowMs;
+      return rem >= -12 * 3600_000 && rem <= 48 * 3600_000 && this.ledger.check(p.text, `pin:${p.id}`, nowMs).allowed;
     });
     if (soonPin) {
       return {
@@ -331,6 +344,11 @@ export class ProactiveEngine {
     if (!this.config.enabled && !opts.force) return { ok: false, reasonCode: 'disabled' };
 
     if (!opts.force) {
+      // Sync AFK state: if the OS has been idle >= 15 min (away/overnight), reset continuous desk session timer
+      const osIdleMs = this.deps.getSystemIdleMs?.() ?? null;
+      if (osIdleMs !== null && osIdleMs >= 15 * 60_000) {
+        this.sessionStartAt = nowMs;
+      }
       if (this.deps.isFullscreenActive?.()) {
         return { ok: false, reasonCode: 'fullscreen_active' };
       }
@@ -341,11 +359,28 @@ export class ProactiveEngine {
       if (isWithinQuietHours(hour, this.config.quietStartHour, this.config.quietEndHour)) {
         return { ok: false, reasonCode: 'quiet_hours' };
       }
-      const mult = Math.min(4, 2 ** this.unansweredStreak);
-      const cooldownMs = this.config.intervalMinutes * mult * 60_000;
-      const sinceLast = nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt);
-      if (sinceLast < cooldownMs) {
-        return { ok: false, reasonCode: 'cooldown_active' };
+      // Startup greeting fires shortly after launch (>= 15s warm-up) ONLY if today's greeting has not already been sent
+      let startupGreetingReady = false;
+      if (
+        this.config.startupGreeting
+        && !this.greetingSentThisSession
+        && this.engagementSeq === 0
+        && nowMs - this.launchedAt >= 15_000
+      ) {
+        const localDay = new Intl.DateTimeFormat('en-CA').format(new Date(nowMs));
+        if (this.ledger.check('greeting', `greeting:${localDay}`, nowMs).allowed) {
+          startupGreetingReady = true;
+        } else {
+          this.greetingSentThisSession = true;
+        }
+      }
+      if (!startupGreetingReady) {
+        const mult = Math.min(4, 2 ** this.unansweredStreak);
+        const cooldownMs = this.config.intervalMinutes * mult * 60_000;
+        const sinceLast = nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt);
+        if (sinceLast < cooldownMs) {
+          return { ok: false, reasonCode: 'cooldown_active' };
+        }
       }
     }
 

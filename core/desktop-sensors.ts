@@ -1,13 +1,16 @@
 /**
  * Lightweight, privacy-respecting desktop activity & anti-disturb sensors for the Proactive Engine.
  *
- * Uses Win32 `user32.dll` / `kernel32.dll` via `koffi` (already bundled with Coopanion) on Windows,
- * and degrades gracefully to `null` / `false` on other platforms or headless test environments.
+ * - Windows (`win32`): Win32 `user32.dll` / `kernel32.dll` / `shell32.dll` via `koffi` (zero process spawn).
+ *   Uses BOTH `SHQueryUserNotificationState` (D3D fullscreen / presentation / busy) AND exact `WS_CAPTION`
+ *   borderless-fullscreen monitor bounds check (`(style & WS_CAPTION) === WS_CAPTION`).
+ * - macOS (`darwin`) & Linux (`linux`): non-blocking background cached refresh (never blocks event loop).
  *
  * Privacy invariant:
  * - `readForegroundSummary()` is called ONLY by `ProactiveEngine` when `privacyMode === false`.
  * - Never captures screenshots or keystrokes; reads only the active window title (max 80 chars).
  */
+import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
@@ -15,13 +18,19 @@ const require = createRequire(import.meta.url);
 export interface DesktopSensors {
   /** Returns a brief sanitized foreground window title (excluding desktop/own windows), or null. */
   readForegroundSummary(): string | null;
-  /** Returns true when a borderless fullscreen app/game covers the foreground monitor. */
+  /** Returns true when a fullscreen app/game/presentation covers the foreground monitor. */
   isFullscreenActive(): boolean;
   /** Returns milliseconds since the last OS keyboard/mouse input, or null if unavailable. */
   getSystemIdleMs(): number | null;
 }
 
-const DESKTOP_CLASSES = new Set(['Progman', 'WorkerW', 'Shell_TrayWnd']);
+const DESKTOP_CLASSES = new Set([
+  'Progman',
+  'WorkerW',
+  'Shell_TrayWnd',
+  'Shell_SecondaryTrayWnd',
+  'Windows.UI.Core.CoreWindow',
+]);
 const OWN_WINDOW_RE = /^(?:coopanion|desktop pet|electron)$/i;
 
 interface Win32Api {
@@ -34,9 +43,25 @@ interface Win32Api {
   GetMonitorInfoW(monitor: bigint | number, info: Buffer): number;
   GetLastInputInfo(plii: Buffer): number;
   GetTickCount(): number;
+  SHQueryUserNotificationState?: (stateOut: Buffer) => number;
 }
 
 let cachedWin32: Win32Api | null | undefined;
+let loggedLoadFailure = false;
+
+function requireKoffi(): { load(lib: string): { func(sig: string): (...args: unknown[]) => unknown } } {
+  try {
+    return require('koffi') as { load(lib: string): { func(sig: string): (...args: unknown[]) => unknown } };
+  } catch (rootErr) {
+    // Fallback resolution via workspace package in case pnpm hasn't hoisted koffi into root
+    try {
+      const petEntry = require.resolve('cortico-world-desktop-pet');
+      return createRequire(petEntry)('koffi') as { load(lib: string): { func(sig: string): (...args: unknown[]) => unknown } };
+    } catch {
+      throw rootErr;
+    }
+  }
+}
 
 function loadWin32(): Win32Api | null {
   if (cachedWin32 !== undefined) return cachedWin32;
@@ -45,9 +70,16 @@ function loadWin32(): Win32Api | null {
     return null;
   }
   try {
-    const koffi = require('koffi') as { load(lib: string): { func(sig: string): (...args: unknown[]) => unknown } };
+    const koffi = requireKoffi();
     const user32 = koffi.load('user32.dll');
     const kernel32 = koffi.load('kernel32.dll');
+    let queryNotif: Win32Api['SHQueryUserNotificationState'];
+    try {
+      const shell32 = koffi.load('shell32.dll');
+      queryNotif = shell32.func('int32_t __stdcall SHQueryUserNotificationState(void *pquns)') as Win32Api['SHQueryUserNotificationState'];
+    } catch {
+      queryNotif = undefined;
+    }
     cachedWin32 = {
       GetForegroundWindow: user32.func('intptr_t __stdcall GetForegroundWindow()') as Win32Api['GetForegroundWindow'],
       GetWindowTextW: user32.func('int __stdcall GetWindowTextW(intptr_t hwnd, void *buf, int maxCount)') as Win32Api['GetWindowTextW'],
@@ -58,8 +90,13 @@ function loadWin32(): Win32Api | null {
       GetMonitorInfoW: user32.func('int __stdcall GetMonitorInfoW(intptr_t monitor, void *info)') as Win32Api['GetMonitorInfoW'],
       GetLastInputInfo: user32.func('int __stdcall GetLastInputInfo(void *plii)') as Win32Api['GetLastInputInfo'],
       GetTickCount: kernel32.func('uint32_t __stdcall GetTickCount()') as Win32Api['GetTickCount'],
+      SHQueryUserNotificationState: queryNotif,
     };
-  } catch {
+  } catch (err) {
+    if (!loggedLoadFailure) {
+      loggedLoadFailure = true;
+      console.warn('[desktop-sensors] Win32 koffi load failed; foreground/fullscreen/idle sensors degraded:', err instanceof Error ? err.message : String(err));
+    }
     cachedWin32 = null;
   }
   return cachedWin32;
@@ -70,11 +107,102 @@ function readUtf16(buf: Buffer, chars: number): string {
   return buf.subarray(0, chars * 2).toString('utf16le').split('\0')[0]?.trim() ?? '';
 }
 
+function execQuick(cmd: string, args: string[], timeout = 1200): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout, encoding: 'utf8', maxBuffer: 64 * 1024 }, (err, stdout) => {
+      if (err) resolve(null);
+      else resolve(stdout.trim());
+    });
+  });
+}
+
+function sanitizeTitle(raw: string | null): string | null {
+  if (!raw) return null;
+  const title = raw.replace(/\s+/g, ' ').trim();
+  if (!title || OWN_WINDOW_RE.test(title)) return null;
+  return title.length > 80 ? `${title.slice(0, 77)}...` : title;
+}
+
+/** Non-blocking cached probe for macOS & Linux so sync sensor reads never stall the event loop. */
+function createUnixSensors(): DesktopSensors {
+  let cachedIdleMs: number | null = null;
+  let cachedTitle: string | null = null;
+  let cachedFullscreen = false;
+  let lastIdleAt = 0;
+  let lastFgAt = 0;
+  let idlePending = false;
+  let fgPending = false;
+  const TTL_MS = 4_000;
+
+  const refreshIdle = () => {
+    if (idlePending || Date.now() - lastIdleAt < TTL_MS) return;
+    idlePending = true;
+    lastIdleAt = Date.now();
+    const task = process.platform === 'darwin'
+      ? execQuick('ioreg', ['-c', 'IOHIDSystem']).then((out) => {
+          const m = out?.match(/"HIDIdleTime"\s*=\s*(\d+)/);
+          return m ? Math.floor(Number(m[1]) / 1_000_000) : null;
+        })
+      : execQuick('xprintidle', []).then((out) => {
+          const n = out ? Number(out) : NaN;
+          return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+        });
+    void task.then((v) => { cachedIdleMs = v; }).finally(() => { idlePending = false; });
+  };
+
+  const refreshForeground = () => {
+    if (fgPending || Date.now() - lastFgAt < TTL_MS) return;
+    fgPending = true;
+    lastFgAt = Date.now();
+    const task = process.platform === 'darwin'
+      ? execQuick('osascript', [
+          '-e',
+          'tell application "System Events" to set p to first application process whose frontmost is true',
+          '-e',
+          'tell application "System Events" to set n to name of p',
+          '-e',
+          'try\ntell application "System Events" to set w to value of attribute "AXFullScreen" of front window of p\non error\nset w to false\nend try',
+          '-e',
+          'return n & "\t" & (w as string)',
+        ]).then((out) => {
+          if (!out) return;
+          const [name, fs] = out.split('\t');
+          cachedTitle = sanitizeTitle(name ?? null);
+          cachedFullscreen = fs?.trim().toLowerCase() === 'true';
+        })
+      : execQuick('xdotool', ['getactivewindow', 'getwindowname']).then((out) => {
+          cachedTitle = sanitizeTitle(out);
+        });
+    void task.finally(() => { fgPending = false; });
+  };
+
+  return {
+    readForegroundSummary(): string | null {
+      refreshForeground();
+      return cachedTitle;
+    },
+    isFullscreenActive(): boolean {
+      refreshForeground();
+      return cachedFullscreen;
+    },
+    getSystemIdleMs(): number | null {
+      refreshIdle();
+      return cachedIdleMs;
+    },
+  };
+}
+
 export function createDesktopSensors(): DesktopSensors {
+  if (process.platform !== 'win32') {
+    return createUnixSensors();
+  }
+
   const GWL_STYLE = -16;
   const WS_CAPTION = 0x00c00000;
   const MONITOR_DEFAULTTONEAREST = 2;
   const MONITORINFO_BYTES = 40;
+  // QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4
+  const QUNS_FULLSCREEN_STATES = new Set([2, 3, 4]);
 
   return {
     readForegroundSummary(): string | null {
@@ -90,9 +218,7 @@ export function createDesktopSensors(): DesktopSensors {
 
         const titleBuf = Buffer.alloc(512);
         const len = api.GetWindowTextW(hwnd, titleBuf, 256);
-        const title = readUtf16(titleBuf, len).replace(/\s+/g, ' ').trim();
-        if (!title || OWN_WINDOW_RE.test(title)) return null;
-        return title.length > 80 ? `${title.slice(0, 77)}...` : title;
+        return sanitizeTitle(readUtf16(titleBuf, len));
       } catch {
         return null;
       }
@@ -102,13 +228,24 @@ export function createDesktopSensors(): DesktopSensors {
       const api = loadWin32();
       if (!api) return false;
       try {
+        // 1. OS notification state catches exclusive D3D fullscreen games & presentation mode directly
+        if (api.SHQueryUserNotificationState) {
+          const stateBuf = Buffer.alloc(4);
+          const hr = api.SHQueryUserNotificationState(stateBuf);
+          if (hr === 0 && QUNS_FULLSCREEN_STATES.has(stateBuf.readInt32LE(0))) {
+            return true;
+          }
+        }
+        // 2. Borderless fullscreen monitor coverage check (strict WS_CAPTION = WS_BORDER | WS_DLGFRAME)
         const hwnd = api.GetForegroundWindow();
         if (!hwnd || BigInt(hwnd) === 0n) return false;
-        // Fullscreen games/videos clear the window caption bar
-        if ((api.GetWindowLongW(hwnd, GWL_STYLE) & WS_CAPTION) !== 0) return false;
         const clsBuf = Buffer.alloc(128);
         const clsLen = api.GetClassNameW(hwnd, clsBuf, 64);
         if (DESKTOP_CLASSES.has(readUtf16(clsBuf, clsLen))) return false;
+
+        const style = api.GetWindowLongW(hwnd, GWL_STYLE);
+        // Only reject standard captioned windows (both WS_BORDER and WS_DLGFRAME set); borderless fullscreen games may retain WS_BORDER
+        if ((style & WS_CAPTION) === WS_CAPTION) return false;
 
         const monitor = api.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
         if (!monitor || BigInt(monitor) === 0n) return false;

@@ -56,6 +56,7 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
     desc: '四级严格门控：免打扰时段 / 全屏与忙碌感知 / 指数退避冷却 / 用户禁令与三层防复读。',
   });
 
+  let lastStatus: ProactiveStatusView | null = null;
   const liveStatusLine = ui.h('div', 'companion-banner');
   const saveMsgLine = ui.msgline('');
   const testResultLine = ui.msgline('');
@@ -69,7 +70,12 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
       applyStatus(next);
       return true;
     } catch (err) {
-      if (!signal.aborted) saveMsgLine.textContent = `保存失败：${errText(err)}`;
+      if (!signal.aborted) {
+        const msg = `保存失败：${errText(err)}`;
+        saveMsgLine.textContent = msg;
+        ui.toast(msg, 'bad');
+        if (lastStatus) applyStatus(lastStatus);
+      }
       return false;
     }
   };
@@ -185,6 +191,7 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
   );
 
   function applyStatus(st: ProactiveStatusView): void {
+    lastStatus = st;
     enabledSw.setChecked(st.config.enabled);
     privacySw.setChecked(st.config.privacyMode);
     greetSw.setChecked(st.config.startupGreeting);

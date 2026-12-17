@@ -7,6 +7,7 @@ import type { EventEnvelope } from 'cortico/core/types.ts';
 import { record, type ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
 import { CompanionBrainWorld, wrapResponseClientForSlop } from '../core/companion-world.ts';
+import { createDesktopSensors } from '../core/desktop-sensors.ts';
 
 describe('companion-brain World & Native Cortico integration (R1)', () => {
   const dirs: string[] = [];
@@ -17,6 +18,7 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
     dirs.push(dir);
 
     let invokedPrimary = 0;
+    const seenThinkingFlags: boolean[] = [];
     const tierStore = new TierSettingsStore(dir, () => ({
       available: true,
       model: 'claude-3-7-sonnet',
@@ -27,17 +29,20 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
       store: tierStore,
       primaryInvoker: async (req) => {
         invokedPrimary += 1;
-        expect(req.thinking).toBe(true);
+        seenThinkingFlags.push(req.thinking);
         return { text: '记得喝口水歇会儿呀。', model: 'claude-3-7-sonnet', promptTokens: 20, completionTokens: 10 };
       },
     });
     tierStore.update({ recognition: { thinking: true } });
 
-    // 1. Primary provider `inherit` works for non-OpenAI providers (Claude/Gemini/ChatGPT/GLM) AND honors `thinking`
+    // 1. Diagnostic probe disables thinking to prevent 64-token failure, while normal chat honors `thinking: true`
     const probe = await client.testConnectivity('recognition');
     expect(probe.ok).toBe(true);
     expect(probe.model).toBe('claude-3-7-sonnet');
-    expect(invokedPrimary).toBe(1);
+    expect(seenThinkingFlags[0]).toBe(false);
+    await client.chat({ tier: 'recognition', messages: [{ role: 'user', content: 'hi' }], maxCompletionTokens: 64, timeoutMs: 5_000 });
+    expect(seenThinkingFlags[1]).toBe(true);
+    expect(invokedPrimary).toBe(2);
 
     const workspaceDir = join(dir, 'custom-memory-dir');
     const brain = new CompanionBrainWorld({
@@ -115,16 +120,22 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
     );
     const originalContext: ContextRecord[] = [
       record({ type: 'function_call', id: 'fc1', call_id: 'c1', name: 'pet_say', arguments: JSON.stringify({ script: '嘴角微微勾起一抹弧度，欢迎回来！' }), status: 'completed' }),
-      record({ type: 'function_call', id: 'fc2', call_id: 'c2', name: 'pet_say', arguments: JSON.stringify({ script: '嘴角轻轻勾起一丝笑意，喝杯水吧！' }), status: 'completed' }),
+      record({ type: 'function_call', id: 'fc2', call_id: 'c2', name: 'pet_ask', arguments: JSON.stringify({ question: '嘴角轻轻勾起一丝笑意，喝杯水吧？' }), status: 'completed' }),
       record({ type: 'function_call_output', id: 'fco1', call_id: 'ev1', output: '[14:00] [typed] 伙伴:测试工具轮', status: 'completed' }),
     ];
     const before = JSON.stringify(originalContext);
     await decorated.respond({ model: 'm', input: originalContext.map((r) => r.item) } as never, { context: originalContext });
     expect(JSON.stringify(originalContext)).toBe(before);
     const outCtx = (seenOptions as { context?: readonly ContextRecord[] } | null)?.context ?? [];
-    // Exact same length (no trailing `role: 'user'` injected!)
+    // Exact same length (no trailing `role: 'user'` injected!) AND `pet_ask` is rewritten too!
     expect(outCtx).toHaveLength(3);
-    expect(JSON.parse((outCtx[1]!.item as { arguments: string }).arguments).script).not.toContain('嘴角轻轻勾起一丝笑意');
+    expect(JSON.parse((outCtx[1]!.item as { arguments: string }).arguments).question).not.toContain('嘴角轻轻勾起一丝笑意');
+
+    // Desktop sensors load cleanly in dev/test (on Windows, koffi resolves without MODULE_NOT_FOUND)
+    const sensors = createDesktopSensors();
+    if (process.platform === 'win32') {
+      expect(typeof sensors.getSystemIdleMs()).toBe('number');
+    }
 
     // 5. Proactive anti-bypass & deferred commit:
     // Queue proactive outreach -> NOT committed yet; main-LLM directive bypass gets blocked; silence aborts without burning cooldown!

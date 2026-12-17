@@ -3,7 +3,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
-import { BUILTIN_SLOP_RULES, ExpressionGuard, mineHabitualCandidates, SlopFilter } from '../src/index.ts';
+import {
+  BUILTIN_SLOP_RULES,
+  ExpressionGuard,
+  hasReDoSRisk,
+  mineHabitualCandidates,
+  SlopFilter,
+  validateCustomSlopRule,
+} from '../src/index.ts';
 
 describe('companion-expression anti-slop & persona protection', () => {
   const dirs: string[] = [];
@@ -132,5 +139,50 @@ describe('companion-expression anti-slop & persona protection', () => {
     expect(guard.getSnapshot().slopRules.find((r) => r.id === addedRule.id)?.enabled).toBe(false);
     expect(guard.removeCustomSlopRule(addedRule.id)).toBe(true);
     await guard.flush();
+  });
+
+  it('handles multi-digit capture groups ($10) in EN_007/EN_017, prevents custom group leaks, matches case-insensitively, blocks ReDoS, and mines 3-char CJK phrases', () => {
+    const filter = new SlopFilter([], true);
+    // P0 #6: EN_007 has 10 capture groups ($10); occurrence #2 MUST NOT turn $10 into `$1 + "0"`!
+    const lipRes = filter.rewriteSequence([
+      'He bit his lower lip softly.',
+      'He bit his lower lip again.',
+    ]);
+    expect(lipRes.rewrites).toBe(1);
+    expect(lipRes.texts[1]).not.toMatch(/0\s+lower\s+lip/i);
+    expect(lipRes.texts[1]).not.toContain('hishe0');
+
+    // EN_018 capitalized occurrence matches via `i` flag
+    const predRes = filter.rewriteSequence([
+      'Like a predator eyeing its prey, he waited.',
+      'Like a predator stalking its prey, he moved.',
+    ]);
+    expect(predRes.rewrites).toBe(1);
+    expect(predRes.texts[1]).not.toMatch(/predator/i);
+
+    // Custom rule with 0 capture groups referencing $1/$2 MUST NOT inject match offset or whole utterance
+    const customFilter = new SlopFilter([{
+      id: 'c_leak',
+      name: 'leak test',
+      pattern: 'FOOBAR',
+      flags: 'g',
+      replacements: ['CLEAN-$1-$2'],
+    }], false);
+    const leakRes = customFilter.rewriteSequence(['prefix FOOBAR', 'second FOOBAR suffix']);
+    expect(leakRes.texts[1]).toBe('second CLEAN-- suffix');
+
+    // ReDoS structural guard rejects nested parens, bounded quantifiers, and quantified alternations
+    expect(hasReDoSRisk('((a)+)+')).toBe(true);
+    expect(hasReDoSRisk('(a+){5}')).toBe(true);
+    expect(hasReDoSRisk('(a|aa)+')).toBe(true);
+    expect(validateCustomSlopRule({ id: 'x', name: 'bad', pattern: '((a)+)+', replacements: ['ok'] }).ok).toBe(false);
+
+    // 3-character Chinese habitual phrases are mined cleanly
+    const zh3 = mineHabitualCandidates([
+      { ts: '2026-12-10T10:00:00Z', text: '说实话，今天天气真不错' },
+      { ts: '2026-12-11T10:00:00Z', text: '说实话，我也有点困了' },
+      { ts: '2026-12-12T10:00:00Z', text: '说实话，这样挺好的' },
+    ], 3);
+    expect(zh3.some((m) => m.phrase === '说实话')).toBe(true);
   });
 });

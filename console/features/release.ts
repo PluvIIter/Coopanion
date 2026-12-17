@@ -1,5 +1,5 @@
 /** Title-bar version link and update status. Native builds use the updater bridge;
- * other builds check GitHub. Steam manages its own updates.
+ * custom builds disable unsolicited outbound GitHub API release checks.
  */
 import { APP_CHANNEL, APP_VERSION } from '../app-version.ts';
 import { S } from './strings.ts';
@@ -14,42 +14,6 @@ declare global {
     /** 只在能自己更新的版本里有:上一步(还没有就是 null),以及订阅之后每一步、返回退订。 */
     coopanionUpdate?: { step(): UpdateStep | null; onStep(listener: (step: UpdateStep | null) => void): () => void };
   }
-}
-const RELEASE_API = 'https://api.github.com/repos/Pal-AI-Lab/Coopanion/releases/latest';
-/** 与 Cortico WebUI 查框架 Release 同一时限。 */
-const RELEASE_TIMEOUT_MS = 15_000;
-
-interface ReleaseUpdate { version: string; url: string }
-
-function versionParts(version: string): number[] | null {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(version);
-  return match ? match.slice(1).map(Number) : null;
-}
-
-function isNewer(latest: string, current: string): boolean {
-  const left = versionParts(latest);
-  const right = versionParts(current);
-  if (!left || !right) return false;
-  for (let i = 0; i < 3; i++) {
-    if (left[i] !== right[i]) return left[i]! > right[i]!;
-  }
-  return false;
-}
-
-/** Share one release check across mounts. */
-let pending: Promise<ReleaseUpdate | null> | null = null;
-
-function checkRelease(): Promise<ReleaseUpdate | null> {
-  pending ??= fetch(RELEASE_API, { headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(RELEASE_TIMEOUT_MS) })
-    .then((res) => (res.ok ? res.json() as Promise<{ tag_name?: unknown; html_url?: unknown }> : null))
-    .then((release) => {
-      if (typeof release?.tag_name !== 'string' || typeof release.html_url !== 'string') return null;
-      const url = new URL(release.html_url);
-      if (url.protocol !== 'https:' || url.hostname !== 'github.com') return null;
-      return isNewer(release.tag_name, APP_VERSION) ? { version: release.tag_name.replace(/^v/, ''), url: url.href } : null;
-    })
-    .catch(() => null);
-  return pending;
 }
 
 function link(doc: Document, className: string, text: string, href: string): HTMLAnchorElement {
@@ -93,7 +57,5 @@ export function mountRelease(doc: Document, container: Element, signal: AbortSig
     show(updater.step());
     const stop = updater.onStep(show);
     signal.addEventListener('abort', stop, { once: true });
-    return;
   }
-  // Disabled unsolicited outbound GitHub API check on window open; manual updates only.
 }

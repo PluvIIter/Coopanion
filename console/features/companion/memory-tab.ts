@@ -80,7 +80,12 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
       applySnapshot(next, true);
       return true;
     } catch (err) {
-      if (!signal.aborted) statusLine.textContent = `操作失败：${errText(err)}`;
+      if (!signal.aborted) {
+        const msg = `操作失败：${errText(err)}`;
+        statusLine.textContent = msg;
+        ui.toast(msg, 'bad');
+        if (snap) applySnapshot(snap, true);
+      }
       return false;
     }
   };

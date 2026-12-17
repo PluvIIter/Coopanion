@@ -299,11 +299,26 @@ export class TierSettingsStore {
     atomicWriteFile(this.configFile, `${JSON.stringify(next, null, 2)}\n`);
     this.settings = next;
 
+    // Batch secret updates into a single atomic write of `.env.companion`
+    let secretsDirty = false;
+    const nextSecrets = { ...this.readSecrets() };
     for (const tier of ['memory', 'recognition', 'embedding'] as const) {
       const p = patch[tier];
       if (!p) continue;
-      if (p.clearApiKey) this.setSecret(tier, '');
-      else if (typeof p.apiKey === 'string' && p.apiKey.trim()) this.setSecret(tier, p.apiKey);
+      const envKey = SECRET_ENV_KEYS[tier];
+      if (p.clearApiKey) {
+        if (envKey in nextSecrets) {
+          delete nextSecrets[envKey];
+          secretsDirty = true;
+        }
+      } else if (typeof p.apiKey === 'string' && p.apiKey.trim()) {
+        nextSecrets[envKey] = sanitizeSecret(p.apiKey);
+        secretsDirty = true;
+      }
+    }
+    if (secretsDirty) {
+      atomicWriteFile(this.secretFile, serializeDotEnv(nextSecrets), { secret: true });
+      this.secretCache = nextSecrets;
     }
 
     const snap = this.getSettings();

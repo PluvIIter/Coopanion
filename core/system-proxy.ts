@@ -162,6 +162,25 @@ export class SystemProxyDispatcher extends Dispatcher {
   }
 }
 
+function destroyIdleSockets(agent: http.Agent | https.Agent): void {
+  const free = agent.freeSockets;
+  if (!free) return;
+  for (const list of Object.values(free)) {
+    for (const sock of list ?? []) {
+      try { sock.destroy(); } catch { /* ignore */ }
+    }
+  }
+}
+
+function buildNoProxyWithLoopback(): string {
+  const raw = process.env.NO_PROXY || process.env.no_proxy || '';
+  const parts = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  for (const host of ['127.0.0.1', 'localhost', '::1']) {
+    if (!parts.some((p) => p.toLowerCase() === host)) parts.push(host);
+  }
+  return parts.join(',');
+}
+
 /** Points node:http, node:https and the proxy variables of child processes at `proxy`, or direct for null. */
 function shareProxy(proxy: string | null): void {
   const prevHttp = http.globalAgent;
@@ -180,12 +199,14 @@ function shareProxy(proxy: string | null): void {
       if (proxy) process.env[key] = proxy;
       else delete process.env[key];
     }
-    const proxyEnv = proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: process.env.NO_PROXY ?? '' } : {};
+    const noProxy = buildNoProxyWithLoopback();
+    const proxyEnv = proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: noProxy } : {};
     http.globalAgent = new http.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
     https.globalAgent = new https.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
   }
-  try { prevHttp.destroy(); } catch { /* ignore */ }
-  try { prevHttps.destroy(); } catch { /* ignore */ }
+  // Only close idle keep-alive sockets on the previous agents so active in-flight HTTP requests finish cleanly
+  destroyIdleSockets(prevHttp);
+  destroyIdleSockets(prevHttps);
 }
 
 /**

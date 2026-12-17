@@ -19,7 +19,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ResponseClient } from 'cortico/core/generation.ts';
-import type { EventEnvelope, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
+import type { EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
 import type { ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
@@ -33,8 +33,12 @@ export const COMPANION_BRAIN_ID = 'companion-brain';
 
 const ENV_PROMPT_PATH = fileURLToPath(new URL('./companion-brain-env.md', import.meta.url));
 const PROACTIVE_TICK_MS = 60_000;
-/** Weekly behavior & memory introspection cadence (7 days). */
+/** Daily habitual phrase mining cadence (24 hours, gated on idle). */
+const DAILY_HABITUAL_INTERVAL_MS = 24 * 3600_000;
+/** Weekly behavior introspection cadence (7 days). */
 const WEEKLY_REVIEW_INTERVAL_MS = 7 * 24 * 3600_000;
+/** Backoff when a periodic review skips or encounters a transient LLM error (prevents 60s spin loops). */
+const REVIEW_RETRY_BACKOFF_MS = 6 * 3600_000;
 
 export const RECALL_MEMORY_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   name: 'recall_memory',
@@ -67,7 +71,7 @@ export interface CompanionBrainAssembly {
   /** Optional Git auto-commit callback for `MEMORY_SNAPSHOT.md`. */
   onSnapshotWritten?: (message: string) => void | Promise<void>;
   /** Optional Git history & rollback delegates from `CoopanionPersona`. */
-  listGitSnapshots?: () => GitSnapshotHistoryView;
+  listGitSnapshots?: () => Promise<GitSnapshotHistoryView> | GitSnapshotHistoryView;
   rollbackGitSnapshot?: (rev: string) => Promise<{ ok: boolean; hash?: string; error?: string }>;
   /** Reloads Cortico's system prefix after durable memory/expression updates. */
   reloadPrefix: () => Promise<void>;
@@ -75,8 +79,16 @@ export interface CompanionBrainAssembly {
   readActivitySummary?: () => string | null;
   /** Optional fullscreen application/game detector. */
   isFullscreenActive?: () => boolean;
+  /** Optional OS keyboard/mouse idle duration in ms (used for AFK break-reminder reset & idle habitual mining). */
+  getSystemIdleMs?: () => number | null;
   /** Optional user typing/recording busy detector. */
   isUserBusy?: () => boolean;
+  /** Optional Layer 0 auxiliary tiers RPC (decouples `#/models` from `NoticeWorld`). */
+  tiers?: {
+    get: () => unknown;
+    save: (patch: unknown) => unknown;
+    test: (tier: unknown, draft?: unknown) => Promise<unknown>;
+  };
   onActiveChange?: (world: CompanionBrainWorld | null) => void;
 }
 
@@ -105,10 +117,14 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
 
   private host: WorldHost | null = null;
   private running = false;
+  private loopIdle = true;
   private proactiveTimer: ReturnType<typeof setInterval> | null = null;
   private readonly auxQueue = new BackgroundQueue();
-  private lastReviewAt: number;
-  /** Per-batch proactive state: non-null ONLY during a batch woken strictly by `companion-brain.proactive`. */
+  private lastHabitualAt: number;
+  private lastBehaviorAt: number;
+  private nextHabitualCheckAt = 0;
+  private nextBehaviorCheckAt = 0;
+  /** Per-batch proactive state: non-null whenever `companion-brain.proactive` was rendered into the current batch. */
   private activeProactiveBatch: { spoken: boolean } | null = null;
   private directiveSeq = 0;
 
@@ -122,8 +138,10 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       onPrefixUpdated: () => { void this.a.reloadPrefix().catch(() => {}); },
     });
     this.expression = new ExpressionGuard(join(a.deployDir, 'expression-guard'));
+    const savedHabitual = this.expression.habitual.getLastUpdatedAt();
+    this.lastHabitualAt = savedHabitual ? (Date.parse(savedHabitual) || 0) : 0;
     const savedReview = this.expression.behavior.getLastReviewedAt();
-    this.lastReviewAt = savedReview ? (Date.parse(savedReview) || 0) : 0;
+    this.lastBehaviorAt = savedReview ? (Date.parse(savedReview) || 0) : 0;
 
     this.proactive = new ProactiveEngine({
       dir: join(a.deployDir, 'proactive'),
@@ -132,9 +150,10 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       client: a.client,
       readActivitySummary: a.readActivitySummary,
       isFullscreenActive: a.isFullscreenActive,
+      getSystemIdleMs: a.getSystemIdleMs,
       isUserBusy: a.isUserBusy,
       deliver: (payload) => {
-        if (!this.host || !this.running) return false;
+        if (!this.host || !this.running || !this.loopIdle) return false;
         if (this.a.canDeliverProactive && !this.a.canDeliverProactive()) return false;
         this.host.pushDeferred({
           type: 'companion-brain.proactive',
@@ -179,6 +198,10 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     this.memory.commitRenderedPrefix(Date.now(), visible);
   }
 
+  onRunPhase(phase: RunPhase): void {
+    this.loopIdle = phase.state === 'idle';
+  }
+
   /** Native `Persona.onDelivery` hook: processes deduplicated batch events and injects passive recall ONCE per user batch. */
   async handleDelivery(
     events: readonly EventEnvelope[],
@@ -213,7 +236,9 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     }
 
     if (userUtterances.length > 0) {
-      this.activeProactiveBatch = null;
+      // If a deferred proactive event was already rendered into this exact batch alongside user input,
+      // keep directive validation armed so the rendered proactive prompt can NEVER bypass `validateProactiveSpeech`.
+      this.activeProactiveBatch = sawProactive ? { spoken: false } : null;
       this.proactive.abortPendingDelivery();
       for (const u of userUtterances) {
         this.onUserMessage(u.text, u.source, false);
@@ -229,7 +254,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     }
   }
 
-  /** Anti-bypass guard run inside `pet_say` BEFORE showing speech on a proactive outreach turn. */
+  /** Anti-bypass guard run inside `pet_say` / `pet_ask` BEFORE showing speech on a proactive outreach turn. */
   validateProactiveSpeech(script: string): string | null {
     if (!this.activeProactiveBatch) return null;
     const check = this.proactive.validateOutboundSpeech(script);
@@ -241,15 +266,15 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     return null;
   }
 
-  /** Called ONLY after `pet_say` succeeds without `failed: true`. */
-  onAssistantSpeechDelivered(script: string): void {
+  /** Called ONLY after `pet_say` / `pet_ask` succeeds without `failed: true`. */
+  onAssistantSpeechDelivered(script: string, toolName = 'pet_say'): void {
     if (!this.running) return;
     const isProactive = this.activeProactiveBatch !== null;
     if (isProactive) {
       this.activeProactiveBatch!.spoken = true;
       this.proactive.confirmPendingDelivery(script);
     }
-    this.memory.recordAssistantTurn(script, 'pet_say', !isProactive);
+    this.memory.recordAssistantTurn(script, toolName, !isProactive);
   }
 
   /** Resets per-batch proactive state cleanly at turn/batch end and triggers due extraction AFTER assistant finishes replying. */
@@ -293,6 +318,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         { id: 'memory', title: '记忆工坊', getMethods: ['snapshot', 'gitHistory'] },
         { id: 'expression', title: '表达与防崩', getMethods: ['snapshot'] },
         { id: 'proactive', title: '主动陪伴', getMethods: ['status'] },
+        ...(this.a.tiers ? [{ id: 'tiers', title: '辅助模型', getMethods: ['get'] }] : []),
       ],
       invoke: async (panel, method, args) => this.invokePanel(panel, method, args),
     };
@@ -306,11 +332,20 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     if (panel === 'memory') {
       if (method === 'snapshot') return this.memory.getWorkshopSnapshot();
       if (method === 'action') return this.memory.applyWorkshopAction(args[0] as WorkshopAction);
-      if (method === 'gitHistory') return this.a.listGitSnapshots?.() ?? { available: false, commits: [], tags: [] };
+      if (method === 'gitHistory') return (await this.a.listGitSnapshots?.()) ?? { available: false, commits: [], tags: [] };
       if (method === 'gitRollback') {
         const rev = typeof args[0] === 'string' ? args[0].trim() : '';
         if (!rev) throw new Error('请指定要回滚的版本号');
-        const res = await (this.a.rollbackGitSnapshot?.(rev) ?? Promise.resolve({ ok: false, error: 'Git 快照未启用' }));
+        // Run Git tree reset AND structured memory restore atomically inside MemoryEngine's exclusive queue
+        // so no in-flight maintenance pass can overwrite `.companion-state/memory-state.json` between the two steps!
+        const res = await this.memory.runExclusive('workspace-git-rollback', async () => {
+          const r = await (this.a.rollbackGitSnapshot?.(rev) ?? Promise.resolve({ ok: false, error: 'Git 快照未启用' }));
+          if (r.ok) {
+            await this.memory.store.restoreFromWorkspaceSnapshot();
+            this.memory.commitRenderedPrefix(Date.now(), false);
+          }
+          return r;
+        });
         if (res.ok) this.triggerReloadAsync();
         return res;
       }
@@ -382,6 +417,12 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       if (method === 'triggerNow') return this.proactive.maybeTrigger({ force: true });
       throw new Error(`no method ${method}`);
     }
+    if (panel === 'tiers' && this.a.tiers) {
+      if (method === 'get') return this.a.tiers.get();
+      if (method === 'save') return this.a.tiers.save(args[0]);
+      if (method === 'test') return this.a.tiers.test(args[0], args[1]);
+      throw new Error(`no method ${method}`);
+    }
     throw new Error(`no panel ${panel}`);
   }
 
@@ -397,28 +438,94 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     });
   }
 
-  async runExpressionReviewNow(signal?: AbortSignal): Promise<void> {
-    const assistantTurns = this.memory.store
+  private recentAssistantTurns() {
+    return this.memory.store
       .getJournal()
       .filter((r) => r.role === 'assistant')
       .slice(-120)
       .map((r) => ({ ts: r.ts, text: r.text }));
-    await this.expression.runPeriodicReview(assistantTurns, this.readConstitution(), this.a.client, signal);
+  }
+
+  async runDailyHabitualNow(signal?: AbortSignal): Promise<void> {
+    const now = Date.now();
+    this.nextHabitualCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
+    const turns = this.recentAssistantTurns();
+    if (turns.length < 3 || !this.expression.getConfig().habitualRadarEnabled) {
+      return;
+    }
+    const changed = await this.expression.runHabitualMining(turns, this.readConstitution(), this.a.client, signal);
+    const updated = this.expression.habitual.getLastUpdatedAt();
+    if (updated) {
+      this.lastHabitualAt = Date.parse(updated) || now;
+      this.nextHabitualCheckAt = this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS;
+    }
+    if (changed) this.triggerReloadAsync();
+  }
+
+  async runWeeklyBehaviorNow(signal?: AbortSignal): Promise<void> {
+    const now = Date.now();
+    this.nextBehaviorCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
+    const turns = this.recentAssistantTurns();
+    if (turns.length < 3 || !this.expression.getConfig().behaviorNotesEnabled) {
+      return;
+    }
+    const changed = await this.expression.runBehaviorReview(turns, this.readConstitution(), this.a.client, signal);
     const reviewed = this.expression.behavior.getLastReviewedAt();
-    if (reviewed) this.lastReviewAt = Date.parse(reviewed) || Date.now();
-    this.triggerReloadAsync();
+    if (reviewed) {
+      const parsedTs = Date.parse(reviewed) || 0;
+      if (parsedTs > this.lastBehaviorAt) {
+        this.lastBehaviorAt = parsedTs;
+        this.nextBehaviorCheckAt = this.lastBehaviorAt + WEEKLY_REVIEW_INTERVAL_MS;
+      }
+    }
+    if (changed) this.triggerReloadAsync();
+  }
+
+  async runExpressionReviewNow(signal?: AbortSignal): Promise<void> {
+    const now = Date.now();
+    this.nextHabitualCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
+    this.nextBehaviorCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
+    const turns = this.recentAssistantTurns();
+    const changed = await this.expression.runPeriodicReview(turns, this.readConstitution(), this.a.client, signal);
+    const updated = this.expression.habitual.getLastUpdatedAt();
+    if (updated) {
+      this.lastHabitualAt = Date.parse(updated) || now;
+      this.nextHabitualCheckAt = this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS;
+    }
+    const reviewed = this.expression.behavior.getLastReviewedAt();
+    if (reviewed) {
+      const parsedTs = Date.parse(reviewed) || 0;
+      if (parsedTs > this.lastBehaviorAt) {
+        this.lastBehaviorAt = parsedTs;
+        this.nextBehaviorCheckAt = this.lastBehaviorAt + WEEKLY_REVIEW_INTERVAL_MS;
+      }
+    }
+    if (changed) this.triggerReloadAsync();
   }
 
   async start(host: WorldHost): Promise<void> {
     this.host = host;
     this.running = true;
     this.a.onActiveChange?.(this);
+    const now0 = Date.now();
+    this.nextHabitualCheckAt = this.lastHabitualAt > 0 ? this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS : now0 + 5 * 60_000;
+    this.nextBehaviorCheckAt = this.lastBehaviorAt > 0 ? this.lastBehaviorAt + WEEKLY_REVIEW_INTERVAL_MS : now0 + 10 * 60_000;
     this.proactiveTimer = setInterval(() => {
       if (!this.running) return;
       void this.proactive.maybeTrigger();
-      if (Date.now() - this.lastReviewAt >= WEEKLY_REVIEW_INTERVAL_MS) {
-        this.auxQueue.enqueue('weekly-expression-review', async (signal) => {
-          await this.runExpressionReviewNow(signal);
+      const now = Date.now();
+      const idleMs = this.a.getSystemIdleMs?.() ?? null;
+      const isIdleForAux = this.loopIdle && (idleMs === null || idleMs >= 10_000);
+      if (isIdleForAux && now >= this.nextHabitualCheckAt && now - this.lastHabitualAt >= DAILY_HABITUAL_INTERVAL_MS) {
+        this.nextHabitualCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
+        this.auxQueue.enqueue('daily-habitual-mining', async (signal) => {
+          await this.runDailyHabitualNow(signal);
+        });
+      }
+      if (isIdleForAux && now >= this.nextBehaviorCheckAt && now - this.lastBehaviorAt >= WEEKLY_REVIEW_INTERVAL_MS) {
+        this.nextBehaviorCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
+        this.auxQueue.enqueue('weekly-behavior-review', async (signal) => {
+          await this.runWeeklyBehaviorNow(signal);
         });
       }
     }, PROACTIVE_TICK_MS);
@@ -462,76 +569,88 @@ export function companionBrainDefinition(assembly: CompanionBrainAssembly): Worl
   };
 }
 
-function readAssistantItemText(item: Record<string, unknown>): string {
-  if (item.type !== 'message') return '';
-  const content = item.content;
-  if (typeof content === 'string') return content;
-  if (Array.isArray(content)) {
-    return content.map((p) => (p && typeof p === 'object' && 'text' in p ? String((p as { text?: unknown }).text ?? '') : '')).join('\n');
-  }
-  return '';
-}
-
 interface SlopTarget {
   index: number;
-  kind: 'message' | 'pet_say';
+  kind: 'message' | 'pet_say' | 'pet_ask';
+  partIndex?: number;
   text: string;
   parsedArgs?: Record<string, unknown>;
 }
 
-/** Synchronously & non-destructively rewrites repeated AI clichés in assistant text & `pet_say` args only. */
+/** Synchronously & non-destructively rewrites repeated AI clichés in assistant text, `pet_say`, and `pet_ask` args only (preserving annotations & non-text parts). */
 function rewriteItemListSlop<T>(
   list: readonly T[],
   getItem: (entry: T) => Record<string, unknown> | null,
   replaceItem: (entry: T, nextItem: Record<string, unknown>) => T,
   brain: CompanionBrainWorld,
-): T[] {
+): { items: T[]; changed: boolean } {
   const targets: SlopTarget[] = [];
   for (let i = 0; i < list.length; i++) {
     const item = getItem(list[i]!);
     if (!item || typeof item !== 'object') continue;
     if (item.type === 'message' && item.role === 'assistant') {
-      const text = readAssistantItemText(item);
-      if (text) targets.push({ index: i, kind: 'message', text });
-    } else if (item.type === 'function_call' && item.name === 'pet_say' && typeof item.arguments === 'string') {
+      if (typeof item.content === 'string') {
+        if (item.content) targets.push({ index: i, kind: 'message', text: item.content });
+      } else if (Array.isArray(item.content)) {
+        for (let p = 0; p < item.content.length; p++) {
+          const part = item.content[p];
+          if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string' && (part as { text: string }).text) {
+            targets.push({ index: i, kind: 'message', partIndex: p, text: (part as { text: string }).text });
+          }
+        }
+      }
+    } else if (item.type === 'function_call' && (item.name === 'pet_say' || item.name === 'pet_ask') && typeof item.arguments === 'string') {
       try {
         const parsed = JSON.parse(item.arguments) as Record<string, unknown>;
-        if (typeof parsed.script === 'string' && parsed.script.length > 0) {
-          targets.push({ index: i, kind: 'pet_say', text: parsed.script, parsedArgs: parsed });
+        const field = item.name === 'pet_say' ? 'script' : 'question';
+        const val = parsed[field];
+        if (typeof val === 'string' && val.length > 0) {
+          targets.push({ index: i, kind: item.name, text: val, parsedArgs: parsed });
         }
       } catch { /* ignore malformed args */ }
     }
   }
-  if (targets.length === 0) return [...list];
+  if (targets.length === 0) return { items: [...list], changed: false };
 
   const { texts, rewrites } = brain.expression.rewriteAssistantHistory(targets.map((t) => t.text));
-  if (rewrites === 0) return [...list];
+  if (rewrites === 0) return { items: [...list], changed: false };
 
   const next = [...list];
+  const clonedContentByItem = new Map<number, unknown[]>();
   for (let k = 0; k < targets.length; k++) {
     const t = targets[k]!;
     const rewritten = texts[k]!;
     if (rewritten === t.text) continue;
     const origEntry = next[t.index]!;
     const origItem = getItem(origEntry)!;
-    if (t.kind === 'pet_say' && t.parsedArgs) {
+    if ((t.kind === 'pet_say' || t.kind === 'pet_ask') && t.parsedArgs) {
+      const field = t.kind === 'pet_say' ? 'script' : 'question';
       next[t.index] = replaceItem(origEntry, {
         ...origItem,
-        arguments: JSON.stringify({ ...t.parsedArgs, script: rewritten }),
+        arguments: JSON.stringify({ ...t.parsedArgs, [field]: rewritten }),
       });
     } else if (t.kind === 'message') {
-      const nextContent = typeof origItem.content === 'string'
-        ? rewritten
-        : [{ type: 'output_text', text: rewritten, annotations: [] }];
-      next[t.index] = replaceItem(origEntry, { ...origItem, content: nextContent });
+      if (t.partIndex !== undefined && Array.isArray(origItem.content)) {
+        let parts = clonedContentByItem.get(t.index);
+        if (!parts) {
+          parts = [...origItem.content];
+          clonedContentByItem.set(t.index, parts);
+        }
+        const origPart = parts[t.partIndex] as Record<string, unknown>;
+        parts[t.partIndex] = { ...origPart, text: rewritten };
+        next[t.index] = replaceItem(origEntry, { ...origItem, content: parts });
+      } else {
+        next[t.index] = replaceItem(origEntry, { ...origItem, content: rewritten });
+      }
     }
   }
-  return next;
+  return { items: next, changed: true };
 }
 
 /**
  * Single-purpose, synchronous, protocol-safe ResponseClient decorator for prompt-only SlopFilter.
- * Never adds/removes messages, never touches `role: 'user'` or `reasoning` items, and never performs I/O.
+ * Runs a SINGLE pass when `options.context` and `request.input` mirror the same item list,
+ * never touches `role: 'user'` or `reasoning` items, and preserves multi-part annotations.
  */
 export function wrapResponseClientForSlop(
   base: ResponseClient,
@@ -547,7 +666,26 @@ export function wrapResponseClientForSlop(
     const hasInput = Array.isArray(request.input);
     if (!hasContext && !hasInput) return { request, options };
 
-    const nextContext: ContextRecord[] | undefined = hasContext
+    // Fast single-pass path when `request.input` mirrors `options.context.map(r => r.item)` (Cortico standard)
+    if (
+      hasContext && hasInput
+      && options!.context!.length === (request.input as unknown[]).length
+      && options!.context!.every((rec, idx) => (rec.item as unknown) === (request.input as unknown[])[idx])
+    ) {
+      const res = rewriteItemListSlop(
+        options!.context!,
+        (rec) => rec.item as unknown as Record<string, unknown>,
+        (rec, nextItem) => ({ ...rec, item: nextItem as unknown as ContextRecord['item'] }),
+        brain,
+      );
+      if (!res.changed) return { request, options };
+      return {
+        request: { ...request, input: res.items.map((r) => r.item) as typeof request.input },
+        options: { ...options, context: res.items },
+      };
+    }
+
+    const nextContext = hasContext
       ? rewriteItemListSlop(
           options!.context!,
           (rec) => rec.item as unknown as Record<string, unknown>,
@@ -566,8 +704,8 @@ export function wrapResponseClientForSlop(
       : undefined;
 
     return {
-      request: nextInput ? { ...request, input: nextInput as typeof request.input } : request,
-      options: nextContext ? { ...options, context: nextContext } : options,
+      request: nextInput?.changed ? { ...request, input: nextInput.items as typeof request.input } : request,
+      options: nextContext?.changed ? { ...options, context: nextContext.items } : options,
     };
   };
 

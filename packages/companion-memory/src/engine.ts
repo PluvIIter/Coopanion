@@ -165,8 +165,38 @@ export class MemoryEngine {
       personaChanged = true;
     }
 
-    if (refChanged) this.store.saveReflections();
-    if (personaChanged) this.store.savePersona();
+    // Metadata-only updates (surfacedCount / mentionCount): persist JSON without triggering Markdown/Git churn
+    if (refChanged) this.store.saveReflections(undefined, { project: false });
+    if (personaChanged) this.store.savePersona(undefined, { project: false });
+  }
+
+  /** Runs an exclusive async operation serialized on the memory background queue (no maintenance can interleave). */
+  async runExclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
+    let result!: T;
+    let caught: unknown;
+    let hasError = false;
+    this.queue.enqueue(key, async () => {
+      try {
+        await this.store.flush();
+        result = await fn();
+      } catch (err) {
+        caught = err;
+        hasError = true;
+      }
+    });
+    await this.queue.drain();
+    await this.store.flush();
+    if (hasError) throw caught;
+    return result;
+  }
+
+  /** Serialized structured-memory restore called immediately after a Git workspace rollback. */
+  async restoreFromWorkspaceSnapshot(): Promise<boolean> {
+    return this.runExclusive('workspace-rollback-restore', async () => {
+      const restored = await this.store.restoreFromWorkspaceSnapshot();
+      this.lastRenderedIds = new Set();
+      return restored;
+    });
   }
 
   /** Schedules a serialized background maintenance pass (deduplicated). */

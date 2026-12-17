@@ -69,9 +69,9 @@ function extractCandidateNgrams(text: string): Set<string> {
   for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{3,16}/g)) {
     const seg = m[0];
     if (seg.length <= 8) {
-      if (seg.length >= 4) out.add(seg);
+      if (seg.length >= 3) out.add(seg);
     } else {
-      for (const len of [4, 5, 6]) {
+      for (const len of [3, 4, 5, 6]) {
         for (let i = 0; i <= seg.length - len && i < 10; i++) out.add(seg.slice(i, i + len));
       }
     }
@@ -194,6 +194,11 @@ export class HabitualPhraseStore {
     return this.state.phrases.map((p) => ({ ...p }));
   }
 
+  /** Returns the timestamp of the last habitual phrase mining pass, or null. */
+  getLastUpdatedAt(): string | null {
+    return this.state.updatedAt;
+  }
+
   /** Returns the effective list of phrases the assistant should avoid repeating. */
   getAvoidList(): string[] {
     const allowSet = new Set(this.overrides.filter((o) => o.action === 'allow').map((o) => o.phrase));
@@ -230,8 +235,8 @@ export class HabitualPhraseStore {
             content: `角色设定：\n${constitutionText.slice(0, 600)}\n\n高频短语：\n${uncached.map((u) => `- ${u.phrase}（${u.sessionCount}次会话）`).join('\n')}`,
           },
         ],
-        maxCompletionTokens: 280,
-        timeoutMs: 15_000,
+        maxCompletionTokens: 800,
+        timeoutMs: 18_000,
         signal,
       });
       if (!signal?.aborted && parsed?.verdicts && typeof parsed.verdicts === 'object') {

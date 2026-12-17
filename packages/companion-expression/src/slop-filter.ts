@@ -30,6 +30,7 @@ export const SLOP_REPEAT_THRESHOLD = 2;
 
 const RULES_JSON_PATH = fileURLToPath(new URL('../data/slop-rules.json', import.meta.url));
 const MAX_CUSTOM_PATTERN_LEN = 512;
+const MAX_CUSTOM_INPUT_LEN = 16_384;
 
 export function loadBuiltinSlopRules(): readonly SlopRule[] {
   try {
@@ -42,6 +43,73 @@ export function loadBuiltinSlopRules(): readonly SlopRule[] {
 
 export const BUILTIN_SLOP_RULES: readonly SlopRule[] = loadBuiltinSlopRules();
 
+/**
+ * Static structural ReDoS detector for user-authored custom regexes:
+ * rejects nested quantifiers (including nested parens `((a)+)+` and bounded `{m,n}` repeats),
+ * quantified alternations `(a|aa)+`, and backreferences inside quantified groups.
+ */
+export function hasReDoSRisk(pattern: string): boolean {
+  const stack: Array<{ hasQuantifier: boolean; hasAlt: boolean; hasBackref: boolean }> = [];
+  let inClass = false;
+  let escaped = false;
+
+  const isQuantifierAt = (idx: number): boolean => {
+    const ch = pattern[idx];
+    if (ch === '+' || ch === '*') return true;
+    if (ch === '{') {
+      const m = pattern.slice(idx).match(/^\{(\d+)(?:,(\d*))?\}/);
+      if (m) {
+        const max = m[2] === '' ? Infinity : Number(m[2] ?? m[1]);
+        return max >= 2;
+      }
+    }
+    return false;
+  };
+
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (escaped) {
+      if (/[1-9]/.test(ch) && stack.length > 0) {
+        for (const f of stack) f.hasBackref = true;
+      }
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\') { escaped = true; continue; }
+    if (inClass) {
+      if (ch === ']') inClass = false;
+      continue;
+    }
+    if (ch === '[') { inClass = true; continue; }
+    if (ch === '(') {
+      stack.push({ hasQuantifier: false, hasAlt: false, hasBackref: false });
+      continue;
+    }
+    if (ch === '|') {
+      if (stack.length > 0) stack[stack.length - 1]!.hasAlt = true;
+      continue;
+    }
+    if (ch === ')') {
+      const frame = stack.pop();
+      if (!frame) continue;
+      const quantified = isQuantifierAt(i + 1);
+      if (quantified && (frame.hasQuantifier || frame.hasAlt || frame.hasBackref)) {
+        return true;
+      }
+      if (stack.length > 0) {
+        const parent = stack[stack.length - 1]!;
+        if (frame.hasQuantifier || quantified) parent.hasQuantifier = true;
+        if (frame.hasBackref) parent.hasBackref = true;
+      }
+      continue;
+    }
+    if ((ch === '+' || ch === '*' || ch === '{') && isQuantifierAt(i)) {
+      if (stack.length > 0) stack[stack.length - 1]!.hasQuantifier = true;
+    }
+  }
+  return false;
+}
+
 /** Validates a user-authored custom slop rule (syntax, ReDoS guard, non-empty match). */
 export function validateCustomSlopRule(rule: SlopRule): { ok: true } | { ok: false; error: string } {
   if (!rule.name?.trim()) return { ok: false, error: '规则名称不能为空' };
@@ -50,8 +118,8 @@ export function validateCustomSlopRule(rule: SlopRule): { ok: true } | { ok: fal
   if (!Array.isArray(rule.replacements) || rule.replacements.filter((s) => s.trim()).length === 0) {
     return { ok: false, error: '至少需要填写一条替换词' };
   }
-  if (/\([^)]*[+*][^)]*\)[+*]/.test(rule.pattern)) {
-    return { ok: false, error: '正则表达式包含嵌套量词，存在性能风险，请简化' };
+  if (hasReDoSRisk(rule.pattern)) {
+    return { ok: false, error: '正则表达式包含嵌套量词或高回溯风险结构，请简化' };
   }
   try {
     const flags = rule.flags?.includes('g') ? rule.flags : `${rule.flags ?? ''}g`;
@@ -67,6 +135,7 @@ interface CompiledRule {
   id: string;
   regex: RegExp;
   replacements: readonly string[];
+  isCustom: boolean;
 }
 
 function deterministicPick(ruleId: string, occurrence: number, matchText: string, pool: readonly string[]): string {
@@ -93,13 +162,13 @@ export class SlopFilter {
     const compileOne = (r: SlopRule, isCustom: boolean) => {
       if (disabled.has(r.id)) return;
       if (!r.pattern || r.pattern.length > MAX_CUSTOM_PATTERN_LEN || !r.replacements.length) return;
-      if (isCustom && /\([^)]*[+*][^)]*\)[+*]/.test(r.pattern)) return;
+      if (isCustom && hasReDoSRisk(r.pattern)) return;
       try {
         const flags = r.flags?.includes('g') ? r.flags : `${r.flags ?? ''}g`;
         const regex = new RegExp(r.pattern, flags);
         if (regex.test('')) return;
         regex.lastIndex = 0;
-        this.compiled.push({ id: r.id, regex, replacements: r.replacements });
+        this.compiled.push({ id: r.id, regex, replacements: r.replacements, isCustom });
       } catch { /* skip malformed regex */ }
     };
 
@@ -124,6 +193,7 @@ export class SlopFilter {
     const out = texts.map((orig) => {
       let current = orig;
       for (const rule of this.compiled) {
+        if (rule.isCustom && current.length > MAX_CUSTOM_INPUT_LEN) continue;
         rule.regex.lastIndex = 0;
         if (!rule.regex.test(current)) continue;
         rule.regex.lastIndex = 0;
@@ -134,7 +204,15 @@ export class SlopFilter {
           if (n < threshold) return fullMatch;
           rewrites += 1;
           const template = deterministicPick(rule.id, n, fullMatch, rule.replacements);
-          return template.replace(/\$(\d)/g, (_, d) => String(args[Number(d)] ?? ''));
+          // JS passes `[fullMatch, ...groups, offset: number, wholeString: string, namedGroups?: object]`
+          const trailing = typeof args[args.length - 1] === 'object' ? 3 : 2;
+          const maxGroup = Math.max(0, args.length - 1 - trailing);
+          return template.replace(/\$(\d+)/g, (_, d) => {
+            const idx = Number(d);
+            if (idx === 0) return fullMatch;
+            if (idx >= 1 && idx <= maxGroup) return String(args[idx] ?? '');
+            return '';
+          });
         });
       }
       return current;

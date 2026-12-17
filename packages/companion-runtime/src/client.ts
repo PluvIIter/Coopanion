@@ -203,7 +203,7 @@ export class AuxiliaryModelClient {
   }
 
   private combineSignals(timeoutMs: number, external?: AbortSignal): AbortSignal {
-    const timeout = AbortSignal.timeout(Math.max(500, timeoutMs));
+    const timeout = AbortSignal.timeout(Math.max(50, timeoutMs));
     return external ? AbortSignal.any([timeout, external]) : timeout;
   }
 
@@ -284,7 +284,7 @@ export class AuxiliaryModelClient {
       return null;
     }
 
-    const buildBody = (flags: { useLegacyMaxTokens: boolean; sendReasoning: boolean }): Record<string, unknown> => {
+    const buildBody = (flags: { useLegacyMaxTokens: boolean; sendReasoning: boolean; sendResponseFormat: boolean }): Record<string, unknown> => {
       const body: Record<string, unknown> = {
         model: ep.model,
         messages,
@@ -292,7 +292,7 @@ export class AuxiliaryModelClient {
       };
       if (flags.useLegacyMaxTokens) body.max_tokens = Math.max(16, opts.maxCompletionTokens);
       else body.max_completion_tokens = Math.max(16, opts.maxCompletionTokens);
-      if (opts.jsonMode) body.response_format = { type: 'json_object' };
+      if (flags.sendResponseFormat && opts.jsonMode) body.response_format = { type: 'json_object' };
       if (flags.sendReasoning && useThinking) {
         body.reasoning_effort = 'medium';
       }
@@ -301,8 +301,8 @@ export class AuxiliaryModelClient {
 
     const startedAt = this.now();
     const url = `${ep.baseUrl}/chat/completions`;
-    const run = async (flags: { useLegacyMaxTokens: boolean; sendReasoning: boolean }) => {
-      const remaining = Math.max(500, opts.timeoutMs - (this.now() - startedAt));
+    const run = async (flags: { useLegacyMaxTokens: boolean; sendReasoning: boolean; sendResponseFormat: boolean }) => {
+      const remaining = Math.max(50, opts.timeoutMs - (this.now() - startedAt));
       return this.fetchImpl(url, {
         method: 'POST',
         headers: this.headersFor(ep.apiKey ?? ''),
@@ -312,10 +312,10 @@ export class AuxiliaryModelClient {
     };
 
     try {
-      const flags = { useLegacyMaxTokens: false, sendReasoning: useThinking };
+      const flags = { useLegacyMaxTokens: false, sendReasoning: useThinking, sendResponseFormat: Boolean(opts.jsonMode) };
       let res = await run(flags);
-      // Gracefully fall back if an OpenAI-compatible gateway rejects `max_completion_tokens` or `reasoning_effort`
-      for (let retry = 0; retry < 2 && res.status === 400; retry += 1) {
+      // Gracefully fall back if an OpenAI-compatible gateway rejects `max_completion_tokens`, `reasoning_effort`, or `response_format`
+      for (let retry = 0; retry < 3 && res.status === 400; retry += 1) {
         const errText = await res.text().catch(() => '');
         if (!flags.useLegacyMaxTokens && /max_completion_tokens/i.test(errText)) {
           flags.useLegacyMaxTokens = true;
@@ -327,6 +327,11 @@ export class AuxiliaryModelClient {
           res = await run(flags);
           continue;
         }
+        if (flags.sendResponseFormat && /response_format|json_object|json/i.test(errText)) {
+          flags.sendResponseFormat = false;
+          res = await run(flags);
+          continue;
+        }
         throw new Error(`HTTP 400: ${errText.slice(0, 200)}`);
       }
       if (!res.ok) {
@@ -335,10 +340,22 @@ export class AuxiliaryModelClient {
       }
       const data = await res.json() as {
         model?: string;
-        choices?: Array<{ message?: { content?: string | null } }>;
+        error?: { message?: string } | string;
+        choices?: Array<{ message?: { content?: string | Array<{ type?: string; text?: string }> | null } }>;
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
-      const rawText = data.choices?.[0]?.message?.content ?? '';
+      if (data.error && (!Array.isArray(data.choices) || data.choices.length === 0)) {
+        const msg = typeof data.error === 'string' ? data.error : data.error.message ?? JSON.stringify(data.error);
+        throw new Error(`Provider error: ${msg.slice(0, 200)}`);
+      }
+      const contentRaw = data.choices?.[0]?.message?.content;
+      const rawText = typeof contentRaw === 'string'
+        ? contentRaw
+        : Array.isArray(contentRaw)
+          ? contentRaw
+            .map((p) => (p && typeof p === 'object' && typeof p.text === 'string' ? p.text : ''))
+            .join('')
+          : '';
       if (updateBreaker) this.recordSuccess(tier);
       return {
         text: stripThinkingBlocks(rawText),
@@ -449,9 +466,16 @@ export class AuxiliaryModelClient {
         tier,
         messages: [{ role: 'user', content: 'Reply with OK.' }],
         maxCompletionTokens: 64,
+        thinking: false,
         timeoutMs,
       }, { updateBreaker: !isDraftProbe, diagnostic: true });
-      return { ok: !!res, latencyMs: this.now() - t0, model: res?.model ?? ep.model };
+      const ok = !!res && res.text.trim().length > 0;
+      return {
+        ok,
+        latencyMs: this.now() - t0,
+        model: res?.model ?? ep.model,
+        ...(!ok ? { error: '模型返回内容为空，请检查模型名称与接口兼容性' } : {}),
+      };
     } catch (err) {
       return { ok: false, latencyMs: this.now() - t0, error: err instanceof Error ? err.message : String(err) };
     }

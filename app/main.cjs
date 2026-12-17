@@ -300,7 +300,7 @@ const core = new CoreHost({
     PATH: [shimDir, ...existsSync(MINGIT) ? [MINGIT] : [], process.env.PATH ?? ''].join(delimiter),
     CORTICO_NODE_EXE: process.execPath,
     CORTICO_PNPM_CJS: join(APP_ROOT, 'node_modules', 'pnpm', 'bin', 'pnpm.cjs'),
-    // reported with the usage statistics (core/telemetry.ts)
+    // exposed to Core for snapshot tags and version notices
     COOPANION_VERSION: app.getVersion(),
     // the introduction offers the whale's persona outside Steam (core/guide.ts)
     COOPANION_CHANNEL: STEAM ? 'steam' : 'github',
@@ -437,16 +437,14 @@ function forward(request, url, origin) {
   });
 }
 
-/** The latest Coopanion release, for the update status in the settings window's title bar. */
-const RELEASE_CHECK = 'https://api.github.com/repos/Pal-AI-Lab/Coopanion/releases/latest';
 /** Images of the extension market: package icons and screenshots of the official index, and GitHub avatars. */
 const MARKET_IMAGES = ['https://raw.githubusercontent.com/Pal-AI-Lab/cortico-extensions/', 'https://avatars.githubusercontent.com/'];
 const isLocal = (url) => /^(https?|wss?):\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?\//.test(url);
-/** Requests of the settings session leave the machine only for the release check and the market's images. */
+/** Requests of the settings session leave the machine only for extension market images. */
 function keepRemoteOut(ses) {
   ses.webRequest.onBeforeRequest({ urls: ['http://*/*', 'https://*/*', 'ws://*/*', 'wss://*/*'] }, (details, answer) => {
     const marketImage = details.resourceType === 'image' && MARKET_IMAGES.some((prefix) => details.url.startsWith(prefix));
-    answer({ cancel: !(isLocal(details.url) || details.url === RELEASE_CHECK || marketImage) });
+    answer({ cancel: !(isLocal(details.url) || marketImage) });
   });
 }
 
@@ -593,11 +591,6 @@ const loginItem = {
     writeFileSync(AUTOSTART, `[Desktop Entry]\nType=Application\nName=Coopanion\nExec="${exe}" --background\nX-GNOME-Autostart-enabled=true\n`);
   },
 };
-
-/** The usage statistics report whether the app starts at login; the Core reads it when it (re)starts. */
-function noteAutostart() {
-  core.opts.env.COOPANION_AUTOSTART = app.isPackaged && loginItem.get() ? '1' : '0';
-}
 
 /**
  * The tray's "click through": every click passes through the pet, which still shows, walks and talks
@@ -790,7 +783,7 @@ ipcMain.on('settings:language', (e) => { e.returnValue = language; });
 // start at login, shown in the settings window's 通用 section of a packaged app; null where it cannot be set
 ipcMain.on('settings:login-item', (e, on) => {
   if (!app.isPackaged) { e.returnValue = null; return; }
-  if (typeof on === 'boolean') { loginItem.set(on); noteAutostart(); return; }
+  if (typeof on === 'boolean') { loginItem.set(on); return; }
   e.returnValue = loginItem.get();
 });
 ipcMain.on('settings:update', (e) => { e.returnValue = { auto: SELF_UPDATE, step: updateLine() }; });
@@ -813,7 +806,6 @@ app.whenReady().then(() => {
   // figure packs from the Workshop: more pack directories for the desktop-pet World (core/companion.ts)
   if (STEAM) core.opts.env.COOPANION_PACK_ROOTS = require('./steam.cjs').workshopPackRoots(BUILD.steamAppId, join(userData, 'logs')).join(delimiter);
   buildTray();
-  noteAutostart();
   void core.start();
   if (app.isPackaged && process.env.APPIMAGE) relinkAutostart(AUTOSTART, process.env.APPIMAGE);
 });

@@ -151,8 +151,8 @@ async function computeVectorScores(
   const qVec = qVecs?.[0];
   if (!qVec) return scores;
   for (const d of withVecs) {
-    const sim = dotProduct(qVec, d.embedding!);
-    if (sim > 0) scores.set(d.id, sim);
+    // Store every embedded item's similarity (even <= 0) so `vecMap.has(id)` accurately distinguishes embedded vs un-embedded items
+    scores.set(d.id, dotProduct(qVec, d.embedding!));
   }
   return scores;
 }
@@ -174,7 +174,8 @@ export async function recallMemory(
   const nowMs = opts.nowMs ?? Date.now();
   const rawLimit = typeof opts.limit === 'number' && Number.isFinite(opts.limit) ? Math.floor(opts.limit) : 8;
   const limit = Math.min(12, Math.max(1, rawLimit));
-  let pool = buildCandidatePool(store, renderedIds, nowMs, 2);
+  // Explicit recall_memory includes active prefix entries too so users/LLM can inspect `priorLines` and time-window queries!
+  let pool = buildCandidatePool(store, new Set(), nowMs, 2);
   let outsideTimeWindow = false;
 
   const win = opts.time ? parseTimeWindow(opts.time, nowMs) : null;
@@ -325,20 +326,22 @@ export class PassiveRecallTracker {
       chosen.push({ id, score });
     };
 
-    // Gate 1: Rare term hit (with vector check when available, or >= 2 rare terms / rare term + >= 2 matched query tokens without vector)
+    // Gate 1: Rare term hit (per-item vector check when that entry has an embedding; otherwise BM25 fallback so archive/pinned/un-backfilled items are never blinded!)
     const rareSorted = [...rare.entries()].sort((a, b) => b[1] - a[1]);
     for (const [id, rareCount] of rareSorted) {
+      const itemHasVec = vecMap.has(id);
       const vec = vecMap.get(id) ?? 0;
       const bm = bm25.find((x) => x.id === id);
-      if (hasVec ? vec >= 0.42 : (rareCount >= 2 || (rareCount >= 1 && (bm?.matchedCount ?? 0) >= 2))) {
-        pick(id, hasVec ? vec + 0.5 : rareCount + (bm?.score ?? 0));
+      if (itemHasVec ? vec >= 0.42 : (rareCount >= 2 || (rareCount >= 1 && (bm?.matchedCount ?? 0) >= 2))) {
+        pick(id, itemHasVec ? vec + 0.5 : rareCount + (bm?.score ?? 0));
       }
     }
 
-    // Gate 2: Keywords + Meaning dual bar (or very high keyword coverage when vector disabled)
+    // Gate 2: Keywords + Meaning dual bar (per-item fallback to high BM25 coverage when this specific item lacks an embedding)
     for (const item of bm25.slice(0, 4)) {
+      const itemHasVec = vecMap.has(item.id);
       const vec = vecMap.get(item.id) ?? 0;
-      if (hasVec) {
+      if (itemHasVec) {
         if ((item.coverage ?? 0) >= 0.35 && vec >= 0.50) pick(item.id, vec + 0.3);
       } else {
         if ((item.coverage ?? 0) >= 0.65 && item.score >= 2.2) pick(item.id, item.score);

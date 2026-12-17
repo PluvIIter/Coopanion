@@ -156,6 +156,10 @@ export interface MemoryCursors {
   lastIntrospectionAt: string | null;
   /** Timestamp of last periodic rebuttal scan pass. */
   lastRebuttalScanAt: string | null;
+  /** Pair keys (`idA|idB`) explicitly judged `shouldMerge: false` by `runReflectionRefine` (prevents repeat token burn). */
+  rejectedRefinePairs?: string[];
+  /** Reflection IDs whose promotion LLM output was unresolvable (e.g. merged into protected/missing target). */
+  skippedPromotionIds?: string[];
 }
 
 export interface OutboxEntry {
