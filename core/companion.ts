@@ -95,6 +95,7 @@ import {
 import { setManualProxy } from './system-proxy.ts';
 import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
+import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
 import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
 
 /** The active endpoint's key is set in the process environment or the endpoint's `.env`; a ChatGPT plan's endpoint is signed in. */
@@ -527,6 +528,7 @@ export async function main(): Promise<void> {
   };
   const desktopSensors = createDesktopSensors();
   desktopSensors.start();
+  const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport());
   const isVoiceActive = () => {
     const voice = (pet as DesktopPetWorld | null)?.voiceState() as {
       enabled?: boolean;
@@ -539,6 +541,7 @@ export async function main(): Promise<void> {
     getWorkspaceDir: () => resolvedMemoryDir,
     client: auxClient,
     tiers: tiersRpc,
+    vision: screenVision,
     canDeliverProactive: () => {
       const petSt = (pet as DesktopPetWorld | null)?.petState();
       return !(bus?.isPaused() ?? true)
@@ -722,8 +725,9 @@ export async function main(): Promise<void> {
     stopping = true;
     try {
       desktopSensors.stop();
+      screenVision.stop();
       const report = await bot.shutdown(reason);
-      await tierStore.flush();
+      await Promise.all([tierStore.flush(), screenVision.flush()]);
       await coo?.flushCommits(5_000);
       process.exit(report.complete ? 0 : 1);
     } catch (error) {

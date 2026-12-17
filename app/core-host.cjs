@@ -130,6 +130,16 @@ class CoreHost extends EventEmitter {
         void lookupProxy(msg.url, this.opts.resolveProxy).then(({ proxy, rule }) => {
           try { child.send({ type: 'companion:proxy', id: msg.id, proxy, rule }); } catch { /* channel closing */ }
         });
+      } else if (msg?.type === 'companion:vision-screenshot' && this.opts.vision) {
+        void this.opts.vision.captureScreenshot(msg).then((res) => {
+          try { child.send({ type: 'companion:vision-screenshot', id: msg.id, ...res }); } catch { /* channel closing */ }
+        });
+      } else if (msg?.type === 'companion:vision-recorder' && this.opts.vision) {
+        void this.opts.vision.configureRecorder(msg.config);
+      } else if (msg?.type === 'companion:vision-clip' && this.opts.vision) {
+        void this.opts.vision.captureClip(msg).then((res) => {
+          try { child.send({ type: 'companion:vision-clip', id: msg.id, ...res }); } catch { /* channel closing */ }
+        });
       } else if (msg?.type === 'companion:language') {
         this.emit('language', msg.language);
       } else if (msg?.type === 'companion:auto-update' && typeof msg.enabled === 'boolean') {

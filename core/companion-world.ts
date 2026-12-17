@@ -34,6 +34,7 @@ import {
   type ProactiveConfig,
 } from 'companion-proactive';
 import type { CompanionBrainBridge } from './persona.ts';
+import type { ScreenVisionConfig, ScreenVisionController } from './screen-vision.ts';
 
 export const COMPANION_BRAIN_ID = 'companion-brain';
 
@@ -56,6 +57,30 @@ export const RECALL_MEMORY_TOOL_DECL: Omit<ToolDef, 'handler'> = {
       query: { type: 'string', description: 'Natural language keywords or topic to recall.' },
       time: { type: 'string', description: 'Optional time expression like "昨天", "上周", "最近7天", or "YYYY-MM-DD".' },
       limit: { type: 'integer', minimum: 1, maximum: 12, description: 'Maximum hits to return (default 8).' },
+    },
+    required: [],
+  },
+};
+
+const LOOK_SCREEN_TOOL_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'look_screen',
+  tags: ['read', 'snapshot'],
+  description: 'Capture one read-only screenshot of the user\'s current screen along with the foreground window title and app name. Use whenever the user asks about what is currently on their screen (e.g. a game puzzle/boss/map, code error, webpage, or UI). Never moves or clicks the mouse.',
+  parameters: {
+    type: 'object',
+    properties: {},
+    required: [],
+  },
+};
+
+const LOOK_RECENT_VIDEO_TOOL_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'look_recent_video',
+  tags: ['read', 'snapshot'],
+  description: 'Fetch the last N seconds of screen activity from the rolling memory video buffer (as a short video clip on video-capable models like Gemini, or evenly spaced keyframe images on image-only models). Use when the user asks about something that just happened over the past several seconds (e.g. how they died in a game, what combo/action just occurred, or a fast animation).',
+  parameters: {
+    type: 'object',
+    properties: {
+      maxFrames: { type: 'integer', minimum: 2, maximum: 6, description: 'Max keyframe images when falling back on non-video models (default 5).' },
     },
     required: [],
   },
@@ -97,6 +122,8 @@ export interface CompanionBrainAssembly {
   isUserBusy?: () => boolean;
   /** Shared plugin FocusSignal bus (used by Pomodoro & future focus plugins). */
   focusBus?: FocusSignalBus;
+  /** Optional read-only screen vision & rolling video buffer controller (Phase 2B). */
+  vision?: ScreenVisionController;
   /** Optional Layer 0 auxiliary tiers RPC (decouples `#/models` from `NoticeWorld`). */
   tiers?: {
     get: () => unknown;
@@ -136,6 +163,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
   private running = false;
   private loopIdle = true;
   private proactiveTimer: ReturnType<typeof setInterval> | null = null;
+  private visionSyncTimer: ReturnType<typeof setInterval> | null = null;
   private readonly auxQueue = new BackgroundQueue();
   private lastHabitualAt: number;
   private lastBehaviorAt: number;
@@ -182,7 +210,12 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           render: () => {
             // Drop silently if preempted by user engagement before delivery!
             if (!this.running || !this.proactive.hasPendingDelivery()) return null;
-            return `[主动陪伴提示] 请直接经 pet_say 说出以下已通过禁令与防复读审核的台词（可保留你的自然语气与表情动作，但不要偏离主题或引入额外敏感话题）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`;
+            const visionHint = payload.kind === 'game_companion'
+              && this.a.vision?.getConfig().screenVisionEnabled
+              && this.a.vision?.getConfig().proactiveAttachVisual
+              ? '（你已开启屏幕视觉，可先调用 look_screen 或 look_recent_video 看一眼当前画面再自然搭话）'
+              : '';
+            return `[主动陪伴提示] 请直接经 pet_say 说出以下已通过禁令与防复读审核的台词${visionHint}（可保留你的自然语气与表情动作，但不要偏离主题或引入额外敏感话题）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`;
           },
         }, { trigger: 'flush' });
         // Deferred commit: cooldown & anti-repeat are recorded ONLY when `pet_say` actually succeeds!
@@ -265,6 +298,15 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       for (const u of userUtterances) {
         this.onUserMessage(u.text, u.source, false);
       }
+      // Inject compact 1-line foreground context when enabled & not in strict privacyMode
+      if (this.a.vision?.getConfig().foregroundContextEnabled && !this.proactive.getConfig().privacyMode) {
+        const sc = this.proactive.assessCurrentScene();
+        if (sc.processName || sc.title) {
+          const sceneText = sc.scene === 'entertainment_game' ? '游戏/娱乐' : sc.scene === 'deep_work' ? '工作/专注' : sc.scene === 'away' ? '离席' : '日常';
+          const appLabel = [sc.title, sc.processName ? `(${sc.processName})` : ''].filter(Boolean).join(' ');
+          injectInternal(`[当前前台] ${appLabel} · 场景：${sceneText}${sc.gamepadActive ? ' · 手柄活跃' : ''}`, 'foreground_context');
+        }
+      }
       // Inject passive recall hint ONCE for this real user batch (bounded <= 350ms for embedding)
       const latest = userUtterances[userUtterances.length - 1]!.text;
       const hint = await this.memory.buildPassiveTurnHint(latest, Date.now(), 350).catch(() => null);
@@ -322,7 +364,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
   }
 
   tools(): ToolDef[] {
-    return [
+    const out: ToolDef[] = [
       {
         ...RECALL_MEMORY_TOOL_DECL,
         handler: async (args) => {
@@ -333,6 +375,76 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         },
       },
     ];
+    const vision = this.a.vision;
+    if (vision?.getConfig().screenVisionEnabled) {
+      out.push({
+        ...LOOK_SCREEN_TOOL_DECL,
+        handler: async () => {
+          const privacy = this.proactive.getConfig().privacyMode;
+          const winInfo = this.a.readForegroundWindow
+            ? this.a.readForegroundWindow(!privacy)
+            : { title: privacy ? null : (this.a.readActivitySummary?.() ?? null), processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+          const res = await vision.captureScreen(winInfo, privacy);
+          if (!res.ok || !res.bytes) {
+            return { text: res.error ?? '未能获取当前屏幕截图', failed: true };
+          }
+          const fg = [winInfo.title, winInfo.processName ? `(${winInfo.processName})` : ''].filter(Boolean).join(' ');
+          const text = `已截取当前屏幕（${res.width ?? '?'}×${res.height ?? '?'}）${fg ? `，前台窗口：${fg}` : ''}。`;
+          return {
+            text,
+            blobs: [{ bytes: res.bytes, mime: 'image/jpeg', name: 'screen.jpg', fallbackText: text }],
+          };
+        },
+      });
+    }
+    if (vision?.getConfig().rollingVideoEnabled) {
+      out.push({
+        ...LOOK_RECENT_VIDEO_TOOL_DECL,
+        handler: async (args) => {
+          const privacy = this.proactive.getConfig().privacyMode;
+          const winInfo = this.a.readForegroundWindow
+            ? this.a.readForegroundWindow(!privacy)
+            : { title: privacy ? null : (this.a.readActivitySummary?.() ?? null), processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+          const acceptsVideo = this.host?.modelFacts.accepts('video/webm') === true;
+          const maxFrames = typeof args.maxFrames === 'number' ? Math.max(2, Math.min(6, Math.round(args.maxFrames))) : 5;
+          const res = await vision.captureRecentReplay({
+            windowInfo: winInfo,
+            privacyMode: privacy,
+            modelAcceptsVideo: acceptsVideo,
+            maxFrames,
+          });
+          if (!res.ok) {
+            return { text: res.error ?? '未能获取最近录屏回放', failed: true };
+          }
+          const fg = [winInfo.title, winInfo.processName ? `(${winInfo.processName})` : ''].filter(Boolean).join(' ');
+          if (res.mode === 'video' && res.videoBytes) {
+            const text = `已附加最近约 ${res.durationSec ?? 15} 秒的屏幕视频回放${fg ? `（前台：${fg}）` : ''}。`;
+            return {
+              text,
+              blobs: [{
+                bytes: res.videoBytes,
+                mime: res.videoMime || 'video/webm',
+                name: 'recent-screen.webm',
+                fallbackText: text,
+              }],
+            };
+          }
+          const frames = res.frames ?? [];
+          const timeline = frames.map((f) => (f.offsetSec === 0 ? '刚刚' : `${f.offsetSec}秒前`)).join(' → ');
+          const text = `当前模型不支持直接传入视频，已自动抽取最近约 ${res.durationSec ?? 15} 秒内的 ${frames.length} 张连续关键帧（时间轴：${timeline}${fg ? `；前台：${fg}` : ''}）。`;
+          return {
+            text,
+            blobs: frames.map((f, idx) => ({
+              bytes: f.bytes,
+              mime: 'image/jpeg',
+              name: `frame-${idx + 1}.jpg`,
+              fallbackText: `关键帧 #${idx + 1} (${f.offsetSec}s ago)`,
+            })),
+          };
+        },
+      });
+    }
+    return out;
   }
 
   webUi(_language: Language = 'zh'): WorldWebUiDecl {
@@ -351,6 +463,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         { id: 'memory', title: '记忆工坊', getMethods: ['snapshot', 'gitHistory'] },
         { id: 'expression', title: '表达与防崩', getMethods: ['snapshot'] },
         { id: 'proactive', title: '主动陪伴', getMethods: ['status'] },
+        ...(this.a.vision ? [{ id: 'vision', title: '屏幕视觉', getMethods: ['status'] }] : []),
         ...(this.a.tiers ? [{ id: 'tiers', title: '辅助模型', getMethods: ['get'] }] : []),
       ],
       invoke: async (panel, method, args) => this.invokePanel(panel, method, args),
@@ -445,9 +558,65 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       if (method === 'status') return this.proactive.getStatus();
       if (method === 'save') {
         this.proactive.updateConfig((args[0] ?? {}) as Partial<ProactiveConfig>);
+        this.syncVisionRecorder();
         return this.proactive.getStatus();
       }
       if (method === 'triggerNow') return this.proactive.maybeTrigger({ force: true });
+      throw new Error(`no method ${method}`);
+    }
+    if (panel === 'vision' && this.a.vision) {
+      if (method === 'status') {
+        this.syncVisionRecorder();
+        return {
+          ...this.a.vision.getStatus(),
+          modelAcceptsVideo: this.host?.modelFacts.accepts('video/webm') === true,
+          privacyMode: this.proactive.getConfig().privacyMode,
+        };
+      }
+      if (method === 'save') {
+        const { toolsChanged } = this.a.vision.updateConfig((args[0] ?? {}) as Partial<ScreenVisionConfig>);
+        this.syncVisionRecorder();
+        if (toolsChanged) this.triggerReloadAsync();
+        return {
+          ...this.a.vision.getStatus(),
+          modelAcceptsVideo: this.host?.modelFacts.accepts('video/webm') === true,
+          privacyMode: this.proactive.getConfig().privacyMode,
+        };
+      }
+      if (method === 'testShot') {
+        const privacy = this.proactive.getConfig().privacyMode;
+        const winInfo = this.a.readForegroundWindow
+          ? this.a.readForegroundWindow(!privacy)
+          : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+        const res = await this.a.vision.captureScreen(winInfo, privacy);
+        return {
+          ok: res.ok,
+          width: res.width,
+          height: res.height,
+          bytes: res.bytes?.byteLength ?? 0,
+          error: res.error,
+        };
+      }
+      if (method === 'testClip') {
+        const privacy = this.proactive.getConfig().privacyMode;
+        const winInfo = this.a.readForegroundWindow
+          ? this.a.readForegroundWindow(!privacy)
+          : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+        const acceptsVideo = this.host?.modelFacts.accepts('video/webm') === true;
+        const res = await this.a.vision.captureRecentReplay({
+          windowInfo: winInfo,
+          privacyMode: privacy,
+          modelAcceptsVideo: acceptsVideo,
+        });
+        return {
+          ok: res.ok,
+          mode: res.mode,
+          durationSec: res.durationSec,
+          videoBytes: res.videoBytes?.byteLength ?? 0,
+          frameCount: res.frames?.length ?? 0,
+          error: res.error,
+        };
+      }
       throw new Error(`no method ${method}`);
     }
     if (panel === 'tiers' && this.a.tiers) {
@@ -536,10 +705,30 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     if (changed) this.triggerReloadAsync();
   }
 
+  private syncVisionRecorder(): void {
+    const vision = this.a.vision;
+    if (!vision) return;
+    const privacyMode = this.proactive.getConfig().privacyMode;
+    const sc = this.proactive.assessCurrentScene();
+    const winInfo = this.a.readForegroundWindow
+      ? this.a.readForegroundWindow(!privacyMode)
+      : { title: sc.title, processName: sc.processName, processPath: null, fullscreen: sc.fullscreen, fullscreenKind: 'none' as const };
+    vision.syncRecorderState({
+      privacyMode,
+      isAway: sc.scene === 'away',
+      windowInfo: winInfo,
+    });
+  }
+
   async start(host: WorldHost): Promise<void> {
     this.host = host;
     this.running = true;
     this.a.onActiveChange?.(this);
+    this.syncVisionRecorder();
+    this.visionSyncTimer = setInterval(() => {
+      if (this.running) this.syncVisionRecorder();
+    }, 5_000);
+    this.visionSyncTimer.unref();
     const now0 = Date.now();
     this.nextHabitualCheckAt = this.lastHabitualAt > 0 ? this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS : now0 + 5 * 60_000;
     this.nextBehaviorCheckAt = this.lastBehaviorAt > 0 ? this.lastBehaviorAt + WEEKLY_REVIEW_INTERVAL_MS : now0 + 10 * 60_000;
@@ -571,16 +760,26 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     this.a.onActiveChange?.(null);
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
     this.proactiveTimer = null;
+    if (this.visionSyncTimer) clearInterval(this.visionSyncTimer);
+    this.visionSyncTimer = null;
     this.host = null;
-    await Promise.all([this.memory.stop(), this.auxQueue.stop(), this.expression.flush(), this.proactive.flush()]);
+    await Promise.all([this.memory.stop(), this.auxQueue.stop(), this.expression.flush(), this.proactive.flush(), this.a.vision?.flush()]);
   }
 }
 
 const DESCRIBE: WorldDescribe = {
-  tools: describeTools([RECALL_MEMORY_TOOL_DECL], {
+  tools: describeTools([RECALL_MEMORY_TOOL_DECL, LOOK_SCREEN_TOOL_DECL, LOOK_RECENT_VIDEO_TOOL_DECL], {
     recall_memory: {
       zh: '按关键词或时间范围检索长期历史记忆（BM25 关键词 + 可选向量混合召回）。',
       en: 'Search long-term memory by keyword and/or time window.',
+    },
+    look_screen: {
+      zh: '只读截取当前屏幕画面并附带前台应用与窗口标题（与键鼠操控解耦）。',
+      en: 'Capture a read-only screenshot of the current screen with foreground window info.',
+    },
+    look_recent_video: {
+      zh: '从内存环形录屏缓存提取最近若干秒的视频片段（不支持视频的模型自动降级为连续关键帧）。',
+      en: 'Fetch recent screen replay clip from rolling memory video buffer (with automatic keyframe fallback).',
     },
   }),
   events: [

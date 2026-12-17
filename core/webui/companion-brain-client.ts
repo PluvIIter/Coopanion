@@ -162,11 +162,45 @@ const tiersPanel: WebUiPanel = {
   },
 };
 
+const visionPanel: WebUiPanel = {
+  mount(ctx) {
+    const card = ctx.ui.sheet({
+      title: '屏幕视觉与录屏',
+      desc: '只读按需截屏与后台内存环形录屏（与键鼠操控解耦，自动避让密码/银行等敏感窗口）。',
+    });
+    const summary = ctx.ui.msgline('正在加载屏幕视觉状态…');
+    card.body.append(jumpBar(ctx, summary, '打开「情感与记忆」配置', '#/companion'));
+    ctx.root.appendChild(card.el);
+
+    const refresh = async () => {
+      try {
+        const st = await ctx.invoke<{
+          config?: { screenVisionEnabled?: boolean; rollingVideoEnabled?: boolean; videoDurationSec?: number; videoFps?: number };
+          recorderActive?: boolean;
+          modelAcceptsVideo?: boolean;
+        }>('status');
+        if (ctx.signal.aborted) return;
+        const shot = st?.config?.screenVisionEnabled ? '按需截屏开' : '按需截屏关';
+        const rec = st?.config?.rollingVideoEnabled
+          ? (st.recorderActive ? `环形录屏运行中(${st.config.videoDurationSec ?? 15}s @ ${st.config.videoFps ?? 2}fps)` : '环形录屏已暂停')
+          : '环形录屏关';
+        const mode = st?.modelAcceptsVideo ? '原生视频直传' : '自动关键帧降级';
+        summary.textContent = `${shot} · ${rec} · 当前模型：${mode}`;
+      } catch {
+        if (!ctx.signal.aborted) summary.textContent = '屏幕视觉模块已挂载，可点击右侧按钮进入管理页。';
+      }
+    };
+    void refresh();
+    ctx.interval(() => { if (!ctx.root.ownerDocument.hidden) void refresh(); }, 10000);
+  },
+};
+
 const bundle: WebUiClientBundle = {
   panels: {
     memory: memoryPanel,
     expression: expressionPanel,
     proactive: proactivePanel,
+    vision: visionPanel,
     tiers: tiersPanel,
   },
 };

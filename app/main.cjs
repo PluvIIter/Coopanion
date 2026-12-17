@@ -244,6 +244,7 @@ if (located) {
 }
 
 const { CoreHost } = require('./core-host.cjs');
+const { createVisionCapture } = require('./vision-capture.cjs');
 const { configuredLanguage, systemLanguage, textOf } = require('./i18n/index.cjs');
 const { RELEASES_URL, canUpdate, relinkAutostart, startUpdater } = require('./updater.cjs');
 const { takeInstallerFailure } = require('./installer-events.cjs');
@@ -277,11 +278,15 @@ function dataHoldsLinks() {
 const LINKS = dataHoldsLinks();
 const PNPM_DIR = LINKS ? join(DATA, 'pnpm') : join(process.env.LOCALAPPDATA ?? app.getPath('temp'), 'Coopanion', 'pnpm');
 
+const visionCapture = createVisionCapture();
+app.on('before-quit', () => visionCapture.dispose());
+
 const core = new CoreHost({
   appRoot: APP_ROOT,
   logDir: join(userData, 'logs'),
   // the default session follows the operating system's proxy settings, PAC scripts included
   resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+  vision: visionCapture,
   env: {
     ...process.env,
     CORTICO_HOME: join(userData, 'home'),

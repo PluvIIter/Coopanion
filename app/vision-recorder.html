@@ -1,0 +1,226 @@
+<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Vision Rolling Recorder</title></head>
+<body>
+<script>
+(() => {
+  const api = window.visionRecorder;
+  if (!api) return;
+
+  let stream = null;
+  let videoEl = null;
+  let canvasEl = null;
+  let activeRecorder = null;
+  let activeChunks = [];
+  let activeStartedAt = 0;
+  let activeMime = 'video/webm';
+  let prevClip = null; // { bytesBase64, mime, durationSec, capturedAt }
+  let rotateTimer = null;
+  let frameTimer = null;
+  let keyframes = []; // [{ jpegBase64, capturedAt }]
+  let cfg = { sourceId: '', durationSec: 15, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 0.72 };
+  const MAX_VIDEO_BYTES = 8 * 1024 * 1024;
+  const MAX_KEYFRAMES = 6;
+
+  function pickMime() {
+    const candidates = [
+      'video/webm;codecs=vp9',
+      'video/webm;codecs=vp8',
+      'video/webm',
+    ];
+    for (const m of candidates) {
+      if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) return m;
+    }
+    return 'video/webm';
+  }
+
+  async function blobToBase64(blob) {
+    const buf = await blob.arrayBuffer();
+    if (buf.byteLength > MAX_VIDEO_BYTES) return null;
+    const bytes = new Uint8Array(buf);
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+
+  function grabKeyframe() {
+    if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return;
+    if (!canvasEl) canvasEl = document.createElement('canvas');
+    const scale = Math.min(1, cfg.maxWidth / videoEl.videoWidth, cfg.maxHeight / videoEl.videoHeight);
+    canvasEl.width = Math.max(160, Math.round(videoEl.videoWidth * scale));
+    canvasEl.height = Math.max(90, Math.round(videoEl.videoHeight * scale));
+    const ctx = canvasEl.getContext('2d');
+    if (!ctx) return;
+    ctx.drawImage(videoEl, 0, 0, canvasEl.width, canvasEl.height);
+    const dataUrl = canvasEl.toDataURL('image/jpeg', cfg.jpegQuality);
+    const idx = dataUrl.indexOf(',');
+    if (idx <= 0) return;
+    keyframes.push({ jpegBase64: dataUrl.slice(idx + 1), capturedAt: Date.now() });
+    while (keyframes.length > MAX_KEYFRAMES) keyframes.shift();
+  }
+
+  function stopStreamAndTimers() {
+    if (rotateTimer) { clearInterval(rotateTimer); rotateTimer = null; }
+    if (frameTimer) { clearInterval(frameTimer); frameTimer = null; }
+    if (activeRecorder && activeRecorder.state !== 'inactive') {
+      try { activeRecorder.stop(); } catch {}
+    }
+    activeRecorder = null;
+    activeChunks = [];
+    if (stream) {
+      for (const t of stream.getTracks()) { try { t.stop(); } catch {} }
+      stream = null;
+    }
+    if (videoEl) {
+      try { videoEl.srcObject = null; } catch {}
+      videoEl = null;
+    }
+    keyframes = [];
+    prevClip = null;
+  }
+
+  function finishActiveSegment() {
+    return new Promise((resolve) => {
+      if (!activeRecorder || activeRecorder.state === 'inactive') {
+        resolve(null);
+        return;
+      }
+      const rec = activeRecorder;
+      const chunks = activeChunks;
+      const started = activeStartedAt;
+      const mime = activeMime;
+      activeRecorder = null;
+      activeChunks = [];
+      rec.onstop = async () => {
+        try {
+          if (!chunks.length) { resolve(null); return; }
+          const blob = new Blob(chunks, { type: mime });
+          const b64 = await blobToBase64(blob);
+          if (!b64) { resolve(null); return; }
+          const dur = Math.max(1, Math.round((Date.now() - started) / 1000));
+          resolve({ bytesBase64: b64, mime: 'video/webm', durationSec: dur, capturedAt: Date.now() });
+        } catch {
+          resolve(null);
+        }
+      };
+      try { rec.stop(); } catch { resolve(null); }
+    });
+  }
+
+  function startSegment() {
+    if (!stream) return;
+    activeMime = pickMime();
+    activeChunks = [];
+    activeStartedAt = Date.now();
+    try {
+      const rec = new MediaRecorder(stream, {
+        mimeType: activeMime,
+        videoBitsPerSecond: Math.max(250_000, Math.min(1_200_000, cfg.fps * 220_000)),
+      });
+      rec.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) activeChunks.push(ev.data);
+      };
+      rec.start(1000);
+      activeRecorder = rec;
+    } catch (err) {
+      api.reportState({ running: false, error: String(err) });
+    }
+  }
+
+  async function rotateSegment() {
+    const done = await finishActiveSegment();
+    if (done) prevClip = done;
+    if (stream) startSegment();
+  }
+
+  async function applyConfig(next) {
+    stopStreamAndTimers();
+    if (!next || !next.enabled || !next.sourceId) {
+      api.reportState({ running: false });
+      return;
+    }
+    cfg = {
+      sourceId: next.sourceId,
+      durationSec: Math.max(10, Math.min(30, Number(next.durationSec) || 15)),
+      fps: Math.max(1, Math.min(5, Number(next.fps) || 2)),
+      maxWidth: Math.max(640, Math.min(1920, Number(next.maxWidth) || 1280)),
+      maxHeight: Math.max(360, Math.min(1080, Number(next.maxHeight) || 720)),
+      jpegQuality: Math.max(0.4, Math.min(0.95, (Number(next.jpegQuality) || 75) / 100)),
+    };
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: {
+          mandatory: {
+            chromeMediaSource: 'desktop',
+            chromeMediaSourceId: cfg.sourceId,
+            maxWidth: cfg.maxWidth,
+            maxHeight: cfg.maxHeight,
+            maxFrameRate: cfg.fps,
+          },
+        },
+      });
+      videoEl = document.createElement('video');
+      videoEl.muted = true;
+      videoEl.srcObject = stream;
+      await videoEl.play();
+      startSegment();
+      grabKeyframe();
+      const frameStepMs = Math.max(2000, Math.round((cfg.durationSec * 1000) / 5));
+      frameTimer = setInterval(grabKeyframe, frameStepMs);
+      rotateTimer = setInterval(() => void rotateSegment(), cfg.durationSec * 1000);
+      api.reportState({ running: true });
+    } catch (err) {
+      stopStreamAndTimers();
+      api.reportState({ running: false, error: String(err) });
+    }
+  }
+
+  api.onConfig((next) => { void applyConfig(next); });
+
+  api.onCaptureClip(async (req) => {
+    try {
+      grabKeyframe();
+      const now = Date.now();
+      const maxFrames = Math.max(1, Math.min(MAX_KEYFRAMES, Number(req.maxFrames) || 5));
+      const frames = keyframes.slice(-maxFrames).map((f) => ({
+        jpegBase64: f.jpegBase64,
+        offsetSec: Math.max(0, Math.round((now - f.capturedAt) / 1000)),
+      }));
+
+      let video = null;
+      if (req.wantVideo && stream) {
+        const elapsedSec = activeRecorder ? (now - activeStartedAt) / 1000 : 0;
+        if (activeRecorder && elapsedSec >= Math.max(3, cfg.durationSec * 0.35)) {
+          video = await finishActiveSegment();
+          if (video) prevClip = video;
+          startSegment();
+        } else if (prevClip && now - prevClip.capturedAt <= cfg.durationSec * 2500) {
+          video = prevClip;
+        } else if (activeRecorder) {
+          video = await finishActiveSegment();
+          if (video) prevClip = video;
+          startSegment();
+        }
+      }
+
+      if (!video && frames.length === 0) {
+        api.replyClip(req.id, { ok: false, error: '环形录屏缓冲尚未就绪，请等待 2–3 秒后重试' });
+        return;
+      }
+      api.replyClip(req.id, {
+        ok: true,
+        ...(video ? { videoBase64: video.bytesBase64, videoMime: video.mime, durationSec: video.durationSec } : {}),
+        frames,
+      });
+    } catch (err) {
+      api.replyClip(req.id, { ok: false, error: String(err) });
+    }
+  });
+})();
+</script>
+</body>
+</html>
