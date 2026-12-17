@@ -1,5 +1,14 @@
 /**
- * Resilient OpenAI-compatible auxiliary LLM & Embedding client.
+ * Resilient auxiliary LLM & Embedding client.
+ *
+ * Architecture:
+ * - When a chat tier is in `inherit` mode and a native `primaryInvoker` (Cortico's `ProviderRegistry`)
+ *   is attached, requests run directly through Cortico's active provider — natively supporting ALL 14
+ *   providers (Anthropic Claude, Google Gemini, ChatGPT OAuth, Zhipu GLM Responses, DeepSeek, OpenAI,
+ *   etc.) AND native `thinking` controls.
+ * - When a chat tier is in `custom` mode (or standalone without Cortico), requests run via an
+ *   OpenAI-compatible `/chat/completions` client that honors `thinking` (`reasoning_effort` with
+ *   automatic graceful fallback if upstream rejects the field).
  *
  * Hard invariants:
  * 1. Every chat call MUST specify `maxCompletionTokens` and `timeoutMs` (compile-time required).
@@ -8,7 +17,15 @@
  * 4. `chatJson()` and `embed()` degrade gracefully to `null` when disabled, unconfigured, or failing.
  */
 import { extractJson, stripThinkingBlocks, truncateToTokens } from './budget.ts';
-import type { ChatTierName, ResolvedChatEndpoint, ResolvedEmbeddingEndpoint, TierName, TierSettingsStore } from './tiers.ts';
+import type {
+  ChatTierDraftOverride,
+  ChatTierName,
+  EmbeddingTierDraftOverride,
+  ResolvedChatEndpoint,
+  ResolvedEmbeddingEndpoint,
+  TierName,
+  TierSettingsStore,
+} from './tiers.ts';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -26,6 +43,8 @@ export interface ChatCompletionOptions {
   maxMessageInputTokens?: number;
   /** Request JSON output when supported (`response_format: { type: 'json_object' }`). */
   jsonMode?: boolean;
+  /** Per-call thinking override (e.g. deep merge/introspection); defaults to tier's `thinking` setting. */
+  thinking?: boolean;
   signal?: AbortSignal;
 }
 
@@ -35,6 +54,21 @@ export interface ChatCompletionResult {
   promptTokens: number;
   completionTokens: number;
 }
+
+export interface PrimaryChatRequest {
+  tier: ChatTierName;
+  messages: readonly ChatMessage[];
+  maxCompletionTokens: number;
+  timeoutMs: number;
+  thinking: boolean;
+  jsonMode?: boolean;
+  /** True for connectivity probes so rate-limited providers fail fast instead of sleeping on retry. */
+  diagnostic?: boolean;
+  signal?: AbortSignal;
+}
+
+/** Native multi-provider bridge (backed by Cortico's `ProviderRegistry` in production). */
+export type PrimaryLlmInvoker = (req: PrimaryChatRequest) => Promise<ChatCompletionResult>;
 
 export interface EmbeddingOptions {
   texts: readonly string[];
@@ -50,6 +84,11 @@ export interface ConnectivityResult {
   dimensions?: number;
   dimensionsMismatch?: boolean;
   error?: string;
+}
+
+export interface TestConnectivityOptions {
+  timeoutMs?: number;
+  draft?: ChatTierDraftOverride | EmbeddingTierDraftOverride;
 }
 
 interface BreakerState {
@@ -88,6 +127,8 @@ export function dotProduct(a: Float32Array, b: Float32Array): number {
 
 export interface AuxiliaryClientDeps {
   store: TierSettingsStore;
+  /** Optional native Cortico primary provider invoker for `inherit` mode (supports all 14 providers + thinking). */
+  primaryInvoker?: PrimaryLlmInvoker;
   fetchImpl?: typeof fetch;
   now?: () => number;
   failureThreshold?: number;
@@ -172,11 +213,14 @@ export class AuxiliaryModelClient {
     return headers;
   }
 
-  /** Executes a budgeted, timeout-bounded OpenAI-compatible chat completion. Returns `null` if unconfigured or breaker open. */
+  /** Executes a budgeted, timeout-bounded chat completion. Returns `null` if unconfigured or breaker open. */
   async chat(opts: ChatCompletionOptions): Promise<ChatCompletionResult | null> {
     const ep = this.deps.store.resolveChat(opts.tier);
     if (!ep) return null;
-    this.syncEndpointKey(opts.tier, `${ep.baseUrl}|${ep.model}|${ep.apiKey.length}`);
+    this.syncEndpointKey(
+      opts.tier,
+      `${ep.source}|${ep.providerName ?? ''}|${ep.baseUrl ?? ''}|${ep.model}|${(ep.apiKey ?? '').length}`,
+    );
     if (!this.tryAcquire(opts.tier)) return null;
     return this.chatWithEndpoint(opts.tier, ep, opts);
   }
@@ -196,47 +240,94 @@ export class AuxiliaryModelClient {
     tier: ChatTierName,
     ep: ResolvedChatEndpoint,
     opts: ChatCompletionOptions,
+    controls: { updateBreaker?: boolean; diagnostic?: boolean } = {},
   ): Promise<ChatCompletionResult | null> {
+    const updateBreaker = controls.updateBreaker !== false;
     const maxMsgTokens = opts.maxMessageInputTokens ?? 4000;
-    const messages = opts.messages.map((m) => ({
+    const messages: ChatMessage[] = opts.messages.map((m) => ({
       role: m.role,
       content: m.role === 'system' ? m.content : truncateToTokens(m.content, maxMsgTokens),
     }));
+    const useThinking = opts.thinking ?? ep.thinking;
 
-    const buildBody = (useLegacyMaxTokens: boolean): Record<string, unknown> => {
+    // Native Cortico multi-provider delegation for `inherit` mode (supports Claude/Gemini/ChatGPT OAuth/GLM/etc.)
+    if (ep.source === 'inherit' && this.deps.primaryInvoker) {
+      const signal = this.combineSignals(opts.timeoutMs, opts.signal);
+      try {
+        const res = await this.deps.primaryInvoker({
+          tier,
+          messages,
+          maxCompletionTokens: Math.max(16, opts.maxCompletionTokens),
+          timeoutMs: opts.timeoutMs,
+          thinking: useThinking,
+          jsonMode: opts.jsonMode,
+          diagnostic: controls.diagnostic,
+          signal,
+        });
+        if (updateBreaker) this.recordSuccess(tier);
+        return {
+          ...res,
+          text: stripThinkingBlocks(res.text),
+        };
+      } catch (err) {
+        if (opts.signal?.aborted) {
+          if (updateBreaker) this.releaseProbeOnAbort(tier);
+          return null;
+        }
+        if (updateBreaker) this.recordFailure(tier);
+        throw err;
+      }
+    }
+
+    if (!ep.baseUrl) {
+      if (updateBreaker) this.releaseProbeOnAbort(tier);
+      return null;
+    }
+
+    const buildBody = (flags: { useLegacyMaxTokens: boolean; sendReasoning: boolean }): Record<string, unknown> => {
       const body: Record<string, unknown> = {
         model: ep.model,
         messages,
         stream: false,
       };
-      if (useLegacyMaxTokens) body.max_tokens = Math.max(16, opts.maxCompletionTokens);
+      if (flags.useLegacyMaxTokens) body.max_tokens = Math.max(16, opts.maxCompletionTokens);
       else body.max_completion_tokens = Math.max(16, opts.maxCompletionTokens);
       if (opts.jsonMode) body.response_format = { type: 'json_object' };
+      if (flags.sendReasoning && useThinking) {
+        body.reasoning_effort = 'medium';
+      }
       return body;
     };
 
     const startedAt = this.now();
     const url = `${ep.baseUrl}/chat/completions`;
-    const run = async (useLegacyMaxTokens: boolean) => {
+    const run = async (flags: { useLegacyMaxTokens: boolean; sendReasoning: boolean }) => {
       const remaining = Math.max(500, opts.timeoutMs - (this.now() - startedAt));
       return this.fetchImpl(url, {
         method: 'POST',
-        headers: this.headersFor(ep.apiKey),
-        body: JSON.stringify(buildBody(useLegacyMaxTokens)),
+        headers: this.headersFor(ep.apiKey ?? ''),
+        body: JSON.stringify(buildBody(flags)),
         signal: this.combineSignals(remaining, opts.signal),
       });
     };
 
     try {
-      let res = await run(false);
-      // Only retry with legacy `max_tokens` when upstream specifically rejects `max_completion_tokens`
-      if (res.status === 400) {
+      const flags = { useLegacyMaxTokens: false, sendReasoning: useThinking };
+      let res = await run(flags);
+      // Gracefully fall back if an OpenAI-compatible gateway rejects `max_completion_tokens` or `reasoning_effort`
+      for (let retry = 0; retry < 2 && res.status === 400; retry += 1) {
         const errText = await res.text().catch(() => '');
-        if (/max_completion_tokens/i.test(errText)) {
-          res = await run(true);
-        } else {
-          throw new Error(`HTTP 400: ${errText.slice(0, 200)}`);
+        if (!flags.useLegacyMaxTokens && /max_completion_tokens/i.test(errText)) {
+          flags.useLegacyMaxTokens = true;
+          res = await run(flags);
+          continue;
         }
+        if (flags.sendReasoning && /reasoning_effort|reasoning/i.test(errText)) {
+          flags.sendReasoning = false;
+          res = await run(flags);
+          continue;
+        }
+        throw new Error(`HTTP 400: ${errText.slice(0, 200)}`);
       }
       if (!res.ok) {
         const body = await res.text().catch(() => '');
@@ -248,7 +339,7 @@ export class AuxiliaryModelClient {
         usage?: { prompt_tokens?: number; completion_tokens?: number };
       };
       const rawText = data.choices?.[0]?.message?.content ?? '';
-      this.recordSuccess(tier);
+      if (updateBreaker) this.recordSuccess(tier);
       return {
         text: stripThinkingBlocks(rawText),
         model: data.model ?? ep.model,
@@ -257,10 +348,10 @@ export class AuxiliaryModelClient {
       };
     } catch (err) {
       if (opts.signal?.aborted) {
-        this.releaseProbeOnAbort(tier);
+        if (updateBreaker) this.releaseProbeOnAbort(tier);
         return null;
       }
-      this.recordFailure(tier);
+      if (updateBreaker) this.recordFailure(tier);
       throw err;
     }
   }
@@ -290,6 +381,7 @@ export class AuxiliaryModelClient {
   private async embedWithEndpoint(
     ep: ResolvedEmbeddingEndpoint,
     opts: EmbeddingOptions,
+    updateBreaker = true,
   ): Promise<Float32Array[] | null> {
     const maxTokens = opts.maxTextTokens ?? 1024;
     const input = opts.texts.map((t) => truncateToTokens(t, maxTokens) || ' ');
@@ -318,39 +410,47 @@ export class AuxiliaryModelClient {
         }
         return l2Normalize(r.embedding);
       });
-      this.recordSuccess('embedding');
+      if (updateBreaker) this.recordSuccess('embedding');
       return vectors;
     } catch (err) {
       if (opts.signal?.aborted) {
-        this.releaseProbeOnAbort('embedding');
+        if (updateBreaker) this.releaseProbeOnAbort('embedding');
         return null;
       }
-      this.recordFailure('embedding');
+      if (updateBreaker) this.recordFailure('embedding');
       throw err;
     }
   }
 
-  /** Tests connectivity for any tier (chat or embedding), returning latency & dimension diagnostics. */
-  async testConnectivity(tier: TierName, timeoutMs = 15_000): Promise<ConnectivityResult> {
+  /** Tests connectivity for any tier (unsaved `draft` probes are strictly isolated from live circuit breakers). */
+  async testConnectivity(
+    tier: TierName,
+    timeoutOrOpts: number | TestConnectivityOptions = 15_000,
+  ): Promise<ConnectivityResult> {
+    const opts: TestConnectivityOptions = typeof timeoutOrOpts === 'number'
+      ? { timeoutMs: timeoutOrOpts }
+      : timeoutOrOpts;
+    const timeoutMs = opts.timeoutMs ?? 15_000;
+    const isDraftProbe = opts.draft !== undefined;
     const t0 = this.now();
-    this.resetBreaker(tier);
+    if (!isDraftProbe) this.resetBreaker(tier);
     try {
       if (tier === 'embedding') {
-        const ep = this.deps.store.resolveEmbedding();
-        if (!ep) return { ok: false, latencyMs: 0, error: '向量模型未启用或未填写地址与模型名' };
-        const vecs = await this.embedWithEndpoint(ep, { texts: ['ping'], timeoutMs });
+        const ep = this.deps.store.resolveEmbedding(opts.draft as EmbeddingTierDraftOverride | undefined);
+        if (!ep) return { ok: false, latencyMs: 0, error: '向量模型未启用或接口地址/模型名未填写完整' };
+        const vecs = await this.embedWithEndpoint(ep, { texts: ['ping'], timeoutMs }, !isDraftProbe);
         const dims = vecs?.[0]?.length ?? 0;
         const mismatch = ep.dimensions !== null && dims > 0 && dims !== ep.dimensions;
         return { ok: dims > 0, latencyMs: this.now() - t0, model: ep.model, dimensions: dims, dimensionsMismatch: mismatch };
       }
-      const ep = this.deps.store.resolveChat(tier);
-      if (!ep) return { ok: false, latencyMs: 0, error: '未配置可用的对话模型端点' };
+      const ep = this.deps.store.resolveChat(tier, opts.draft as ChatTierDraftOverride | undefined);
+      if (!ep) return { ok: false, latencyMs: 0, error: '未配置可用的对话模型端点（请检查主模型密钥或自定义接口）' };
       const res = await this.chatWithEndpoint(tier, ep, {
         tier,
         messages: [{ role: 'user', content: 'Reply with OK.' }],
         maxCompletionTokens: 64,
         timeoutMs,
-      });
+      }, { updateBreaker: !isDraftProbe, diagnostic: true });
       return { ok: !!res, latencyMs: this.now() - t0, model: res?.model ?? ep.model };
     } catch (err) {
       return { ok: false, latencyMs: this.now() - t0, error: err instanceof Error ? err.message : String(err) };

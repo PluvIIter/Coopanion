@@ -19,13 +19,29 @@
  * Cortico is staged at build time and the bots are not part of its module paths, so the base class is
  * passed in: the app loads it from the staged Cortico (`companion.ts`), the tests from vendor/cortico.
  */
-import { execFileSync } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import type { EventEnvelope, SessionOpeningReason, ToolDef, WorldLifecycleEvent } from 'cortico/core/types.ts';
+import type { EventEnvelope, IncompleteTurnContext, SessionOpeningReason, ToolDef, ToolTag, WorldLifecycleEvent } from 'cortico/core/types.ts';
 import { readTextFile } from 'cortico/core/util.ts';
 import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts';
-import type { GitAuthor, WorkspaceGit } from '../vendor/cortico/bots/cormini/persona/workspaceGit.ts';
+import type { CommitInfo, GitAuthor, WorkspaceGit } from '../vendor/cortico/bots/cormini/persona/workspaceGit.ts';
+
+/** Decoupled hook contract fulfilled by `CompanionBrainWorld` via Cortico's native Persona lifecycle. */
+export interface CompanionBrainBridge {
+  readonly isRunning: boolean;
+  /** Called once per delivered event batch inside `Persona.onDelivery`, before the batch enters context. */
+  handleDelivery(
+    events: readonly EventEnvelope[],
+    injectInternal: (text: string, kind?: string) => void,
+  ): Promise<void>;
+  /** Validates `pet_say` text during a proactive batch BEFORE display; returns rejection reason or null. */
+  validateProactiveSpeech(script: string): string | null;
+  /** Called ONLY after `pet_say` succeeds without `failed: true`. */
+  onAssistantSpeechDelivered(script: string): void;
+  /** Called when a turn or batch ends to reset per-batch proactive state cleanly. */
+  onBatchOrTurnEnded(): void;
+}
 
 /** The workspace file that goes into the prefix as Coo's notes on the person. */
 export const PARTNER_FILE = 'PARTNER.md';
@@ -160,6 +176,17 @@ export function coopanionPersona(Base: typeof Cormini) {
   return class CoopanionPersona extends Base {
     /** Commits wait for the one before: Git's index takes one writer, and a turn often writes several files. */
     private commits: Promise<unknown> = Promise.resolve();
+    private brainProvider: (() => CompanionBrainBridge | null) | null = null;
+
+    /** Attaches the companion brain bridge cleanly using native Persona hooks (zero Core monkey-patching). */
+    setBrainBridge(provider: () => CompanionBrainBridge | null): void {
+      this.brainProvider = provider;
+    }
+
+    private activeBrain(): CompanionBrainBridge | null {
+      const b = this.brainProvider?.() ?? null;
+      return b && b.isRunning ? b : null;
+    }
 
     private get git(): WorkspaceGit {
       return this.memory.git;
@@ -177,6 +204,66 @@ export function coopanionPersona(Base: typeof Cormini) {
       const run = () => this.git.commitAllAsync(message, AUTHOR_APP);
       this.commits = this.commits.then(run, run);
       return this.commits.then(() => undefined, () => undefined);
+    }
+
+    /** Lists recent Git commits/snapshots for the Memory Workshop history view. */
+    listGitSnapshots(limit = 30): { available: boolean; commits: CommitInfo[]; tags: Array<{ name: string; hash: string; date: string; message: string }> } {
+      if (!this.git.available() || !this.git.isRepo()) {
+        return { available: false, commits: [], tags: [] };
+      }
+      try {
+        return {
+          available: true,
+          commits: this.git.log({ limit }),
+          tags: this.git.listTags(),
+        };
+      } catch {
+        return { available: false, commits: [], tags: [] };
+      }
+    }
+
+    /** Rolls the workspace back to any Git commit or tag safely (async, exact tree restore, reversible linear commit). */
+    async rollbackGitSnapshot(rev: string): Promise<{ ok: boolean; hash?: string; error?: string }> {
+      if (!this.git.available() || !this.git.isRepo()) {
+        return { ok: false, error: '当前环境未启用 Git 版本快照' };
+      }
+      const cleanRev = rev.trim();
+      if (!cleanRev || cleanRev.startsWith('-') || !/^[\w./\-~^{}@\u4e00-\u9fff]+$/.test(cleanRev)) {
+        return { ok: false, error: `无效的版本标识：${rev}` };
+      }
+      const runGitAsync = (args: string[]): Promise<string> => new Promise((resolve, reject) => {
+        const env = Object.fromEntries(Object.entries(process.env)
+          .filter(([k]) => !/^GIT_(DIR|WORK_TREE|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|COMMON_DIR|PREFIX)$/i.test(k)));
+        execFile('git', ['-C', this.memoryDir, '-c', 'safe.directory=*', '-c', 'core.quotepath=false', ...args], {
+          cwd: this.memoryDir,
+          env,
+          encoding: 'utf8',
+          maxBuffer: 4 * 1024 * 1024,
+        }, (err, stdout) => {
+          if (err) reject(err);
+          else resolve(stdout);
+        });
+      });
+
+      let out: { ok: boolean; hash?: string; error?: string } = { ok: false, error: '回滚未执行' };
+      const run = async () => {
+        try {
+          // Verify revision resolves to a real commit without buffering diff output
+          const targetCommit = (await runGitAsync(['rev-parse', '--verify', `${cleanRev}^{commit}`])).trim();
+          // Snapshot any uncommitted edits before restoring so nothing is silently lost
+          await this.git.commitAllAsync('Pre-rollback automatic safety snapshot', AUTHOR_APP);
+          // Exact tree restore (also removes tracked files added after `targetCommit`) while preserving linear history
+          await runGitAsync(['read-tree', '--reset', '-u', targetCommit]);
+          await this.git.commitAllAsync(`Rollback workspace to ${cleanRev}`, AUTHOR_APP);
+          const head = (await runGitAsync(['rev-parse', '--short', 'HEAD'])).trim() || targetCommit.slice(0, 8);
+          out = { ok: true, hash: head };
+        } catch (err) {
+          out = { ok: false, error: err instanceof Error ? err.message : String(err) };
+        }
+      };
+      this.commits = this.commits.then(run, run);
+      await this.commits;
+      return out;
     }
 
     protected override partnerDocFile(): string {
@@ -231,6 +318,54 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
 
     protected override tools(): ToolDef[] {
       return super.tools().map((t) => (WRITES[t.name] ? this.committed(t, WRITES[t.name]!) : t));
+    }
+
+    /**
+     * Native Cortico tool hook: wraps `pet_say` to enforce proactive anti-bypass checks BEFORE
+     * speech display and to record assistant speech / confirm proactive delivery ONLY on success.
+     */
+    protected override ioTools(tag?: ToolTag): ToolDef[] {
+      return super.ioTools(tag).map((t) => {
+        if (t.name !== 'pet_say') return t;
+        const orig = t.handler;
+        return {
+          ...t,
+          handler: async (args, ctx) => {
+            const brain = this.activeBrain();
+            const script = typeof args.script === 'string' ? args.script : '';
+            if (brain && script.trim()) {
+              const blockedReason = brain.validateProactiveSpeech(script);
+              if (blockedReason) {
+                return { text: blockedReason, failed: true as const };
+              }
+            }
+            const out = await orig(args, ctx);
+            const failed = typeof out === 'object' && out !== null && out.failed === true;
+            if (!failed && brain && script.trim()) {
+              brain.onAssistantSpeechDelivered(script);
+            }
+            return out;
+          },
+        };
+      });
+    }
+
+    override async onDelivery(ctx: { events: EventEnvelope[] }): Promise<void> {
+      super.onDelivery(ctx);
+      const brain = this.activeBrain();
+      if (brain && this.core) {
+        const core = this.core;
+        await brain.handleDelivery(ctx.events, (text, kind) => core.injectInternal(text, kind));
+      }
+    }
+
+    override onBatchEnd(): void {
+      super.onBatchEnd();
+      this.activeBrain()?.onBatchOrTurnEnded();
+    }
+
+    onTurnEnded(_context?: IncompleteTurnContext): void {
+      this.activeBrain()?.onBatchOrTurnEnded();
     }
 
     /** The tool, committing the workspace after each call that succeeded. */

@@ -81,7 +81,7 @@ export interface NoticeAssembly {
   tiers?: {
     get(): unknown;
     save(patch: unknown): unknown;
-    test(tier: unknown): Promise<unknown>;
+    test(tier: unknown, draft?: unknown): Promise<unknown>;
   };
   /** Its name when Core assembles the Worlds, in the app language of that moment (core/i18n `noticeLabel`). */
   label: () => string;
@@ -468,7 +468,7 @@ export class NoticeWorld implements World {
     if (panel === 'tiers' && this.a.tiers) {
       if (method === 'get') return this.a.tiers.get();
       if (method === 'save') return this.a.tiers.save(args[0]);
-      if (method === 'test') return this.a.tiers.test(args[0]);
+      if (method === 'test') return this.a.tiers.test(args[0], args[1]);
       throw new Error(`no method ${method}`);
     }
     if (panel !== 'alarms') throw new Error(`no panel ${panel}`);

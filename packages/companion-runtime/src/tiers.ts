@@ -3,7 +3,8 @@
  *
  * Tiers:
  * - `memory`: background fact extraction, reflection synthesis, persona merge & weekly introspection.
- *   Defaults to `inherit` (reuses the active chat endpoint) so zero extra setup is needed.
+ *   Defaults to `inherit` (delegates directly to Cortico's active provider — works for ALL 14 providers
+ *   including Anthropic Claude, Google Gemini, ChatGPT OAuth, Zhipu GLM Responses, DeepSeek, OpenAI, etc.).
  * - `recognition`: fast lightweight classifier/reranker/directive checks. Defaults to `inherit`.
  * - `embedding`: strictly optional remote OpenAI-compatible `/embeddings` endpoint.
  *   Disabled by default -> pure BM25 keyword recall with zero local embedding model bloat.
@@ -39,11 +40,14 @@ export interface CompanionTiersSettings {
 }
 
 export interface ResolvedChatEndpoint {
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-  thinking: boolean;
   source: 'inherit' | 'custom';
+  model: string;
+  thinking: boolean;
+  /** Present for `custom` endpoints (and optional OpenAI-compatible `inherit` fallback in standalone tests). */
+  baseUrl?: string;
+  apiKey?: string;
+  providerKind?: string;
+  providerName?: string;
 }
 
 export interface ResolvedEmbeddingEndpoint {
@@ -54,9 +58,32 @@ export interface ResolvedEmbeddingEndpoint {
 }
 
 export interface PrimaryChatProviderSnapshot {
-  baseUrl: string;
+  /** Whether the active primary provider is ready (signed in / has key + model selected). Defaults to true when model is non-empty. */
+  available?: boolean;
   model: string;
-  apiKey: string;
+  providerName?: string;
+  kind?: string;
+  /** Optional direct OpenAI-compatible baseUrl/apiKey for standalone (non-Cortico) fallback. */
+  baseUrl?: string;
+  apiKey?: string;
+}
+
+export interface ChatTierDraftOverride {
+  mode?: 'inherit' | 'custom';
+  baseUrl?: string;
+  model?: string;
+  thinking?: boolean;
+  apiKey?: string;
+  clearApiKey?: boolean;
+}
+
+export interface EmbeddingTierDraftOverride {
+  enabled?: boolean;
+  baseUrl?: string;
+  model?: string;
+  dimensions?: number | null;
+  apiKey?: string;
+  clearApiKey?: boolean;
 }
 
 const SECRET_ENV_KEYS: Record<TierName, string> = {
@@ -147,6 +174,12 @@ function sanitizeEmbeddingTier(raw: unknown, fallback: EmbeddingTierSettings): E
 }
 
 export interface TierPublicView {
+  primary: {
+    available: boolean;
+    model: string;
+    kind: string;
+    providerName: string;
+  };
   memory: ChatTierSettings & { hasApiKey: boolean };
   recognition: ChatTierSettings & { hasApiKey: boolean };
   embedding: EmbeddingTierSettings & { hasApiKey: boolean };
@@ -229,7 +262,15 @@ export class TierSettingsStore {
   }
 
   getPublicView(): TierPublicView {
+    const p = this.readPrimary?.();
+    const available = !!p && p.available !== false && Boolean(p.model?.trim());
     return {
+      primary: {
+        available,
+        model: p?.model?.trim() ?? '',
+        kind: p?.kind ?? '',
+        providerName: p?.providerName ?? '',
+      },
       memory: { ...this.settings.memory, hasApiKey: this.getSecret('memory').length > 0 },
       recognition: { ...this.settings.recognition, hasApiKey: this.getSecret('recognition').length > 0 },
       embedding: { ...this.settings.embedding, hasApiKey: this.getSecret('embedding').length > 0 },
@@ -237,11 +278,10 @@ export class TierSettingsStore {
   }
 
   update(patch: {
-    memory?: Partial<ChatTierSettings> & { apiKey?: string; clearApiKey?: boolean };
-    recognition?: Partial<ChatTierSettings> & { apiKey?: string; clearApiKey?: boolean };
-    embedding?: Partial<EmbeddingTierSettings> & { apiKey?: string; clearApiKey?: boolean };
+    memory?: ChatTierDraftOverride;
+    recognition?: ChatTierDraftOverride;
+    embedding?: EmbeddingTierDraftOverride;
   }): TierPublicView {
-    // Validate any provided non-empty baseUrl explicitly so user gets clear feedback instead of silent wipe
     for (const key of ['memory', 'recognition', 'embedding'] as const) {
       const p = patch[key];
       if (p && typeof p.baseUrl === 'string' && p.baseUrl.trim() && !sanitizeBaseUrl(p.baseUrl)) {
@@ -256,7 +296,6 @@ export class TierSettingsStore {
       embedding: patch.embedding ? sanitizeEmbeddingTier({ ...this.settings.embedding, ...patch.embedding }, this.settings.embedding) : { ...this.settings.embedding },
     };
 
-    // Persist before mutating in-memory state so disk & memory never diverge on write failure
     atomicWriteFile(this.configFile, `${JSON.stringify(next, null, 2)}\n`);
     this.settings = next;
 
@@ -279,40 +318,55 @@ export class TierSettingsStore {
     return () => { this.listeners.delete(listener); };
   }
 
-  /** Resolves an auxiliary chat tier to a runnable endpoint, or `null` if unconfigured. */
-  resolveChat(tier: ChatTierName): ResolvedChatEndpoint | null {
-    const cfg = this.settings[tier];
+  /** Resolves an auxiliary chat tier to a runnable endpoint (supports optional unsaved draft for connectivity probes). */
+  resolveChat(tier: ChatTierName, draft?: ChatTierDraftOverride): ResolvedChatEndpoint | null {
+    const baseCfg = this.settings[tier];
+    const cfg = draft ? sanitizeChatTier({ ...baseCfg, ...draft }, baseCfg) : baseCfg;
     if (cfg.mode === 'custom') {
+      if (draft?.baseUrl && draft.baseUrl.trim() && !sanitizeBaseUrl(draft.baseUrl)) {
+        return null;
+      }
       if (!cfg.baseUrl || !cfg.model) return null;
+      const apiKey = draft?.clearApiKey
+        ? ''
+        : (typeof draft?.apiKey === 'string' && draft.apiKey.trim() ? sanitizeSecret(draft.apiKey) : this.getSecret(tier));
       return {
+        source: 'custom',
         baseUrl: cfg.baseUrl,
         model: cfg.model,
-        apiKey: this.getSecret(tier),
+        apiKey,
         thinking: cfg.thinking,
-        source: 'custom',
       };
     }
     const primary = this.readPrimary?.();
-    if (!primary || !primary.baseUrl || !primary.model) return null;
-    const clean = sanitizeBaseUrl(primary.baseUrl);
-    if (!clean) return null;
+    if (!primary || primary.available === false || !primary.model?.trim()) return null;
+    const cleanUrl = primary.baseUrl ? sanitizeBaseUrl(primary.baseUrl) : undefined;
     return {
-      baseUrl: clean,
-      model: primary.model,
-      apiKey: primary.apiKey,
-      thinking: cfg.thinking,
       source: 'inherit',
+      model: primary.model.trim(),
+      thinking: cfg.thinking,
+      ...(cleanUrl ? { baseUrl: cleanUrl } : {}),
+      ...(primary.apiKey !== undefined ? { apiKey: primary.apiKey } : {}),
+      ...(primary.kind ? { providerKind: primary.kind } : {}),
+      ...(primary.providerName ? { providerName: primary.providerName } : {}),
     };
   }
 
-  /** Resolves the optional remote embedding endpoint, or `null` when disabled/incomplete. */
-  resolveEmbedding(): ResolvedEmbeddingEndpoint | null {
-    const cfg = this.settings.embedding;
+  /** Resolves the optional remote embedding endpoint (supports optional unsaved draft for connectivity probes). */
+  resolveEmbedding(draft?: EmbeddingTierDraftOverride): ResolvedEmbeddingEndpoint | null {
+    const baseCfg = this.settings.embedding;
+    if (draft?.baseUrl && draft.baseUrl.trim() && !sanitizeBaseUrl(draft.baseUrl)) {
+      return null;
+    }
+    const cfg = draft ? sanitizeEmbeddingTier({ ...baseCfg, ...draft }, baseCfg) : baseCfg;
     if (!cfg.enabled || !cfg.baseUrl || !cfg.model) return null;
+    const apiKey = draft?.clearApiKey
+      ? ''
+      : (typeof draft?.apiKey === 'string' && draft.apiKey.trim() ? sanitizeSecret(draft.apiKey) : this.getSecret('embedding'));
     return {
       baseUrl: cfg.baseUrl,
       model: cfg.model,
-      apiKey: this.getSecret('embedding'),
+      apiKey,
       dimensions: cfg.dimensions,
     };
   }

@@ -2,7 +2,7 @@
  * Domain types for the four-layer scientific memory engine (`packages/companion-memory`).
  *
  * Layers:
- * 1. Journal (`journal.ndjson`): append-only chronological log (never dumped whole into prompts).
+ * 1. Journal (`journal.ndjson`): append-only chronological log with monotonic `seq` (never dumped whole into prompts).
  * 2. Facts (`facts.json` + `facts_archive.json`): atomic observations tagged by source (`user` vs `ai_disclosure`).
  * 3. Pinned Facts (`pinned_facts.json`): high-priority items (explicit remember, dated plans, health/safety,
  *    identity changes, AI promises) with bounded TTL (3/14/90/365 days) and revision counters.
@@ -19,6 +19,8 @@ export type ReflectionStatus = 'pending' | 'confirmed' | 'promoted' | 'denied' |
 
 export interface JournalRow {
   id: string;
+  /** Strictly monotonic sequence number across trims & restarts (1, 2, 3, ...). */
+  seq: number;
   ts: string;
   role: 'user' | 'assistant';
   text: string;
@@ -120,14 +122,28 @@ export interface ContradictionItem {
 }
 
 export interface MemoryCursors {
-  /** Index of the last journal row processed by Stage 1 fact extraction. */
-  lastExtractedJournalIndex: number;
+  /** Monotonic `seq` of the last journal row processed by Stage 1 fact extraction. */
+  lastExtractedSeq: number;
+  /** Next monotonic `seq` to assign on journal append. */
+  nextJournalSeq: number;
+  /** Legacy index kept only for migrating pre-seq cursors.json files. */
+  lastExtractedJournalIndex?: number;
   /** User turns accumulated since last extraction (participation gate counter). */
   pendingUserTurns: number;
   /** Timestamp of last reflection synthesis pass. */
   lastSynthesisAt: string | null;
   /** Timestamp of last weekly introspection pass. */
   lastIntrospectionAt: string | null;
+  /** Timestamp of last periodic rebuttal scan pass. */
+  lastRebuttalScanAt: string | null;
+}
+
+export interface OutboxEntry {
+  id: string;
+  op: 'stage1_facts' | 'synthesis' | 'promotion' | 'introspection';
+  ts: string;
+  status: 'pending' | 'done';
+  payload?: Record<string, unknown>;
 }
 
 export interface RecallHit {
@@ -177,6 +193,9 @@ export interface MemoryWorkshopSnapshot {
     activeReflections: number;
     activePersona: number;
     openContradictions: number;
+    lastSynthesisAt: string | null;
+    lastIntrospectionAt: string | null;
+    lastRebuttalScanAt: string | null;
   };
   pinned: PinnedFactRecord[];
   persona: PersonaEntry[];

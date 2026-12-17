@@ -184,4 +184,71 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
 
     await engine.stop();
   });
+
+  it('preserves trailing engaged assistant replies & monotonic seq cursors across 2000-row trims, and prevents pinned arbitration fallthrough', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-mem-r1-'));
+    dirs.push(dir);
+    const seenTranscripts: string[] = [];
+    let callCount = 0;
+
+    const fakeFetch = (async (_url: unknown, init?: { body?: string }) => {
+      callCount += 1;
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: string }> };
+      const userPrompt = body.messages?.[1]?.content ?? '';
+      if (userPrompt.includes('对话记录')) {
+        seenTranscripts.push(userPrompt);
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                facts: [{
+                  text: '我答应周五提醒对方买咖啡豆',
+                  source: 'ai_disclosure',
+                  importance: 4,
+                  pin: { category: 'promise', lifetimeDays: 14 },
+                }],
+              }),
+            },
+          }],
+        }), { status: 200 });
+      }
+      // Return `replace` WITHOUT targetId — MUST NOT fall through to duplicate `add`!
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ action: 'replace', targetId: '', newText: 'bad' }) } }],
+      }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const tiers = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const client = new AuxiliaryModelClient({ store: tiers, fetchImpl: fakeFetch });
+    const engine = new MemoryEngine({ engineDir: join(dir, 'engine'), client });
+    engine.store.setConfig({ extractEveryUserTurns: 9999 });
+
+    // Seed an existing live pin so arbitration runs
+    await engine.applyWorkshopAction({ type: 'addPinned', text: '已有常驻事项', category: 'explicit', lifetimeDays: 14 });
+    expect(engine.store.getLivePinned()).toHaveLength(1);
+
+    // Fill > 2000 rows to force ring-buffer trim
+    for (let i = 0; i < 2005; i++) {
+      engine.store.appendJournal({ id: `old_${i}`, ts: '2026-12-01T00:00:00Z', role: 'user', text: `历史消息 ${i}`, source: 't', engaged: true });
+    }
+    const afterTrimSeq = engine.store.getJournal().at(-1)!.seq;
+    engine.store.saveCursors({ ...engine.store.getCursors(), lastExtractedSeq: afterTrimSeq });
+
+    // Add [user, engaged assistant promise]
+    engine.recordUserTurn('周五记得提醒我买咖啡豆', 'desktop-pet.message');
+    engine.recordAssistantTurn('好的，我答应你周五上午一定提醒你买咖啡豆！', 'pet_say', true);
+
+    await engine.runMaintenanceSerialized();
+    expect(callCount).toBeGreaterThanOrEqual(2);
+    // Trailing engaged assistant reply MUST be included in Stage 1 transcript!
+    expect(seenTranscripts[0]).toContain('我答应你周五上午一定提醒你买咖啡豆');
+    // Arbitration with missing targetId MUST NOT fall through to duplicate pin!
+    expect(engine.store.getLivePinned()).toHaveLength(1);
+
+    // Cursor tracks monotonic seq > 2005 even though in-memory journal length is capped at 2000
+    expect(engine.store.getCursors().lastExtractedSeq).toBe(afterTrimSeq + 2);
+    expect(engine.store.getJournal().length).toBeLessThanOrEqual(2000);
+
+    await engine.stop();
+  });
 });

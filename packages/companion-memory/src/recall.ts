@@ -140,12 +140,14 @@ async function computeVectorScores(
   query: string,
   docs: readonly PoolDoc[],
   client: AuxiliaryModelClient | null,
+  timeoutMs = 4_000,
+  signal?: AbortSignal,
 ): Promise<Map<string, number>> {
   const scores = new Map<string, number>();
   if (!client || !client.hasEmbedding()) return scores;
   const withVecs = docs.filter((d) => d.embedding && d.embedding.length > 0);
   if (withVecs.length === 0) return scores;
-  const qVecs = await client.embed({ texts: [query], timeoutMs: 4_000 });
+  const qVecs = await client.embed({ texts: [query], timeoutMs, signal });
   const qVec = qVecs?.[0];
   if (!qVec) return scores;
   for (const d of withVecs) {
@@ -289,6 +291,7 @@ export class PassiveRecallTracker {
     renderedIds: ReadonlySet<string>,
     client: AuxiliaryModelClient | null,
     nowMs = Date.now(),
+    maxEmbeddingWaitMs = 350,
   ): Promise<RecallHit[]> {
     const query = userMessage.trim();
     if (query.length < 4) return [];
@@ -300,7 +303,20 @@ export class PassiveRecallTracker {
     const byId = new Map(pool.map((d) => [d.id, d]));
     const bm25 = scoreBm25(query, pool);
     const rare = matchRareTerms(query, pool, 2);
-    const vecMap = await computeVectorScores(query, pool, client);
+    // Tight latency cap with real AbortController so slow remote embeddings cancel cleanly
+    // without tripping the global embedding circuit breaker.
+    let vecMap = new Map<string, number>();
+    if (maxEmbeddingWaitMs > 0 && client?.hasEmbedding()) {
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), maxEmbeddingWaitMs);
+      try {
+        vecMap = await computeVectorScores(query, pool, client, Math.max(4_000, maxEmbeddingWaitMs * 4), ac.signal);
+      } catch {
+        vecMap = new Map();
+      } finally {
+        clearTimeout(timer);
+      }
+    }
     const hasVec = vecMap.size > 0;
 
     const chosen: Array<{ id: string; score: number }> = [];

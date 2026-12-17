@@ -50,10 +50,12 @@ import { announceDataDir, consumeBootFlags } from 'cortico/boot.ts';
 import type { WakeBus } from 'cortico/core/bus.ts';
 import { getByPath, type ConfigGroup } from 'cortico/core/config-schema.ts';
 import { LANGUAGES, LANGUAGE_NAMES, isLanguage, type Language } from 'cortico/core/language.ts';
-import { GenerationError } from 'cortico/core/generation.ts';
+import { GenerationError, type ResponseClient } from 'cortico/core/generation.ts';
 import { secretReader } from 'cortico/core/secrets.ts';
 import type { Core } from 'cortico/core/core.ts';
-import type { CoreConfig } from 'cortico/core/types.ts';
+import type { CoreConfig, ModelSpec } from 'cortico/core/types.ts';
+import { itemText, message } from 'cortico/protocol/open-responses/context.ts';
+import { responseRequest } from 'cortico/protocol/open-responses/context-helpers.ts';
 import { loadDeployment } from 'cortico/deploy.ts';
 import { loadExtensions } from 'cortico/extensions.ts';
 import { deploymentRoot, providersRoot, repoRoot } from 'cortico/paths.ts';
@@ -70,7 +72,7 @@ import { NOTICE_ID, noticeDefinition, type NoticeWorld } from './notice.ts';
 import {
   COMPANION_BRAIN_ID,
   companionBrainDefinition,
-  installCompanionMiddleware,
+  wrapResponseClientForSlop,
   type CompanionBrainWorld,
 } from './companion-world.ts';
 import { coreText } from './i18n/index.ts';
@@ -81,7 +83,15 @@ import { coopanionPersona, type CoopanionPersona } from './persona.ts';
 import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts';
 import type { contextStageConfigGroup } from '../vendor/cortico/bots/cormini/persona/config.ts';
 import type { CorminiConfig } from '../vendor/cortico/bots/cormini/index.ts';
-import { AuxiliaryModelClient, TierSettingsStore, type PrimaryChatProviderSnapshot, type TierName } from 'companion-runtime';
+import {
+  AuxiliaryModelClient,
+  TierSettingsStore,
+  type ChatTierDraftOverride,
+  type EmbeddingTierDraftOverride,
+  type PrimaryChatProviderSnapshot,
+  type PrimaryLlmInvoker,
+  type TierName,
+} from 'companion-runtime';
 import { setManualProxy } from './system-proxy.ts';
 import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
 
@@ -94,16 +104,57 @@ function hasKey(config: CoreConfig): boolean {
   return secretReader(join(providersRoot(), config.activeProvider, '.env'))(entry.secret) !== '';
 }
 
-/** Resolves the currently active primary chat provider (OpenAI-compatible only) so auxiliary tiers can inherit it. */
+/** Resolves ANY active Cortico primary provider (Claude, Gemini, ChatGPT OAuth, GLM, DeepSeek, OpenAI, etc.). */
 function readPrimaryProvider(config: CoreConfig | null): PrimaryChatProviderSnapshot | null {
   if (!config) return null;
   const entry = config.providers[config.activeProvider];
-  if (!entry || !entry.baseUrl || !entry.spec?.model) return null;
-  if (entry.kind === CHATGPT_PROVIDER.id) return null;
-  // Native Anthropic / Gemini wire endpoints do not serve OpenAI `/chat/completions`
-  if (/anthropic|generativelanguage\.googleapis\.com/i.test(entry.baseUrl)) return null;
-  const apiKey = entry.secret ? secretReader(join(providersRoot(), config.activeProvider, '.env'))(entry.secret) : '';
-  return { baseUrl: entry.baseUrl, model: entry.spec.model, apiKey };
+  if (!entry || !entry.spec?.model) return null;
+  return {
+    available: hasKey(config),
+    model: entry.spec.model,
+    kind: entry.kind,
+    providerName: config.activeProvider,
+    ...(entry.baseUrl ? { baseUrl: entry.baseUrl } : {}),
+  };
+}
+
+/** Native multi-provider bridge for `inherit` auxiliary tiers via Cortico's own `ProviderRegistry`. */
+function createPrimaryLlmInvoker(getCore: () => Core<CoreConfig> | null): PrimaryLlmInvoker {
+  return async (req) => {
+    const c = getCore();
+    if (!c) throw new Error('Core 尚未就绪');
+    const { name } = c.activeProviderEntry();
+    const baseSpec = c.activeSpec();
+    const spec: ModelSpec = {
+      model: baseSpec.model,
+      thinking: req.thinking,
+      ...(req.thinking ? { reasoningEffort: baseSpec.reasoningEffort ?? 'low' } : {}),
+      maxTokens: req.maxCompletionTokens,
+    };
+    const context = req.messages.map((m) => message(m.role, m.content));
+    const request = responseRequest(spec, context, []);
+    const bound = c.providers.bind(name);
+    const generation = await bound.respond(request, {
+      signal: req.signal,
+      context,
+      nativeSpec: spec,
+      role: `companion-aux.${req.tier}`,
+      ...(req.diagnostic ? { diagnostic: true } : {}),
+      onEvent: () => {},
+    });
+    const text = generation.response.output
+      .filter((item) => item.type === 'message')
+      .map((item) => itemText(item))
+      .join('')
+      .trim();
+    const lastAttempt = generation.attempts.at(-1);
+    return {
+      text,
+      model: generation.response.model || spec.model,
+      promptTokens: lastAttempt?.meters.input ?? 0,
+      completionTokens: lastAttempt?.meters.output ?? 0,
+    };
+  };
 }
 
 /** The app's version, as the Electron main process passes it; `dev` in a development run. */
@@ -421,13 +472,21 @@ export async function main(): Promise<void> {
   const deployDir = join(home, DEPLOYMENT);
   let resolvedMemoryDir: string | null = null;
   const tierStore = new TierSettingsStore(deployDir, () => readPrimaryProvider(config));
-  const auxClient = new AuxiliaryModelClient({ store: tierStore });
+  const auxClient = new AuxiliaryModelClient({
+    store: tierStore,
+    primaryInvoker: createPrimaryLlmInvoker(() => core),
+  });
   const COMPANION_BRAIN = companionBrainDefinition({
     deployDir,
     getWorkspaceDir: () => resolvedMemoryDir,
     client: auxClient,
-    canDeliverProactive: () => !(bus?.isPaused() ?? true) && (pet as DesktopPetWorld | null)?.petState().connected === true,
+    canDeliverProactive: () =>
+      !(bus?.isPaused() ?? true)
+      && (core ? core.isWorldVisible(COMPANION_BRAIN_ID) : true)
+      && (pet as DesktopPetWorld | null)?.petState().connected === true,
     onSnapshotWritten: (msg) => coo?.commitProjection(msg),
+    listGitSnapshots: () => coo?.listGitSnapshots(30) ?? { available: false, commits: [], tags: [] },
+    rollbackGitSnapshot: (rev) => coo?.rollbackGitSnapshot(rev) ?? Promise.resolve({ ok: false, error: '工作区尚未初始化' }),
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     onActiveChange: (world) => { brain = world; },
   });
@@ -445,11 +504,14 @@ export async function main(): Promise<void> {
     tiers: {
       get: () => tierStore.getPublicView(),
       save: (patch) => tierStore.update((patch && typeof patch === 'object' ? patch : {}) as Parameters<TierSettingsStore['update']>[0]),
-      test: (tier) => {
+      test: (tier, draft) => {
         if (tier !== 'memory' && tier !== 'recognition' && tier !== 'embedding') {
           throw new Error(`未知的模型槽位: ${String(tier)}`);
         }
-        return auxClient.testConnectivity(tier as TierName);
+        const draftObj = draft && typeof draft === 'object'
+          ? (draft as ChatTierDraftOverride | EmbeddingTierDraftOverride)
+          : undefined;
+        return auxClient.testConnectivity(tier as TierName, { draft: draftObj });
       },
     },
     label: () => coreText(language()).noticeLabel,
@@ -493,9 +555,15 @@ export async function main(): Promise<void> {
         tickDelayMs: () => (cfg.tick.intervalMinutes === null ? null : cfg.tick.intervalMinutes * 60_000),
       });
       persona.snapshot(APP_VERSION);
+      persona.setBrainBridge(() => brain);
       coo = persona;
+      const primaryLlm: ResponseClient = {
+        bind: () => core!.providers.bind(core!.activeProviderEntry().name),
+        respond: (request, options) => core!.providers.bind(core!.activeProviderEntry().name).respond(request, options),
+      };
       return {
         persona,
+        llm: wrapResponseClientForSlop(primaryLlm, () => brain),
         onStart: () => persona.startRhythm(),
         onStop: () => persona.stopRhythm(),
         webUi: {
@@ -542,7 +610,15 @@ export async function main(): Promise<void> {
   const bot = createBot(loaded, definition, { extensions });
   bus = bot.core.bus;
   core = bot.core;
-  installCompanionMiddleware(bot.core, () => brain);
+  const syncLivePrefix = () => {
+    brain?.syncRenderedPrefix(bot.core.isWorldVisible(COMPANION_BRAIN_ID));
+  };
+  bot.core.session.onAppend((rec) => {
+    if (rec.item.type === 'message' && rec.item.role === 'system') syncLivePrefix();
+  });
+  bot.core.session.onReset((records) => {
+    if (records.some((r) => r.item.type === 'message' && r.item.role === 'system')) syncLivePrefix();
+  });
   hintFailures(bot.core, loaded.config, () => pet);
   delete process.env.COOPANION_CORE_EXIT;
   // without a key every model call fails: hold events until the home page saves one and resumes

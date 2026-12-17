@@ -52,27 +52,28 @@ export async function runStage1Extraction(
   nowIso = new Date().toISOString(),
 ): Promise<{ addedFacts: FactRecord[]; pinnedChanged: boolean }> {
   const cfg = store.getConfig();
-  if (!cfg.enabled) return { addedFacts: [], pinnedChanged: false };
+  if (!cfg.enabled || signal?.aborted) return { addedFacts: [], pinnedChanged: false };
 
   const cursors = store.getCursors();
   const journal = store.getJournal();
-  const startIdx = Math.min(cursors.lastExtractedJournalIndex, journal.length);
-  const journalEnd = journal.length;
-  const rawSlice = journal.slice(startIdx, journalEnd);
+  // Monotonic `seq` slicing: completely immune to 2000-row ring-buffer trims & concurrent appends
+  const rawSlice = journal.filter((r) => r.seq > cursors.lastExtractedSeq);
   if (rawSlice.length === 0) return { addedFacts: [], pinnedChanged: false };
+  const lastSnapSeq = rawSlice[rawSlice.length - 1]!.seq;
 
-  // Participation gate: find first & last engaged user turn and trim leading/trailing unengaged AI turns
+  // Participation gate: require at least one engaged user turn in the window; once confirmed,
+  // keep ALL engaged rows (both leading assistant replies from the prior turn and trailing replies)
+  // so no engaged assistant promise is ever dropped across batch boundaries!
   const firstUser = rawSlice.findIndex((r) => r.role === 'user' && r.engaged);
   if (firstUser < 0) {
-    const fresh = store.getCursors();
-    store.saveCursors({ ...fresh, lastExtractedJournalIndex: Math.max(fresh.lastExtractedJournalIndex, journalEnd) });
+    // Only advance past unengaged rows; preserve engaged assistant replies waiting for the next user turn
+    if (rawSlice.every((r) => !r.engaged)) {
+      const fresh = store.getCursors();
+      store.saveCursors({ ...fresh, lastExtractedSeq: Math.max(fresh.lastExtractedSeq, lastSnapSeq) });
+    }
     return { addedFacts: [], pinnedChanged: false };
   }
-  let lastUser = rawSlice.length - 1;
-  while (lastUser > firstUser && !(rawSlice[lastUser]!.role === 'user' && rawSlice[lastUser]!.engaged)) {
-    lastUser -= 1;
-  }
-  const slice = rawSlice.slice(firstUser, lastUser + 1).filter((r) => r.engaged);
+  const slice = rawSlice.filter((r) => r.engaged);
   const processedUserTurns = slice.filter((r) => r.role === 'user').length;
 
   const transcript = formatTranscriptWindow(slice);
@@ -106,7 +107,7 @@ export async function runStage1Extraction(
     signal,
   });
 
-  if (!parsed || !Array.isArray(parsed.facts)) {
+  if (signal?.aborted || !parsed || !Array.isArray(parsed.facts)) {
     return { addedFacts: [], pinnedChanged: false };
   }
 
@@ -121,9 +122,11 @@ export async function runStage1Extraction(
   const vecs = rawTexts.length > 0 && client.hasEmbedding()
     ? await client.embed({ texts: rawTexts, timeoutMs: 8_000, signal })
     : null;
+  if (signal?.aborted) return { addedFacts: [], pinnedChanged: false };
   let vecIdx = 0;
 
   for (const item of parsed.facts) {
+    if (signal?.aborted) break;
     const text = typeof item?.text === 'string' ? truncateToTokens(item.text.trim(), 120) : '';
     if (text.length < 2) continue;
     const vec = vecs?.[vecIdx++];
@@ -168,19 +171,20 @@ export async function runStage1Extraction(
     }
   }
 
+  if (signal?.aborted) return { addedFacts, pinnedChanged };
   if (addedFacts.length > 0) {
     store.saveFacts(`Extract ${addedFacts.length} memory facts`);
   }
-  // Advance cursor strictly to the snapshotted `journalEnd` and preserve concurrent user turns!
+  // Advance cursor strictly by monotonic `seq` and preserve any concurrent user turns!
   const freshCursors = store.getCursors();
   store.saveCursors({
     ...freshCursors,
-    lastExtractedJournalIndex: Math.max(freshCursors.lastExtractedJournalIndex, journalEnd),
+    lastExtractedSeq: Math.max(freshCursors.lastExtractedSeq, lastSnapSeq),
     pendingUserTurns: Math.max(0, freshCursors.pendingUserTurns - processedUserTurns),
   });
 
   // Stage 2: map newly extracted user facts to evidence signals on existing reflections/persona
-  if (cfg.powerfulMemory && addedFacts.some((f) => f.source === 'user')) {
+  if (!signal?.aborted && cfg.powerfulMemory && addedFacts.some((f) => f.source === 'user')) {
     await runStage2EvidenceSignals(store, client, addedFacts.filter((f) => f.source === 'user'), nowIso, signal);
   }
 
@@ -252,11 +256,12 @@ async function arbitratePinnedFact(
     signal,
   });
 
-  if (!decision || !decision.action) return false;
+  if (signal?.aborted || !decision || !decision.action) return false;
   const action = decision.action;
   if (action === 'reject') return false;
 
-  if ((action === 'replace' || action === 'renew' || action === 'remove') && decision?.targetId) {
+  if (action === 'replace' || action === 'renew' || action === 'remove') {
+    if (!decision.targetId) return false;
     const target = pinned.find((p) => p.id === decision.targetId);
     if (!target || revSnapshot.get(target.id) !== target.rev) return false;
     if (action === 'remove') {
@@ -279,9 +284,13 @@ async function arbitratePinnedFact(
     return true;
   }
 
-  // Cap live pinned items at 20 (evict oldest expiring if full)
-  if (live.length >= 20) {
-    const oldest = [...live].sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))[0];
+  // Only explicit `add` inserts a new pinned item — unknown actions never fall through into duplicates
+  if (action !== 'add') return false;
+
+  // Re-read fresh live pinned list after async LLM call before enforcing the 20-item cap
+  const freshLive = store.getLivePinned(Date.parse(nowIso));
+  if (freshLive.length >= 20) {
+    const oldest = [...freshLive].sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))[0];
     if (oldest) { oldest.expiresAt = nowIso; oldest.rev += 1; }
   }
   pinned.push({
@@ -336,7 +345,7 @@ async function runStage2EvidenceSignals(
     signal,
   });
 
-  if (!parsed?.signals?.length) return;
+  if (signal?.aborted || !parsed?.signals?.length) return;
   let refChanged = false;
   let personaChanged = false;
 
@@ -417,7 +426,7 @@ export async function runReflectionSynthesis(
     signal,
   });
 
-  if (!parsed || !Array.isArray(parsed.reflections)) return [];
+  if (signal?.aborted || !parsed || !Array.isArray(parsed.reflections)) return [];
 
   const byId = new Map(batch.map((f) => [f.id, f]));
   const created: ReflectionRecord[] = [];
@@ -430,6 +439,7 @@ export async function runReflectionSynthesis(
   const vecs = candidateTexts.length > 0 && client.hasEmbedding()
     ? await client.embed({ texts: candidateTexts, timeoutMs: 8_000, signal })
     : null;
+  if (signal?.aborted) return [];
   let vIdx = 0;
 
   for (const item of parsed.reflections.slice(0, 3)) {
@@ -472,25 +482,28 @@ export async function runReflectionSynthesis(
     created.push(rec);
   }
 
-  // Mark batch facts absorbed and archive old absorbed facts (stripping unused embeddings)
+  // Mark batch facts absorbed and archive old absorbed facts in chronological order (stripping unused embeddings)
   for (const f of batch) f.absorbedBy = batchId;
   const archive = store.getFactsArchive();
   const kept: FactRecord[] = [];
+  const toArchive: FactRecord[] = [];
   let absorbedSeen = 0;
   for (let i = facts.length - 1; i >= 0; i--) {
     const f = facts[i]!;
     if (f.absorbedBy && absorbedSeen >= 40) {
       const { embedding: _dropVec, ...stripped } = f;
-      archive.push({ ...stripped, archived: true });
+      toArchive.push({ ...stripped, archived: true });
     } else {
       if (f.absorbedBy) absorbedSeen += 1;
       kept.push(f);
     }
   }
   kept.reverse();
+  toArchive.reverse();
+  if (toArchive.length > 0) archive.push(...toArchive);
   facts.splice(0, facts.length, ...kept);
 
-  store.saveFacts();
+  store.saveFacts(undefined, { archiveChanged: toArchive.length > 0 });
   store.saveReflections(`Synthesize ${created.length} memory reflections`);
   store.saveCursors({ ...store.getCursors(), lastSynthesisAt: nowIso });
   return created;
@@ -504,7 +517,7 @@ export async function runPersonaPromotion(
   nowIso = new Date().toISOString(),
 ): Promise<number> {
   const cfg = store.getConfig();
-  if (!cfg.enabled) return 0;
+  if (!cfg.enabled || signal?.aborted) return 0;
 
   const nowMs = Date.parse(nowIso);
   const eligible = store.getReflections().filter((r) => {
@@ -519,6 +532,7 @@ export async function runPersonaPromotion(
   let reflectionsMutated = false;
 
   for (const ref of eligible.slice(0, 3)) {
+    if (signal?.aborted) break;
     if (ref.permanentlySuppressed || ref.status !== 'confirmed') continue;
     const existingSameEntity = persona.filter((p) => !p.archived && !p.permanentlySuppressed && p.entity === ref.entity);
 
@@ -570,8 +584,8 @@ export async function runPersonaPromotion(
       signal,
     });
 
-    // Re-check suppression after async LLM call; do NOT default failed LLM calls to destructive create
-    if (!decision?.action || ref.permanentlySuppressed || ref.status !== 'confirmed') continue;
+    // Re-check abort & suppression after async LLM call; do NOT default failed LLM calls to destructive create
+    if (signal?.aborted || !decision?.action || ref.permanentlySuppressed || ref.status !== 'confirmed') continue;
     const action = decision.action;
     if (action === 'reject') {
       ref.status = 'archived';
@@ -607,6 +621,7 @@ export async function runPersonaPromotion(
         target.versionHistory.push({ text: target.text, replacedAt: nowIso, reason: decision.reason });
         if (target.versionHistory.length > 8) target.versionHistory.splice(0, target.versionHistory.length - 8);
         target.text = nextText;
+        delete target.embedding; // Clear stale pre-merge vector
         applyReinforcement(target, 0.8, nowIso);
         target.updatedAt = nowIso;
         ref.status = 'promoted';

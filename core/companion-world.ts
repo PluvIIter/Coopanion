@@ -1,38 +1,40 @@
 /**
- * `companion-brain` World & LLM Middleware:
+ * `companion-brain` World & Native Cortico Bridge:
  * Cleanly integrates Layer 1 (`companion-memory`), Layer 2 (`companion-expression`),
- * and Layer 3 (`companion-proactive`) into Cortico without tangling Core internals.
+ * and Layer 3 (`companion-proactive`) using Cortico's NATIVE extension points:
  *
- * Cortico protocol contracts honored:
- * - Declares `promptDocs` with `role: 'envPrompt'` so `renderWorldEnvPrompt()` injects
- *   Pinned Facts, Persona, Reflections, Directives, Habitual Avoid List, and Behavior Notes
- *   into the real system prefix.
- * - Rewrites BOTH `request.input` AND `options.context` (which Cortico's native & responses
- *   transports prioritize) non-destructively (promptOnly).
- * - Scans BOTH `external_event_frame` (`function_call_output`) and `role: 'user'` items for
- *   the latest user utterance, and appends passive memory hints as a protocol-safe `role: 'user'`
- *   message (compatible with DeepSeek/Qwen/Anthropic/Gemini/Responses without invalidating KV cache).
- * - Deduplicates `bus.push` by `event.cursor` and respects `World` start/stop lifecycle.
+ * - `Persona.systemSegments()` -> commits rendered prefix IDs ONLY when the real session prefix builds
+ *   (so WebUI read-only prompt inspection never corrupts `lastRenderedIds`).
+ * - `Persona.onDelivery(ctx)` -> observes deduplicated user messages (excluding dismissed `pet_ask`),
+ *   user touches, and proactive batches, AND injects passive memory hints ONCE per real user batch
+ *   via `core.injectInternal(hint, 'memory_hint')` (zero `bus.push` monkey-patching, zero consecutive
+ *   `user` 400s, zero broken `roundReasoning()`, zero multi-round duplicate injection, <=350ms cap).
+ * - `Persona.ioTools()` (`pet_say` wrapper) -> validates proactive speech against user directives &
+ *   anti-repeat BEFORE display (anti-bypass) and records assistant speech / confirms proactive delivery
+ *   ONLY when `pet_say` actually succeeds (zero `toolLog.write` monkey-patching).
+ * - `wrapResponseClientForSlop()` -> single-purpose, synchronous, non-destructive assistant-only
+ *   SlopFilter decorator (never inserts `user` items or modifies `reasoning`).
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { Core } from 'cortico/core/core.ts';
-import type { CoreConfig, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
+import type { ResponseClient } from 'cortico/core/generation.ts';
+import type { EventEnvelope, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
-import { message, type ContextRecord } from 'cortico/protocol/open-responses/context.ts';
+import type { ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
 import { BackgroundQueue, type AuxiliaryModelClient } from 'companion-runtime';
 import { ExpressionGuard, type ExpressionConfig } from 'companion-expression';
 import { MemoryEngine, type WorkshopAction } from 'companion-memory';
 import { ProactiveEngine, type ProactiveConfig } from 'companion-proactive';
+import type { CompanionBrainBridge } from './persona.ts';
 
 export const COMPANION_BRAIN_ID = 'companion-brain';
 
 const ENV_PROMPT_PATH = fileURLToPath(new URL('./companion-brain-env.md', import.meta.url));
 const PROACTIVE_TICK_MS = 60_000;
-const REVIEW_INTERVAL_MS = 24 * 3600_000;
-const MAX_SEEN_CURSORS = 512;
+/** Weekly behavior & memory introspection cadence (7 days). */
+const WEEKLY_REVIEW_INTERVAL_MS = 7 * 24 * 3600_000;
 
 export const RECALL_MEMORY_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   name: 'recall_memory',
@@ -49,6 +51,12 @@ export const RECALL_MEMORY_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   },
 };
 
+export interface GitSnapshotHistoryView {
+  available: boolean;
+  commits: Array<{ hash: string; fullHash: string; author: string; date: string; message: string }>;
+  tags: Array<{ name: string; hash: string; date: string; message: string }>;
+}
+
 export interface CompanionBrainAssembly {
   deployDir: string;
   /** Lazy resolver returning `loaded.memoryDir` so snapshot/constitution/Git always target the exact same directory. */
@@ -58,14 +66,38 @@ export interface CompanionBrainAssembly {
   canDeliverProactive?: () => boolean;
   /** Optional Git auto-commit callback for `MEMORY_SNAPSHOT.md`. */
   onSnapshotWritten?: (message: string) => void | Promise<void>;
+  /** Optional Git history & rollback delegates from `CoopanionPersona`. */
+  listGitSnapshots?: () => GitSnapshotHistoryView;
+  rollbackGitSnapshot?: (rev: string) => Promise<{ ok: boolean; hash?: string; error?: string }>;
   /** Reloads Cortico's system prefix after durable memory/expression updates. */
   reloadPrefix: () => Promise<void>;
   /** Optional desktop activity summary (called ONLY when proactive privacyMode is false). */
   readActivitySummary?: () => string | null;
+  /** Optional fullscreen application/game detector. */
+  isFullscreenActive?: () => boolean;
+  /** Optional user typing/recording busy detector. */
+  isUserBusy?: () => boolean;
   onActiveChange?: (world: CompanionBrainWorld | null) => void;
 }
 
-export class CompanionBrainWorld implements World {
+/** Extracts clean text from a desktop-pet user event line (`[HH:MM] [typed] 伙伴:实际内容`). */
+export function extractUserEventText(raw: string): string {
+  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!;
+    if (!/\[(?:voice|typed|answer)\]/i.test(line)) continue;
+    const stripped = line
+      .replace(/^\[[^\]]+\]\s*/g, '')
+      .replace(/^\[(?:voice|typed|answer)\]\s*/i, '')
+      .replace(/^[^:：\n]{1,24}[:：]\s*/, '')
+      .replace(/\[blob\s+[^\]]+\]/gi, '')
+      .trim();
+    if (stripped) return stripped;
+  }
+  return '';
+}
+
+export class CompanionBrainWorld implements World, CompanionBrainBridge {
   readonly id = COMPANION_BRAIN_ID;
   readonly memory: MemoryEngine;
   readonly expression: ExpressionGuard;
@@ -76,7 +108,8 @@ export class CompanionBrainWorld implements World {
   private proactiveTimer: ReturnType<typeof setInterval> | null = null;
   private readonly auxQueue = new BackgroundQueue();
   private lastReviewAt: number;
-  private lastTurnWasProactiveOnly = false;
+  /** Per-batch proactive state: non-null ONLY during a batch woken strictly by `companion-brain.proactive`. */
+  private activeProactiveBatch: { spoken: boolean } | null = null;
   private directiveSeq = 0;
 
   constructor(private readonly a: CompanionBrainAssembly) {
@@ -98,16 +131,22 @@ export class CompanionBrainWorld implements World {
       expression: this.expression,
       client: a.client,
       readActivitySummary: a.readActivitySummary,
+      isFullscreenActive: a.isFullscreenActive,
+      isUserBusy: a.isUserBusy,
       deliver: (payload) => {
         if (!this.host || !this.running) return false;
         if (this.a.canDeliverProactive && !this.a.canDeliverProactive()) return false;
-        this.lastTurnWasProactiveOnly = true;
         this.host.pushDeferred({
           type: 'companion-brain.proactive',
           origin: 'internal',
-          render: () => `[主动陪伴提示] 请直接经 pet_say 说出以下已通过禁令与防复读审核的台词（可保留你的自然语气与表情动作，但不要偏离主题或引入额外敏感话题）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`,
+          render: () => {
+            // Drop silently if preempted by user engagement before delivery!
+            if (!this.running || !this.proactive.hasPendingDelivery()) return null;
+            return `[主动陪伴提示] 请直接经 pet_say 说出以下已通过禁令与防复读审核的台词（可保留你的自然语气与表情动作，但不要偏离主题或引入额外敏感话题）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`;
+          },
         }, { trigger: 'flush' });
-        return true;
+        // Deferred commit: cooldown & anti-repeat are recorded ONLY when `pet_say` actually succeeds!
+        return 'queued';
       },
     });
   }
@@ -124,14 +163,104 @@ export class CompanionBrainWorld implements World {
     try { return readFileSync(file, 'utf8'); } catch { return ''; }
   }
 
+  /** Strictly read-only so WebUI prompt preview never mutates `lastRenderedIds`. */
   envPromptVars(): Record<string, string> {
     const parts = [
-      this.memory.renderPrefix().text,
+      this.memory.renderPrefixReadOnly(),
       this.expression.renderPrefixBlock(),
     ].filter(Boolean);
     return {
       'brain.section': parts.length > 0 ? `## 情感记忆与表达守则\n\n${parts.join('\n\n')}` : '',
     };
+  }
+
+  /** Called exclusively when Core actually updates the live session's system message (never on WebUI preview). */
+  syncRenderedPrefix(visible = true): void {
+    this.memory.commitRenderedPrefix(Date.now(), visible);
+  }
+
+  /** Native `Persona.onDelivery` hook: processes deduplicated batch events and injects passive recall ONCE per user batch. */
+  async handleDelivery(
+    events: readonly EventEnvelope[],
+    injectInternal: (text: string, kind?: string) => void,
+  ): Promise<void> {
+    if (!this.running || events.length === 0) return;
+
+    const userUtterances: Array<{ text: string; source: string }> = [];
+    let sawTouch = false;
+    let sawProactive = false;
+
+    for (const ev of events) {
+      if (ev.type === 'companion-brain.proactive') {
+        sawProactive = true;
+        continue;
+      }
+      if (ev.type === 'desktop-pet.touch') {
+        sawTouch = true;
+        continue;
+      }
+      if (ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || ev.type === 'desktop-pet.answer') {
+        // Ignore dismissed `pet_ask` bubbles (user closed without answering)
+        if (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed === true) continue;
+        const metaText = ev.meta && typeof ev.meta.text === 'string' ? ev.meta.text.trim() : '';
+        const clean = metaText || extractUserEventText(ev.text);
+        if (clean) userUtterances.push({ text: clean, source: ev.type });
+      }
+    }
+
+    if (sawTouch && userUtterances.length === 0) {
+      this.proactive.noteUserEngagement();
+    }
+
+    if (userUtterances.length > 0) {
+      this.activeProactiveBatch = null;
+      this.proactive.abortPendingDelivery();
+      for (const u of userUtterances) {
+        this.onUserMessage(u.text, u.source, false);
+      }
+      // Inject passive recall hint ONCE for this real user batch (bounded <= 350ms for embedding)
+      const latest = userUtterances[userUtterances.length - 1]!.text;
+      const hint = await this.memory.buildPassiveTurnHint(latest, Date.now(), 350).catch(() => null);
+      if (hint) {
+        injectInternal(hint, 'memory_hint');
+      }
+    } else if (sawProactive) {
+      this.activeProactiveBatch = { spoken: false };
+    }
+  }
+
+  /** Anti-bypass guard run inside `pet_say` BEFORE showing speech on a proactive outreach turn. */
+  validateProactiveSpeech(script: string): string | null {
+    if (!this.activeProactiveBatch) return null;
+    const check = this.proactive.validateOutboundSpeech(script);
+    if (!check.ok) {
+      return check.reason === 'blocked_directive'
+        ? '[blocked] 这句主动搭话触发了用户设定的禁令词，已拦截。请直接调用 end_turn 保持安静。'
+        : '[blocked] 这句主动搭话与近期内容过于重复，已拦截。请直接调用 end_turn 保持安静。';
+    }
+    return null;
+  }
+
+  /** Called ONLY after `pet_say` succeeds without `failed: true`. */
+  onAssistantSpeechDelivered(script: string): void {
+    if (!this.running) return;
+    const isProactive = this.activeProactiveBatch !== null;
+    if (isProactive) {
+      this.activeProactiveBatch!.spoken = true;
+      this.proactive.confirmPendingDelivery(script);
+    }
+    this.memory.recordAssistantTurn(script, 'pet_say', !isProactive);
+  }
+
+  /** Resets per-batch proactive state cleanly at turn/batch end and triggers due extraction AFTER assistant finishes replying. */
+  onBatchOrTurnEnded(): void {
+    if (this.activeProactiveBatch && !this.activeProactiveBatch.spoken) {
+      this.proactive.abortPendingDelivery();
+    }
+    this.activeProactiveBatch = null;
+    if (this.running) {
+      this.memory.scheduleMaintenanceIfDue();
+    }
   }
 
   tools(): ToolDef[] {
@@ -161,7 +290,7 @@ export class CompanionBrainWorld implements World {
         },
       ],
       panels: [
-        { id: 'memory', title: '记忆工坊', getMethods: ['snapshot'] },
+        { id: 'memory', title: '记忆工坊', getMethods: ['snapshot', 'gitHistory'] },
         { id: 'expression', title: '表达与防崩', getMethods: ['snapshot'] },
         { id: 'proactive', title: '主动陪伴', getMethods: ['status'] },
       ],
@@ -177,6 +306,14 @@ export class CompanionBrainWorld implements World {
     if (panel === 'memory') {
       if (method === 'snapshot') return this.memory.getWorkshopSnapshot();
       if (method === 'action') return this.memory.applyWorkshopAction(args[0] as WorkshopAction);
+      if (method === 'gitHistory') return this.a.listGitSnapshots?.() ?? { available: false, commits: [], tags: [] };
+      if (method === 'gitRollback') {
+        const rev = typeof args[0] === 'string' ? args[0].trim() : '';
+        if (!rev) throw new Error('请指定要回滚的版本号');
+        const res = await (this.a.rollbackGitSnapshot?.(rev) ?? Promise.resolve({ ok: false, error: 'Git 快照未启用' }));
+        if (res.ok) this.triggerReloadAsync();
+        return res;
+      }
       throw new Error(`no method ${method}`);
     }
     if (panel === 'expression') {
@@ -227,24 +364,16 @@ export class CompanionBrainWorld implements World {
     throw new Error(`no panel ${panel}`);
   }
 
-  /** Called when a real user utterance arrives on the bus. */
-  onUserMessage(text: string, source: string): void {
+  /** Called when a real user utterance arrives. */
+  onUserMessage(text: string, source: string, autoSchedule = true): void {
     if (!this.running) return;
-    this.lastTurnWasProactiveOnly = false;
     this.proactive.noteUserEngagement();
-    this.memory.recordUserTurn(text, source);
+    this.memory.recordUserTurn(text, source, new Date().toISOString(), { autoSchedule });
     const seq = ++this.directiveSeq;
     this.auxQueue.enqueue(`directive:${seq}`, async (signal) => {
       const added = await this.expression.observeUserMessage(text, this.a.client, signal);
       if (added) this.triggerReloadAsync();
     });
-  }
-
-  /** Called when the assistant speaks via `pet_say`. */
-  onAssistantSpeech(text: string): void {
-    if (!this.running) return;
-    const engaged = !this.lastTurnWasProactiveOnly;
-    this.memory.recordAssistantTurn(text, 'pet_say', engaged);
   }
 
   async runExpressionReviewNow(signal?: AbortSignal): Promise<void> {
@@ -266,8 +395,8 @@ export class CompanionBrainWorld implements World {
     this.proactiveTimer = setInterval(() => {
       if (!this.running) return;
       void this.proactive.maybeTrigger();
-      if (Date.now() - this.lastReviewAt >= REVIEW_INTERVAL_MS) {
-        this.auxQueue.enqueue('daily-expression-review', async (signal) => {
+      if (Date.now() - this.lastReviewAt >= WEEKLY_REVIEW_INTERVAL_MS) {
+        this.auxQueue.enqueue('weekly-expression-review', async (signal) => {
           await this.runExpressionReviewNow(signal);
         });
       }
@@ -277,11 +406,12 @@ export class CompanionBrainWorld implements World {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.activeProactiveBatch = null;
     this.a.onActiveChange?.(null);
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
     this.proactiveTimer = null;
     this.host = null;
-    await Promise.all([this.memory.stop(), this.auxQueue.stop()]);
+    await Promise.all([this.memory.stop(), this.auxQueue.stop(), this.proactive.flush()]);
   }
 }
 
@@ -311,38 +441,12 @@ export function companionBrainDefinition(assembly: CompanionBrainAssembly): Worl
   };
 }
 
-/** Extracts clean text from a desktop-pet user event line (`[HH:MM] [typed] 伙伴:实际内容`). */
-function extractUserEventText(raw: string): string {
-  const lines = raw.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  for (let i = lines.length - 1; i >= 0; i--) {
-    const line = lines[i]!;
-    if (!/\[(?:voice|typed|answer)\]/i.test(line)) continue;
-    const stripped = line
-      .replace(/^\[[^\]]+\]\s*/g, '')
-      .replace(/^\[(?:voice|typed|answer)\]\s*/i, '')
-      .replace(/^[^:：\n]{1,24}[:：]\s*/, '')
-      .replace(/\[blob\s+[^\]]+\]/gi, '')
-      .trim();
-    if (stripped) return stripped;
-  }
-  return '';
-}
-
-function readItemText(item: Record<string, unknown>): string {
-  if (item.type === 'function_call_output') {
-    const out = item.output;
-    if (typeof out === 'string') return out;
-    if (Array.isArray(out)) {
-      return out.map((p) => (p && typeof p === 'object' && 'text' in p ? String((p as { text?: unknown }).text ?? '') : '')).join('\n');
-    }
-    return '';
-  }
-  if (item.type === 'message') {
-    const content = item.content;
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-      return content.map((p) => (p && typeof p === 'object' && 'text' in p ? String((p as { text?: unknown }).text ?? '') : '')).join('\n');
-    }
+function readAssistantItemText(item: Record<string, unknown>): string {
+  if (item.type !== 'message') return '';
+  const content = item.content;
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    return content.map((p) => (p && typeof p === 'object' && 'text' in p ? String((p as { text?: unknown }).text ?? '') : '')).join('\n');
   }
   return '';
 }
@@ -354,7 +458,7 @@ interface SlopTarget {
   parsedArgs?: Record<string, unknown>;
 }
 
-/** Collects assistant text & `pet_say` tool call targets from an item list and rewrites repeated clichés. */
+/** Synchronously & non-destructively rewrites repeated AI clichés in assistant text & `pet_say` args only. */
 function rewriteItemListSlop<T>(
   list: readonly T[],
   getItem: (entry: T) => Record<string, unknown> | null,
@@ -366,7 +470,7 @@ function rewriteItemListSlop<T>(
     const item = getItem(list[i]!);
     if (!item || typeof item !== 'object') continue;
     if (item.type === 'message' && item.role === 'assistant') {
-      const text = readItemText(item);
+      const text = readAssistantItemText(item);
       if (text) targets.push({ index: i, kind: 'message', text });
     } else if (item.type === 'function_call' && item.name === 'pet_say' && typeof item.arguments === 'string') {
       try {
@@ -404,88 +508,25 @@ function rewriteItemListSlop<T>(
   return next;
 }
 
-/** Finds the latest real user utterance across Cortico's `external_event_frame` (`function_call_output`) or `role: 'user'` items. */
-function findLatestUserUtterance<T>(list: readonly T[], getItem: (entry: T) => Record<string, unknown> | null): string {
-  for (let i = list.length - 1; i >= 0; i--) {
-    const item = getItem(list[i]!);
-    if (!item) continue;
-    if (item.type === 'function_call_output' || (item.type === 'message' && item.role === 'user')) {
-      const raw = readItemText(item);
-      const extracted = extractUserEventText(raw);
-      if (extracted) return extracted;
-    }
-  }
-  return '';
-}
-
 /**
- * Installs decoupled middleware on Cortico Core:
- * 1. Observes `bus.push` (deduplicated by `event.cursor`) for user messages & `toolLog.write` for `pet_say`.
- * 2. Wraps `llm.respond` rewriting BOTH `request.input` AND `options.context` non-destructively (promptOnly)
- *    with SlopFilter + protocol-safe `role: 'user'` Passive Turn Context hint.
+ * Single-purpose, synchronous, protocol-safe ResponseClient decorator for prompt-only SlopFilter.
+ * Never adds/removes messages, never touches `role: 'user'` or `reasoning` items, and never performs I/O.
  */
-export function installCompanionMiddleware(
-  core: Core<CoreConfig>,
+export function wrapResponseClientForSlop(
+  base: ResponseClient,
   getBrain: () => CompanionBrainWorld | null,
-): void {
-  const seenCursors = new Set<number>();
-
-  // 1. Observe user input events on WakeBus (deduplicated by cursor)
-  const origPush = core.bus.push.bind(core.bus);
-  core.bus.push = (item, opts) => {
+): ResponseClient {
+  const apply = (
+    request: Parameters<ResponseClient['respond']>[0],
+    options: Parameters<ResponseClient['respond']>[1],
+  ) => {
     const brain = getBrain();
-    if (brain && brain.isRunning && item.event) {
-      const cursor = item.event.cursor;
-      const isNew = typeof cursor !== 'number' || !seenCursors.has(cursor);
-      if (isNew) {
-        if (typeof cursor === 'number') {
-          seenCursors.add(cursor);
-          if (seenCursors.size > MAX_SEEN_CURSORS) {
-            const first = seenCursors.values().next().value;
-            if (first !== undefined) seenCursors.delete(first);
-          }
-        }
-        const type = item.event.type;
-        if (type === 'desktop-pet.message' || type === 'desktop-pet.speech' || type === 'desktop-pet.answer') {
-          const metaText = item.event.meta && typeof item.event.meta.text === 'string' ? item.event.meta.text.trim() : '';
-          const clean = metaText || extractUserEventText(item.event.text);
-          if (clean) brain.onUserMessage(clean, type);
-        } else if (type === 'desktop-pet.touch') {
-          brain.proactive.noteUserEngagement();
-        }
-      }
-    }
-    origPush(item, opts);
-  };
-
-  // 2. Observe assistant speaking tool (`pet_say`)
-  const origToolWrite = core.toolLog.write.bind(core.toolLog);
-  core.toolLog.write = (input) => {
-    const brain = getBrain();
-    if (brain && brain.isRunning && input.tool === 'pet_say' && input.args && typeof input.args === 'object') {
-      const script = (input.args as { script?: unknown }).script;
-      if (typeof script === 'string' && script.trim()) {
-        brain.onAssistantSpeech(script);
-      }
-    }
-    return origToolWrite(input);
-  };
-
-  // 3. Non-destructive prompt-only SlopFilter + Passive Turn Context on BOTH `options.context` AND `request.input`
-  const origRespond = core.llm.respond.bind(core.llm);
-  core.llm.respond = async (request, options) => {
-    const brain = getBrain();
-    if (!brain || !brain.isRunning) {
-      return origRespond(request, options);
-    }
-
+    if (!brain || !brain.isRunning) return { request, options };
     const hasContext = Array.isArray(options?.context);
     const hasInput = Array.isArray(request.input);
-    if (!hasContext && !hasInput) {
-      return origRespond(request, options);
-    }
+    if (!hasContext && !hasInput) return { request, options };
 
-    let nextContext: ContextRecord[] | undefined = hasContext
+    const nextContext: ContextRecord[] | undefined = hasContext
       ? rewriteItemListSlop(
           options!.context!,
           (rec) => rec.item as unknown as Record<string, unknown>,
@@ -494,7 +535,7 @@ export function installCompanionMiddleware(
         )
       : undefined;
 
-    let nextInput = hasInput
+    const nextInput = hasInput
       ? rewriteItemListSlop(
           request.input as unknown[],
           (it) => (it && typeof it === 'object' ? it as Record<string, unknown> : null),
@@ -503,24 +544,17 @@ export function installCompanionMiddleware(
         )
       : undefined;
 
-    // Extract latest real user utterance from Cortico's `external_event_frame` or `user` message
-    const latestUserText = nextContext
-      ? findLatestUserUtterance(nextContext, (rec) => rec.item as unknown as Record<string, unknown>)
-      : nextInput
-        ? findLatestUserUtterance(nextInput, (it) => (it && typeof it === 'object' ? it as Record<string, unknown> : null))
-        : '';
+    return {
+      request: nextInput ? { ...request, input: nextInput as typeof request.input } : request,
+      options: nextContext ? { ...options, context: nextContext } : options,
+    };
+  };
 
-    if (latestUserText) {
-      const hint = await brain.memory.buildPassiveTurnHint(latestUserText).catch(() => null);
-      if (hint) {
-        const hintRecord = message('user', hint, { ephemeral: true });
-        if (nextContext) nextContext.push(hintRecord);
-        if (nextInput) nextInput.push(hintRecord.item);
-      }
-    }
-
-    const nextReq = nextInput ? { ...request, input: nextInput as typeof request.input } : request;
-    const nextOpts = nextContext ? { ...options, context: nextContext } : options;
-    return origRespond(nextReq, nextOpts);
+  return {
+    bind: base.bind ? () => wrapResponseClientForSlop(base.bind!(), getBrain) : undefined,
+    respond: async (request, options) => {
+      const { request: nextReq, options: nextOpts } = apply(request, options);
+      return base.respond(nextReq, nextOpts);
+    },
   };
 }

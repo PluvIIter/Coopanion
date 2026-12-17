@@ -9,9 +9,11 @@ export {
 export {
   defaultTierSettings,
   TierSettingsStore,
+  type ChatTierDraftOverride,
   type ChatTierName,
   type ChatTierSettings,
   type CompanionTiersSettings,
+  type EmbeddingTierDraftOverride,
   type EmbeddingTierSettings,
   type PrimaryChatProviderSnapshot,
   type ResolvedChatEndpoint,
@@ -30,10 +32,16 @@ export {
   type ChatMessage,
   type ConnectivityResult,
   type EmbeddingOptions,
+  type PrimaryChatRequest,
+  type PrimaryLlmInvoker,
+  type TestConnectivityOptions,
 } from './client.ts';
 
 export {
+  appendFileAsync,
   atomicWriteFile,
+  atomicWriteFileAsync,
+  FileWriteQueue,
   type AtomicWriteOptions,
 } from './fs-utils.ts';
 

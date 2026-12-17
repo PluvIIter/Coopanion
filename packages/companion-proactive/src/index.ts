@@ -7,6 +7,7 @@ export {
   defaultProactiveConfig,
   isWithinQuietHours,
   ProactiveEngine,
+  type DeliverResult,
   type ProactiveCandidate,
   type ProactiveConfig,
   type ProactiveEngineDeps,

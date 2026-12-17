@@ -9,7 +9,7 @@
  */
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteFile, type AuxiliaryModelClient } from 'companion-runtime';
+import { FileWriteQueue, type AuxiliaryModelClient } from 'companion-runtime';
 import type { ExpressionGuard } from 'companion-expression';
 import type { MemoryEngine } from 'companion-memory';
 import { AntiRepeatLedger } from './anti-repeat.ts';
@@ -48,8 +48,11 @@ export function defaultProactiveConfig(): ProactiveConfig {
 
 export type ProactiveReasonCode =
   | 'delivered'
+  | 'queued'
   | 'disabled'
   | 'quiet_hours'
+  | 'fullscreen_active'
+  | 'user_busy'
   | 'cooldown_active'
   | 'in_flight'
   | 'no_candidate'
@@ -73,15 +76,25 @@ export interface ProactiveCandidate {
   contextHint: string;
 }
 
+export type DeliverResult = boolean | 'queued';
+
 export interface ProactiveEngineDeps {
   dir: string;
   memory: MemoryEngine;
   expression: ExpressionGuard;
   client: AuxiliaryModelClient;
-  /** Delivers an approved proactive prompt/message to the user (e.g. via Cortico WakeBus). */
-  deliver: (payload: { text: string; kind: ProactiveCandidate['kind']; topicKey: string }) => Promise<boolean> | boolean;
+  /**
+   * Delivers an approved proactive prompt/message to the user.
+   * Return `true` if immediately displayed, `'queued'` if enqueued for `pet_say` (call `confirmPendingDelivery`
+   * on actual speech or `abortPendingDelivery` on silence/failure), or `false` if rejected.
+   */
+  deliver: (payload: { text: string; kind: ProactiveCandidate['kind']; topicKey: string }) => Promise<DeliverResult> | DeliverResult;
   /** Optional desktop activity snapshot reader — called ONLY when `privacyMode === false`. */
   readActivitySummary?: () => string | null;
+  /** Optional check returning true when a fullscreen app/game is currently focused (suppresses proactive outreach). */
+  isFullscreenActive?: () => boolean;
+  /** Optional check returning true when the user is currently typing or speaking into the mic (suppresses outreach). */
+  isUserBusy?: () => boolean;
   now?: () => number;
 }
 
@@ -102,6 +115,7 @@ export function isWithinQuietHours(hour: number, startHour: number, endHour: num
 
 export class ProactiveEngine {
   private readonly cfgFile: string;
+  private readonly writer = new FileWriteQueue();
   private config: ProactiveConfig;
   readonly ledger: AntiRepeatLedger;
   private readonly now: () => number;
@@ -114,6 +128,7 @@ export class ProactiveEngine {
   private greetingSentThisSession = false;
   private unansweredStreak = 0;
   private inFlight = false;
+  private pendingDelivery: { candidate: ProactiveCandidate; draft: string; queuedAt: number } | null = null;
 
   constructor(private readonly deps: ProactiveEngineDeps) {
     mkdirSync(deps.dir, { recursive: true });
@@ -151,12 +166,62 @@ export class ProactiveEngine {
       quietStartHour: clampInt(patch.quietStartHour, 0, 23, this.config.quietStartHour),
       quietEndHour: clampInt(patch.quietEndHour, 0, 23, this.config.quietEndHour),
     };
-    atomicWriteFile(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`);
+    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`);
     this.config = next;
     return this.getConfig();
   }
 
-  /** Called whenever the user talks, types, or actively interacts: resets backoff, resets stale break timer, & preempts in-flight drafts. */
+  /** Flushes pending async config & ledger writes to disk. */
+  async flush(): Promise<void> {
+    await Promise.all([this.writer.flush(), this.ledger.flush()]);
+  }
+
+  /** Validates final speech text before display on a proactive turn (prevents main-LLM rewrite bypass). */
+  validateOutboundSpeech(text: string): { ok: true } | { ok: false; reason: 'blocked_directive' | 'blocked_anti_repeat' } {
+    const nowMs = this.now();
+    if (this.deps.expression.checkProactiveDirectives(text, nowMs).blocked) {
+      return { ok: false, reason: 'blocked_directive' };
+    }
+    const topicKey = this.pendingDelivery?.candidate.topicKey ?? '';
+    if (!this.ledger.check(text, topicKey, nowMs, 0).allowed) {
+      return { ok: false, reason: 'blocked_anti_repeat' };
+    }
+    return { ok: true };
+  }
+
+  /** Commits cooldown, streak, and anti-repeat ledger ONLY once `pet_say` has actually succeeded. */
+  confirmPendingDelivery(actualText?: string): boolean {
+    const pending = this.pendingDelivery;
+    if (!pending) return false;
+    this.pendingDelivery = null;
+    const nowMs = this.now();
+    const spoken = (actualText?.trim() || pending.draft).trim();
+    this.lastProactiveAt = nowMs;
+    this.unansweredStreak += 1;
+    if (pending.candidate.kind === 'startup_greeting') this.greetingSentThisSession = true;
+    this.ledger.recordDelivered({
+      text: spoken,
+      topicKey: pending.candidate.topicKey,
+      ...(pending.candidate.angle ? { angle: pending.candidate.angle } : {}),
+      deliveredAt: new Date(nowMs).toISOString(),
+    });
+    return true;
+  }
+
+  /** Clears a queued proactive delivery that ended silently or failed, WITHOUT burning cooldown or streak. */
+  abortPendingDelivery(): void {
+    this.pendingDelivery = null;
+  }
+
+  /** Returns whether a queued proactive outreach is currently awaiting final speech confirmation. */
+  hasPendingDelivery(): boolean {
+    if (this.pendingDelivery && this.now() - this.pendingDelivery.queuedAt > 5 * 60_000) {
+      this.pendingDelivery = null;
+    }
+    return this.pendingDelivery !== null;
+  }
+
+  /** Called whenever the user talks, types, or actively interacts: resets backoff, clears pending proactive queue, & preempts in-flight drafts. */
   noteUserEngagement(): void {
     const cur = this.now();
     // If the user returned after >= 30 min idle, restart continuous-activity break counter
@@ -166,6 +231,7 @@ export class ProactiveEngine {
     this.engagementSeq += 1;
     this.lastUserActivityAt = cur;
     this.unansweredStreak = 0;
+    this.pendingDelivery = null;
   }
 
   getStatus(): {
@@ -261,10 +327,16 @@ export class ProactiveEngine {
    */
   async maybeTrigger(opts: { force?: boolean; signal?: AbortSignal } = {}): Promise<ProactiveOutcome> {
     const nowMs = this.now();
-    if (this.inFlight) return { ok: false, reasonCode: 'in_flight' };
+    if (this.inFlight || this.hasPendingDelivery()) return { ok: false, reasonCode: 'in_flight' };
     if (!this.config.enabled && !opts.force) return { ok: false, reasonCode: 'disabled' };
 
     if (!opts.force) {
+      if (this.deps.isFullscreenActive?.()) {
+        return { ok: false, reasonCode: 'fullscreen_active' };
+      }
+      if (this.deps.isUserBusy?.()) {
+        return { ok: false, reasonCode: 'user_busy' };
+      }
       const hour = new Date(nowMs).getHours();
       if (isWithinQuietHours(hour, this.config.quietStartHour, this.config.quietEndHour)) {
         return { ok: false, reasonCode: 'quiet_hours' };
@@ -334,7 +406,13 @@ export class ProactiveEngine {
         return { ok: false, reasonCode: 'preempted_by_user' };
       }
 
-      // Commit accounting ONLY after confirmed delivery
+      if (delivered === 'queued') {
+        // Hold accounting until `pet_say` actually succeeds (prevents false cooldown burn on silence/failure)
+        this.pendingDelivery = { candidate, draft, queuedAt: this.now() };
+        return { ok: true, reasonCode: 'queued', text: draft, topicKey: candidate.topicKey };
+      }
+
+      // Direct-delivery hosts: commit accounting immediately
       const deliveredAt = new Date(this.now()).toISOString();
       this.lastProactiveAt = this.now();
       this.unansweredStreak += 1;

@@ -8,7 +8,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteFile } from 'companion-runtime';
+import { FileWriteQueue } from 'companion-runtime';
 import { scoreBm25 } from 'companion-memory';
 
 export interface OutreachRecord {
@@ -28,6 +28,7 @@ function normalizeText(s: string): string {
 
 export class AntiRepeatLedger {
   private readonly file: string;
+  private readonly writer = new FileWriteQueue();
   private records: OutreachRecord[];
 
   constructor(dir: string) {
@@ -41,7 +42,11 @@ export class AntiRepeatLedger {
   }
 
   private save(): void {
-    atomicWriteFile(this.file, `${JSON.stringify(this.records.slice(-MAX_HISTORY), null, 2)}\n`);
+    void this.writer.writeAtomic(this.file, `${JSON.stringify(this.records.slice(-MAX_HISTORY), null, 2)}\n`);
+  }
+
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 
   /** Checks whether `draftText` / `topicKey` violates any of the 3 anti-repeat layers. Does NOT write to disk. */
