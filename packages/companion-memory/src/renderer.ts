@@ -15,6 +15,15 @@ import type { MemoryEntity } from './types.ts';
 export const PINNED_BUDGET_TOKENS = 600;
 export const PERSONA_BUDGET_TOKENS = 1200;
 export const REFLECTION_BUDGET_TOKENS = 600;
+/** Gentle 5-hour mention cooldown: recently surfaced non-protected memories rotate behind fresh ones. */
+export const MENTION_COOLDOWN_MS = 5 * 3600_000;
+
+function recentlyMentionedPenalty(lastIso: string | undefined, nowMs: number): number {
+  if (!lastIso) return 0;
+  const elapsed = nowMs - (Date.parse(lastIso) || 0);
+  if (elapsed >= 0 && elapsed < MENTION_COOLDOWN_MS) return 1.0;
+  return 0;
+}
 
 export interface RenderedMemoryPrefix {
   text: string;
@@ -73,12 +82,14 @@ export function renderMemoryPrefix(store: MemoryStore, nowMs = Date.now()): Rend
     }
   }
 
-  // 2. Durable Persona (protected first, then highest effective evidence score)
+  // 2. Durable Persona (protected first, then highest effective score with gentle 5h mention cooldown rotation)
   const activePersona = store.getPersona()
     .filter((p) => !p.archived && !p.permanentlySuppressed)
     .sort((a, b) => {
       if (!!a.protected !== !!b.protected) return a.protected ? -1 : 1;
-      return evaluateEvidence(b, nowMs).netScore - evaluateEvidence(a, nowMs).netScore;
+      const scoreA = evaluateEvidence(a, nowMs).netScore - (a.protected ? 0 : recentlyMentionedPenalty(a.lastMentionedAt, nowMs));
+      const scoreB = evaluateEvidence(b, nowMs).netScore - (b.protected ? 0 : recentlyMentionedPenalty(b.lastMentionedAt, nowMs));
+      return scoreB - scoreA;
     });
   if (activePersona.length > 0) {
     const personaLines: string[] = [];
@@ -109,7 +120,9 @@ export function renderMemoryPrefix(store: MemoryStore, nowMs = Date.now()): Rend
     .filter((r) => !r.permanentlySuppressed && (r.status === 'confirmed' || (r.status === 'pending' && hasUserBacking(r))))
     .sort((a, b) => {
       if (a.status !== b.status) return a.status === 'confirmed' ? -1 : 1;
-      return evaluateEvidence(b, nowMs).netScore - evaluateEvidence(a, nowMs).netScore;
+      const scoreA = evaluateEvidence(a, nowMs).netScore - recentlyMentionedPenalty(a.lastSurfacedAt, nowMs);
+      const scoreB = evaluateEvidence(b, nowMs).netScore - recentlyMentionedPenalty(b.lastSurfacedAt, nowMs);
+      return scoreB - scoreA;
     });
   if (reflections.length > 0) {
     const lines = takeWithinBudget(

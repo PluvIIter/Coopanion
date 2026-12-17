@@ -3,11 +3,13 @@ export {
   type ContradictionItem,
   type FactRecord,
   type FactSource,
+  type IntrospectionIssueCode,
   type JournalRow,
   type MemoryCursors,
   type MemoryEngineConfig,
   type MemoryEntity,
   type MemoryWorkshopSnapshot,
+  type OutboxEntry,
   type PersonaEntry,
   type PinnedCategory,
   type PinnedFactRecord,
@@ -15,6 +17,7 @@ export {
   type RecallHit,
   type ReflectionRecord,
   type ReflectionStatus,
+  type SuppressionMeta,
   type VersionRecord,
 } from './types.ts';
 
@@ -27,6 +30,7 @@ export {
   EVIDENCE_REINFORCEMENT_CAP,
   evaluateEvidence,
   evaluateReflectionLifecycle,
+  FALLBACK_PROMOTE_AGE_DAYS,
   hasUserBacking,
   PROMOTE_SCORE_THRESHOLD,
   shouldArchivePersona,
@@ -48,6 +52,7 @@ export {
 } from './store.ts';
 
 export {
+  MENTION_COOLDOWN_MS,
   PERSONA_BUDGET_TOKENS,
   PINNED_BUDGET_TOKENS,
   REFLECTION_BUDGET_TOKENS,
@@ -63,7 +68,21 @@ export {
 } from './recall.ts';
 
 export {
+  MEMORY_INTROSPECTION_INTERVAL_MS,
+  MEMORY_INTROSPECTION_MAX_ROUNDS,
+  renderAnnotatedMemoryBlock,
+  retirementBlocksRestatement,
+  runWeeklyMemoryIntrospection,
+  type AnnotatedLine,
+  type IntrospectionResult,
+} from './introspection.ts';
+
+export {
+  backfillEmbeddings,
+  REBUTTAL_SCAN_INTERVAL_MS,
+  runPeriodicRebuttalScan,
   runPersonaPromotion,
+  runReflectionRefine,
   runReflectionSynthesis,
   runStage1Extraction,
 } from './pipeline.ts';

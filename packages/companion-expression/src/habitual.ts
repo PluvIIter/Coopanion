@@ -1,5 +1,5 @@
 /**
- * Local N-gram Habitual Phrase Radar + LLM verdict cache + User Overrides.
+ * Local N-gram Habitual Phrase Radar (Chinese + English + Mixed) + LLM verdict cache + User Overrides.
  *
  * Detects assistant phrases repeated across >= 3 distinct conversation sessions (split by 30 min gap).
  * Uses `memory` tier only for uncached candidates to distinguish intentional persona catchphrases
@@ -7,7 +7,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteFile, type AuxiliaryModelClient } from 'companion-runtime';
+import { FileWriteQueue, type AuxiliaryModelClient } from 'companion-runtime';
 
 export const SESSION_GAP_MS = 30 * 60_000;
 const MIN_SESSIONS = 3;
@@ -38,6 +38,11 @@ interface StoredHabitual {
   verdictCache: Record<string, 'avoid' | 'keep'>;
 }
 
+const EN_STOP_PHRASES = new Set([
+  'in the', 'of the', 'to the', 'on the', 'for the', 'at the', 'with the', 'from the',
+  'it is', 'this is', 'that is', 'i am', 'you are', 'we are', 'if you', 'to be',
+]);
+
 /** Splits turns into conversation sessions using a 30-minute inactivity gap. */
 export function splitIntoSessions(turns: readonly HabitualTurn[]): HabitualTurn[][] {
   if (turns.length === 0) return [];
@@ -52,20 +57,44 @@ export function splitIntoSessions(turns: readonly HabitualTurn[]): HabitualTurn[
   return sessions;
 }
 
-/** Extracts candidate 4–8 char CJK chunks (excluding inline action brackets `【...】` / `<...>`) from text. */
+/**
+ * Extracts candidate recurring phrases (CJK 3–8 chars, English 2–4 word n-grams, and mixed CJK+ASCII
+ * collocations), excluding inline action markers `【...】` / `<...>`.
+ */
 function extractCandidateNgrams(text: string): Set<string> {
   const cleaned = text.replace(/【[^】]*】|<[^>]*>/g, ' ');
   const out = new Set<string>();
-  for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{4,16}/g)) {
+
+  // 1. CJK segments (3–8 chars)
+  for (const m of cleaned.matchAll(/[\u4e00-\u9fff]{3,16}/g)) {
     const seg = m[0];
     if (seg.length <= 8) {
-      out.add(seg);
+      if (seg.length >= 4) out.add(seg);
     } else {
       for (const len of [4, 5, 6]) {
         for (let i = 0; i <= seg.length - len && i < 10; i++) out.add(seg.slice(i, i + len));
       }
     }
   }
+
+  // 2. English word n-grams (2–4 words, case-normalized)
+  const wordRuns = cleaned.match(/[a-zA-Z][a-zA-Z']*(?:\s+[a-zA-Z][a-zA-Z']*){1,16}/g) ?? [];
+  for (const run of wordRuns) {
+    const words = run.toLowerCase().split(/\s+/).filter(Boolean);
+    for (const n of [2, 3, 4]) {
+      for (let i = 0; i <= words.length - n && i < 10; i++) {
+        const gram = words.slice(i, i + n).join(' ');
+        if (gram.length >= 7 && !EN_STOP_PHRASES.has(gram)) out.add(gram);
+      }
+    }
+  }
+
+  // 3. Mixed CJK + ASCII catchphrases (e.g. "小提示OK", "继续debug吧")
+  for (const m of cleaned.matchAll(/(?:[\u4e00-\u9fff]+[a-zA-Z]{2,}[\u4e00-\u9fff]*|[a-zA-Z]{2,}[\u4e00-\u9fff]{2,})/g)) {
+    const seg = m[0].trim();
+    if (seg.length >= 4 && seg.length <= 14) out.add(seg);
+  }
+
   return out;
 }
 
@@ -95,15 +124,14 @@ export function mineHabitualCandidates(turns: readonly HabitualTurn[], minSessio
   const raw = [...stats.entries()]
     .filter(([, s]) => s.sessions >= minSessions)
     .sort((a, b) => b[1].sessions - a[1].sessions || b[0].length - a[0].length)
-    .slice(0, 40);
+    .slice(0, 48);
 
-  // Deduplicate substrings subsumed by a longer phrase with similar frequency
   const pruned: HabitualPhraseRecord[] = [];
   for (const [phrase, s] of raw) {
     const subsumed = pruned.some((p) => p.phrase.includes(phrase) && p.sessionCount >= s.sessions - 1);
     if (subsumed) continue;
     pruned.push({ phrase, sessionCount: s.sessions, totalCount: s.total, verdict: 'pending', lastSeenAt: s.lastSeenAt });
-    if (pruned.length >= 16) break;
+    if (pruned.length >= 20) break;
   }
   return pruned;
 }
@@ -111,6 +139,7 @@ export function mineHabitualCandidates(turns: readonly HabitualTurn[], minSessio
 export class HabitualPhraseStore {
   private readonly dataFile: string;
   private readonly overrideFile: string;
+  private readonly writer = new FileWriteQueue();
   private state: StoredHabitual;
   private overrides: HabitualOverride[];
 
@@ -138,11 +167,15 @@ export class HabitualPhraseStore {
     if (keys.length > MAX_VERDICT_CACHE) {
       for (const k of keys.slice(0, keys.length - MAX_VERDICT_CACHE)) delete this.state.verdictCache[k];
     }
-    atomicWriteFile(this.dataFile, `${JSON.stringify(this.state, null, 2)}\n`);
+    void this.writer.writeAtomic(this.dataFile, `${JSON.stringify(this.state, null, 2)}\n`);
   }
 
   private saveOverrides(): void {
-    atomicWriteFile(this.overrideFile, `${JSON.stringify(this.overrides, null, 2)}\n`);
+    void this.writer.writeAtomic(this.overrideFile, `${JSON.stringify(this.overrides, null, 2)}\n`);
+  }
+
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 
   setOverride(phrase: string, action: 'allow' | 'ban' | 'clear'): void {
@@ -154,11 +187,11 @@ export class HabitualPhraseStore {
   }
 
   getOverrides(): readonly HabitualOverride[] {
-    return this.overrides;
+    return this.overrides.map((o) => ({ ...o }));
   }
 
   getRecords(): readonly HabitualPhraseRecord[] {
-    return this.state.phrases;
+    return this.state.phrases.map((p) => ({ ...p }));
   }
 
   /** Returns the effective list of phrases the assistant should avoid repeating. */
@@ -181,7 +214,7 @@ export class HabitualPhraseStore {
     const mined = mineHabitualCandidates(assistantTurns);
     const uncached = mined.filter((m) => !(m.phrase in this.state.verdictCache));
 
-    if (uncached.length > 0 && client) {
+    if (uncached.length > 0 && client && !signal?.aborted) {
       const parsed = await client.chatJson<{ verdicts?: Record<string, 'avoid' | 'keep'> }>({
         tier: 'memory',
         messages: [
@@ -201,15 +234,14 @@ export class HabitualPhraseStore {
         timeoutMs: 15_000,
         signal,
       });
-      if (parsed?.verdicts && typeof parsed.verdicts === 'object') {
+      if (!signal?.aborted && parsed?.verdicts && typeof parsed.verdicts === 'object') {
         for (const [k, v] of Object.entries(parsed.verdicts)) {
           if (v === 'avoid' || v === 'keep') this.state.verdictCache[k] = v;
         }
       }
     }
 
-    // Only default unjudged phrases to 'avoid' when NO client was provided (offline heuristic mode);
-    // when an LLM client failed, leave unjudged phrases as 'pending' so intentional catchphrases are not falsely banned.
+    if (signal?.aborted) return this.getAvoidList();
     const fallbackVerdict: HabitualPhraseRecord['verdict'] = client ? 'pending' : 'avoid';
     for (const item of mined) {
       item.verdict = this.state.verdictCache[item.phrase] ?? fallbackVerdict;

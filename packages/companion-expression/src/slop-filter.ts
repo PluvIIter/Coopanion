@@ -1,95 +1,67 @@
 /**
  * Prompt-side deterministic AI-slop rewriter (`promptOnly`).
  *
- * Design ported from N.E.K.O.'s `slop_filter`:
+ * Full port of N.E.K.O.'s `slop_filter`:
+ * - External JSON ruleset (`../data/slop-rules.json`: 33 ZH + 31 EN = 64 rules, 734 replacement variants).
+ * - Supports disabling individual built-in rules AND adding/removing custom user rules safely.
  * - NEVER modifies persisted conversation history or what the user sees on screen.
- * - Inspects only the outgoing LLM request's assistant turns (`message` with role='assistant'
- *   and `function_call` to speaking tools like `pet_say`).
- * - Starting from the 2nd occurrence (`SLOP_REPEAT_THRESHOLD = 2`) of a stock AI cliché rule,
- *   deterministically replaces it with a natural varied alternative so the model stops imitating
- *   its own recurring clichés.
+ * - Starting from occurrence #2 (`SLOP_REPEAT_THRESHOLD = 2`) of each rule, deterministically
+ *   replaces it with a natural alternative so the model stops imitating its own stock phrases.
  */
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 
 export interface SlopRule {
   id: string;
+  lang?: 'zh' | 'en' | 'custom';
   name: string;
   pattern: string;
   flags?: string;
   replacements: readonly string[];
 }
 
+export interface SlopRuleStatus extends SlopRule {
+  builtin: boolean;
+  enabled: boolean;
+}
+
 export const SLOP_REPEAT_THRESHOLD = 2;
 
-export const BUILTIN_SLOP_RULES: readonly SlopRule[] = [
-  {
-    id: 'ZH_001',
-    name: 'heart pounding wildly',
-    pattern: '(心脏|心跳|心)(?:不受控制地|疯狂地?|猛烈地?|剧烈地?)(?:砰砰|怦怦|咚咚)?(?:地)?跳(?:动|得飞快|个不停)?',
-    replacements: ['$1漏跳了一拍', '$1一下子失了节奏', '$1在胸口撞了一下', '$1忽然发紧', '$1快得自己都听得见'],
-  },
-  {
-    id: 'ZH_002',
-    name: 'corner of mouth curling',
-    pattern: '嘴角(?:微微|轻轻|缓缓)?(?:勾起|扬起|上扬|挑起|噙着|带着)(?:了)?一(?:抹|丝|缕|道)?(?:弧度|笑意|微笑|笑容|浅笑)',
-    replacements: ['忍不住笑了笑', '嘴角翘了翘', '笑意藏不住了', '轻轻笑了一下', '脸上露出一点笑'],
-  },
-  {
-    id: 'ZH_003',
-    name: 'something flashing through eyes',
-    pattern: '(眼底|眼中|眼里|眸中|眸底|目光中)(?:闪过|划过|掠过|浮现出?|涌起)(?:了)?一(?:丝|抹|缕|道|瞬|阵)([^，。、！？\\s]{1,6}?)(?=[，。、！？\\s]|$)',
-    replacements: ['$1藏不住的$2', '$1一下子露出了$2', '$1透出一点$2', '$1带着$2'],
-  },
-  {
-    id: 'ZH_004',
-    name: 'breath catching',
-    pattern: '呼吸(?:不由得|不由自主地|猛地|骤然)?(?:一窒|一滞|一顿|急促起来|微乱|乱了|变得急促|变得凌乱)',
-    replacements: ['呼吸卡了一下', '气息乱了半拍', '一口气差点没接上', '吸气顿了一下'],
-  },
-  {
-    id: 'ZH_005',
-    name: 'ear roots reddening',
-    pattern: '耳根(?:子)?(?:不由得|忍不住|瞬间|一下子|渐渐|微微)?(?:泛红|发红|发烫|发热|红了|烧了起来)',
-    replacements: ['耳朵尖悄悄红了', '耳后有点发烫', '脸还没红耳朵先热了', '耳垂染上一点红'],
-  },
-  {
-    id: 'ZH_006',
-    name: 'warm current in chest',
-    pattern: '心里(?:不由得|不禁|瞬间|顿时)?(?:涌起|泛起|流过|划过)(?:了)?一(?:股|阵|丝|缕)?暖(?:流|意)',
-    replacements: ['心里一下子踏实了不少', '听着真让人高兴', '心里暖烘烘的', '觉得挺受用的'],
-  },
-  {
-    id: 'ZH_007',
-    name: 'customer service empathy opener',
-    pattern: '(?:我完全理解你的(?:感受|心情|想法)|非常理解你现在的(?:心情|处境)|我能感受到你的(?:不易|压力|疲惫))[，。！!]*',
-    replacements: ['听起来真挺折腾人的，', '这也难怪你会有这种感觉，', '换作是我也会这样想，', '嗯，我懂你的意思，'],
-  },
-  {
-    id: 'ZH_008',
-    name: 'assistant sign-off cliche',
-    pattern: '(?:如果你(?:还?有)?任何(?:其他)?(?:问题|需要|想法)[，,]?(?:请)?随时告诉我|有任何需要随时叫我|祝你(?:一切顺利|今天愉快|工作顺利))[。！!~～]*',
-    replacements: ['有事再叫我。', '先这样，需要帮忙吱一声。', '回头再聊。'],
-  },
-  {
-    id: 'ZH_009',
-    name: 'air freezing dramatic cliche',
-    pattern: '空气(?:仿佛|好像|似乎)?(?:在一瞬间)?(?:凝固|静止|安静)(?:了)?(?:一般|似的)?',
-    replacements: ['一下子安静了下来', '两边都没接话', '场面顿了两秒'],
-  },
-  {
-    id: 'ZH_010',
-    name: 'summary lecture transitions',
-    pattern: '(?:总的来说|综上所述|需要注意的是|值得注意的是|换句话说)[，,:：]',
-    replacements: ['说白了，', '简单讲，', '对了，', '顺带一提，'],
-  },
-  {
-    id: 'EN_001',
-    name: 'helpful assistant filler',
-    pattern: '\\b(?:as an ai|i completely understand how you feel|feel free to let me know if you need anything else|let me know if you have any other questions)\\b[.!]*',
-    flags: 'gi',
-    replacements: ['I hear you.', 'Just ping me if you need anything.', 'Got it.'],
-  },
-];
+const RULES_JSON_PATH = fileURLToPath(new URL('../data/slop-rules.json', import.meta.url));
+const MAX_CUSTOM_PATTERN_LEN = 512;
+
+export function loadBuiltinSlopRules(): readonly SlopRule[] {
+  try {
+    const raw = JSON.parse(readFileSync(RULES_JSON_PATH, 'utf8')) as { rules?: SlopRule[] };
+    return Array.isArray(raw.rules) ? raw.rules : [];
+  } catch {
+    return [];
+  }
+}
+
+export const BUILTIN_SLOP_RULES: readonly SlopRule[] = loadBuiltinSlopRules();
+
+/** Validates a user-authored custom slop rule (syntax, ReDoS guard, non-empty match). */
+export function validateCustomSlopRule(rule: SlopRule): { ok: true } | { ok: false; error: string } {
+  if (!rule.name?.trim()) return { ok: false, error: '规则名称不能为空' };
+  if (!rule.pattern?.trim()) return { ok: false, error: '匹配正则不能为空' };
+  if (rule.pattern.length > MAX_CUSTOM_PATTERN_LEN) return { ok: false, error: `正则长度不能超过 ${MAX_CUSTOM_PATTERN_LEN} 字符` };
+  if (!Array.isArray(rule.replacements) || rule.replacements.filter((s) => s.trim()).length === 0) {
+    return { ok: false, error: '至少需要填写一条替换词' };
+  }
+  if (/\([^)]*[+*][^)]*\)[+*]/.test(rule.pattern)) {
+    return { ok: false, error: '正则表达式包含嵌套量词，存在性能风险，请简化' };
+  }
+  try {
+    const flags = rule.flags?.includes('g') ? rule.flags : `${rule.flags ?? ''}g`;
+    const re = new RegExp(rule.pattern, flags);
+    if (re.test('')) return { ok: false, error: '正则不能匹配空字符串' };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: `无效的正则表达式：${err instanceof Error ? err.message : String(err)}` };
+  }
+}
 
 interface CompiledRule {
   id: string;
@@ -110,21 +82,35 @@ function deterministicPick(ruleId: string, occurrence: number, matchText: string
 export class SlopFilter {
   private readonly compiled: CompiledRule[];
 
-  constructor(customRules: readonly SlopRule[] = [], includeBuiltins = true) {
-    const all = [...(includeBuiltins ? BUILTIN_SLOP_RULES : []), ...customRules];
+  constructor(
+    customRules: readonly SlopRule[] = [],
+    includeBuiltins = true,
+    disabledIds: readonly string[] = [],
+  ) {
+    const disabled = new Set(disabledIds);
     this.compiled = [];
-    for (const r of all) {
-      if (!r.pattern || r.pattern.length > 240 || !r.replacements.length) continue;
-      // Reject obvious nested quantifiers (basic ReDoS guard) and zero-length matching patterns
-      if (/\([^)]*[+*][^)]*\)[+*]/.test(r.pattern)) continue;
+
+    const compileOne = (r: SlopRule, isCustom: boolean) => {
+      if (disabled.has(r.id)) return;
+      if (!r.pattern || r.pattern.length > MAX_CUSTOM_PATTERN_LEN || !r.replacements.length) return;
+      if (isCustom && /\([^)]*[+*][^)]*\)[+*]/.test(r.pattern)) return;
       try {
         const flags = r.flags?.includes('g') ? r.flags : `${r.flags ?? ''}g`;
         const regex = new RegExp(r.pattern, flags);
-        if (regex.test('')) continue;
+        if (regex.test('')) return;
         regex.lastIndex = 0;
         this.compiled.push({ id: r.id, regex, replacements: r.replacements });
-      } catch { /* skip malformed custom regex */ }
+      } catch { /* skip malformed regex */ }
+    };
+
+    if (includeBuiltins) {
+      for (const r of BUILTIN_SLOP_RULES) compileOne(r, false);
     }
+    for (const r of customRules) compileOne(r, true);
+  }
+
+  get activeRuleCount(): number {
+    return this.compiled.length;
   }
 
   /**
@@ -148,7 +134,6 @@ export class SlopFilter {
           if (n < threshold) return fullMatch;
           rewrites += 1;
           const template = deterministicPick(rule.id, n, fullMatch, rule.replacements);
-          // Expand $1..$9 capture groups safely
           return template.replace(/\$(\d)/g, (_, d) => String(args[Number(d)] ?? ''));
         });
       }

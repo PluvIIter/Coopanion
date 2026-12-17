@@ -93,6 +93,7 @@ import {
   type TierName,
 } from 'companion-runtime';
 import { setManualProxy } from './system-proxy.ts';
+import { createDesktopSensors } from './desktop-sensors.ts';
 import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
 
 /** The active endpoint's key is set in the process environment or the endpoint's `.env`; a ChatGPT plan's endpoint is signed in. */
@@ -476,6 +477,7 @@ export async function main(): Promise<void> {
     store: tierStore,
     primaryInvoker: createPrimaryLlmInvoker(() => core),
   });
+  const desktopSensors = createDesktopSensors();
   const COMPANION_BRAIN = companionBrainDefinition({
     deployDir,
     getWorkspaceDir: () => resolvedMemoryDir,
@@ -484,6 +486,14 @@ export async function main(): Promise<void> {
       !(bus?.isPaused() ?? true)
       && (core ? core.isWorldVisible(COMPANION_BRAIN_ID) : true)
       && (pet as DesktopPetWorld | null)?.petState().connected === true,
+    readActivitySummary: () => desktopSensors.readForegroundSummary(),
+    isFullscreenActive: () => desktopSensors.isFullscreenActive(),
+    isUserBusy: () => {
+      const voice = (pet as DesktopPetWorld | null)?.voiceState() as { input?: { open?: boolean } } | undefined;
+      if (voice?.input?.open) return true;
+      const idleMs = desktopSensors.getSystemIdleMs();
+      return idleMs !== null && idleMs < 5_000;
+    },
     onSnapshotWritten: (msg) => coo?.commitProjection(msg),
     listGitSnapshots: () => coo?.listGitSnapshots(30) ?? { available: false, commits: [], tags: [] },
     rollbackGitSnapshot: (rev) => coo?.rollbackGitSnapshot(rev) ?? Promise.resolve({ ok: false, error: '工作区尚未初始化' }),

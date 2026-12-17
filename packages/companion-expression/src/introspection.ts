@@ -1,14 +1,20 @@
 /**
- * Weekly Behavior Notes & Persona Drift Protection.
+ * Weekly Behavior Notes & Persona Drift Protection (with code-side evidence verification).
  *
  * Samples recent assistant turns against `CONSTITUTION.md` and maintains at most 5 short,
- * evidence-counted reminders ("what to do less of and in which direction") with automatic
+ * evidence-verified reminders ("what to do less of and in which direction") with automatic
  * 14-day expiration. NEVER modifies `CONSTITUTION.md`.
+ *
+ * Evidence verification invariant:
+ * - Never blindly trusts LLM-fabricated `evidenceCount`.
+ * - Requires the LLM to cite concrete `evidenceQuotes` (or sample indices/substrings) and
+ *   verifies in code how many distinct recent assistant turns actually contain those quotes
+ *   (requiring >= 2 verified turns; or >= 3 when sample size >= 8) before admitting a note.
  */
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteFile, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
+import { FileWriteQueue, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
 
 export interface BehaviorNote {
   id: string;
@@ -26,8 +32,28 @@ interface StoredBehaviorNotes {
 const MAX_NOTES = 5;
 const NOTE_TTL_DAYS = 14;
 
+/** Counts how many distinct assistant turns actually contain at least one cited quote/phrase. */
+export function verifyBehaviorEvidence(
+  samples: readonly string[],
+  quotes: readonly string[],
+): number {
+  const cleanQuotes = quotes
+    .map((q) => q.trim().toLowerCase())
+    .filter((q) => q.length >= 2);
+  if (cleanQuotes.length === 0) return 0;
+  let matchedTurns = 0;
+  for (const s of samples) {
+    const lower = s.toLowerCase();
+    if (cleanQuotes.some((q) => lower.includes(q))) {
+      matchedTurns += 1;
+    }
+  }
+  return matchedTurns;
+}
+
 export class BehaviorNotesStore {
   private readonly file: string;
+  private readonly writer = new FileWriteQueue();
   private state: StoredBehaviorNotes;
 
   constructor(dir: string) {
@@ -43,11 +69,15 @@ export class BehaviorNotesStore {
   }
 
   private save(): void {
-    atomicWriteFile(this.file, `${JSON.stringify(this.state, null, 2)}\n`);
+    void this.writer.writeAtomic(this.file, `${JSON.stringify(this.state, null, 2)}\n`);
+  }
+
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 
   listActive(nowMs = Date.now()): BehaviorNote[] {
-    return this.state.notes.filter((n) => Date.parse(n.expiresAt) > nowMs);
+    return this.state.notes.filter((n) => Date.parse(n.expiresAt) > nowMs).map((n) => ({ ...n }));
   }
 
   getLastReviewedAt(): string | null {
@@ -70,24 +100,28 @@ export class BehaviorNotesStore {
     signal?: AbortSignal,
     nowIso = new Date().toISOString(),
   ): Promise<BehaviorNote[]> {
-    if (!client || recentAssistantSamples.length < 3) return this.listActive(Date.parse(nowIso));
+    if (!client || recentAssistantSamples.length < 3 || signal?.aborted) {
+      return this.listActive(Date.parse(nowIso));
+    }
 
-    const sampleBlock = recentAssistantSamples
-      .slice(-15)
+    const windowSamples = recentAssistantSamples.slice(-25);
+    const sampleBlock = windowSamples
       .map((s, i) => `${i + 1}. ${truncateToTokens(s, 120)}`)
       .join('\n');
 
     const parsed = await client.chatJson<{
-      reminders?: Array<{ text?: string; evidenceCount?: number }>;
+      reminders?: Array<{ text?: string; evidenceQuotes?: unknown; evidenceCount?: number }>;
     }>({
       tier: 'memory',
+      thinking: true,
       messages: [
         {
           role: 'system',
           content: [
-            '你是角色表现与去 AI 味质检员。对照核心人设，检查近期实际发言有没有出现人设漂移、客服套话、说教长文或违背性格的坏习惯。',
-            '仅在确实有明显问题时输出最多 3 条简短可执行的「少做什么、朝什么方向收」提醒；表现自然则返回 {"reminders":[]}。',
-            '返回 JSON：{"reminders":[{"text":"简短提醒","evidenceCount":证据条数}]}',
+            '你是角色表现与去 AI 味质检员。对照核心人设，检查近期实际发言有没有反复出现人设漂移、客服套话、说教长文或违背性格的坏习惯。',
+            '仅在确实有明显重复问题时输出最多 3 条简短可执行的「少做什么、朝什么方向收」提醒；表现自然则返回 {"reminders":[]}。',
+            '每条提醒必须附带 `evidenceQuotes`（从下面真实发言中摘录的 2~4 个原词/短语，每个至少 2 字，系统会在代码侧核验真实出现次数）。',
+            '返回 JSON：{"reminders":[{"text":"简短提醒","evidenceQuotes":["原句片段1","原句片段2"]}]}',
           ].join('\n'),
         },
         {
@@ -95,29 +129,34 @@ export class BehaviorNotesStore {
           content: `核心人设：\n${truncateToTokens(constitutionText, 500)}\n\n近期发言抽样：\n${sampleBlock}`,
         },
       ],
-      maxCompletionTokens: 320,
-      timeoutMs: 20_000,
+      maxCompletionTokens: 400,
+      timeoutMs: 25_000,
       signal,
     });
 
-    // Do not advance `lastReviewedAt` when the LLM call failed / returned null
-    if (!parsed || !Array.isArray(parsed.reminders)) {
+    if (signal?.aborted || !parsed || !Array.isArray(parsed.reminders)) {
       return this.listActive(Date.parse(nowIso) || Date.now());
     }
 
     const nowMs = Date.parse(nowIso) || Date.now();
     const active = this.listActive(nowMs);
     const expiresAt = new Date(nowMs + NOTE_TTL_DAYS * 86_400_000).toISOString();
+    const minVerified = windowSamples.length >= 8 ? 3 : 2;
 
     for (const r of parsed.reminders.slice(0, 3)) {
       const text = typeof r?.text === 'string' ? truncateToTokens(r.text.trim(), 80) : '';
-      const count = Number(r?.evidenceCount ?? 0);
-      if (text.length < 4 || count < 2) continue;
+      if (text.length < 4) continue;
+      const quotes = Array.isArray(r?.evidenceQuotes)
+        ? r.evidenceQuotes.filter((q): q is string => typeof q === 'string' && q.trim().length >= 2)
+        : [];
+      // Code-side verification: NEVER trust LLM self-reported evidenceCount without verified quotes!
+      const verifiedCount = verifyBehaviorEvidence(windowSamples, quotes);
+      if (verifiedCount < minVerified) continue;
       if (active.some((a) => a.text === text)) continue;
       active.push({
         id: `bn_${randomUUID().slice(0, 8)}`,
         text,
-        evidenceCount: Math.min(99, Math.round(count)),
+        evidenceCount: verifiedCount,
         createdAt: nowIso,
         expiresAt,
       });

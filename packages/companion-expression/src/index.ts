@@ -1,8 +1,11 @@
 export {
   BUILTIN_SLOP_RULES,
+  loadBuiltinSlopRules,
   SLOP_REPEAT_THRESHOLD,
   SlopFilter,
+  validateCustomSlopRule,
   type SlopRule,
+  type SlopRuleStatus,
 } from './slop-filter.ts';
 
 export {
@@ -22,6 +25,7 @@ export {
 
 export {
   BehaviorNotesStore,
+  verifyBehaviorEvidence,
   type BehaviorNote,
 } from './introspection.ts';
 

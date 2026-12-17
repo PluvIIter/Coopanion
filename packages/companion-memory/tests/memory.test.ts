@@ -6,12 +6,15 @@ import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
 import {
   applyDisputation,
   applyReinforcement,
+  backfillEmbeddings,
   EVIDENCE_REINFORCEMENT_CAP,
   evaluateEvidence,
   evaluateReflectionLifecycle,
   MemoryEngine,
   MEMORY_SNAPSHOT_FILE,
   parseTimeWindow,
+  runPeriodicRebuttalScan,
+  runWeeklyMemoryIntrospection,
   type ReflectionRecord,
 } from '../src/index.ts';
 
@@ -248,6 +251,143 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
     // Cursor tracks monotonic seq > 2005 even though in-memory journal length is capped at 2000
     expect(engine.store.getCursors().lastExtractedSeq).toBe(afterTrimSeq + 2);
     expect(engine.store.getJournal().length).toBeLessThanOrEqual(2000);
+
+    await engine.stop();
+  });
+
+  it('runs weekly memory introspection (enforcing RO guard), periodic rebuttal scan, non-powerful fallback promotion, surfacing counters, and embedding backfill', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-mem-r2-'));
+    dirs.push(dir);
+    const fakeFetch = (async (url: unknown, init?: { body?: string }) => {
+      const urlStr = String(url);
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: string }>; input?: string[] };
+      if (urlStr.endsWith('/embeddings')) {
+        const vecs = (body.input ?? []).map((_, idx) => ({ index: idx, embedding: [0.6, 0.8, 0] }));
+        return new Response(JSON.stringify({ data: vecs }), { status: 200 });
+      }
+      const sys = body.messages?.[0]?.content ?? '';
+      const userPrompt = body.messages?.[1]?.content ?? '';
+      if (sys.includes('每周长期记忆自省审查员')) {
+        // Find exact line numbers in the annotated block: [1 RO] is protected, hollow line is the target
+        const hollowMatch = /\[(\d+)[^\]]*\]\s*彼此之间已经建立了非常深厚的羁绊/.exec(userPrompt);
+        if (!hollowMatch) {
+          return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ actions: [] }) } }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                actions: [
+                  { action: 'suppress', target: 1, issue: 'hollow', reason: '试图压制受保护条目' },
+                  { action: 'suppress', target: Number(hollowMatch[1]), issue: 'hollow', reason: '空泛鸡汤表述' },
+                ],
+              }),
+            },
+          }],
+        }), { status: 200 });
+      }
+      if (sys.includes('记忆反驳校验器')) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ disputedIds: ['p_coffee'] }) } }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{}' } }] }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const tiers = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    tiers.update({ embedding: { enabled: true, baseUrl: 'https://mock.local/v1', model: 'emb', apiKey: 'k' } });
+    const client = new AuxiliaryModelClient({ store: tiers, fetchImpl: fakeFetch });
+    const engine = new MemoryEngine({ engineDir: join(dir, 'engine'), client });
+    engine.store.setConfig({ extractEveryUserTurns: 9999 });
+
+    // Seed protected persona + hollow persona + coffee persona
+    engine.store.getPersona().push(
+      {
+        id: 'p_protected',
+        entity: 'partner',
+        text: '对方对花生严重过敏',
+        protected: true,
+        reinforcement: 3,
+        disputation: 0,
+        lastReinforcedAt: '2026-12-01T00:00:00Z',
+        lastDisputedAt: '2026-12-01T00:00:00Z',
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+        versionHistory: [],
+        mentionCount: 0,
+      },
+      {
+        id: 'p_hollow',
+        entity: 'relationship',
+        text: '彼此之间已经建立了非常深厚的羁绊',
+        reinforcement: 2.5,
+        disputation: 0,
+        lastReinforcedAt: '2026-12-01T00:00:00Z',
+        lastDisputedAt: '2026-12-01T00:00:00Z',
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+        versionHistory: [],
+        mentionCount: 0,
+      },
+      {
+        id: 'p_coffee',
+        entity: 'partner',
+        text: '对方每天早上都要喝冰拿铁',
+        reinforcement: 1.0,
+        disputation: 0.4,
+        lastReinforcedAt: '2026-12-01T00:00:00Z',
+        lastDisputedAt: '2026-12-01T00:00:00Z',
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+        versionHistory: [],
+        mentionCount: 0,
+      },
+    );
+
+    // 1. Weekly introspection rejects RO target [1] and permanently suppresses hollow target [2]
+    const introRes = await runWeeklyMemoryIntrospection(engine.store, client, '', undefined, '2026-12-17T10:00:00Z');
+    expect(introRes.rejected).toBeGreaterThanOrEqual(1);
+    expect(introRes.suppressed).toBe(1);
+    expect(engine.store.getPersona().find((p) => p.id === 'p_protected')?.permanentlySuppressed).toBeFalsy();
+    expect(engine.store.getPersona().find((p) => p.id === 'p_hollow')?.permanentlySuppressed).toBe(true);
+    expect(engine.store.getCursors().lastIntrospectionAt).toBe('2026-12-17T10:00:00Z');
+
+    // 2. Periodic rebuttal scan detects negative user cue & disputes/archives `p_coffee`
+    engine.recordUserTurn('其实我早就不再喝冰拿铁了，现在只喝乌龙茶', 'desktop-pet.message', '2026-12-17T10:05:00Z', { autoSchedule: false });
+    const disputed = await runPeriodicRebuttalScan(engine.store, client, undefined, '2026-12-17T10:06:00Z');
+    expect(disputed).toBe(1);
+    expect(engine.store.getPersona().find((p) => p.id === 'p_coffee')?.archived).toBe(true);
+
+    // 3. Surfaced / mention feedback updates `mentionCount` when assistant mentions protected memory
+    engine.recordAssistantTurn('点外卖的时候一定避开花生，知道你对花生严重过敏。', 'pet_say', true, '2026-12-17T10:10:00Z');
+    expect(engine.store.getPersona().find((p) => p.id === 'p_protected')?.mentionCount).toBe(1);
+
+    // 4. Non-powerful-memory age fallback promotion (confirmed user-backed reflection >= 3 days promotes cleanly)
+    const oldRef: ReflectionRecord = {
+      id: 'r_age',
+      text: '对方喜欢深夜听安静的爵士乐',
+      entity: 'partner',
+      status: 'confirmed',
+      batchId: 'b_age',
+      sourceFactIds: ['f1'],
+      userFactCount: 3,
+      aiFactCount: 0,
+      userBackedSignals: 0,
+      reinforcement: 1.35,
+      disputation: 0,
+      lastReinforcedAt: '2026-12-12T00:00:00Z',
+      lastDisputedAt: '2026-12-12T00:00:00Z',
+      createdAt: '2026-12-12T00:00:00Z',
+      updatedAt: '2026-12-12T00:00:00Z',
+      surfacedCount: 0,
+    };
+    expect(evaluateReflectionLifecycle(oldRef, Date.parse('2026-12-17T00:00:00Z'), false).readyToPromote).toBe(false);
+    expect(evaluateReflectionLifecycle(oldRef, Date.parse('2026-12-17T00:00:00Z'), true).readyToPromote).toBe(true);
+
+    // 5. Historical embedding backfill populates vectors on legacy entries
+    const backfilled = await backfillEmbeddings(engine.store, client);
+    expect(backfilled).toBeGreaterThanOrEqual(1);
+    expect(engine.store.getPersona().find((p) => p.id === 'p_protected')?.embedding?.length).toBe(3);
 
     await engine.stop();
   });

@@ -8,7 +8,21 @@
  */
 import { randomUUID } from 'node:crypto';
 import { BackgroundQueue, type AuxiliaryModelClient } from 'companion-runtime';
-import { runPersonaPromotion, runReflectionSynthesis, runStage1Extraction } from './pipeline.ts';
+import { tokenize } from './bm25.ts';
+import {
+  MEMORY_INTROSPECTION_INTERVAL_MS,
+  runWeeklyMemoryIntrospection,
+  type IntrospectionResult,
+} from './introspection.ts';
+import {
+  backfillEmbeddings,
+  REBUTTAL_SCAN_INTERVAL_MS,
+  runPeriodicRebuttalScan,
+  runPersonaPromotion,
+  runReflectionRefine,
+  runReflectionSynthesis,
+  runStage1Extraction,
+} from './pipeline.ts';
 import { formatPassiveTurnHint, formatRecallToolOutput, PassiveRecallTracker, recallMemory } from './recall.ts';
 import { renderMemoryPrefix, type RenderedMemoryPrefix } from './renderer.ts';
 import { MemoryStore, type MemoryStoreOptions } from './store.ts';
@@ -34,7 +48,8 @@ export type WorkshopAction =
   | { type: 'addPinned'; text: string; category: PinnedCategory; lifetimeDays: PinnedLifetimeDays }
   | { type: 'suppressReflection'; id: string }
   | { type: 'resolveContradiction'; id: string; keep: 'existing' | 'candidate' }
-  | { type: 'runMaintenanceNow' };
+  | { type: 'runMaintenanceNow' }
+  | { type: 'runIntrospectionNow' };
 
 export class MemoryEngine {
   readonly store: MemoryStore;
@@ -46,6 +61,10 @@ export class MemoryEngine {
     this.store = new MemoryStore(opts);
     this.queue = new BackgroundQueue();
     this.passive = new PassiveRecallTracker(this.store.getConfig().passiveCooldownTurns);
+    // Crash recovery: replay any unfinished outbox jobs left over from a prior abnormal exit
+    if (this.store.getConfig().enabled && this.store.readPendingOutbox().length > 0) {
+      this.scheduleMaintenance();
+    }
   }
 
   /** Records an incoming user utterance (advances participation gate & optionally enqueues background extraction). */
@@ -83,7 +102,8 @@ export class MemoryEngine {
   }
 
   /**
-   * Records an assistant utterance.
+   * Records an assistant utterance and updates surfaced/mention counters on active reflections & persona
+   * via fast local BM25 overlap (zero LLM cost, drives prefix 5h mention cooldown rotation).
    * `engaged` MUST be `false` for unsolicited proactive turns that have not received a user reply.
    */
   recordAssistantTurn(text: string, source: string, engaged = true, ts = new Date().toISOString()): void {
@@ -97,6 +117,56 @@ export class MemoryEngine {
       source,
       engaged,
     });
+    this.noteAssistantSurfacing(clean, ts);
+  }
+
+  /** Lightweight token-recall check recording which active reflections / persona memories the assistant just surfaced. */
+  private noteAssistantSurfacing(speechText: string, nowIso: string): void {
+    if (speechText.length < 6) return;
+    const speechTokens = new Set(tokenize(speechText));
+    if (speechTokens.size < 3) return;
+
+    const memoryRecallRatio = (memText: string): { ratio: number; matched: number } => {
+      const memTokens = [...new Set(tokenize(memText))];
+      if (memTokens.length === 0) return { ratio: 0, matched: 0 };
+      let matched = 0;
+      for (const tok of memTokens) {
+        if (speechTokens.has(tok)) matched += 1;
+      }
+      return { ratio: matched / memTokens.length, matched };
+    };
+
+    const activeRefs = this.store.getReflections().filter(
+      (r) => !r.permanentlySuppressed && (r.status === 'confirmed' || r.status === 'pending'),
+    );
+    const activePersona = this.store.getPersona().filter((p) => !p.archived && !p.permanentlySuppressed);
+    let refChanged = false;
+    let personaChanged = false;
+
+    const refMatches = activeRefs
+      .map((r) => ({ ref: r, ...memoryRecallRatio(r.text) }))
+      .filter((m) => m.matched >= 3 && m.ratio >= 0.45)
+      .sort((a, b) => b.ratio - a.ratio || b.matched - a.matched)
+      .slice(0, 3);
+    for (const m of refMatches) {
+      m.ref.surfacedCount += 1;
+      m.ref.lastSurfacedAt = nowIso;
+      refChanged = true;
+    }
+
+    const perMatches = activePersona
+      .map((p) => ({ per: p, ...memoryRecallRatio(p.text) }))
+      .filter((m) => m.matched >= 3 && m.ratio >= 0.45)
+      .sort((a, b) => b.ratio - a.ratio || b.matched - a.matched)
+      .slice(0, 3);
+    for (const m of perMatches) {
+      m.per.mentionCount += 1;
+      m.per.lastMentionedAt = nowIso;
+      personaChanged = true;
+    }
+
+    if (refChanged) this.store.saveReflections();
+    if (personaChanged) this.store.savePersona();
   }
 
   /** Schedules a serialized background maintenance pass (deduplicated). */
@@ -106,27 +176,90 @@ export class MemoryEngine {
     });
   }
 
-  /** Runs Stage 1 -> Stage 2 -> Reflection Synthesis -> Persona Promotion immediately. */
+  /** Runs Stage 1 -> Stage 2 -> Synthesis -> Refine -> Promotion -> Rebuttal Scan -> Weekly Introspection -> Backfill. */
   async runMaintenancePass(signal?: AbortSignal, nowIso = new Date().toISOString()): Promise<{
     addedFacts: number;
     synthesized: number;
+    refined: number;
     promoted: number;
+    disputed: number;
+    backfilled: number;
+    introspection?: IntrospectionResult;
   }> {
-    if (signal?.aborted) return { addedFacts: 0, synthesized: 0, promoted: 0 };
+    if (signal?.aborted) return { addedFacts: 0, synthesized: 0, refined: 0, promoted: 0, disputed: 0, backfilled: 0 };
+    const outboxId = `ob_${randomUUID().slice(0, 8)}`;
+    this.store.appendOutbox({ id: outboxId, op: 'stage1_facts', ts: nowIso, status: 'pending' });
+
     const constitution = this.opts.readConstitution?.() ?? '';
+    const nowMs = Date.parse(nowIso) || Date.now();
     const s1 = await runStage1Extraction(this.store, this.opts.client, constitution, signal, nowIso);
-    if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: 0, promoted: 0 };
+    if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: 0, refined: 0, promoted: 0, disputed: 0, backfilled: 0 };
+
     const synthesized = await runReflectionSynthesis(this.store, this.opts.client, signal, nowIso);
-    if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, promoted: 0 };
+    if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, refined: 0, promoted: 0, disputed: 0, backfilled: 0 };
+
+    const refined = await runReflectionRefine(this.store, this.opts.client, signal, nowIso);
+    if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, refined, promoted: 0, disputed: 0, backfilled: 0 };
+
     const promoted = await runPersonaPromotion(this.store, this.opts.client, signal, nowIso);
+    if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, refined, promoted, disputed: 0, backfilled: 0 };
+
+    // Periodic rebuttal scan (every 6h when due)
+    const cursors = this.store.getCursors();
+    const lastRebuttalMs = cursors.lastRebuttalScanAt ? (Date.parse(cursors.lastRebuttalScanAt) || 0) : 0;
+    const disputed = nowMs - lastRebuttalMs >= REBUTTAL_SCAN_INTERVAL_MS
+      ? await runPeriodicRebuttalScan(this.store, this.opts.client, signal, nowIso)
+      : 0;
+    if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, refined, promoted, disputed, backfilled: 0 };
+
+    // Weekly memory introspection (every 7 days once memories are at least 7 days old)
+    const lastIntroMs = cursors.lastIntrospectionAt ? (Date.parse(cursors.lastIntrospectionAt) || 0) : 0;
+    const oldestMemoryMs = [
+      ...this.store.getPersona().filter((p) => !p.archived && !p.permanentlySuppressed).map((p) => Date.parse(p.createdAt) || nowMs),
+      ...this.store.getReflections().filter((r) => !r.permanentlySuppressed).map((r) => Date.parse(r.createdAt) || nowMs),
+    ].reduce((min, v) => Math.min(min, v), nowMs);
+    const introDue = lastIntroMs > 0
+      ? nowMs - lastIntroMs >= MEMORY_INTROSPECTION_INTERVAL_MS
+      : nowMs - oldestMemoryMs >= MEMORY_INTROSPECTION_INTERVAL_MS;
+    const introspection = introDue
+      ? await runWeeklyMemoryIntrospection(this.store, this.opts.client, constitution, signal, nowIso)
+      : undefined;
+    if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, refined, promoted, disputed, backfilled: 0, introspection };
+
+    // Historical embedding backfill (auto-upgrades old memories when remote embedding API is enabled)
+    const backfilled = await backfillEmbeddings(this.store, this.opts.client, signal, 16);
 
     if (!signal?.aborted) {
+      this.store.appendOutbox({ id: outboxId, op: 'stage1_facts', ts: nowIso, status: 'done' });
+      this.store.compactOutbox();
       await this.store.flush();
     }
-    if (!signal?.aborted && (s1.pinnedChanged || synthesized.length > 0 || promoted > 0)) {
+    const introChanged = !!introspection && (introspection.suppressed + introspection.rewritten + introspection.merged > 0);
+    if (!signal?.aborted && (s1.pinnedChanged || synthesized.length > 0 || refined > 0 || promoted > 0 || disputed > 0 || introChanged)) {
       await Promise.resolve(this.opts.onPrefixUpdated?.()).catch(() => {});
     }
-    return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, promoted };
+    return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, refined, promoted, disputed, backfilled, introspection };
+  }
+
+  /** Runs weekly memory introspection immediately (serialized through the background queue). */
+  async runIntrospectionSerialized(nowIso = new Date().toISOString()): Promise<IntrospectionResult> {
+    let result: IntrospectionResult = { rounds: 0, suppressed: 0, rewritten: 0, merged: 0, rejected: 0 };
+    const key = `memory-introspection-${randomUUID().slice(0, 6)}`;
+    this.queue.enqueue(key, async (signal) => {
+      result = await runWeeklyMemoryIntrospection(
+        this.store,
+        this.opts.client,
+        this.opts.readConstitution?.() ?? '',
+        signal,
+        nowIso,
+      );
+      if (!signal?.aborted && (result.suppressed + result.rewritten + result.merged > 0)) {
+        await Promise.resolve(this.opts.onPrefixUpdated?.()).catch(() => {});
+      }
+    });
+    await this.queue.drain();
+    await this.store.flush();
+    return result;
   }
 
   /**
@@ -194,9 +327,21 @@ export class MemoryEngine {
   async runMaintenanceSerialized(nowIso = new Date().toISOString()): Promise<{
     addedFacts: number;
     synthesized: number;
+    refined: number;
     promoted: number;
+    disputed: number;
+    backfilled: number;
+    introspection?: IntrospectionResult;
   }> {
-    let result = { addedFacts: 0, synthesized: 0, promoted: 0 };
+    let result: {
+      addedFacts: number;
+      synthesized: number;
+      refined: number;
+      promoted: number;
+      disputed: number;
+      backfilled: number;
+      introspection?: IntrospectionResult;
+    } = { addedFacts: 0, synthesized: 0, refined: 0, promoted: 0, disputed: 0, backfilled: 0 };
     const key = `memory-maintenance-manual-${randomUUID().slice(0, 6)}`;
     this.queue.enqueue(key, async (signal) => {
       result = await this.runMaintenancePass(signal, nowIso);
@@ -216,6 +361,10 @@ export class MemoryEngine {
     }
     if (action.type === 'runMaintenanceNow') {
       await this.runMaintenanceSerialized();
+      return this.getWorkshopSnapshot();
+    }
+    if (action.type === 'runIntrospectionNow') {
+      await this.runIntrospectionSerialized();
       return this.getWorkshopSnapshot();
     }
 

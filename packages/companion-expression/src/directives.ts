@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { atomicWriteFile, estimateTokens, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
+import { FileWriteQueue, estimateTokens, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
 
 export interface UserDirective {
   id: string;
@@ -32,6 +32,7 @@ function isValidKeyword(k: string): boolean {
 
 export class UserDirectivesStore {
   private readonly file: string;
+  private readonly writer = new FileWriteQueue();
   private items: UserDirective[];
 
   constructor(dir: string) {
@@ -45,7 +46,11 @@ export class UserDirectivesStore {
   }
 
   private save(): void {
-    atomicWriteFile(this.file, `${JSON.stringify(this.items, null, 2)}\n`);
+    void this.writer.writeAtomic(this.file, `${JSON.stringify(this.items, null, 2)}\n`);
+  }
+
+  flush(): Promise<void> {
+    return this.writer.flush();
   }
 
   listActive(nowMs = Date.now()): UserDirective[] {

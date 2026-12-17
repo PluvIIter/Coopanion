@@ -63,6 +63,24 @@ export interface PinnedFactRecord {
   history: VersionRecord[];
 }
 
+export type IntrospectionIssueCode =
+  | 'contradiction'
+  | 'redundant'
+  | 'hollow'
+  | 'self_rule'
+  | 'unclear'
+  | 'stale'
+  | 'card_conflict'
+  | 'self_words';
+
+export interface SuppressionMeta {
+  at: string;
+  reason: string;
+  issue?: IntrospectionIssueCode;
+  mergedInto?: string;
+  restates?: string;
+}
+
 export interface ReflectionRecord {
   id: string;
   text: string;
@@ -87,6 +105,7 @@ export interface ReflectionRecord {
   supersedes?: string[];
   supersededBy?: string;
   permanentlySuppressed?: boolean;
+  suppressionMeta?: SuppressionMeta;
   embedding?: number[];
 }
 
@@ -104,6 +123,7 @@ export interface PersonaEntry {
   updatedAt: string;
   versionHistory: VersionRecord[];
   permanentlySuppressed?: boolean;
+  suppressionMeta?: SuppressionMeta;
   archived?: boolean;
   mentionCount: number;
   lastMentionedAt?: string;

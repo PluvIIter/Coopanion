@@ -119,4 +119,34 @@ describe('companion-proactive gate chain', () => {
     expect(ctx.delivered).toHaveLength(0);
     expect(ctx.engine.ledger.getRecent()).toHaveLength(0);
   });
+
+  it('blocks proactive outreach when a fullscreen app/game is active or the user is actively typing/speaking', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-sense-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
+    let fullscreen = true;
+    let busy = false;
+    const tierStore = new TierSettingsStore(dir);
+    const client = new AuxiliaryModelClient({ store: tierStore });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory,
+      expression,
+      client,
+      deliver: () => true,
+      isFullscreenActive: () => fullscreen,
+      isUserBusy: () => busy,
+      now: () => now,
+    });
+    now += 60 * 60_000;
+
+    expect((await engine.maybeTrigger()).reasonCode).toBe('fullscreen_active');
+    fullscreen = false;
+    busy = true;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('user_busy');
+    await engine.flush();
+  });
 });

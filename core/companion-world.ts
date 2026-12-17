@@ -346,6 +346,27 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         this.triggerReloadAsync();
         return this.expression.getSnapshot();
       }
+      if (method === 'toggleSlopRule') {
+        const arg = (args[0] ?? {}) as { id?: string; enabled?: boolean };
+        if (typeof arg.id === 'string' && arg.id.trim()) {
+          this.expression.toggleSlopRule(arg.id.trim(), Boolean(arg.enabled));
+        }
+        return this.expression.getSnapshot();
+      }
+      if (method === 'addSlopRule') {
+        const arg = (args[0] ?? {}) as { name?: string; pattern?: string; flags?: string; replacements?: string[] };
+        this.expression.addCustomSlopRule({
+          name: String(arg.name ?? ''),
+          pattern: String(arg.pattern ?? ''),
+          flags: typeof arg.flags === 'string' ? arg.flags : undefined,
+          replacements: Array.isArray(arg.replacements) ? arg.replacements.map(String) : [],
+        });
+        return this.expression.getSnapshot();
+      }
+      if (method === 'removeSlopRule') {
+        this.expression.removeCustomSlopRule(String(args[0] ?? ''));
+        return this.expression.getSnapshot();
+      }
       if (method === 'runReviewNow') {
         await this.runExpressionReviewNow();
         return this.expression.getSnapshot();
@@ -411,7 +432,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
     this.proactiveTimer = null;
     this.host = null;
-    await Promise.all([this.memory.stop(), this.auxQueue.stop(), this.proactive.flush()]);
+    await Promise.all([this.memory.stop(), this.auxQueue.stop(), this.expression.flush(), this.proactive.flush()]);
   }
 }
 

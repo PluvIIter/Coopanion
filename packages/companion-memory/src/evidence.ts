@@ -18,6 +18,8 @@ export const DISPUTATION_HALF_LIFE_DAYS = 45;
 export const CONFIRM_SCORE_THRESHOLD = 1.2;
 export const PROMOTE_SCORE_THRESHOLD = 2.2;
 export const DENY_SCORE_THRESHOLD = -0.5;
+/** Age-based fallback promotion window when `powerfulMemory` (Stage 2) is turned off. */
+export const FALLBACK_PROMOTE_AGE_DAYS = 3;
 
 const MS_PER_DAY = 86_400_000;
 
@@ -75,10 +77,13 @@ export function hasUserBacking(ref: ReflectionRecord): boolean {
 /**
  * Evaluates and advances a reflection's lifecycle state given its current evidence.
  * Returns whether the status changed and whether it is now eligible for Persona promotion.
+ * When `allowAgeFallback` is true (used when `powerfulMemory` / Stage 2 is disabled), confirmed
+ * user-backed reflections that survive `FALLBACK_PROMOTE_AGE_DAYS` with zero disputation also promote.
  */
 export function evaluateReflectionLifecycle(
   ref: ReflectionRecord,
   nowMs = Date.now(),
+  allowAgeFallback = false,
 ): { changed: boolean; readyToPromote: boolean } {
   if (ref.permanentlySuppressed || ref.status === 'promoted' || ref.status === 'archived') {
     return { changed: false, readyToPromote: false };
@@ -100,7 +105,15 @@ export function evaluateReflectionLifecycle(
     changed = true;
   }
 
-  const readyToPromote = ref.status === 'confirmed' && backed && netScore >= PROMOTE_SCORE_THRESHOLD;
+  const ageDays = (nowMs - (Date.parse(ref.createdAt) || nowMs)) / MS_PER_DAY;
+  const fallbackEligible = allowAgeFallback
+    && ref.status === 'confirmed'
+    && backed
+    && ref.disputation === 0
+    && ageDays >= FALLBACK_PROMOTE_AGE_DAYS
+    && netScore >= CONFIRM_SCORE_THRESHOLD * 0.85;
+
+  const readyToPromote = (ref.status === 'confirmed' && backed && netScore >= PROMOTE_SCORE_THRESHOLD) || fallbackEligible;
   return { changed, readyToPromote };
 }
 

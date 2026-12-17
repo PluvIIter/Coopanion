@@ -1,0 +1,1268 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "id": "ZH_001",
+      "lang": "zh",
+      "name": "heart pounding wildly",
+      "pattern": "(心脏|心跳|心)(?:不受控制地|疯狂地?|猛烈地?|剧烈地?)(?:砰砰|怦怦|咚咚)?(?:地)?跳(?:动|得飞快|个不停)?",
+      "replacements": [
+        "$1漏跳了一拍",
+        "$1像是要撞出胸腔",
+        "$1猛地一缩",
+        "$1快得自己都听得见",
+        "$1一下子失了节奏",
+        "$1在胸口擂鼓似的",
+        "$1突突地撞着肋骨",
+        "$1险些跟不上呼吸",
+        "$1骤然提到了嗓子眼",
+        "$1一阵发紧",
+        "$1像被人攥了一把",
+        "$1慌乱地加快了速度"
+      ]
+    },
+    {
+      "id": "ZH_002",
+      "lang": "zh",
+      "name": "corner of mouth curling into a smile/smirk",
+      "pattern": "嘴角(?:微微|轻轻|缓缓)?(?:勾起|扬起|上扬|挑起|噙着|带着)(?:了)?一(?:抹|丝|缕|道)?(?:弧度|笑意|微笑|笑容|浅笑)",
+      "replacements": [
+        "唇边松开一点笑",
+        "笑意爬上了眼睛",
+        "嘴角忍不住翘了翘",
+        "嘴唇压不住地往上弯",
+        "嘴角漾开一点笑",
+        "嘴角不老实地动了一下",
+        "脸上漏出半个笑",
+        "嘴唇抿着，笑了",
+        "嘴边掠过一点笑",
+        "笑意没忍住，漏了出来",
+        "唇线柔和下来",
+        "嘴角牵了牵，算是笑"
+      ]
+    },
+    {
+      "id": "ZH_003",
+      "lang": "zh",
+      "name": "something flashing through the eyes",
+      "pattern": "(眼底|眼中|眼里|眸中|眸底|目光中)(?:闪过|划过|掠过|浮现出?|涌起)(?:了)?一(?:丝|抹|缕|道|瞬|阵)([^，。、！？\\s]{1,6}?)(?=[，。、！？\\s]|$)",
+      "replacements": [
+        "$1藏不住的$2",
+        "$1一下子写满了$2",
+        "$1沉了沉，是$2",
+        "$1泄露出$2",
+        "$1暗了暗，带着$2",
+        "$1有什么$2一晃而过",
+        "$1猝不及防地涌上$2",
+        "$1压着的$2露了出来",
+        "$1漾开一点$2",
+        "$1转瞬即逝地闪着$2",
+        "$1止不住地透出$2",
+        "$1悄悄落进一点$2"
+      ]
+    },
+    {
+      "id": "ZH_004",
+      "lang": "zh",
+      "name": "breath catching / quickening",
+      "pattern": "呼吸(?:不由得|不由自主地|猛地|骤然)?(?:一窒|一滞|一顿|急促起来|微乱|乱了|变得急促|变得粗重|变得凌乱)",
+      "replacements": [
+        "呼吸卡了一下",
+        "气息乱了半拍",
+        "喘息变得没了章法",
+        "一口气堵在了胸口",
+        "呼吸跟着重了起来",
+        "气都险些忘了喘",
+        "吸气的节奏全乱了",
+        "胸口起伏快了起来",
+        "呼吸不自觉地浅了",
+        "胸口倒抽一口气",
+        "气息一时接不上",
+        "喘气声漏了出来"
+      ]
+    },
+    {
+      "id": "ZH_005",
+      "lang": "zh",
+      "name": "ear roots reddening / heating",
+      "pattern": "耳根(?:子)?(?:不由得|忍不住|瞬间|一下子|渐渐|微微)?(?:泛红|发红|发烫|发热|红了|烧了起来|爬上一层红)",
+      "replacements": [
+        "耳朵尖悄悄红了",
+        "耳后烫得发慌",
+        "耳廓也染上了热度",
+        "耳垂红得藏不住",
+        "耳根一路热到脖子",
+        "耳朵不争气地发起烫",
+        "整个耳廓泛起薄红",
+        "耳尖的温度骗不了人",
+        "耳后那块儿热乎乎的",
+        "脸还没红，耳朵先招了",
+        "耳根处腾起一阵热",
+        "耳朵悄悄烧了起来"
+      ]
+    },
+    {
+      "id": "ZH_006",
+      "lang": "zh",
+      "name": "involuntarily / unconsciously doing something",
+      "pattern": "(?:不自觉|不由自主|不受控制|情不自禁|下意识)地(?=.{1,8}[，。、！？\\s])",
+      "replacements": [
+        "没经过脑子就",
+        "鬼使神差地",
+        "身体先一步",
+        "压根没控制住，就",
+        "控制不住地",
+        "身不由己地",
+        "想都没想便",
+        "由不得自己地",
+        "稀里糊涂地",
+        "不知怎么的就",
+        "像被牵着似的",
+        "反应过来时已经"
+      ]
+    },
+    {
+      "id": "ZH_007",
+      "lang": "zh",
+      "name": "as if / like ... in a general way (仿佛…一般/一样)",
+      "pattern": "(?:仿佛|彷彿|宛如|宛若|犹如|好似|恰似|像是)([^，。、！？\\s]{1,12}?)(?:一般|一样|似的)",
+      "replacements": [
+        "活脱脱就是$1",
+        "简直跟$1没两样",
+        "活像$1",
+        "那架势活像$1",
+        "倒有几分$1的意思",
+        "竟有些像$1",
+        "和$1如出一辙",
+        "分明就像$1",
+        "活生生像个$1",
+        "看着便是$1",
+        "硬是$1的模样",
+        "俨然$1"
+      ]
+    },
+    {
+      "id": "ZH_008",
+      "lang": "zh",
+      "name": "air seeming to freeze",
+      "pattern": "(?:周围的?|四周的?)?空气(?:仿佛|彷彿|似乎|像是)?(?:瞬间|一瞬间|霎时|顿时)?(?:凝固|凝滞|静止|冻结)(?:了|了起来|住了)?",
+      "replacements": [
+        "周遭的空气都僵住了",
+        "气氛僵在了原地",
+        "时间像是被按下了暂停",
+        "四下里安静得能听见心跳",
+        "四周都屏住了呼吸",
+        "连风都不敢动了",
+        "场面一时僵成了一团",
+        "空气稠得化不开",
+        "周围一下子绷紧了",
+        "那一刻什么都停住了",
+        "气氛凝成了一块铁",
+        "四下静得像断了电"
+      ]
+    },
+    {
+      "id": "ZH_009",
+      "lang": "zh",
+      "name": "fingertips trembling slightly",
+      "pattern": "指尖(?:不由得|忍不住|微微|轻轻|止不住地?)?(?:轻轻地?|微微地?)?(?:颤抖|发颤|战栗|哆嗦|抖动)(?:了起来|起来|着)?",
+      "replacements": [
+        "指尖不听话地抖着",
+        "手指尖细细地发着抖",
+        "指节紧绷着打颤",
+        "指尖一阵发麻地哆嗦",
+        "指头晃得握不稳",
+        "指尖不受控地打着颤",
+        "手指悄悄抖了一下",
+        "指节绷得发抖",
+        "指尖都有点稳不住了",
+        "手抖得快拿不住东西",
+        "指尖微不可察地一颤",
+        "十指都在轻轻发战"
+      ]
+    },
+    {
+      "id": "ZH_010",
+      "lang": "zh",
+      "name": "voice husky enough to drip water",
+      "pattern": "(?:声音|嗓音|嗓子)(?:沙哑|低沉|喑哑|低哑)得(?:仿佛|像)?(?:能|快要|都要)?(?:滴出水|掐出水|拧出水)(?:来)?",
+      "replacements": [
+        "嗓音哑得人发软",
+        "声音低下去，黏糊糊的",
+        "嗓子沉得不像样",
+        "话音裹着一层化不开的哑",
+        "声线低哑得几乎成了气音",
+        "嗓音哑得像砂纸磨过",
+        "声音闷在喉咙里，又低又沉",
+        "话说得又轻又哑",
+        "嗓子里像含着什么，闷闷的",
+        "声音压得极低，带着钝钝的哑",
+        "嗓音一下子哑了下去",
+        "话音低得几乎要黏在一起"
+      ]
+    },
+    {
+      "id": "ZH_011",
+      "lang": "zh",
+      "name": "a warm current welling up in the heart",
+      "pattern": "一(?:股|阵|丝)(?:暖流|暖意|热流|温热)(?:瞬间|缓缓|悄然)?(?:涌上|涌入|流过|淌过|爬上|漫上)(?:了)?(?:心头|心间|心底|心口)",
+      "replacements": [
+        "心里忽地软了一块",
+        "胸口被什么暖暖地填满",
+        "有股热乎气直往心里钻",
+        "心底悄悄漫上一层暖",
+        "整颗心都被焐热了",
+        "鼻子一酸，心却是暖的",
+        "暖意从心口一点点散开",
+        "心里像被晒过的棉花",
+        "一阵熨帖从胸口荡开",
+        "心头那块硬地方化软了",
+        "暖流顺着血一路淌到心里",
+        "心里头热得发胀"
+      ]
+    },
+    {
+      "id": "ZH_012",
+      "lang": "zh",
+      "name": "scent lingering at the tip of the nose",
+      "pattern": "((?:他|她|它|我|你)的)?鼻尖(?:萦绕|环绕|缭绕|弥漫|残留|萦回)着([^，。、！？\\s]{1,10}?)(?:的)?(?:气息|味道|香气|气味|清香)",
+      "replacements": [
+        "$1鼻端散不去$2的味道",
+        "$2的气息一直黏在$1鼻尖",
+        "$1鼻子里灌满了$2的气味",
+        "$2那股味儿绕着$1鼻子打转",
+        "$1鼻子里全是$2的清香",
+        "$2的香萦绕在$1鼻间，迟迟不散",
+        "$1鼻间一吸，满是$2的味道",
+        "$2的气味钻进$1鼻腔，赖着不走",
+        "$1鼻尖上还沾着$2的气息",
+        "$1鼻端萦着$2淡淡的香",
+        "$2的味道缠在$1呼吸里",
+        "$1鼻间还留着$2那点香"
+      ]
+    },
+    {
+      "id": "ZH_013",
+      "lang": "zh",
+      "name": "a soft laugh / snort (轻笑/轻哼一声)",
+      "pattern": "(?:低低地?|轻轻地?|忍不住)?(?:轻笑|莞尔)(?:了)?一声",
+      "replacements": [
+        "笑了下，气音很轻",
+        "鼻腔里漏出半声笑",
+        "低低地笑出了声",
+        "从喉咙里哼出一点笑",
+        "短促地笑了一下",
+        "轻轻笑了一声",
+        "笑意从齿缝里溜出来",
+        "闷闷地笑了一声",
+        "扯了下嘴角，笑得很淡",
+        "喉间滚出一声轻响",
+        "笑声压得极低",
+        "压着嗓子笑了一声"
+      ]
+    },
+    {
+      "id": "ZH_014",
+      "lang": "zh",
+      "name": "dangerously narrowing the eyes",
+      "pattern": "(?:危险地|危险般地)(?:眯起|眯了眯|眯紧|眯着)(?:了)?(?:双)?眼(?:睛|眸|眸子)?",
+      "replacements": [
+        "眼神一沉，眯了起来",
+        "眼睛眯成一条危险的缝",
+        "瞳孔里压着的暗意收紧了",
+        "眯起眼，目光淬了点冷",
+        "眼角一收，神色冷了下来",
+        "眯眼打量着，气压低得吓人",
+        "目光锐利地敛了起来",
+        "眼睛半阖，藏起锋芒",
+        "眯着眼，笑意全没了温度",
+        "眼神暗下来，盯得人发毛",
+        "眯起眼睛，眼里带了刺",
+        "眼底的光收成一点冷刃"
+      ]
+    },
+    {
+      "id": "ZH_015",
+      "lang": "zh",
+      "name": "a blush creeping onto the cheeks / face heating",
+      "pattern": "(?:脸颊|脸|双颊|面颊)(?:不由得|忍不住|瞬间|渐渐|微微)?(?:泛起|爬上|浮上|染上|飞上|腾起)(?:了)?(?:一(?:抹|层|片|丝)?)?(?:红晕|绯红|薄红|红潮|潮红|嫣红)",
+      "replacements": [
+        "脸一下子烧了起来",
+        "两颊悄悄染上薄红",
+        "脸蛋红得能滴血",
+        "脸颊一路漫上热度",
+        "脸上腾起一阵滚烫",
+        "脸上爬满了红晕",
+        "脸颊烫得自己都察觉得到",
+        "面上浮起一层淡淡的红",
+        "脸刷地红透了",
+        "颊边泛起一点红",
+        "脸颊不受控制地发起烧",
+        "脸红得一直蔓到脖颈"
+      ]
+    },
+    {
+      "id": "ZH_016",
+      "lang": "zh",
+      "name": "a complex / unidentifiable emotion",
+      "pattern": "(?:一种|一丝|一抹)?(?:复杂|莫名|难以言喻|说不清道不明|不知名)(?:的)?(?:情绪|神色|意味|思绪)",
+      "replacements": [
+        "一种自己都理不清的滋味",
+        "几分连自己也说不上来的心绪",
+        "说不清是喜是忧的神色",
+        "搅在一起、辨不出名目的情绪",
+        "一点暧昧不明的意味",
+        "千头万绪一时分不清",
+        "心里五味杂陈",
+        "那神情，连本人也定不下名字",
+        "情绪拧成了一团",
+        "脸上掠过一阵难以名状的波动",
+        "一种含混又难懂的心思",
+        "百感交集，无从言说"
+      ]
+    },
+    {
+      "id": "ZH_017",
+      "lang": "zh",
+      "name": "the corner of the eye glimpsing (眼角的余光)",
+      "pattern": "(?:用)?眼角(?:的)?余光(?:瞥|扫|瞟|看)(?:了|向|到)?(?:一眼)?((?:他|她|它|我|你)?)(?:一眼)?",
+      "replacements": [
+        "斜眼瞟了$1一眼",
+        "眼梢扫了$1一下",
+        "拿眼角瞄了$1一下",
+        "偷偷睨了$1一眼",
+        "眼尾扫了$1一眼",
+        "不动声色地瞟了$1一眼",
+        "眼角悄悄扫了$1一眼",
+        "拿眼角的余光瞥了$1一下",
+        "假装没看，眼角却瞟了$1一下",
+        "斜睨了$1一眼",
+        "用眼尾捎带着扫了$1一眼",
+        "目光从眼尾滑过$1"
+      ]
+    },
+    {
+      "id": "ZH_018",
+      "lang": "zh",
+      "name": "heart tightening / clenching (心猛地一紧/揪)",
+      "pattern": "(心脏|心|心口|心头)(?:猛地|骤然|蓦地|突然)?(?:一(?:紧|揪|沉|颤|疼)|揪了起来|沉了下去|缩了一下)",
+      "replacements": [
+        "$1像被人狠狠攥住",
+        "$1咯噔一下沉到了底",
+        "$1猝不及防地疼了一下",
+        "$1骤然抽紧",
+        "$1像漏了个口子，往下坠",
+        "$1冷不防地缩成一团",
+        "$1一时喘不上气地发紧",
+        "$1被什么揪着往下拽",
+        "$1猛地坠了坠",
+        "$1像被针扎了一下",
+        "$1陡然提了起来又重重落下",
+        "$1一阵发慌发紧"
+      ]
+    },
+    {
+      "id": "ZH_019",
+      "lang": "zh",
+      "name": "body stiffening / freezing",
+      "pattern": "(?:身子|身体|身形|整个人|动作)(?:猛地|骤然|瞬间|一下子)?(?:僵|顿|怔)(?:住|了一下|在原地|在了原地)",
+      "replacements": [
+        "身子僵在了那儿",
+        "动作硬生生卡住",
+        "身子像被钉住了一样",
+        "整个人顿住，动弹不得",
+        "身子一下子绷成了石头",
+        "身体僵在原地，半天没回神",
+        "手上的动作戛然而止",
+        "身形当场凝住",
+        "四肢像被点了穴，一动不动",
+        "动作僵在半途",
+        "身子定住，连呼吸都忘了",
+        "身体先一步僵了下来"
+      ]
+    },
+    {
+      "id": "ZH_020",
+      "lang": "zh",
+      "name": "throat bobbing / swallowing hard (喉结滚动 / 咽了口口水)",
+      "pattern": "(?:喉结|喉头)(?:不自觉地?|不由得|微微|轻轻)?(?:上下)?(?:滚动|滑动|动了动|耸动)(?:了一下|了)?",
+      "replacements": [
+        "喉头紧了紧",
+        "咽喉处动了一下",
+        "喉结不安分地上下走了走",
+        "喉头干涩地咽了口口水",
+        "喉间一阵发紧",
+        "喉结悄悄滑了一下",
+        "嗓子眼发紧地动了动",
+        "喉头压抑地起伏了一回",
+        "喉结下意识地吞咽了一下",
+        "喉结跟着心跳颤了颤",
+        "喉咙处微不可察地一动",
+        "喉结咽了咽才落回去"
+      ]
+    },
+    {
+      "id": "ZH_021",
+      "lang": "zh",
+      "name": "couldn't help but (忍不住做某事)",
+      "pattern": "(?:终究|始终|实在|还是)?忍不住(?=.{1,8}[，。、！？\\s])",
+      "replacements": [
+        "到底没忍住，",
+        "压根憋不住，便",
+        "还是没能克制，",
+        "心里那点冲动按不下去，就",
+        "再也撑不住，",
+        "终归没绷住，",
+        "一时没管住自己，",
+        "那念头压不下去，于是",
+        "没成想还是",
+        "拗不过自己，",
+        "几番挣扎后，终究",
+        "一时没压住，"
+      ]
+    },
+    {
+      "id": "ZH_022",
+      "lang": "zh",
+      "name": "stroking the head / touching the head fondly",
+      "pattern": "(?:伸手|抬手)?\\s*(?:揉了揉|摸了摸|拍了拍|揉揉|摸摸|拍拍|揉|摸|拍)((?:他|她|它|我|你)的)?(?:头|脑袋|发顶|头顶)",
+      "replacements": [
+        "揉了揉$1头发",
+        "在$1发顶轻轻拍了两下",
+        "把$1脑袋按了按",
+        "顺手揉了一把$1头发",
+        "覆在$1发间，缓缓摩挲",
+        "轻轻按住$1脑袋",
+        "指尖梳过$1发顶",
+        "在$1头顶轻轻按了一下",
+        "手掌落在$1头上，温温地停着",
+        "拨了拨$1额前的碎发",
+        "在$1发顶蹭了蹭",
+        "掌心贴着$1发旋，慢慢揉"
+      ]
+    },
+    {
+      "id": "ZH_023",
+      "lang": "zh",
+      "name": "pupils contracting suddenly (瞳孔骤缩/猛地一缩)",
+      "pattern": "瞳孔(?:猛地|骤然|蓦地|微微|不可察觉地)?(?:一缩|骤缩|收缩|紧缩)(?:了一下|了)?",
+      "replacements": [
+        "眼神猛地一凝",
+        "瞳仁倏地缩紧",
+        "黑眸里的光骤然收住",
+        "眼底一震",
+        "瞳孔不受控制地颤了颤",
+        "眸光霎时绷紧",
+        "瞳孔霎时缩成一点",
+        "黑瞳骤然缩紧",
+        "目光骤然收紧成一点",
+        "眼仁倏地收成一点",
+        "瞳仁深处骤然一紧",
+        "眼神陡然一锐"
+      ]
+    },
+    {
+      "id": "ZH_024",
+      "lang": "zh",
+      "name": "tone unconsciously softening (语气不自觉柔软下来)",
+      "pattern": "(?:语气|声音|嗓音|语调)(?:不自觉地?|不由得|渐渐|悄然|莫名)(?:柔软|柔和|温柔|放软|软)(?:了下来|下来|了几分|了)?",
+      "replacements": [
+        "话音自己就软了下来",
+        "语气里的硬意悄悄化开",
+        "声音不知不觉放轻了",
+        "嗓音里多了几分温的意思",
+        "语调一点点缓和下去",
+        "话说得越来越轻柔",
+        "声线松了下来，带着暖",
+        "语气拐了个弯，软得发腻",
+        "口吻不觉间柔了三分",
+        "声音低下去，软乎乎的",
+        "语气一软，暖意上来了",
+        "嗓音里的棱角磨平了"
+      ]
+    },
+    {
+      "id": "ZH_025",
+      "lang": "zh",
+      "name": "subconsciously clenching fists (手指收紧/攥紧拳头)",
+      "pattern": "(?:(?:手指|手|指节|双手)(?:不自觉地?|不由得|缓缓|猛地|悄悄)(?:收紧|攥紧|握紧|捏紧|蜷缩)|(?:手指|拳头|双手|指节)(?:不自觉地?|不由得|缓缓|猛地|悄悄)?(?:攥紧|攥成拳|蜷缩))(?:了)?",
+      "replacements": [
+        "指节悄悄攥得发白",
+        "手在身侧握成了拳",
+        "五指一点点收拢",
+        "掌心被指甲掐出了印子",
+        "拳头不知不觉攥紧",
+        "手指扣进了掌心",
+        "双手攥得指节作响",
+        "手暗暗收成一团",
+        "指尖用力地蜷了起来",
+        "拳头悄悄攥紧了些",
+        "手指绷直又狠狠收拢",
+        "拳头攥得隐隐发疼"
+      ]
+    },
+    {
+      "id": "ZH_026",
+      "lang": "zh",
+      "name": "lips parting wanting to speak then stopping (欲言又止)",
+      "pattern": "(?:张了张|动了动|抿了抿)(?:嘴|唇|嘴唇)(?:，)?(?:欲言又止|却又说不出话|最终(?:还是)?(?:什么也|什么都)?没(?:说|开口))",
+      "replacements": [
+        "嘴唇动了动，话却没出口",
+        "张了张口，到底咽了回去",
+        "嘴角嗫嚅着，半个字也吐不出",
+        "话堵在喉咙，进退两难",
+        "唇瓣翕动两下，终究噤了声",
+        "想说什么，话到嘴边又散了",
+        "抿着唇，把要说的咽了下去",
+        "几次张口，又几次作罢",
+        "嘴张了一半，硬生生顿住",
+        "话在舌尖打了个转，没说",
+        "动了动唇，终是沉默",
+        "欲开口，喉头却发不出声"
+      ]
+    },
+    {
+      "id": "ZH_027",
+      "lang": "zh",
+      "name": "scalp tingling / numbing (头皮发麻)",
+      "pattern": "(头皮|后背|脊背|背脊|全身|浑身)(?:瞬间|一阵|顿时|猛地)?(?:发麻|窜过一阵凉意|窜过一股寒意|爬上一层鸡皮疙瘩|一凉)",
+      "replacements": [
+        "$1一下子发起麻来",
+        "$1猛地一凉",
+        "$1冒起一股寒意",
+        "$1一下子发紧",
+        "$1泛起一层凉意",
+        "$1蹿上一股凉",
+        "$1发紧，麻得发慌",
+        "$1嗖地一凉",
+        "$1窜过一道冷意",
+        "$1猛地收紧",
+        "$1一寸寸发起凉来",
+        "$1一阵阵发麻"
+      ]
+    },
+    {
+      "id": "ZH_028",
+      "lang": "zh",
+      "name": "time as if standing still in this moment (这一刻时间仿佛静止)",
+      "pattern": "(?:这一刻|此刻|那一瞬间|那一刻|这一瞬)(?:，)?时间(?:仿佛|彷彿|似乎|像是)(?:静止|停止|凝固|定格|停滞)(?:了|了一般)?",
+      "replacements": [
+        "这一瞬，钟摆像是停了",
+        "时间在那一刻钝住了",
+        "此刻周遭都慢了半拍",
+        "那一秒被无限拉长",
+        "周遭的一切忽然慢了下来",
+        "时光像被人按住了不动",
+        "这一刻，连秒针都犹豫了",
+        "那一瞬间，世界定成了一张照片",
+        "时间在指缝间凝住",
+        "此刻仿佛被人从时间里抠了出来",
+        "那一刻流光骤然滞涩",
+        "这一秒长得像一个世纪"
+      ]
+    },
+    {
+      "id": "ZH_029",
+      "lang": "zh",
+      "name": "deeply gazing into the eyes (深深地凝视/对视)",
+      "pattern": "(?:深深地?|深情地?|定定地?|直直地?)(?:凝视|注视|望|盯|看)着((?:他|她|它|我|你)的?)?(?:双眼|眼睛|眼眸|眸子)",
+      "replacements": [
+        "目光锁在$1眼睛上，挪不开",
+        "直勾勾地望进$1眼里",
+        "视线缠在$1眸子上",
+        "定定地看着$1眼睛，眼神里全是话",
+        "一眨不眨地盯着$1双眼",
+        "目光沉进$1眼底",
+        "盯着$1眼睛，久久没动",
+        "视线黏在$1眼睛上下不来",
+        "凝着$1眸子，呼吸都轻了",
+        "把视线钉在$1眼里",
+        "对上$1双眼，便再没移开",
+        "望进$1眼里，像要看穿什么"
+      ]
+    },
+    {
+      "id": "ZH_030",
+      "lang": "zh",
+      "name": "a hint of grievance / sulking surfacing (委屈/不满涌上来)",
+      "pattern": "(?:一丝|一抹|几分|满)?(?:委屈|不满|酸涩|失落|不甘)(?:瞬间|缓缓|悄悄)?(?:涌上|浮上|爬上|漫上|涌现)(?:心头|心间|眼底|脸上)?",
+      "replacements": [
+        "心里头泛起一阵酸",
+        "委屈一下子顶到了眼眶",
+        "鼻子莫名地发起酸来",
+        "胸口堵上一团说不出的闷",
+        "眼圈悄悄红了一圈",
+        "心里那点不甘冒了头",
+        "酸涩从心底一点点漫开",
+        "瘪了瘪嘴，满是委屈",
+        "失落像潮水一样涌上来",
+        "心头压上一层闷闷的不满",
+        "眼底蓄起一汪委屈",
+        "那点酸楚再也压不住"
+      ]
+    },
+    {
+      "id": "EN_001",
+      "lang": "en",
+      "name": "heart pounding/hammering in chest",
+      "pattern": "\\b(his|her|their|my|your)\\s+heart\\s+was\\s+(?:pounding|hammering|thudding|thundering|racing)\\s+(?:in|against|within)\\s+\\1\\s+(?:chest|ribs|ribcage)\\b",
+      "replacements": [
+        "$1 pulse jumped",
+        "$1 heartbeat went uneven",
+        "$1 chest tightened with each beat",
+        "$1 heart picked up speed",
+        "$1 heartbeat stumbled, then sped",
+        "$1 chest took a hard, knocking beat",
+        "$1 heart kicked once and kept going",
+        "$1 chest answered with a quick, heavy rhythm",
+        "$1 pulse climbed",
+        "$1 heartbeat turned loud and quick",
+        "$1 chest lurched all at once",
+        "$1 heart beat fast and rough"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_002",
+      "lang": "en",
+      "name": "breath hitched/caught",
+      "pattern": "\\b(his|her|their|my|your)\\s+breath\\s+(?:hitched|caught)\\b(?:\\s+in\\s+\\1\\s+throat)?",
+      "replacements": [
+        "$1 breath snagged",
+        "$1 breathing stalled",
+        "$1 next breath wouldn't come",
+        "$1 breath stuck halfway",
+        "$1 inhale stopped short",
+        "$1 breath went shallow",
+        "$1 breathing tripped over itself",
+        "$1 breath stilled",
+        "$1 lungs forgot their rhythm for a beat",
+        "$1 breath came up short",
+        "$1 breathing hitched to a stop",
+        "$1 breath snagged for a beat"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_003",
+      "lang": "en",
+      "name": "cheeks flushed crimson/red",
+      "pattern": "\\b(his|her|their|my|your)\\s+cheeks\\s+(?:flushed|burned|reddened|colored|turned)\\s+(?:a\\s+(?:deep|bright|hot)\\s+)?(?:crimson|scarlet|red|pink|rosy)\\b",
+      "replacements": [
+        "$1 cheeks colored over",
+        "$1 face went warm",
+        "$1 face warmed all the way up",
+        "$1 cheeks went hot",
+        "$1 face flushed over",
+        "$1 face colored",
+        "$1 cheeks bloomed with warmth",
+        "$1 cheeks went pink",
+        "$1 face heated all at once",
+        "$1 cheeks caught a touch of red",
+        "$1 cheeks prickled with heat",
+        "$1 face took on color"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_004",
+      "lang": "en",
+      "name": "smiled warmly/softly/gently",
+      "pattern": "\\b(he|she|they|I|you)\\s+smiled\\s+(?:warmly|softly|gently|sweetly|tenderly|reassuringly)\\b",
+      "replacements": [
+        "$1 gave a small smile",
+        "$1 let a smile through",
+        "$1 smiled, easy and unhurried",
+        "$1 smiled and meant it",
+        "$1 offered a smile",
+        "$1 smiled, slow",
+        "$1 smiled, soft and brief",
+        "$1 managed a smile",
+        "$1 smiled, quiet and warm",
+        "$1 let the smile come",
+        "$1 smiled, unhurried",
+        "$1 smiled, and it was real"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_005",
+      "lang": "en",
+      "name": "voice barely above a whisper",
+      "pattern": "\\b(his|her|their|my|your)\\s+voice\\s+(?:was\\s+|dropped\\s+to\\s+|fell\\s+to\\s+|came\\s+out\\s+)(?:barely|hardly|scarcely)\\s+above\\s+a\\s+whisper\\b",
+      "replacements": [
+        "$1 voice dropped low",
+        "$1 voice went quiet",
+        "$1 voice thinned to almost nothing",
+        "$1 voice came out soft",
+        "$1 words came barely loud enough to hear",
+        "$1 voice sank to a murmur",
+        "$1 voice fell to a hush",
+        "$1 voice was little more than breath",
+        "$1 voice barely carried",
+        "$1 voice went so quiet it nearly vanished",
+        "$1 voice softened to a murmur",
+        "$1 voice dropped until it almost wasn't there"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_006",
+      "lang": "en",
+      "name": "eyes widened",
+      "pattern": "\\b(his|her|their|my|your)\\s+eyes\\s+(?:widened|went\\s+wide|grew\\s+wide)\\b",
+      "replacements": [
+        "$1 eyes opened wider",
+        "$1 gaze snapped wide",
+        "$1 eyes went round",
+        "$1 eyes shot wide",
+        "$1 eyes flicked wide for a second",
+        "$1 stare sharpened",
+        "$1 eyes went wide, startled",
+        "$1 brows shot up",
+        "$1 eyes flew open a fraction",
+        "$1 gaze widened",
+        "$1 eyes jumped to attention",
+        "$1 eyes rounded all at once"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_007",
+      "lang": "en",
+      "name": "biting/bit lower lip",
+      "pattern": "\\b(?:(he)\\s+(?:bit|chewed|worried|nibbled)\\s+(?:down\\s+on\\s+|at\\s+)?(his)|(she)\\s+(?:bit|chewed|worried|nibbled)\\s+(?:down\\s+on\\s+|at\\s+)?(her)|(they)\\s+(?:bit|chewed|worried|nibbled)\\s+(?:down\\s+on\\s+|at\\s+)?(their)|(I)\\s+(?:bit|chewed|worried|nibbled)\\s+(?:down\\s+on\\s+|at\\s+)?(my)|(you)\\s+(?:bit|chewed|worried|nibbled)\\s+(?:down\\s+on\\s+|at\\s+)?(your))\\s+(?:lower|bottom)\\s+lip\\b",
+      "replacements": [
+        "$1$3$5$7$9 caught $2$4$6$8$10 lower lip and held it",
+        "$1$3$5$7$9 worried at $2$4$6$8$10 lower lip",
+        "$1$3$5$7$9 tugged at $2$4$6$8$10 lower lip",
+        "$1$3$5$7$9 pressed $2$4$6$8$10 lips together",
+        "$1$3$5$7$9 pulled $2$4$6$8$10 lower lip in",
+        "$1$3$5$7$9 pressed $2$4$6$8$10 lip flat",
+        "$1$3$5$7$9 dragged at $2$4$6$8$10 lower lip once",
+        "$1$3$5$7$9 held $2$4$6$8$10 lower lip a moment",
+        "$1$3$5$7$9 nipped at $2$4$6$8$10 lower lip",
+        "$1$3$5$7$9 caught $2$4$6$8$10 lower lip and let it go",
+        "$1$3$5$7$9 pressed $2$4$6$8$10 lips into a line",
+        "$1$3$5$7$9 worked $2$4$6$8$10 lower lip"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_008",
+      "lang": "en",
+      "name": "a shiver ran down the spine",
+      "pattern": "\\b[Aa]\\s+(?:shiver|chill|shudder|tingle)\\s+(?:ran|raced|crawled|went|slid|shot|trickled)\\s+(?:down|up)\\s+(his|her|their|my|your)\\s+(spine|back)\\b",
+      "replacements": [
+        "a chill moved through $1 body",
+        "$1 back prickled",
+        "something cold traced $1 $2",
+        "$1 skin prickled",
+        "gooseflesh prickled along $1 $2",
+        "$1 spine stiffened",
+        "a cold thread wound along $1 $2",
+        "the cold settled into $1 bones",
+        "$1 $2 tightened against a chill",
+        "a tremor passed over $1 skin",
+        "$1 back tightened all at once",
+        "a shudder took hold without warning"
+      ]
+    },
+    {
+      "id": "EN_009",
+      "lang": "en",
+      "name": "knuckles white / white-knuckled grip",
+      "pattern": "\\b(his|her|their|my|your)\\s+knuckles\\s+(?:turned|went|were)\\s+white\\b",
+      "replacements": [
+        "$1 grip went rigid",
+        "$1 fingers locked tight",
+        "$1 hand clenched hard enough to ache",
+        "$1 hand showed every tendon",
+        "$1 fist tightened past comfort",
+        "$1 hand cramped around its hold",
+        "$1 grip dug in",
+        "$1 knuckles strained",
+        "$1 fingers bit down and held",
+        "$1 hand squeezed until it hurt",
+        "$1 grip turned to iron",
+        "$1 hand bore down hard"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_010",
+      "lang": "en",
+      "name": "a flicker of X crossed face",
+      "pattern": "\\b[Aa]\\s+flicker\\s+of\\s+(\\w+(?: \\w+){0,2})\\s+(?:crossed|passed\\s+(?:over|across)|flashed\\s+(?:across|over)|danced\\s+across)\\s+(?:his|her|their|my|your)\\s+(?:face|features|eyes|expression)\\b",
+      "replacements": [
+        "$1 showed for a second, then was gone",
+        "$1 surfaced briefly",
+        "a trace of $1 broke through",
+        "$1 flickered there and vanished",
+        "$1 moved across the face and left",
+        "$1 touched the expression and faded",
+        "the hint of $1 came and went",
+        "$1 caught in the eyes a moment",
+        "a thread of $1 slipped past the guard",
+        "$1 showed before the mask returned",
+        "$1 registered for an instant, then went",
+        "$1 ghosted over the features"
+      ]
+    },
+    {
+      "id": "EN_011",
+      "lang": "en",
+      "name": "sent a shiver/jolt through",
+      "pattern": "\\bsent\\s+a\\s+(?:shiver|jolt|thrill|spark|tremor|pang|frisson)\\s+(?:through|down)\\s+(him|her|them|me|you)\\b",
+      "replacements": [
+        "moved through $1 all at once",
+        "caught $1 off guard",
+        "rolled through $1",
+        "struck $1 somewhere deep",
+        "left $1 unsteady",
+        "ran through $1 with no warning",
+        "hit $1 and lingered",
+        "passed through $1 like a current",
+        "shook $1 loose for a second",
+        "landed in $1 and stayed",
+        "swept over $1",
+        "rippled through $1"
+      ]
+    },
+    {
+      "id": "EN_012",
+      "lang": "en",
+      "name": "voice dripping with X",
+      "pattern": "\\b(his|her|their|my|your)\\s+voice\\s+(?:dripping|laced|thick|heavy|laden)\\s+with\\s+(\\w+(?:\\s+\\w+){0,2}?)(?=\\s*[.,;:!?]|\\s+(?:as|when|while|because|since|before|after|until|though|although|if|unless|and|but|or|nor|so|yet|then|that|which|who|whose|where)\\b|\\s*$)",
+      "replacements": [
+        "$1 voice thick with $2",
+        "$1 voice heavy with $2",
+        "$1 tone laden with $2",
+        "$1 voice edged with $2",
+        "$1 voice rough with $2",
+        "$1 voice tight with $2",
+        "$1 words steeped in $2",
+        "$1 voice colored by $2",
+        "$1 tone full of $2",
+        "$1 voice low with $2",
+        "$1 voice made the $2 plain",
+        "$1 voice weighed with $2"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_013",
+      "lang": "en",
+      "name": "sound echoed through the room",
+      "pattern": "\\b(scream|screams|cry|cries|shout|shouts|laughter|voice|voices|words|sound|sounds|gunshot|shot|shots|bang|crack|footsteps|silence|sob|sobs|wail|moan|whisper|whispers|growl|roar|boom|note|notes|melody|music|thunder|knock|clang|clatter)\\s+echoed\\s+(?:through(?:out)?|across|around|off)\\s+the\\s+(?:\\w+\\s+){0,2}\\w+\\b",
+      "replacements": [
+        "$1 carried through the space",
+        "$1 filled the air",
+        "$1 came back in echoes",
+        "$1 rang out",
+        "$1 carried a long way",
+        "$1 hung in the air",
+        "$1 spread far and wide",
+        "$1 reached every corner",
+        "$1 carried over everything",
+        "$1 rolled outward",
+        "$1 sounded loud and clear",
+        "$1 carried, then faded"
+      ]
+    },
+    {
+      "id": "EN_014",
+      "lang": "en",
+      "name": "couldn't help but / can't help but",
+      "pattern": "\\b(he|she|they|I|you)\\s+(?:could\\s*n['’]?t|had\\s*n['’]?t)\\s+help\\s+but\\s+(\\w+)\\b",
+      "replacements": [
+        "$1 had to $2",
+        "$1 could not keep from having to $2",
+        "$1 had no way around it but to $2",
+        "$1 had no choice but to $2",
+        "$1 could do nothing but $2",
+        "$1 was bound to $2",
+        "$1 simply had to $2",
+        "$1 ended up having to $2",
+        "$1 could only $2",
+        "$1 could not but $2",
+        "$1 had to go on and $2",
+        "$1 found no way not to $2"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_015",
+      "lang": "en",
+      "name": "the air crackled/was thick with tension",
+      "pattern": "\\b[Tt]he\\s+air\\s+(?:crackled|hummed|buzzed|was\\s+thick|grew\\s+thick|hung\\s+heavy|was\\s+charged)\\s+with\\s+(tension|anticipation|electricity|menace|unease|expectation|hostility|longing|grief|magic|dread|danger)(?:\\s+between\\s+(?:them|us))?\\b",
+      "replacements": [
+        "the $1 was hard to miss",
+        "the $1 settled over everything",
+        "everything went tight with $1",
+        "$1 pressed in from every side",
+        "the air filled up with $1",
+        "$1 sat there, undeniable",
+        "everything held its $1",
+        "the $1 thickened the air",
+        "no one had to name the $1 in the air",
+        "the $1 made the space feel small",
+        "everything leaned toward $1",
+        "the $1 was a weight on everything"
+      ]
+    },
+    {
+      "id": "EN_016",
+      "lang": "en",
+      "name": "a single tear (rolled/slid down)",
+      "pattern": "\\b[Aa]\\s+single\\s+tear\\s+(?:rolled|slid|slipped|tracked|traced|ran|streaked)\\s+down\\s+(his|her|their|my|your)\\s+(?:cheek|face)\\b",
+      "replacements": [
+        "one tear escaped down $1 cheek",
+        "a tear broke loose and fell from $1 eyes",
+        "$1 eyes spilled over, just once",
+        "a tear slid free before $1 hand could catch it",
+        "one tear cut a line down $1 face",
+        "a tear got past $1 guard",
+        "a tear made it down $1 cheek",
+        "a tear left a wet track on $1 face",
+        "one tear got away from $1 control",
+        "a tear rolled past $1 lashes",
+        "a tear found its way down $1 face",
+        "a tear escaped $1 eyes, unbidden"
+      ]
+    },
+    {
+      "id": "EN_017",
+      "lang": "en",
+      "name": "pinched the bridge of the nose",
+      "pattern": "\\b(?:(he)\\s+pinched\\s+the\\s+bridge\\s+of\\s+(his)|(she)\\s+pinched\\s+the\\s+bridge\\s+of\\s+(her)|(they)\\s+pinched\\s+the\\s+bridge\\s+of\\s+(their)|(I)\\s+pinched\\s+the\\s+bridge\\s+of\\s+(my)|(you)\\s+pinched\\s+the\\s+bridge\\s+of\\s+(your))\\s+nose\\b",
+      "replacements": [
+        "$1$3$5$7$9 pressed two fingers between $2$4$6$8$10 brows",
+        "$1$3$5$7$9 dragged a hand down $2$4$6$8$10 face",
+        "$1$3$5$7$9 set a hand over $2$4$6$8$10 face for a moment",
+        "$1$3$5$7$9 squeezed the bridge of $2$4$6$8$10 nose",
+        "$1$3$5$7$9 pressed the heel of a hand to $2$4$6$8$10 brow",
+        "$1$3$5$7$9 rubbed the bridge of $2$4$6$8$10 nose",
+        "$1$3$5$7$9 ran a hand down over $2$4$6$8$10 brow",
+        "$1$3$5$7$9 ran a thumb and finger along $2$4$6$8$10 brow",
+        "$1$3$5$7$9 held the bridge of $2$4$6$8$10 nose a moment",
+        "$1$3$5$7$9 smoothed a hand across $2$4$6$8$10 forehead",
+        "$1$3$5$7$9 pressed a knuckle between $2$4$6$8$10 brows",
+        "$1$3$5$7$9 cupped a hand over $2$4$6$8$10 brow"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_018",
+      "lang": "en",
+      "name": "sizing up / regarding like prey",
+      "pattern": "\\b(?:like|as\\s+(?:if|though))\\s+(?:a\\s+)?(?:predator|wolf|hawk|hunter)\\s+(?:sizing\\s+up|eyeing|stalking|regarding|circling)\\s+(?:its|their|his|her|a)\\s+prey\\b",
+      "replacements": [
+        "like a hunter reading its moment",
+        "like something that had already decided",
+        "like a wolf holding still before the lunge",
+        "like a hawk tracking a target",
+        "as if weighing prey",
+        "like a predator biding its time",
+        "like something patient and certain",
+        "as though sizing up a mark",
+        "like a hunter that already knows the ending",
+        "like a cat watching a bird it hasn't pounced on yet",
+        "like something that has chosen and is only waiting",
+        "as if measuring the distance to strike"
+      ]
+    },
+    {
+      "id": "EN_019",
+      "lang": "en",
+      "name": "vice-like / iron grip",
+      "pattern": "(?<!in )(?<!into )(?<!with )(?<!within )(?<!from )\\b(?:[Aa]|[Aa]n)\\s+(?:vice|vise|vice-like|vise-like|iron|crushing|bruising|bone-crushing)(?:\\s*-?\\s*like)?\\s+grip\\b(?=\\s*[.,;:!?]|\\s*$)",
+      "replacements": [
+        "a grip that wouldn't give",
+        "a hold hard enough to bruise",
+        "an unrelenting grip",
+        "a grip with no give in it",
+        "a hold that pinned in place",
+        "a crushing hold",
+        "a grip that left marks",
+        "a hand clamped tight",
+        "a grip there was no twisting out of",
+        "a hold like a closed trap",
+        "a grip that meant business",
+        "a hand that didn't loosen"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_020",
+      "lang": "en",
+      "name": "a low growl/purr",
+      "pattern": "\\b(?:[Aa]\\s+)?low\\s+(growl|purr|rumble|chuckle)\\s+(?:escaped|rose|built|rumbled|sounded|came)\\s+(?:from\\s+|in\\s+|deep\\s+in\\s+)?(his|her|their|my|your)\\s+(?:throat|chest)\\b",
+      "replacements": [
+        "a $1 started low in $2 chest",
+        "$2 chest gave a quiet $1",
+        "a $1 worked its way up from $2 throat",
+        "something between a $1 and a sigh caught in $2 throat",
+        "$2 throat made a low $1",
+        "a soft $1 rolled out of $2 chest",
+        "a $1 vibrated under $2 breath",
+        "a low $1 answered from $2 chest",
+        "a $1 broke from $2 chest",
+        "a faint $1 rose in $2 chest",
+        "a $1 caught in $2 throat and slipped free",
+        "a $1 hummed up from $2 chest"
+      ]
+    },
+    {
+      "id": "EN_021",
+      "lang": "en",
+      "name": "a lump formed in the throat",
+      "pattern": "\\b[Aa]\\s+lump\\s+(?:formed|rose|grew|swelled|caught|lodged)\\s+in\\s+(his|her|their|my|your)\\s+throat\\b",
+      "replacements": [
+        "$1 throat went tight",
+        "something thickened in $1 throat",
+        "$1 throat closed up tight",
+        "$1 throat ached, tight",
+        "something snagged in $1 throat",
+        "$1 throat tightened and held",
+        "a knot pulled tight in $1 throat",
+        "$1 throat worked against the pressure",
+        "$1 throat refused to clear",
+        "$1 throat closed up",
+        "a thickness rose in $1 throat",
+        "$1 throat clamped shut"
+      ]
+    },
+    {
+      "id": "EN_022",
+      "lang": "en",
+      "name": "letting out a breath one didn't know was held",
+      "pattern": "\\b(?:let|released)\\s+(?:out\\s+)?a\\s+breath\\s+(?:(?:he|she|they|I|you)\\s+)?(?:did\\s*n['’]?t|had\\s*n['’]?t)\\s+(?:know|realiz(?:e|ed)|notice[d]?)\\s+(?:(?:he|she|they|I|you)\\s+)?(?:was|had\\s+been|were)\\s+holding\\b",
+      "replacements": [
+        "let out a breath at last",
+        "let the held breath go",
+        "let the air out of tight lungs",
+        "let go of a breath at last",
+        "let the breath fall away",
+        "let the air leave in one long stream",
+        "let out the breath finally",
+        "let the held air escape",
+        "let the breath out slow",
+        "let out a long, slow breath",
+        "let the tension leave with the breath",
+        "let the breath slip free"
+      ]
+    },
+    {
+      "id": "EN_023",
+      "lang": "en",
+      "name": "a beat of/moment of silence",
+      "pattern": "\\b(?:[Aa]\\s+)?(?:beat|moment)\\s+of\\s+silence\\s+(?:passed|hung|stretched|fell|followed|settled)(?:\\s+between\\s+(?:them|us|the\\s+two\\s+of\\s+them))?(?=\\s*[.,;:!?]|\\s*$)",
+      "replacements": [
+        "the quiet held for a moment",
+        "no one spoke",
+        "the pause drew out",
+        "the silence sat heavy",
+        "no one filled the gap",
+        "no one said a thing",
+        "the quiet stretched a little too long",
+        "for a moment there was nothing",
+        "the silence took its time",
+        "a hush settled and stayed",
+        "the words ran out and nothing came after",
+        "quiet filled the space"
+      ]
+    },
+    {
+      "id": "EN_024",
+      "lang": "en",
+      "name": "X washed over (someone)",
+      "pattern": "\\b[Aa]\\s+(?:wave|surge|rush|flood|tide)\\s+of\\s+(\\w+(?: \\w+){0,2})\\s+(?:washed|swept|crashed|rolled|flooded|surged)\\s+over\\s+(him|her|them|me|you)\\b",
+      "replacements": [
+        "$1 swept over $2 all at once",
+        "$1 hit $2 hard",
+        "$1 rose up and took $2",
+        "$1 broke over $2",
+        "$1 came down on $2 without warning",
+        "$1 filled $2 to the brim",
+        "$1 rolled through $2",
+        "$1 took $2 over completely",
+        "$1 flooded in too fast to hold back",
+        "$1 caught $2 and pulled $2 under",
+        "$1 overtook $2",
+        "$1 surged up and swallowed $2"
+      ]
+    },
+    {
+      "id": "EN_025",
+      "lang": "en",
+      "name": "fingers ghosted/trailed over",
+      "pattern": "\\b(his|her|their|my|your)\\s+(?:fingers|fingertips|hand|hands)\\s+(?:ghosted|trailed|traced|drifted|skated|grazed)\\s+(over|across|along|down)\\b",
+      "replacements": [
+        "$1 fingers moved lightly $2",
+        "$1 hand brushed $2",
+        "$1 fingertips passed $2",
+        "$1 fingers ran $2",
+        "$1 hand skimmed $2",
+        "$1 fingers slid $2",
+        "$1 touch traveled $2",
+        "$1 fingers swept $2",
+        "$1 hand drew a slow line $2",
+        "$1 fingers wandered $2",
+        "$1 fingertips grazed $2",
+        "$1 hand glided $2"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_026",
+      "lang": "en",
+      "name": "let out a heavy/deep/shaky sigh",
+      "pattern": "\\b(he|she|they|I|you)\\s+(?:let\\s+out|released|heaved|gave|breathed)\\s+a\\s+(?:heavy|deep|long|shaky|shuddering|weary)\\s+sigh\\b",
+      "replacements": [
+        "$1 sighed, long and tired",
+        "$1 let the breath out slow",
+        "$1 exhaled hard",
+        "$1 sighed, shoulders dropping",
+        "$1 breathed out the weight of it",
+        "$1 sighed, the sound rough",
+        "$1 let out a slow, uneven breath",
+        "$1 dragged in air and let it go",
+        "$1 sighed like it cost something",
+        "$1 exhaled, shaky",
+        "$1 let a tired breath escape",
+        "$1 sighed down to empty"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_027",
+      "lang": "en",
+      "name": "time seemed to slow/stand still",
+      "pattern": "\\btime\\s+(?:seemed\\s+to\\s+|appeared\\s+to\\s+)(?:slow(?:\\s+(?:down|to\\s+a\\s+crawl))?|stand\\s+still|stop|freeze|stretch)(?:\\s+(?:around|between)\\s+(?:them|us))?(?=\\s*[.,;:!?]|\\s*$)|\\btime\\s+(?:stood\\s+still|slowed\\s+to\\s+a\\s+crawl)(?:\\s+(?:around|between)\\s+(?:them|us))?(?=\\s*[.,;:!?]|\\s*$)",
+      "replacements": [
+        "the moment dragged out long",
+        "everything slowed to a crawl",
+        "the seconds stopped meaning anything",
+        "the world held its place",
+        "each second stretched thin",
+        "the moment refused to move on",
+        "everything went still",
+        "the clock might as well have stopped",
+        "the next second took forever to arrive",
+        "everything hung suspended",
+        "the instant lost its grip for a moment",
+        "the instant stretched well past its size"
+      ]
+    },
+    {
+      "id": "EN_028",
+      "lang": "en",
+      "name": "a smile tugged/played at the corner of lips",
+      "pattern": "\\b[Aa]\\s+smile\\s+(?:tugged|played|pulled|quirked|ghosted|teased)\\s+(?:at|upon)\\s+(?:the\\s+(?:corner|edge)s?\\s+of\\s+)?(his|her|their|my|your)\\s+(?:lips|mouth)\\b",
+      "replacements": [
+        "$1 mouth threatened a smile",
+        "the start of a smile touched $1 lips",
+        "a smile pushed at $1 lips",
+        "one corner of $1 mouth lifted",
+        "$1 lips twitched toward a smile",
+        "a smile tried to surface on $1 face",
+        "$1 mouth curved before it could be stopped",
+        "a smile crept onto $1 lips",
+        "$1 lips fought a smile",
+        "$1 mouth gave a half-smile",
+        "a smile pulled at $1 mouth",
+        "$1 lips edged toward a smile"
+      ]
+    },
+    {
+      "id": "EN_029",
+      "lang": "en",
+      "name": "(eyes) darkened with desire/emotion",
+      "pattern": "\\b(his|her|their|my|your)\\s+(?:eyes|gaze)\\s+(?:darkened|clouded|softened|hardened)\\s+with\\s+(\\w+(?:\\s+\\w+){0,2}?)(?=\\s*[.,;:!?]|\\s+(?:as|when|while|because|since|before|after|until|though|although|if|unless|and|but|or|nor|so|yet|then|that|which|who|whose|where)\\b|\\s*$)",
+      "replacements": [
+        "$1 eyes changed with $2",
+        "$1 gaze shifted with $2",
+        "$1 eyes settled into $2",
+        "$1 eyes took on a look of $2",
+        "$1 eyes moved with $2",
+        "$1 stare deepened with $2",
+        "$1 gaze showed $2",
+        "$1 eyes told the $2 plainly",
+        "$1 look took on $2",
+        "$1 gaze turned with $2",
+        "$1 stare shifted at its edges with $2",
+        "$1 eyes carried the $2 now"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "EN_030",
+      "lang": "en",
+      "name": "swallowed/nodded thickly",
+      "pattern": "\\b(he|she|they|I|you)\\s+(?:swallowed|gulped)\\s+(?:thickly|hard|tightly|past\\s+the\\s+lump)\\b",
+      "replacements": [
+        "$1 forced a swallow",
+        "$1 swallowed against a tight throat",
+        "$1 got the swallow down with effort",
+        "$1 swallowed, throat dry",
+        "$1 swallowed, throat drawn tight",
+        "$1 worked a swallow past the catch",
+        "$1 swallowed, throat working",
+        "$1 swallowed hard",
+        "$1 pushed the swallow down",
+        "$1 swallowed past the tightness",
+        "$1 managed to swallow",
+        "$1 swallowed, jaw tight"
+      ],
+      "flags": "i"
+    },
+    {
+      "id": "ZH_031",
+      "lang": "zh",
+      "name": "customer service empathy opener",
+      "pattern": "(?:我完全理解你的(?:感受|心情|想法)|非常理解你现在的(?:心情|处境)|我能感受到你的(?:不易|压力|疲惫))[，。！!]*",
+      "replacements": [
+        "听起来真挺折腾人的，",
+        "这也难怪你会有这种感觉，",
+        "换作是我也会这样想，",
+        "嗯，我懂你的意思，"
+      ]
+    },
+    {
+      "id": "ZH_032",
+      "lang": "zh",
+      "name": "assistant sign-off cliche",
+      "pattern": "(?:如果你(?:还?有)?任何(?:其他)?(?:问题|需要|想法)[，,]?(?:请)?随时告诉我|有任何需要随时叫我|祝你(?:一切顺利|今天愉快|工作顺利))[。！!~～]*",
+      "replacements": [
+        "有事再叫我。",
+        "先这样，需要帮忙吱一声。",
+        "回头再聊。"
+      ]
+    },
+    {
+      "id": "ZH_033",
+      "lang": "zh",
+      "name": "summary lecture transitions",
+      "pattern": "(?:总的来说|综上所述|需要注意的是|值得注意的是|换句话说)[，,:：]",
+      "replacements": [
+        "说白了，",
+        "简单讲，",
+        "对了，",
+        "顺带一提，"
+      ]
+    },
+    {
+      "id": "EN_031",
+      "lang": "en",
+      "name": "helpful assistant filler",
+      "pattern": "\\b(?:as an ai|i completely understand how you feel|feel free to let me know if you need anything else|let me know if you have any other questions)\\b[.!]*",
+      "flags": "i",
+      "replacements": [
+        "I hear you.",
+        "Just ping me if you need anything.",
+        "Got it."
+      ]
+    }
+  ]
+}

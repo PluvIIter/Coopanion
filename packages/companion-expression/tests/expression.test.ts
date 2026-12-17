@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
-import { ExpressionGuard, mineHabitualCandidates, SlopFilter } from '../src/index.ts';
+import { BUILTIN_SLOP_RULES, ExpressionGuard, mineHabitualCandidates, SlopFilter } from '../src/index.ts';
 
 describe('companion-expression anti-slop & persona protection', () => {
   const dirs: string[] = [];
@@ -17,6 +17,8 @@ describe('companion-expression anti-slop & persona protection', () => {
 
   it('rewrites repeated AI cliches deterministically starting from 2nd occurrence without mutating input', () => {
     const filter = new SlopFilter();
+    expect(BUILTIN_SLOP_RULES.length).toBeGreaterThanOrEqual(60);
+    expect(filter.activeRuleCount).toBeGreaterThanOrEqual(60);
     const original = [
       '她嘴角微微勾起一抹弧度，说今天真开心。',
       '听到这话，她嘴角轻轻勾起一丝笑意。',
@@ -71,7 +73,12 @@ describe('companion-expression anti-slop & persona protection', () => {
       if (sys.includes('沟通禁令')) {
         reply = JSON.stringify({ hasDirective: true, rule: '不要再提加班和 KPI', keywords: ['加班', 'KPI'] });
       } else if (sys.includes('去 AI 味质检员')) {
-        reply = JSON.stringify({ reminders: [{ text: '回复太长像写工作报告，收回到一两句口语', evidenceCount: 4 }] });
+        reply = JSON.stringify({
+          reminders: [
+            { text: '回复太长像写工作报告，收回到一两句口语', evidenceQuotes: ['我们需要注意', '综上所述', '总结如下'] },
+            { text: '编造的不存在习惯（应被代码侧过滤）', evidenceQuotes: ['完全没出现过的词'] },
+          ],
+        });
       }
       return new Response(JSON.stringify({
         model: 'm',
@@ -104,5 +111,26 @@ describe('companion-expression anti-slop & persona protection', () => {
     const prefix = guard.renderPrefixBlock();
     expect(prefix).toContain('不要再提加班');
     expect(prefix).toContain('一两句口语');
+    // Code-side evidence verification MUST reject fabricated quotes!
+    expect(prefix).not.toContain('编造的不存在习惯');
+
+    // Mixed English habitual phrase mining & custom slop rule toggle/add/remove
+    const enMined = mineHabitualCandidates([
+      { ts: '2026-12-10T10:00:00Z', text: 'Sounds really awesome to me!' },
+      { ts: '2026-12-11T10:00:00Z', text: 'Sounds really awesome today!' },
+      { ts: '2026-12-12T10:00:00Z', text: 'Sounds really awesome again!' },
+    ], 3);
+    expect(enMined.some((m) => m.phrase.includes('sounds really'))).toBe(true);
+
+    const addedRule = guard.addCustomSlopRule({
+      name: 'test custom cliche',
+      pattern: '务必记得喝热水',
+      replacements: ['记得补点水'],
+    });
+    expect(guard.getSnapshot().slopStats.customTotal).toBe(1);
+    guard.toggleSlopRule(addedRule.id, false);
+    expect(guard.getSnapshot().slopRules.find((r) => r.id === addedRule.id)?.enabled).toBe(false);
+    expect(guard.removeCustomSlopRule(addedRule.id)).toBe(true);
+    await guard.flush();
   });
 });

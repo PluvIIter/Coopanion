@@ -19,6 +19,7 @@ import {
   hasUserBacking,
   shouldArchivePersona,
 } from './evidence.ts';
+import { retirementBlocksRestatement } from './introspection.ts';
 import type { MemoryStore } from './store.ts';
 import type {
   FactRecord,
@@ -307,7 +308,35 @@ async function arbitratePinnedFact(
   return true;
 }
 
-/** Stage 2: checks newly extracted user facts against active reflections & non-protected persona for reinforce/dispute signals. */
+/** Ranks active reflections & non-protected persona entries against query facts using BM25 + optional cosine similarity. */
+function rankEvidenceCandidates(
+  queryText: string,
+  queryVecs: readonly Float32Array[],
+  allCandidates: ReadonlyArray<{ id: string; kind: 'reflection' | 'persona'; text: string; embedding?: number[] }>,
+  limit = 30,
+): Array<{ id: string; kind: 'reflection' | 'persona'; text: string }> {
+  if (allCandidates.length <= limit) return allCandidates.map(({ id, kind, text }) => ({ id, kind, text }));
+  const bm = new Map(scoreBm25(queryText, allCandidates).map((x) => [x.id, x.score]));
+  const scored = allCandidates.map((c) => {
+    let score = bm.get(c.id) ?? 0;
+    if (queryVecs.length > 0 && c.embedding?.length) {
+      const cVec = new Float32Array(c.embedding);
+      let bestSim = 0;
+      for (const qv of queryVecs) {
+        if (qv.length === cVec.length) {
+          const sim = dotProduct(qv, cVec);
+          if (sim > bestSim) bestSim = sim;
+        }
+      }
+      if (bestSim >= 0.35) score += bestSim * 6;
+    }
+    return { item: c, score };
+  });
+  scored.sort((a, b) => b.score - a.score);
+  return scored.slice(0, limit).map((s) => ({ id: s.item.id, kind: s.item.kind, text: s.item.text }));
+}
+
+/** Stage 2: checks newly extracted user facts against BM25+vector coarse-ranked active reflections & non-protected persona. */
 async function runStage2EvidenceSignals(
   store: MemoryStore,
   client: AuxiliaryModelClient,
@@ -317,11 +346,17 @@ async function runStage2EvidenceSignals(
 ): Promise<void> {
   const activeRefs = store.getReflections().filter((r) => !r.permanentlySuppressed && (r.status === 'pending' || r.status === 'confirmed'));
   const activePersona = store.getPersona().filter((p) => !p.archived && !p.permanentlySuppressed && !p.protected);
-  const candidates = [
-    ...activeRefs.map((r) => ({ id: r.id, kind: 'reflection' as const, text: r.text })),
-    ...activePersona.map((p) => ({ id: p.id, kind: 'persona' as const, text: p.text })),
-  ].slice(0, 30);
-  if (candidates.length === 0) return;
+  const allCandidates = [
+    ...activeRefs.map((r) => ({ id: r.id, kind: 'reflection' as const, text: r.text, embedding: r.embedding })),
+    ...activePersona.map((p) => ({ id: p.id, kind: 'persona' as const, text: p.text, embedding: p.embedding })),
+  ];
+  if (allCandidates.length === 0) return;
+
+  const queryText = userFacts.map((f) => f.text).join(' ');
+  const queryVecs = userFacts
+    .filter((f) => f.embedding && f.embedding.length > 0)
+    .map((f) => new Float32Array(f.embedding!));
+  const candidates = rankEvidenceCandidates(queryText, queryVecs, allCandidates, 30);
 
   const parsed = await client.chatJson<{
     signals?: Array<{ id?: string; relation?: 'reinforce' | 'dispute' }>;
@@ -458,6 +493,18 @@ export async function runReflectionSynthesis(
 
     // Head-start score counts ONLY user-sourced facts (anti-self-reinforcement)
     const headStart = Math.min(1.5, userFactCount * 0.45);
+    // Restatement guard: if this reflection restates a permanently retired wording-defect entry, store pre-suppressed
+    const retiredBlockers = [
+      ...store.getReflections().filter((r) => r.permanentlySuppressed && retirementBlocksRestatement(r.suppressionMeta)),
+      ...store.getPersona().filter((p) => p.permanentlySuppressed && retirementBlocksRestatement(p.suppressionMeta)),
+    ];
+    const normCand = normalizeText(text);
+    const restatedBlocker = retiredBlockers.find((b) => {
+      if (normalizeText(b.text) === normCand) return true;
+      const top = scoreBm25(text, [{ id: b.id, text: b.text }])[0];
+      return !!top && (top.coverage ?? 0) >= 0.85 && (top.matchedCount ?? 0) >= 3;
+    });
+
     const rec: ReflectionRecord = {
       id: `r_${randomUUID().slice(0, 8)}`,
       text,
@@ -475,11 +522,15 @@ export async function runReflectionSynthesis(
       createdAt: nowIso,
       updatedAt: nowIso,
       surfacedCount: 0,
+      ...(restatedBlocker ? {
+        permanentlySuppressed: true,
+        suppressionMeta: { at: nowIso, reason: '复述了先前已永久压制的空泛/冗余表述', restates: restatedBlocker.id },
+      } : {}),
       ...(vec ? { embedding: Array.from(vec) } : {}),
     };
     evaluateReflectionLifecycle(rec, Date.parse(nowIso));
     reflections.push(rec);
-    created.push(rec);
+    if (!restatedBlocker) created.push(rec);
   }
 
   // Mark batch facts absorbed and archive old absorbed facts in chronological order (stripping unused embeddings)
@@ -520,8 +571,10 @@ export async function runPersonaPromotion(
   if (!cfg.enabled || signal?.aborted) return 0;
 
   const nowMs = Date.parse(nowIso);
+  // When `powerfulMemory` (Stage 2) is off, allow age-based fallback promotion so confirmed user-backed reflections don't deadlock!
+  const allowAgeFallback = !cfg.powerfulMemory;
   const eligible = store.getReflections().filter((r) => {
-    const { readyToPromote } = evaluateReflectionLifecycle(r, nowMs);
+    const { readyToPromote } = evaluateReflectionLifecycle(r, nowMs, allowAgeFallback);
     return readyToPromote && hasUserBacking(r);
   });
   if (eligible.length === 0) return 0;
@@ -656,4 +709,242 @@ export async function runPersonaPromotion(
   if (reflectionsMutated) store.saveReflections();
   if (promotedCount > 0) store.savePersona(`Promote ${promotedCount} reflections into persona`);
   return promotedCount;
+}
+
+const NEGATIVE_REBUTTAL_CUE_RE = /(?:不是|不对|搞错了|记错了|不喜欢|讨厌|不爱|早就没|早就不|不再|改了|其实我|我从不|不喝|不吃|别再|don'?t\s+like|hate|stopped|no\s+longer|actually\s+i|not\s+anymore)/i;
+export const REBUTTAL_SCAN_INTERVAL_MS = 6 * 3600_000;
+
+/**
+ * Periodic rebuttal & negative-keyword scan:
+ * Scans recent engaged user utterances containing negation/correction cues against BM25+vector
+ * top-15 reflections & non-protected persona entries, applying `dispute` signals on direct contradictions.
+ */
+export async function runPeriodicRebuttalScan(
+  store: MemoryStore,
+  client: AuxiliaryModelClient,
+  signal?: AbortSignal,
+  nowIso = new Date().toISOString(),
+): Promise<number> {
+  const cfg = store.getConfig();
+  if (!cfg.enabled || !cfg.powerfulMemory || signal?.aborted) return 0;
+
+  const nowMs = Date.parse(nowIso) || Date.now();
+  const lastScanMs = store.getCursors().lastRebuttalScanAt ? (Date.parse(store.getCursors().lastRebuttalScanAt!) || 0) : 0;
+  const sinceMs = Math.max(lastScanMs, nowMs - 48 * 3600_000);
+
+  const cueTurns = store.getJournal().filter((r) => {
+    if (r.role !== 'user' || !r.engaged) return false;
+    const t = Date.parse(r.ts) || 0;
+    return t > sinceMs && NEGATIVE_REBUTTAL_CUE_RE.test(r.text);
+  }).slice(-12);
+
+  if (cueTurns.length === 0) {
+    store.saveCursors({ ...store.getCursors(), lastRebuttalScanAt: nowIso });
+    return 0;
+  }
+
+  const activeRefs = store.getReflections().filter((r) => !r.permanentlySuppressed && (r.status === 'pending' || r.status === 'confirmed'));
+  const activePersona = store.getPersona().filter((p) => !p.archived && !p.permanentlySuppressed && !p.protected);
+  const allCandidates = [
+    ...activeRefs.map((r) => ({ id: r.id, kind: 'reflection' as const, text: r.text, embedding: r.embedding })),
+    ...activePersona.map((p) => ({ id: p.id, kind: 'persona' as const, text: p.text, embedding: p.embedding })),
+  ];
+  if (allCandidates.length === 0) {
+    store.saveCursors({ ...store.getCursors(), lastRebuttalScanAt: nowIso });
+    return 0;
+  }
+
+  const cueText = cueTurns.map((t) => t.text).join(' ');
+  const candidates = rankEvidenceCandidates(cueText, [], allCandidates, 15);
+
+  const parsed = await client.chatJson<{ disputedIds?: string[] }>({
+    tier: 'recognition',
+    messages: [
+      {
+        role: 'system',
+        content: [
+          '你是记忆反驳校验器。检查用户近期带有纠正/否定意味的发言，是否直接推翻或反驳了下方某条旧记忆。',
+          '只输出确定被反驳的条目 ID；没有明确反驳返回 {"disputedIds":[]}。',
+          '返回 JSON：{"disputedIds":["id1"]}',
+        ].join('\n'),
+      },
+      {
+        role: 'user',
+        content: `用户近期纠正/否定发言：\n${cueTurns.map((t) => `- ${truncateToTokens(t.text, 120)}`).join('\n')}\n\n待核验旧记忆：\n${candidates.map((c) => `- ${c.id}: ${c.text}`).join('\n')}`,
+      },
+    ],
+    maxCompletionTokens: 200,
+    timeoutMs: 15_000,
+    signal,
+  });
+
+  if (signal?.aborted) return 0;
+  let disputedCount = 0;
+  let refChanged = false;
+  let personaChanged = false;
+
+  if (Array.isArray(parsed?.disputedIds)) {
+    const validIds = new Set(candidates.map((c) => c.id));
+    for (const id of new Set(parsed.disputedIds)) {
+      if (typeof id !== 'string' || !validIds.has(id)) continue;
+      const ref = activeRefs.find((r) => r.id === id);
+      if (ref && !ref.permanentlySuppressed && ref.status !== 'archived' && ref.status !== 'promoted') {
+        applyDisputation(ref, 1.2, nowIso);
+        ref.updatedAt = nowIso;
+        evaluateReflectionLifecycle(ref, nowMs);
+        refChanged = true;
+        disputedCount += 1;
+        continue;
+      }
+      const per = activePersona.find((p) => p.id === id);
+      if (per && !per.permanentlySuppressed && !per.protected && !per.archived) {
+        applyDisputation(per, 1.2, nowIso);
+        per.updatedAt = nowIso;
+        if (shouldArchivePersona(per, nowMs)) per.archived = true;
+        personaChanged = true;
+        disputedCount += 1;
+      }
+    }
+  }
+
+  if (refChanged) store.saveReflections('Periodic rebuttal scan updated reflections');
+  if (personaChanged) store.savePersona('Periodic rebuttal scan updated persona');
+  store.saveCursors({ ...store.getCursors(), lastRebuttalScanAt: nowIso });
+  return disputedCount;
+}
+
+/**
+ * Consolidates overlapping active reflections within the same entity (`supersedes` / `supersededBy`),
+ * keeping the reflection list crisp and populating reflection `priorLines` for recall.
+ */
+export async function runReflectionRefine(
+  store: MemoryStore,
+  client: AuxiliaryModelClient,
+  signal?: AbortSignal,
+  nowIso = new Date().toISOString(),
+): Promise<number> {
+  const cfg = store.getConfig();
+  if (!cfg.enabled || !cfg.powerfulMemory || signal?.aborted) return 0;
+
+  let mergedCount = 0;
+  for (const entity of ['partner', 'relationship', 'self'] as const) {
+    if (signal?.aborted) break;
+    const active = store.getReflections().filter(
+      (r) => !r.permanentlySuppressed && r.entity === entity && (r.status === 'pending' || r.status === 'confirmed'),
+    );
+    if (active.length < 4) continue;
+
+    // Find pairs with strong BM25 overlap before calling LLM
+    let overlapPair: [ReflectionRecord, ReflectionRecord] | null = null;
+    for (let i = 0; i < active.length && !overlapPair; i++) {
+      const a = active[i]!;
+      const rest = active.slice(i + 1);
+      const top = scoreBm25(a.text, rest)[0];
+      if (top && (top.coverage ?? 0) >= 0.5 && (top.matchedCount ?? 0) >= 2) {
+        const b = rest.find((r) => r.id === top.id);
+        if (b) overlapPair = [a, b];
+      }
+    }
+    if (!overlapPair) continue;
+
+    const [older, newer] = Date.parse(overlapPair[0].createdAt) <= Date.parse(overlapPair[1].createdAt)
+      ? overlapPair
+      : [overlapPair[1], overlapPair[0]];
+
+    const parsed = await client.chatJson<{ shouldMerge?: boolean; refinedText?: string }>({
+      tier: 'memory',
+      messages: [
+        {
+          role: 'system',
+          content: [
+            '判断两条同类别反思是否在说同一主题、可以精炼合并为更准确的一条。',
+            '返回 JSON：{"shouldMerge":true|false,"refinedText":"合并后的精炼观察"}',
+          ].join('\n'),
+        },
+        { role: 'user', content: `旧观察：${older.text}\n新观察：${newer.text}` },
+      ],
+      maxCompletionTokens: 200,
+      timeoutMs: 15_000,
+      signal,
+    });
+
+    if (signal?.aborted || !parsed?.shouldMerge) continue;
+    const refinedText = typeof parsed.refinedText === 'string' ? truncateToTokens(parsed.refinedText.trim(), 120) : '';
+    if (refinedText.length < 4) continue;
+
+    // Preserve older as superseded lineage (`supersedes` / `supersededBy`)
+    older.status = 'archived';
+    older.supersededBy = newer.id;
+    older.updatedAt = nowIso;
+
+    newer.text = refinedText;
+    newer.supersedes = [...new Set([...(newer.supersedes ?? []), older.id])];
+    newer.sourceFactIds = [...new Set([...newer.sourceFactIds, ...older.sourceFactIds])];
+    newer.userFactCount = Math.max(newer.userFactCount, older.userFactCount);
+    newer.userBackedSignals += older.userBackedSignals;
+    applyReinforcement(newer, Math.min(0.6, older.reinforcement * 0.4), nowIso);
+    delete newer.embedding;
+    newer.updatedAt = nowIso;
+    evaluateReflectionLifecycle(newer, Date.parse(nowIso));
+    mergedCount += 1;
+  }
+
+  if (mergedCount > 0) {
+    store.saveReflections(`Refine & merge ${mergedCount} overlapping reflections`);
+  }
+  return mergedCount;
+}
+
+/**
+ * Backfills missing embeddings for existing active facts, reflections, and persona entries
+ * in small bounded batches (<= 16 per pass) once the user enables a remote Embedding API.
+ */
+export async function backfillEmbeddings(
+  store: MemoryStore,
+  client: AuxiliaryModelClient,
+  signal?: AbortSignal,
+  maxBatch = 16,
+): Promise<number> {
+  if (!client.hasEmbedding() || signal?.aborted) return 0;
+
+  type Target = { kind: 'fact' | 'reflection' | 'persona'; text: string; setVec: (v: number[]) => void };
+  const missing: Target[] = [];
+
+  for (const p of store.getPersona()) {
+    if (missing.length >= maxBatch) break;
+    if (!p.archived && !p.permanentlySuppressed && !p.embedding?.length) {
+      missing.push({ kind: 'persona', text: p.text, setVec: (v) => { p.embedding = v; } });
+    }
+  }
+  for (const r of store.getReflections()) {
+    if (missing.length >= maxBatch) break;
+    if (!r.permanentlySuppressed && r.status !== 'archived' && r.status !== 'denied' && r.status !== 'promoted' && !r.embedding?.length) {
+      missing.push({ kind: 'reflection', text: r.text, setVec: (v) => { r.embedding = v; } });
+    }
+  }
+  for (const f of store.getFacts()) {
+    if (missing.length >= maxBatch) break;
+    if (!f.archived && !f.embedding?.length) {
+      missing.push({ kind: 'fact', text: f.text, setVec: (v) => { f.embedding = v; } });
+    }
+  }
+
+  if (missing.length === 0) return 0;
+  const vecs = await client.embed({ texts: missing.map((m) => m.text), timeoutMs: 10_000, signal });
+  if (signal?.aborted || !vecs || vecs.length !== missing.length) return 0;
+
+  let factsDirty = false;
+  let refsDirty = false;
+  let personaDirty = false;
+  for (let i = 0; i < missing.length; i++) {
+    missing[i]!.setVec(Array.from(vecs[i]!));
+    if (missing[i]!.kind === 'fact') factsDirty = true;
+    else if (missing[i]!.kind === 'reflection') refsDirty = true;
+    else personaDirty = true;
+  }
+
+  if (factsDirty) store.saveFacts();
+  if (refsDirty) store.saveReflections();
+  if (personaDirty) store.savePersona();
+  return missing.length;
 }
