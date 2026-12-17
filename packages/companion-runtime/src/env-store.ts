@@ -5,9 +5,8 @@
  * MUST share one `CompanionEnvStore` instance so concurrent updates never clobber sibling keys
  * and in-memory reads (`has`, `get`) are immediately consistent before disk flush completes.
  */
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue } from './fs-utils.ts';
+import { FileWriteQueue, readFileSafe } from './fs-utils.ts';
 
 function parseDotEnv(raw: string): Record<string, string> {
   const out: Record<string, string> = {};
@@ -42,23 +41,31 @@ function sanitizeEnvValue(raw: string): string {
 export class CompanionEnvStore {
   readonly filePath: string;
   private cache: Record<string, string> | null = null;
+  private persistedDirty = false;
+  private writeGen = 0;
   private readonly writer = new FileWriteQueue();
 
   constructor(dir: string) {
     this.filePath = join(dir, '.env.companion');
   }
 
-  private ensureLoaded(): Record<string, string> {
+  private ensureLoaded(strict = false): Record<string, string> {
     if (this.cache) return this.cache;
-    if (!existsSync(this.filePath)) {
+    const res = readFileSafe(this.filePath);
+    if (!res.exists) {
       this.cache = {};
       return this.cache;
     }
-    try {
-      this.cache = parseDotEnv(readFileSync(this.filePath, 'utf8'));
-    } catch {
-      this.cache = {};
+    if (res.readError || res.content === null) {
+      const msg = res.readError instanceof Error ? res.readError.message : String(res.readError ?? 'unknown error');
+      console.warn(`[companion-runtime] failed to read ${this.filePath}:`, msg);
+      if (strict) {
+        throw new Error(`读取本地密钥文件失败（${msg}），为防止覆盖已有密钥已取消保存`);
+      }
+      // Do NOT cache `{}` on transient read failure so a later read/write can still recover
+      return {};
     }
+    this.cache = parseDotEnv(res.content);
     return this.cache;
   }
 
@@ -99,7 +106,7 @@ export class CompanionEnvStore {
         cleanedEntries.push([key, sanitizeEnvValue(rawVal)]);
       }
     }
-    const next = { ...this.ensureLoaded() };
+    const next = { ...this.ensureLoaded(true) };
     let dirty = false;
     for (const [key, cleaned] of cleanedEntries) {
       if (cleaned) {
@@ -112,14 +119,27 @@ export class CompanionEnvStore {
         dirty = true;
       }
     }
-    if (!dirty) return false;
+    if (!dirty && !this.persistedDirty) return false;
     this.cache = next;
+    this.persistedDirty = true;
+    const gen = ++this.writeGen;
+    const beforeSeq = this.writer.markSeq();
     void this.writer.writeAtomic(this.filePath, serializeDotEnv(next), { secret: true }).catch(() => {});
+    void this.writer.flushStrictSince(beforeSeq).then(() => {
+      if (this.writeGen === gen) this.persistedDirty = false;
+    }, () => {
+      // Keep persistedDirty = true so a subsequent retry with the same secret re-enqueues a disk write
+    });
     return true;
   }
 
-  /** Awaits all queued writes to `.env.companion`. */
+  /** Awaits all queued writes to `.env.companion` (non-throwing, for shutdown). */
   flush(): Promise<void> {
     return this.writer.flush();
+  }
+
+  /** Awaits all queued writes and throws if persistence failed (for RPC saves). */
+  flushStrict(): Promise<void> {
+    return this.writer.flushStrict();
   }
 }

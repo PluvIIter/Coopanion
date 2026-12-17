@@ -5,9 +5,7 @@ const MAC = process.platform === 'darwin';
 
 const fr: Translation<CoreText> = {
   settings: {
-    autoUpdate: { title: "Mises à jour automatiques", description: "Télécharge les mises à jour et les installe à la fermeture. Désactiver cette option arrête immédiatement les recherches et téléchargements et empêche l’installation automatique des mises à jour déjà téléchargées." },
     language: { title: 'Langue', description: "L'interface et Coo utilisent cette langue. Prend effet immédiatement." },
-    telemetry: { title: "Statistiques d'utilisation anonymes", description: "Envoie des comptages d'utilisation et les réglages, jamais les conversations, pour aider à améliorer Coopanion. Les champs sont listés dans docs/TELEMETRY.md." },
     contextRing: { title: 'Anneau de contexte', description: 'Affiche dans la zone de saisie de la page Discussion un anneau indiquant combien il reste avant la mise en ordre de la conversation précédente.' },
     roundsSoft: { title: 'Rappel de conclusion', suffix: 'requêtes', description: "Après ce nombre de requêtes au modèle dans un même réveil, un rappel demande à Coo de conclure ce qui est en cours et de terminer le tour." },
     roundsHard: { title: 'Requêtes par réveil', suffix: 'requêtes', description: 'Le maximum de requêtes au modèle dans un même réveil ; le tour se termine quand il est atteint.' },
@@ -23,14 +21,6 @@ const fr: Translation<CoreText> = {
     },
     open: 'Ouvrir les paramètres',
     ok: 'OK',
-  },
-
-  update: {
-    downloading: (v: string) => `La version ${v} est sortie et se télécharge en arrière-plan ; je vous préviens quand elle est prête.`,
-    ready: (v: string) => `La version ${v} est téléchargée. Redémarrer pour mettre à jour maintenant ? Sinon, elle s'installera la prochaine fois que vous quitterez l'application.`,
-    failed: (v: string, why: string) => `La version ${v} ne s'est pas téléchargée : ${why}. Vous pouvez la récupérer vous-même sur GitHub.`,
-    ok: 'OK', github: 'Télécharger sur GitHub', install: 'Redémarrer et mettre à jour', later: 'Plus tard', gotIt: 'OK',
-    trouble: 'Un problème ?', githubByHand: 'Télécharger manuellement sur GitHub',
   },
 
   quit: "Quitter l'application",
@@ -52,14 +42,11 @@ const fr: Translation<CoreText> = {
   },
 
   guide: {
-    sources: [['Steam', 'steam'], ['YouTube', 'youtube'], ['Reddit', 'reddit'], ['X', 'x'], ['Instagram', 'instagram'], ['TikTok', 'tiktok'], ['GitHub', 'github'], ['Un ami', 'friend'], ['Ailleurs', 'other'], ['Je préfère ne pas le dire', 'skip']],
     hello: "Salut ! Moi c'est Coo, et j'habite en bas de ton écran maintenant. Coo...",
     helloReply: 'Salut, Coo !',
     askName: "Je t'appelle comment ?",
     nameSend: 'Va pour ce nom',
     gotName: (name: string) => `${name}, c'est noté !`,
-    askSource: 'Où est-ce que tu as entendu parler de moi ?',
-    sourceThanks: 'Ah, je vois. Coo...',
     askPersona: 'À ton avis, je devrais être...',
     personas: {
       coo: { label: 'Petit et curieux', line: "Qu'est-ce que c'est ? Je vais jeter un œil. Coo..." },

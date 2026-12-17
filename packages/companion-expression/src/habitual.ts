@@ -5,9 +5,8 @@
  * Uses `memory` tier only for uncached candidates to distinguish intentional persona catchphrases
  * (`keep`) from unintentional AI verbal tics (`avoid`), and respects user allow/ban overrides.
  */
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, type AuxiliaryModelClient } from 'companion-runtime';
+import { FileWriteQueue, readFileSafe, type AuxiliaryModelClient } from 'companion-runtime';
 
 export const SESSION_GAP_MS = 30 * 60_000;
 const MIN_SESSIONS = 3;
@@ -151,15 +150,33 @@ export class HabitualPhraseStore {
   }
 
   private loadState(): StoredHabitual {
-    if (!existsSync(this.dataFile)) return { updatedAt: null, phrases: [], verdictCache: {} };
-    try { return JSON.parse(readFileSync(this.dataFile, 'utf8')) as StoredHabitual; } catch {
+    try {
+      const res = readFileSafe(this.dataFile);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return { updatedAt: null, phrases: [], verdictCache: {} };
+      const parsed = JSON.parse(res.content) as Partial<StoredHabitual>;
+      return {
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+        phrases: Array.isArray(parsed.phrases) ? parsed.phrases : [],
+        verdictCache: parsed.verdictCache && typeof parsed.verdictCache === 'object' ? parsed.verdictCache : {},
+      };
+    } catch (err) {
+      console.warn('[companion-expression] failed to load habitual_phrases.json:', err instanceof Error ? err.message : String(err));
       return { updatedAt: null, phrases: [], verdictCache: {} };
     }
   }
 
   private loadOverrides(): HabitualOverride[] {
-    if (!existsSync(this.overrideFile)) return [];
-    try { return JSON.parse(readFileSync(this.overrideFile, 'utf8')) as HabitualOverride[]; } catch { return []; }
+    try {
+      const res = readFileSafe(this.overrideFile);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return [];
+      const parsed = JSON.parse(res.content) as unknown;
+      return Array.isArray(parsed) ? (parsed as HabitualOverride[]) : [];
+    } catch (err) {
+      console.warn('[companion-expression] failed to load habitual_overrides.json:', err instanceof Error ? err.message : String(err));
+      return [];
+    }
   }
 
   private saveState(): void {
@@ -176,6 +193,10 @@ export class HabitualPhraseStore {
 
   flush(): Promise<void> {
     return this.writer.flush();
+  }
+
+  flushStrict(): Promise<void> {
+    return this.writer.flushStrict();
   }
 
   setOverride(phrase: string, action: 'allow' | 'ban' | 'clear'): void {

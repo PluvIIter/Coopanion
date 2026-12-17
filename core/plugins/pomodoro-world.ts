@@ -8,12 +8,12 @@
  * - On focus completion, releases the focus lock, increments daily focus stats, and pushes a gentle
  *   `pomodoro.transition` event so the pet congratulates the user and reminds them to stretch/rest.
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldContext, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import { FileWriteQueue } from 'companion-runtime';
+import { FileWriteQueue, readFileSafe } from 'companion-runtime';
 import type { FocusSignalBus } from 'companion-proactive';
 
 export const POMODORO_WORLD_ID = 'pomodoro';
@@ -199,9 +199,11 @@ export class PomodoroWorld implements World {
     const nowMs = this.now();
     const todayKey = localDayKey(nowMs);
     const emptyToday: PomodoroDailyStats = { date: todayKey, completedFocus: 0, focusedMinutes: 0 };
-    if (!existsSync(this.stateFile)) return { config: def, today: emptyToday, recentDays: [] };
     try {
-      const parsed = JSON.parse(readFileSync(this.stateFile, 'utf8')) as Partial<PersistedPomodoro>;
+      const res = readFileSafe(this.stateFile);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return { config: def, today: emptyToday, recentDays: [] };
+      const parsed = JSON.parse(res.content) as Partial<PersistedPomodoro>;
       const priorDays = Array.isArray(parsed.recentDays) ? parsed.recentDays : [];
       if (parsed.today && parsed.today.date && parsed.today.completedFocus > 0) {
         priorDays.push(parsed.today);
@@ -215,12 +217,23 @@ export class PomodoroWorld implements World {
           focusedMinutes: Math.max(0, Math.round(Number(parsed.today.focusedMinutes) || 0)),
         }
         : (todayFromHistory ? { ...todayFromHistory } : emptyToday);
+      const pc = parsed.config;
       return {
-        config: { ...def, ...(parsed.config ?? {}) },
+        config: {
+          enabled: typeof pc?.enabled === 'boolean' ? pc.enabled : def.enabled,
+          focusMinutes: clampInt(pc?.focusMinutes, 5, 120, def.focusMinutes),
+          shortBreakMinutes: clampInt(pc?.shortBreakMinutes, 1, 30, def.shortBreakMinutes),
+          longBreakMinutes: clampInt(pc?.longBreakMinutes, 5, 60, def.longBreakMinutes),
+          roundsBeforeLongBreak: clampInt(pc?.roundsBeforeLongBreak, 2, 8, def.roundsBeforeLongBreak),
+          autoContinue: typeof pc?.autoContinue === 'boolean' ? pc.autoContinue : def.autoContinue,
+          lockDeepWorkOnFocus: typeof pc?.lockDeepWorkOnFocus === 'boolean' ? pc.lockDeepWorkOnFocus : def.lockDeepWorkOnFocus,
+          announceTransitions: typeof pc?.announceTransitions === 'boolean' ? pc.announceTransitions : def.announceTransitions,
+        },
         today,
         recentDays,
       };
-    } catch {
+    } catch (err) {
+      console.warn('[pomodoro] failed to load plugins/pomodoro.json; using defaults:', err instanceof Error ? err.message : String(err));
       return { config: def, today: emptyToday, recentDays: [] };
     }
   }
@@ -228,8 +241,13 @@ export class PomodoroWorld implements World {
   private persist(): void {
     const merged = this.pruneRecentDays([...this.recentDays.filter((d) => d.date !== this.today.date), this.today]);
     this.recentDays = merged;
-    const data: PersistedPomodoro = { config: this.config, today: this.today, recentDays: merged };
-    void this.writer.writeAtomic(this.stateFile, `${JSON.stringify(data, null, 2)}\n`).catch(() => {});
+    const cfgPayload = this.worldCtx
+      ? (({ enabled: _omit, ...rest }) => rest)(this.config)
+      : this.config;
+    const data = { config: cfgPayload, today: this.today, recentDays: merged };
+    void this.writer.writeAtomic(this.stateFile, `${JSON.stringify(data, null, 2)}\n`).catch((err) => {
+      console.warn('[pomodoro] failed to write plugins/pomodoro.json:', err instanceof Error ? err.message : String(err));
+    });
   }
 
   private ensureToday(): void {
@@ -432,7 +450,10 @@ export class PomodoroWorld implements World {
     };
   }
 
-  updateConfig(patch: Partial<PomodoroConfig>): { status: PomodoroStatusView; toolsChanged: boolean } {
+  updateConfig(
+    patch: Partial<PomodoroConfig>,
+    opts?: { deferWorldPersist?: boolean },
+  ): { status: PomodoroStatusView; toolsChanged: boolean; pendingWorldEnabled?: boolean } {
     const prevEnabled = this.isEnabled();
     this.config = {
       enabled: typeof patch.enabled === 'boolean' ? patch.enabled : this.isEnabled(),
@@ -444,13 +465,19 @@ export class PomodoroWorld implements World {
       lockDeepWorkOnFocus: typeof patch.lockDeepWorkOnFocus === 'boolean' ? patch.lockDeepWorkOnFocus : this.config.lockDeepWorkOnFocus,
       announceTransitions: typeof patch.announceTransitions === 'boolean' ? patch.announceTransitions : this.config.announceTransitions,
     };
+    let pendingWorldEnabled: boolean | undefined;
     if (typeof patch.enabled === 'boolean' && this.worldCtx && patch.enabled !== this.worldCtx.cfg.enabled) {
-      this.worldCtx.persist({ enabled: patch.enabled });
+      if (opts?.deferWorldPersist) {
+        pendingWorldEnabled = patch.enabled;
+      } else {
+        this.worldCtx.persist({ enabled: patch.enabled });
+      }
     }
-    if (!this.isEnabled()) this.stopTimer();
+    const nextEnabled = pendingWorldEnabled !== undefined ? pendingWorldEnabled : this.isEnabled();
+    if (!nextEnabled) this.stopTimer();
     else this.syncFocusLock();
     this.persist();
-    return { status: this.getStatus(), toolsChanged: prevEnabled !== this.isEnabled() };
+    return { status: this.getStatus(), toolsChanged: prevEnabled !== nextEnabled, pendingWorldEnabled };
   }
 
   private formatStatusText(): string {
@@ -496,13 +523,19 @@ export class PomodoroWorld implements World {
         if (panel !== 'pomodoro') throw new Error(`no panel ${panel}`);
         if (method === 'status') return this.getStatus();
         if (method === 'save') {
-          const { status, toolsChanged } = this.updateConfig((args[0] ?? {}) as Partial<PomodoroConfig>);
-          await this.writer.flush();
-          if (toolsChanged) {
-            if (this.worldCtx) await this.worldCtx.restart().catch(() => {});
-            else void this.a.reloadPrefix().catch(() => {});
+          const { toolsChanged, pendingWorldEnabled } = this.updateConfig(
+            (args[0] ?? {}) as Partial<PomodoroConfig>,
+            { deferWorldPersist: true },
+          );
+          await this.writer.flushStrict();
+          if (pendingWorldEnabled !== undefined && this.worldCtx) {
+            this.worldCtx.persist({ enabled: pendingWorldEnabled });
           }
-          return status;
+          if (toolsChanged) {
+            if (this.worldCtx) await this.worldCtx.restart();
+            else await this.a.reloadPrefix();
+          }
+          return this.getStatus();
         }
         if (method === 'start') {
           const arg = (args[0] ?? {}) as { minutes?: number; task?: string };

@@ -5,9 +5,7 @@ const MAC = process.platform === 'darwin';
 
 const ja: Translation<CoreText> = {
   settings: {
-    autoUpdate: { title: "自動更新", description: "更新を自動でダウンロードし、アプリ終了時にインストールします。オフにすると確認とダウンロードが直ちに止まり、ダウンロード済みの更新も自動ではインストールされません。" },
     language: { title: '言語', description: '画面の表示と Coo の話す言葉にこの言語を使います。すぐに反映されます。' },
-    telemetry: { title: '匿名の利用統計', description: '会話内容を含まない利用回数と設定を送信し、Coopanion の改善に役立てます。送信する項目は docs/TELEMETRY.md に記載されています。' },
     contextRing: { title: 'コンテキストリング', description: 'チャットページの入力欄に、以前の会話を整理するまでの残りを円で表示します。' },
     roundsSoft: { title: 'まとめのリマインド', suffix: '回', description: '1 回のウェイクでモデルへのリクエストがこの回数に達すると、今の作業を片付けてターンを終えるよう Coo に促します。' },
     roundsHard: { title: '1 回のウェイクのリクエスト上限', suffix: '回', description: '1 回のウェイクでモデルにリクエストできる最大回数です。達するとターンが終わります。' },
@@ -23,14 +21,6 @@ const ja: Translation<CoreText> = {
     },
     open: '設定を開く',
     ok: 'OK',
-  },
-
-  update: {
-    downloading: (v: string) => `バージョン ${v} が出ました。バックグラウンドでダウンロードしていて、準備ができたらお知らせします。`,
-    ready: (v: string) => `バージョン ${v} のダウンロードが終わりました。今すぐ再起動して更新しますか？あとにする場合は、次にアプリを終了するときにインストールされます。`,
-    failed: (v: string, why: string) => `バージョン ${v} をダウンロードできませんでした：${why}。GitHub から自分でダウンロードできます。`,
-    ok: 'OK', github: 'GitHub からダウンロード', install: '再起動して更新', later: 'あとで', gotIt: 'OK',
-    trouble: 'うまくいかない？', githubByHand: 'GitHub から手動でダウンロード',
   },
 
   quit: 'アプリを終了',
@@ -52,14 +42,11 @@ const ja: Translation<CoreText> = {
   },
 
   guide: {
-    sources: [['Steam', 'steam'], ['YouTube', 'youtube'], ['Reddit', 'reddit'], ['X', 'x'], ['Instagram', 'instagram'], ['TikTok', 'tiktok'], ['GitHub', 'github'], ['友だち', 'friend'], ['その他', 'other'], ['ないしょ', 'skip']],
     hello: 'やっほー！ぼくは Coo。今日から画面のいちばん下に住むね、クー…',
     helloReply: 'こんにちは、Coo！',
     askName: 'なんて呼べばいい？',
     nameSend: 'そう呼んで',
     gotName: (name: string) => `${name}、覚えたよ！`,
-    askSource: 'ぼくのこと、どこで知ったの？',
-    sourceThanks: 'そっか、なるほどね、クー…',
     askPersona: 'ぼく、どんな子がいいと思う…？',
     personas: {
       coo: { label: '小さくて好奇心旺盛', line: 'これなに？ちょっとのぞいてみるね、クー…' },

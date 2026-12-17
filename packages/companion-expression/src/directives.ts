@@ -6,9 +6,8 @@
  * - `checkHardGate()` NEVER logs or returns matched forbidden keywords — only `{ blocked, hitCount }`.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, estimateTokens, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
+import { FileWriteQueue, estimateTokens, readFileSafe, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
 
 export interface UserDirective {
   id: string;
@@ -41,12 +40,17 @@ export class UserDirectivesStore {
   }
 
   private load(): UserDirective[] {
-    if (!existsSync(this.file)) return [];
     try {
+      const res = readFileSafe(this.file);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return [];
       const nowMs = Date.now();
-      const raw = JSON.parse(readFileSync(this.file, 'utf8')) as UserDirective[];
-      return Array.isArray(raw) ? raw.filter((d) => !d.expiresAt || Date.parse(d.expiresAt) > nowMs) : [];
-    } catch { return []; }
+      const raw = JSON.parse(res.content) as unknown;
+      return Array.isArray(raw) ? (raw as UserDirective[]).filter((d) => !d.expiresAt || Date.parse(d.expiresAt) > nowMs) : [];
+    } catch (err) {
+      console.warn('[companion-expression] failed to load user_directives.json:', err instanceof Error ? err.message : String(err));
+      return [];
+    }
   }
 
   private save(): void {
@@ -57,6 +61,10 @@ export class UserDirectivesStore {
 
   flush(): Promise<void> {
     return this.writer.flush();
+  }
+
+  flushStrict(): Promise<void> {
+    return this.writer.flushStrict();
   }
 
   listActive(nowMs = Date.now()): UserDirective[] {

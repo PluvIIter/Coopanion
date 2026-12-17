@@ -437,15 +437,27 @@ describe('connecting a service through the WebUI routes', () => {
     expect(fail.calls.some(([p]) => p.endsWith('/save'))).toBe(false);
   });
 
-  it('sets the model typed in, keeps the saved key when none is typed, and starts a new endpoint on it', async () => {
+  it('sets the model typed in, defaults unlisted/future models to multimodal, denylists known text-only models, and exposes Gemini options only for Gemini endpoints', async () => {
     const saved = fakeConsole(['qwen'], true);
     await connectVendor(saved.call, qwen, '', 'qwen3.8-plus');
     expect(saved.calls[3]).toEqual(['/api/providers/qwen/save', {
-      name: 'qwen', entry: { kind: 'coo', spec: { model: 'qwen3.8-plus' }, multimodal: false }, expectedRevision: 'r1', secretValue: undefined,
+      name: 'qwen', entry: { kind: 'coo', spec: { model: 'qwen3.8-plus' }, multimodal: true }, expectedRevision: 'r1', secretValue: undefined,
+    }]);
+    const textOnly = fakeConsole(['qwen'], true);
+    await connectVendor(textOnly.call, qwen, '', 'relay/org/deepseek-r1');
+    expect(textOnly.calls[3]).toEqual(['/api/providers/qwen/save', {
+      name: 'qwen', entry: { kind: 'coo', spec: { model: 'relay/org/deepseek-r1' }, multimodal: false }, expectedRevision: 'r1', secretValue: undefined,
     }]);
     const fresh = fakeConsole([], true);
     await connectVendor(fresh.call, qwen, 'sk-3', 'qwen3.8-flash');
     expect(fresh.calls[2]![1]).toEqual({ name: 'qwen', entry: vendorEntry(qwen, 'qwen3.8-flash'), secretValue: 'sk-3' });
+
+    const qwenSchemaKeys = Object.keys(COO.config!('qwen', vendorEntry(qwen), 'zh')[0]!.schema.properties);
+    expect(qwenSchemaKeys).toEqual(['providers.qwen.options.protocol']);
+    const gemini = VENDORS.find((v) => v.id === 'gemini')!;
+    const geminiSchemaKeys = Object.keys(COO.config!('gemini', vendorEntry(gemini), 'zh')[0]!.schema.properties);
+    expect(geminiSchemaKeys).toContain('providers.gemini.options.safetyMode');
+    expect(geminiSchemaKeys).toContain('providers.gemini.options.googleSearch');
   });
 
   it('does not create or switch to a new endpoint whose draft test fails', async () => {

@@ -1,6 +1,6 @@
 /**
  * 「习惯」: the everyday settings of the desktop pet, in sections: 通用 (language, what Coo calls you, Coo's
- * name, start at login (the app's login item, through the window's preload), automatic updates and anonymous usage statistics in the `companion` group), 行为与互动,
+ * name, start at login (the app's login item, through the window's preload), and proxy URL in the `companion` group), 行为与互动,
  * 气泡 (the bubbles' size, text size, speed and holds, the status and input bubbles, and a sample under them: bubble-preview.ts), 显示,
  * 音效, 电脑操作 (features/cua) and 其他 (the OBS overlay, the Chat page's context ring). Tabs under the title jump to each section
  * (base/ui/section-tabs.ts), the page staying one page. Every row names its
@@ -43,7 +43,6 @@ import { intro } from '../intro.ts';
 import { sectionTabs } from '../../base/ui/section-tabs.ts';
 import { CUA_GROUP, cuaSection } from '../cua/index.ts';
 import { S as CUA } from '../cua/strings.ts';
-import { visionSection } from '../vision/index.ts';
 import { announceName } from '../bot-name.ts';
 import { scaleSlider } from 'cortico-world-desktop-pet/web/scale-slider.js';
 import { S } from './strings.ts';
@@ -56,7 +55,7 @@ const GROUP = 'world:desktop-pet';
 const SOUND_GROUP = 'world:desktop-pet:sound';
 const STATS_GROUP = 'companion';
 const PROXY_URL_KEY = 'companion.proxyUrl';
-const AUTO_UPDATE_KEY = 'companion.autoUpdate';
+const VISION_PAGE = 'world:screen-vision';
 /** Whether the Chat page shows its context ring (features/chat/context.ts), in the `companion` group; off by default. */
 const RING_KEY = 'companion.contextRing';
 /** The app language: a key of the `companion` group, its choices from the Core. */
@@ -167,6 +166,11 @@ async function mount(ctx: PageContext): Promise<void> {
   /* ---------- habits ---------- */
   const habits = ui.sheet({ title: S.groupGeneral });
   const problem = actionProblem(ui, root.ownerDocument, signal);
+  const observeResize = (el: HTMLElement, fn: () => void) => {
+    const ro = new ResizeObserver(fn);
+    ro.observe(el);
+    signal.addEventListener('abort', () => ro.disconnect(), { once: true });
+  };
 
   const language = ui.select({ onChange: (v) => void save(LANGUAGE_KEY, v, STATS_GROUP, language) });
   void get<{ options?: Array<{ value: string; label: string }> }>(LANGUAGE_OPTIONS, opts).then((d) => {
@@ -178,7 +182,6 @@ async function mount(ctx: PageContext): Promise<void> {
   void invokePanel<{ defaultUser?: string }>(PET_PAGE, 'pet', 'state', [], opts).then((s) => { if (s?.defaultUser) user.placeholder = s.defaultUser; }).catch(() => {});
   const botName = ui.input();
   botName.placeholder = DEFAULT_NAME;
-  const autoUpdate = ui.checkbox(S.autoUpdate, { onChange: (on) => void save(AUTO_UPDATE_KEY, on, STATS_GROUP, autoUpdate.el) });
   const roam = ui.segmented([
     { value: 'free', label: S.roamFree }, { value: 'calm', label: S.roamCalm }, { value: 'off', label: S.roamOff },
   ], { size: 'sm', onSelect: (v) => void save(KEYS.roam, v, GROUP, roam.el) });
@@ -192,7 +195,7 @@ async function mount(ctx: PageContext): Promise<void> {
     onChange: () => { if (scaleTimer) clearTimeout(scaleTimer); sendScale(); },
   });
   scaleBox.append(scale.el, scaleText);
-  new ResizeObserver(() => scale.relayout()).observe(scaleBox);
+  observeResize(scaleBox, () => scale.relayout());
   // 外发光: the same slider in whole pixels, 0 (off) to GLOW_MAX; saved once a drag or a key press ends
   const glowLabel = (v: number) => (v > 0 ? S.glowPx(v) : S.glowOff);
   const glowText = ui.h('span', 'companion-rangeval');
@@ -205,7 +208,7 @@ async function mount(ctx: PageContext): Promise<void> {
     onChange: () => { showGlow(); void save(KEYS.glow, glow.value, GROUP, glow.el); },
   });
   glowBox.append(glow.el, glowText);
-  new ResizeObserver(() => glow.relayout()).observe(glowBox);
+  observeResize(glowBox, () => glow.relayout());
   const showGlow = () => { glowText.textContent = glowLabel(glow.value); };
   /**
    * 气泡尺寸, 字体尺寸 and 气泡速度 (factors in steps of .05), and 透明度 as usual and during full screen (whole percent, 0
@@ -225,7 +228,7 @@ async function mount(ctx: PageContext): Promise<void> {
       onChange: () => { show(); preview.refresh(); void save(key, slider.value, GROUP, slider.el); },
     });
     box.append(slider.el, text);
-    new ResizeObserver(() => slider.relayout()).observe(box);
+    observeResize(box, () => slider.relayout());
     return { box, slider, show };
   };
   const fade = percentSlider(S.fade, KEYS.fade, 0, FADE_MAX, true);
@@ -245,8 +248,10 @@ async function mount(ctx: PageContext): Promise<void> {
       options: [{ value: 'auto', label: S.bubbleHoldAuto }, { value: 'fixed', label: S.bubbleHoldFixed }],
       onChange: (v) => {
         numBox.hidden = v === 'auto';
-        if (v === 'fixed') num.dataset.saved = num.value;
-        void save(key, v === 'auto' ? 0 : Number(num.value), GROUP, mode);
+        const val = v === 'auto' ? 0 : Number(num.value);
+        void save(key, val, GROUP, mode).then((saved) => {
+          if (saved && !signal.aborted && v === 'fixed') num.dataset.saved = String(val);
+        });
       },
     });
     mode.setAttribute('aria-label', label);
@@ -254,7 +259,11 @@ async function mount(ctx: PageContext): Promise<void> {
       const n = Math.round(Number(num.value));
       if (num.value === '' || !Number.isFinite(n) || n < 1 || n > BUBBLE_HOLD_MAX) { num.value = num.dataset.saved ?? String(HOLD_START); return; }
       num.value = String(n);
-      if (num.value !== num.dataset.saved) { num.dataset.saved = num.value; void save(key, n, GROUP, num); }
+      if (num.value !== num.dataset.saved) {
+        void save(key, n, GROUP, num).then((saved) => {
+          if (saved && !signal.aborted) num.dataset.saved = String(n);
+        });
+      }
     }, { signal });
     num.addEventListener('keydown', (e) => { if (e.key === 'Enter') num.blur(); }, { signal });
     const box = ui.h('div', 'companion-switchbox companion-steps companion-inline');
@@ -262,7 +271,10 @@ async function mount(ctx: PageContext): Promise<void> {
     const sync = (v: unknown) => {
       if (typeof v !== 'number') return;
       if (document.activeElement !== mode) { mode.value = v ? 'fixed' : 'auto'; numBox.hidden = !v; }
-      if (v && document.activeElement !== num) num.value = num.dataset.saved = String(v);
+      if (v) {
+        num.dataset.saved = String(v);
+        if (document.activeElement !== num) num.value = String(v);
+      }
     };
     const setEnabled = (on: boolean) => { mode.disabled = num.disabled = !on; };
     /** The hold shown: 0 for 自动, else the seconds last saved. */
@@ -521,8 +533,6 @@ async function mount(ctx: PageContext): Promise<void> {
   overTaskbarRow.hidden = true;
   const hideFromCaptureRow = row(S.hideFromCaptureLabel, hideFromCapture.el, [S.hideFromCaptureHint, S.hideFromCaptureNvidiaHint]);
   hideFromCaptureRow.hidden = true;
-  const autoUpdateRow = row(S.autoUpdateLabel, autoUpdate.el, S.autoUpdateHint);
-  autoUpdateRow.hidden = true;
   // the app's login item, read and written through the window's preload; absent in a browser and in a build that is not packaged
   const loginItem = root.ownerDocument.defaultView?.coopanionWindow?.loginItem;
   const launchAtLogin = ui.checkbox(S.launchAtLogin, { checked: loginItem?.get() ?? false, onChange: (on) => loginItem?.set(on) });
@@ -536,7 +546,6 @@ async function mount(ctx: PageContext): Promise<void> {
     row(S.user, user, S.userHint),
     row(S.botName, botName, S.botNameHint),
     launchAtLoginRow,
-    autoUpdateRow,
     row('网络代理', proxyUrl, '留空自动跟随系统代理（支持 HTTP / HTTPS / SOCKS5）；手动填写立即生效，无需重启。'),
   );
   const behavior = ui.sheet({ title: S.groupBehavior });
@@ -604,7 +613,7 @@ async function mount(ctx: PageContext): Promise<void> {
     onChange: () => { showVolume(); void save(KEYS.volume, volume.value, SOUND_GROUP, volume.el); },
   });
   volumeBox.append(volume.el, volumeText);
-  new ResizeObserver(() => volume.relayout()).observe(volumeBox);
+  observeResize(volumeBox, () => volume.relayout());
   const showVolume = () => { volumeText.textContent = `${volume.value}%`; };
   const volumeRow = row(S.volume, volumeBox);
   // the kinds, the volume and the panning only matter while sounds play at all
@@ -639,8 +648,11 @@ async function mount(ctx: PageContext): Promise<void> {
       onSelect: (v) => {
         if (v === 'custom') {
           // the custom number starts from the step it leaves
-          num.value = num.dataset.saved = String(range.steps[level] ?? range.steps.mid);
-          void saveAll({ [levelKey]: v, [numKey]: Number(num.value) }, SOUND_GROUP, seg.el);
+          const startVal = String(range.steps[level] ?? range.steps.mid);
+          num.value = startVal;
+          void saveAll({ [levelKey]: v, [numKey]: Number(startVal) }, SOUND_GROUP, seg.el).then((saved) => {
+            if (saved && !signal.aborted) num.dataset.saved = startVal;
+          });
         } else void save(levelKey, v, SOUND_GROUP, seg.el);
         level = v;
         numBox.hidden = v !== 'custom';
@@ -650,7 +662,11 @@ async function mount(ctx: PageContext): Promise<void> {
       const n = Math.round(Number(num.value));
       if (num.value === '' || !Number.isFinite(n) || n < range.min || n > range.max) { num.value = num.dataset.saved ?? ''; return; }
       num.value = String(n);
-      if (num.value !== num.dataset.saved) { num.dataset.saved = num.value; void save(numKey, n, SOUND_GROUP, num); }
+      if (num.value !== num.dataset.saved) {
+        void save(numKey, n, SOUND_GROUP, num).then((saved) => {
+          if (saved && !signal.aborted) num.dataset.saved = String(n);
+        });
+      }
     }, { signal });
     num.addEventListener('keydown', (e) => { if (e.key === 'Enter') num.blur(); }, { signal });
     const box = ui.h('div', 'companion-switchbox companion-steps');
@@ -658,7 +674,10 @@ async function mount(ctx: PageContext): Promise<void> {
     numBox.hidden = true;
     const sync = (values: Record<string, unknown>) => {
       if (typeof values[levelKey] === 'string') { level = values[levelKey] as string; seg.setValue(level); numBox.hidden = level !== 'custom'; }
-      if (typeof values[numKey] === 'number' && document.activeElement !== num) num.value = num.dataset.saved = String(values[numKey]);
+      if (typeof values[numKey] === 'number') {
+        num.dataset.saved = String(values[numKey]);
+        if (document.activeElement !== num) num.value = String(values[numKey]);
+      }
     };
     const setEnabled = (on: boolean) => {
       for (const b of seg.el.querySelectorAll('button')) b.disabled = !on;
@@ -685,9 +704,9 @@ async function mount(ctx: PageContext): Promise<void> {
     pitchRow,
     speedRow,
   );
-  const vision = visionSection(ctx, row);
+  const visionBox = ui.h('div', 'companion-embedded-panel');
   const cua = cuaSection(ctx, row);
-  root.append(sounds.el, bubbles.el, speechSheet.el, vision.el, cua.el);
+  root.append(sounds.el, bubbles.el, speechSheet.el, visionBox, cua.el);
 
   /* ---------- other: the OBS overlay, the context ring ---------- */
   const other = ui.sheet({ title: S.groupOther });
@@ -712,7 +731,7 @@ async function mount(ctx: PageContext): Promise<void> {
     { value: 'sounds', label: S.soundTitle, el: sounds.el },
     { value: 'bubbles', label: S.groupBubbles, el: bubbles.el },
     { value: 'speech', label: S.speechTitle, el: speechSheet.el },
-    { value: 'vision', label: '屏幕视觉', el: vision.el },
+    { value: 'vision', label: '屏幕视觉', el: visionBox },
     { value: 'cua', label: CUA.title, el: cua.el },
     { value: 'other', label: S.groupOther, el: other.el },
   ]).el);
@@ -760,7 +779,11 @@ async function mount(ctx: PageContext): Promise<void> {
   signal.addEventListener('abort', () => { if (scaleTimer) clearTimeout(scaleTimer); });
   const saveUser = () => {
     const name = user.value.trim();
-    if (name && name !== user.dataset.saved) { user.dataset.saved = name; void save(KEYS.user, name, GROUP, user); }
+    if (name && name !== user.dataset.saved) {
+      void save(KEYS.user, name, GROUP, user).then((saved) => {
+        if (saved && !signal.aborted) user.dataset.saved = name;
+      });
+    }
   };
   user.addEventListener('change', saveUser);
   user.addEventListener('keydown', (e) => { if (e.key === 'Enter') user.blur(); });
@@ -768,15 +791,23 @@ async function mount(ctx: PageContext): Promise<void> {
     const name = botName.value.trim() || DEFAULT_NAME;
     botName.value = name;
     if (name === botName.dataset.saved) return;
-    botName.dataset.saved = name;
-    void save(NAME_KEY, name, NAME_GROUP, botName).then((saved) => { if (saved) announceName(name); });
+    void save(NAME_KEY, name, NAME_GROUP, botName).then((saved) => {
+      if (saved && !signal.aborted) {
+        botName.dataset.saved = name;
+        announceName(name);
+      }
+    });
   });
   botName.addEventListener('keydown', (e) => { if (e.key === 'Enter') botName.blur(); });
   snore.addEventListener('change', () => {
     const n = Math.round(Number(snore.value));
     if (snore.value === '' || !Number.isFinite(n) || n < 0 || n > 3600) { snore.value = snore.dataset.saved ?? '0'; return; }
     snore.value = String(n);
-    if (snore.value !== snore.dataset.saved) { snore.dataset.saved = snore.value; void save(KEYS.snoreSeconds, n, SOUND_GROUP, snore); }
+    if (snore.value !== snore.dataset.saved) {
+      void save(KEYS.snoreSeconds, n, SOUND_GROUP, snore).then((saved) => {
+        if (saved && !signal.aborted) snore.dataset.saved = String(n);
+      });
+    }
   });
   snore.addEventListener('keydown', (e) => { if (e.key === 'Enter') snore.blur(); });
 
@@ -794,14 +825,11 @@ async function mount(ctx: PageContext): Promise<void> {
       statsValues = d.groups?.find((g) => g.group.id === STATS_GROUP)?.values ?? {};
       nameValues = d.groups?.find((g) => g.group.id === NAME_GROUP)?.values ?? {};
       cua.sync(d.groups?.find((g) => g.group.id === CUA_GROUP)?.values ?? {});
-      void vision.sync();
     } catch { return; }
     if (typeof statsValues[PROXY_URL_KEY] === 'string' && document.activeElement !== proxyUrl) {
       proxyUrl.value = statsValues[PROXY_URL_KEY] as string;
       proxyUrl.dataset.saved = proxyUrl.value;
     }
-    autoUpdateRow.hidden = typeof statsValues[AUTO_UPDATE_KEY] !== 'boolean';
-    if (!autoUpdateRow.hidden) autoUpdate.setChecked(statsValues[AUTO_UPDATE_KEY] as boolean);
     ring.setChecked(statsValues[RING_KEY] === true);
     if (typeof statsValues[LANGUAGE_KEY] === 'string' && document.activeElement !== language) {
       // before the choices arrive the select keeps the value as a lone option
@@ -871,8 +899,28 @@ async function mount(ctx: PageContext): Promise<void> {
     }
   };
 
-  await refreshValues();
-  ctx.lifecycle.interval(() => void refreshValues(), 3000);
+  const mountVision = typeof ctx.mountPanel === 'function'
+    ? ctx.mountPanel(VISION_PAGE, 'vision', visionBox).then((d) => ctx.lifecycle.own(d)).catch(() => {
+      if (signal.aborted) return;
+      const card = ui.sheet({
+        title: '屏幕视觉',
+        desc: '独立插件「屏幕视觉（world:screen-vision）」当前已停用；启用后可配置按需截屏与后台内存环形录屏。',
+      });
+      const bar = ui.rowbar();
+      bar.append(ui.button('前往「世界」启用插件', {
+        size: 'sm',
+        variant: 'primary',
+        onClick: () => ctx.router.navigate(['world']),
+      }));
+      card.body.append(bar);
+      visionBox.replaceChildren(card.el);
+    })
+    : Promise.resolve();
+
+  await Promise.all([refreshValues(), mountVision]);
+  ctx.lifecycle.interval(() => {
+    if (!root.ownerDocument.hidden) void refreshValues();
+  }, 3000);
 }
 
 export const petPage: Page = {

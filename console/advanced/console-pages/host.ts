@@ -142,13 +142,22 @@ export class ConsolePageHost {
     this.emitNav();
   }
 
-  /** Mount one of a page's panels inside the connection editor; `adapt` stages the panel's configuration edits. */
-  async mountConnection(pageId: string, panelId: string, root: HTMLElement, scope: Readonly<Record<string, string>>,
-    adapt: (context: WebUiPanelContext) => WebUiPanelContext): Promise<Disposable> {
+  /** Mount one of a page's panels inside the connection editor or an embedded host slot; `adapt` stages the panel's configuration edits. */
+  async mountConnection(
+    pageId: string,
+    panelId: string,
+    root: HTMLElement,
+    scope: Readonly<Record<string, string>>,
+    adapt: (context: WebUiPanelContext) => WebUiPanelContext,
+    opts?: { throwOnError?: boolean; requireActive?: boolean },
+  ): Promise<Disposable> {
     const lifecycle = new Lifecycle(this.deps.onError);
     const page = this.find(pageId);
     const panel = asArray(page?.panels).find(candidate => candidate.id === panelId);
     try {
+      if (opts?.requireActive && page?.availability !== 'active') {
+        throw new Error(`${page?.label ?? pageId} is not active`);
+      }
       if (!panel) throw new Error(S.noSuchPanel(page?.label ?? pageId, panelId));
       if (panel.builtin !== undefined) throw new Error(S.noBuiltinPanel(panel.builtin));
       const impl = await this.deps.loader.resolvePanel(pageId, panel.id, page?.client);
@@ -156,7 +165,13 @@ export class ConsolePageHost {
         const result = await impl.mount(adapt(this.panelContext(pageId, panel.id, root, lifecycle, this.generation, scope)));
         if (result) lifecycle.own(result);
       }
-    } catch (error) { root.textContent = String(error); }
+    } catch (error) {
+      if (opts?.throwOnError) {
+        lifecycle.dispose();
+        throw error;
+      }
+      root.textContent = String(error);
+    }
     return lifecycle;
   }
 

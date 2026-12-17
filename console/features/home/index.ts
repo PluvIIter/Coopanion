@@ -335,11 +335,12 @@ async function mount(ctx: PageContext): Promise<void> {
     requestMode('advanced');
     ctx.router.navigate(['providers']);
   }, opts);
-  const tiersLink = ui.h('a', 'home-link', '辅助模型（记忆 / 向量）');
+  const tiersLink = ui.h('a', 'home-link', LANGUAGE === 'zh' ? '辅助模型（记忆 / 向量）' : 'Auxiliary models');
   tiersLink.href = '#/models';
-  tiersLink.addEventListener('click', (e) => {
+  tiersLink.addEventListener('click', async (e) => {
     if (readMode() === 'advanced') return;
     e.preventDefault();
+    if (!await ui.confirm({ title: S.toAdvancedTitle, body: S.toAdvancedBody })) return;
     requestMode('advanced');
     ctx.router.navigate(['models']);
   }, opts);

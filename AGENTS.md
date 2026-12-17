@@ -24,13 +24,12 @@ given memory or handed context:
 
 | Unit | Directory | Commit scope |
 |---|---|---|
-| Electron main process: tray, settings window, Core child process, updater | `app/` | `app` |
-| Core child process entry: assembly, seed files, the `coopanion` World, telemetry | `core/` | `core` |
+| Electron main process: tray, settings window, Core child process | `app/` | `app` |
+| Core child process entry: assembly, seed files, the `coopanion` World | `core/` | `core` |
 | Settings window: Coopanion's own front end over the WebUI HTTP API | `console/` | `console` |
 | Desktop pet World, computer use included (`src/cua/`) | `packages/cortico-world-desktop-pet/` | `desktop-pet` |
 | Model provider | `packages/cortico-provider-coo/` | `provider-coo` |
 | Build, staging and packing | `scripts/`, `installer/`, `electron-builder.yml` | `scripts`, `installer` |
-| Telemetry service | `telemetry-server/` | `telemetry-server` |
 | Cortico | `vendor/cortico` (submodule) | `vendor` for a submodule bump |
 
 The World and provider packages are Cortico extensions: their tools, events, config keys, types
@@ -119,7 +118,7 @@ that cannot be inferred from the code.
 - [ ] **Accuracy after editing**: Verify retained behavior, conditions, units and boundaries.
   Necessary consequences, error causes and recovery steps must remain accurate and specific.
 
-Coo's own lines (the guide, update and failure bubbles in `core/i18n/`) speak in Coo's voice and
+Coo's own lines (the guide and failure bubbles in `core/i18n/`) speak in Coo's voice and
 keep it; the checklist still applies to what they say.
 
 ## 5. Tests

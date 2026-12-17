@@ -4,7 +4,7 @@
  * so concurrent writes never clobber each other or stall the Electron Core event loop.
  */
 import { randomBytes } from 'node:crypto';
-import { mkdirSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { appendFile, mkdir, rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname } from 'node:path';
 
@@ -14,6 +14,7 @@ export interface AtomicWriteOptions {
 }
 
 const RETRYABLE_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const WAIT_BUF = new Int32Array(new SharedArrayBuffer(4));
 
 function isRetryableFsError(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
@@ -22,6 +23,35 @@ function isRetryableFsError(err: unknown): boolean {
 
 const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+function pauseSyncMs(ms: number): void {
+  try {
+    Atomics.wait(WAIT_BUF, 0, 0, ms);
+  } catch {
+    /* Atomics.wait unavailable on main browser thread; fall through */
+  }
+}
+
+/**
+ * Reads a UTF-8 file with transient Windows lock retry.
+ * Distinguishes ENOENT (`exists: false`) from genuine read/permission errors (`readError` set)
+ * so callers never silently overwrite existing data with empty defaults after a transient read lock.
+ */
+export function readFileSafe(file: string, maxAttempts = 4): { exists: boolean; content: string | null; readError?: unknown } {
+  if (!existsSync(file)) return { exists: false, content: null };
+  for (let i = 0; ; i++) {
+    try {
+      return { exists: true, content: readFileSync(file, 'utf8') };
+    } catch (err) {
+      const code = (err as { code?: unknown } | null)?.code;
+      if (code === 'ENOENT') return { exists: false, content: null };
+      if (i + 1 >= maxAttempts || !isRetryableFsError(err)) {
+        return { exists: true, content: null, readError: err };
+      }
+      pauseSyncMs(15 * (i + 1));
+    }
+  }
+}
+
 function renameSyncWithRetry(src: string, dest: string, maxAttempts = 5): void {
   for (let i = 0; ; i++) {
     try {
@@ -29,9 +59,7 @@ function renameSyncWithRetry(src: string, dest: string, maxAttempts = 5): void {
       return;
     } catch (err) {
       if (i + 1 >= maxAttempts || !isRetryableFsError(err)) throw err;
-      // Brief spin-wait only for rare Windows AV/Indexer transient file locks
-      const until = Date.now() + 15 * (i + 1);
-      while (Date.now() < until) { /* spin */ }
+      pauseSyncMs(15 * (i + 1));
     }
   }
 }
@@ -81,19 +109,85 @@ export async function appendFileAsync(file: string, content: string): Promise<vo
 
 /**
  * Serializes asynchronous disk writes in FIFO order while keeping the main event loop responsive.
- * Call `flush()` on graceful shutdown or in tests to await all pending writes.
+ * Consecutive queued `append()` calls to the same file are coalesced into a single `appendFile()`
+ * syscall without ever reordering across different files or atomic writes.
+ * Call `flush()` on graceful shutdown or `flushStrict()` on explicit user saves.
  */
 export class FileWriteQueue {
-  private chain: Promise<void> = Promise.resolve();
+  private readonly ops: Array<
+    | { kind: 'fn'; seqs: number[]; fn: () => Promise<void> }
+    | { kind: 'append'; seqs: number[]; file: string; chunks: string[] }
+  > = [];
+  private draining = false;
+  private writeSeq = 0;
+  private completedSeq = 0;
+  private waiters: Array<{ targetSeq: number; resolve: () => void }> = [];
+  private readonly failedSeqs = new Map<number, unknown>();
   private lastError: unknown = null;
 
-  enqueue(fn: () => Promise<void>): Promise<void> {
-    const task = this.chain.then(fn, fn);
-    this.chain = task.catch((err) => {
-      this.lastError = err;
-      console.warn('[companion-runtime] async file write failed:', err instanceof Error ? err.message : String(err));
+  private recordFailure(seqs: readonly number[], err: unknown): void {
+    this.lastError = err;
+    for (const s of seqs) this.failedSeqs.set(s, err);
+    while (this.failedSeqs.size > 64) {
+      const oldest = this.failedSeqs.keys().next().value;
+      if (oldest === undefined) break;
+      this.failedSeqs.delete(oldest);
+    }
+    console.warn('[companion-runtime] async file write failed:', err instanceof Error ? err.message : String(err));
+  }
+
+  private resolveReached(): void {
+    const remaining: typeof this.waiters = [];
+    for (const w of this.waiters) {
+      if (this.completedSeq >= w.targetSeq) w.resolve();
+      else remaining.push(w);
+    }
+    this.waiters = remaining;
+  }
+
+  private kick(): void {
+    if (this.draining) return;
+    this.draining = true;
+    void (async () => {
+      try {
+        while (this.ops.length > 0) {
+          const op = this.ops.shift()!;
+          try {
+            if (op.kind === 'append') {
+              await appendFileAsync(op.file, op.chunks.join(''));
+            } else {
+              await op.fn();
+            }
+          } catch (err) {
+            this.recordFailure(op.seqs, err);
+          }
+          const maxSeq = op.seqs[op.seqs.length - 1] ?? this.completedSeq;
+          if (maxSeq > this.completedSeq) this.completedSeq = maxSeq;
+          this.resolveReached();
+        }
+      } finally {
+        this.draining = false;
+        if (this.ops.length > 0) {
+          this.kick();
+        } else {
+          this.resolveReached();
+        }
+      }
+    })();
+  }
+
+  private waitForSeq(targetSeq: number): Promise<void> {
+    if (this.completedSeq >= targetSeq) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.waiters.push({ targetSeq, resolve });
     });
-    return task;
+  }
+
+  enqueue(fn: () => Promise<void>): Promise<void> {
+    const seq = ++this.writeSeq;
+    this.ops.push({ kind: 'fn', seqs: [seq], fn });
+    this.kick();
+    return this.waitForSeq(seq);
   }
 
   writeAtomic(file: string, content: string, opts?: AtomicWriteOptions): Promise<void> {
@@ -101,11 +195,50 @@ export class FileWriteQueue {
   }
 
   append(file: string, content: string): Promise<void> {
-    return this.enqueue(() => appendFileAsync(file, content));
+    const seq = ++this.writeSeq;
+    const tail = this.ops.at(-1);
+    if (tail && tail.kind === 'append' && tail.file === file) {
+      tail.chunks.push(content);
+      tail.seqs.push(seq);
+    } else {
+      this.ops.push({ kind: 'append', seqs: [seq], file, chunks: [content] });
+    }
+    this.kick();
+    return this.waitForSeq(seq);
   }
 
+  /** Returns the current write sequence watermark for pairing with `flushStrictSince()`. */
+  markSeq(): number {
+    return this.writeSeq;
+  }
+
+  /** Graceful shutdown flush: awaits all currently queued writes without throwing. */
   async flush(): Promise<void> {
-    await this.chain;
+    await this.waitForSeq(this.writeSeq);
+  }
+
+  /**
+   * Awaits all writes enqueued up to this call and throws if any write in `(sinceSeq, targetSeq]` failed.
+   * Use with `markSeq()` around multi-stage async operations so earlier write failures cannot slip past `completedSeq`.
+   */
+  async flushStrictSince(sinceSeq: number): Promise<void> {
+    const targetSeq = this.writeSeq;
+    await this.waitForSeq(targetSeq);
+    for (let s = targetSeq; s > sinceSeq; s--) {
+      if (this.failedSeqs.has(s)) {
+        const err = this.failedSeqs.get(s);
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+    }
+  }
+
+  /**
+   * Strict RPC save flush: awaits up to the write sequence enqueued before this call, and throws if
+   * any write in `(completedSeqAtCall, targetSeq]` failed — race-free under concurrent saves and
+   * immune to stale background write errors from earlier turns.
+   */
+  async flushStrict(): Promise<void> {
+    return this.flushStrictSince(this.completedSeq);
   }
 
   getLastError(): unknown {

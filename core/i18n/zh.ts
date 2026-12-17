@@ -1,5 +1,5 @@
 /**
- * 简体中文:Core 进程给人看的文字,包括桌宠气泡里的启动引导、请求失败与更新提示、Coopanion 的设置项、
+ * 简体中文:Core 进程给人看的文字,包括桌宠气泡里的启动引导、请求失败提示、Coopanion 的设置项、
  * 状态气泡的说法。键与 en.ts 相同;繁体中文缺的顶层键读这里。
  */
 const MAC = process.platform === 'darwin';
@@ -7,9 +7,7 @@ const MAC = process.platform === 'darwin';
 export default {
   /** 「习惯」页与高级设置里 Coopanion 自己的设置项 */
   settings: {
-    autoUpdate: { title: "自动更新", description: "自动下载并在退出时安装更新。关闭后立即停止检查和下载，已下载的更新也不会自动安装。" },
     language: { title: '语言', description: '界面和 Coo 说话都使用这种语言，修改后立即生效。' },
-    telemetry: { title: '匿名使用统计', description: '发送不含对话内容的使用次数与设置，帮助改进 Coopanion。字段见 docs/TELEMETRY.md。' },
     contextRing: { title: '上下文圆环', description: '在对话页输入框显示一个圆环，表示离整理之前的对话还有多远。' },
     roundsSoft: { title: '收尾提醒', suffix: '次', description: '单次唤醒请求模型达到此次数时，提醒 Coo 完成当前任务后结束本轮。' },
     roundsHard: { title: '单次唤醒上限', suffix: '次', description: '单次唤醒最多请求模型的次数，达到后结束本轮。' },
@@ -28,15 +26,6 @@ export default {
     },
     open: '打开设置',
     ok: '知道了',
-  },
-
-  /** 自动更新的几步,在桌宠气泡里说 */
-  update: {
-    downloading: (v: string) => `发现新版本 ${v}，正在后台下载，下好了我再告诉你。`,
-    ready: (v: string) => `新版本 ${v} 下载好了。现在重启更新吗？不急的话，下次退出应用时会自动装上。`,
-    failed: (v: string, why: string) => `新版本 ${v} 没能下载下来：${why}。可以去 GitHub 手动下载安装。`,
-    ok: '好', github: '前往 GitHub 下载', install: '现在重启更新', later: '下次再说', gotIt: '知道了',
-    trouble: '遇到问题？', githubByHand: '前往 GitHub 手动下载',
   },
 
   /** 桌宠菜单头上的电源键 */
@@ -63,15 +52,11 @@ export default {
 
   /** 启动引导:第一次启动时 Coo 在气泡里一步步说的话 */
   guide: {
-    /** 「你是从哪里认识我的?」的回答与统计里的 id;最后一项是跳过。id 见 docs/TELEMETRY.md */
-    sources: [['B站', 'bilibili'], ['小红书', 'xiaohongshu'], ['抖音', 'douyin'], ['Steam', 'steam'], ['GitHub', 'github'], ['朋友推荐', 'friend'], ['其他', 'other'], ['不告诉你', 'skip']] as ReadonlyArray<readonly [label: string, id: string]>,
     hello: '你好呀！我是 Coo，以后就住在你屏幕的底边啦，库...',
     helloReply: '你好，Coo！',
     askName: '我该怎么称呼你？',
     nameSend: '就这么叫',
     gotName: (name: string) => `${name}，记住啦！`,
-    askSource: '你是从哪里认识我的？',
-    sourceThanks: '原来是这样，库...',
     askPersona: '你觉得我应该是...',
     /** 人设卡片:卡片上的字,点到时 Coo 说的话 */
     personas: {

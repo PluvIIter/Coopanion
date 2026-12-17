@@ -7,9 +7,9 @@
  * 4. Hard Gate 3 — Atomic Round Preemption (aborts immediately if user interacted during generation).
  * 5. Commit-on-Delivery Accounting (writes anti-repeat ledger & increments unanswered streak ONLY on success).
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, type AuxiliaryModelClient } from 'companion-runtime';
+import { FileWriteQueue, readFileSafe, type AuxiliaryModelClient } from 'companion-runtime';
 import type { ExpressionGuard } from 'companion-expression';
 import type { MemoryEngine } from 'companion-memory';
 import { AntiRepeatLedger } from './anti-repeat.ts';
@@ -103,7 +103,8 @@ export type ProactiveReasonCode =
   | 'draft_empty'
   | 'blocked_directive'
   | 'blocked_anti_repeat'
-  | 'preempted_by_user';
+  | 'preempted_by_user'
+  | 'delivery_failed';
 
 export interface ProactiveOutcome {
   ok: boolean;
@@ -136,6 +137,8 @@ export interface ProactiveEngineDeps {
    * on actual speech or `abortPendingDelivery` on silence/failure), or `false` if rejected.
    */
   deliver: (payload: { text: string; kind: ProactiveCandidate['kind']; topicKey: string }) => Promise<DeliverResult> | DeliverResult;
+  /** Optional pre-check before calling the draft LLM (e.g. pet hidden, disconnected, or Core paused) to avoid burning tokens when undeliverable. */
+  canDeliver?: () => boolean;
   /** Optional desktop activity snapshot reader — called ONLY when `privacyMode === false`. */
   readActivitySummary?: () => string | null;
   /** Optional structured foreground window sensor (respects `includeTitle = !privacyMode`). */
@@ -183,6 +186,7 @@ export class ProactiveEngine {
   readonly ledger: AntiRepeatLedger;
   readonly focusBus: FocusSignalBus;
   private readonly now: () => number;
+  private readonly unsubFocusBus: () => void;
   private readonly aiSceneCache = new Map<string, { scene: Exclude<ActivityScene, 'away'>; expiresAtMs: number }>();
   private readonly aiSceneNegativeCache = new Map<string, number>();
   private aiClassifyInFlight = false;
@@ -209,7 +213,7 @@ export class ProactiveEngine {
     this.config = this.loadConfig();
     this.ledger = new AntiRepeatLedger(deps.dir);
     this.focusBus = deps.focusBus ?? new FocusSignalBus();
-    this.focusBus.onEvent((event) => {
+    this.unsubFocusBus = this.focusBus.onEvent((event) => {
       if (event.kind === 'break_started') {
         this.nextAttemptAt = 0;
       }
@@ -220,17 +224,41 @@ export class ProactiveEngine {
     this.sessionStartAt = startMs;
   }
 
+  private sanitizeConfig(base: ProactiveConfig, patch?: Partial<ProactiveConfig>): ProactiveConfig {
+    if (!patch) return { ...base, sceneRules: base.sceneRules.map((r) => ({ ...r })) };
+    return {
+      ...base,
+      ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
+      ...(typeof patch.privacyMode === 'boolean' ? { privacyMode: patch.privacyMode } : {}),
+      ...(typeof patch.startupGreeting === 'boolean' ? { startupGreeting: patch.startupGreeting } : {}),
+      ...(typeof patch.breakReminder === 'boolean' ? { breakReminder: patch.breakReminder } : {}),
+      ...(typeof patch.afkDeferEnabled === 'boolean' ? { afkDeferEnabled: patch.afkDeferEnabled } : {}),
+      ...(typeof patch.sceneAwareEnabled === 'boolean' ? { sceneAwareEnabled: patch.sceneAwareEnabled } : {}),
+      ...(typeof patch.gameCompanionEnabled === 'boolean' ? { gameCompanionEnabled: patch.gameCompanionEnabled } : {}),
+      ...(typeof patch.workQuietEnabled === 'boolean' ? { workQuietEnabled: patch.workQuietEnabled } : {}),
+      ...(typeof patch.aiSceneClassifierEnabled === 'boolean' ? { aiSceneClassifierEnabled: patch.aiSceneClassifierEnabled } : {}),
+      intervalMinutes: clampInt(patch.intervalMinutes, 5, 480, base.intervalMinutes),
+      breakMinutes: clampInt(patch.breakMinutes, 20, 360, base.breakMinutes),
+      quietStartHour: clampInt(patch.quietStartHour, 0, 23, base.quietStartHour),
+      quietEndHour: clampInt(patch.quietEndHour, 0, 23, base.quietEndHour),
+      afkMinutes: clampInt(patch.afkMinutes, 1, 60, base.afkMinutes),
+      gameCooldownMultiplier: clampFloat(patch.gameCooldownMultiplier, 0.15, 1, base.gameCooldownMultiplier),
+      gameMinIntervalMinutes: clampInt(patch.gameMinIntervalMinutes, 2, 60, base.gameMinIntervalMinutes),
+      intensityWindowSeconds: clampInt(patch.intensityWindowSeconds, 10, 120, base.intensityWindowSeconds),
+      sceneRules: patch.sceneRules !== undefined ? sanitizeSceneRules(patch.sceneRules) : base.sceneRules.map((r) => ({ ...r })),
+    };
+  }
+
   private loadConfig(): ProactiveConfig {
     const def = defaultProactiveConfig();
-    if (!existsSync(this.cfgFile)) return def;
     try {
-      const parsed = JSON.parse(readFileSync(this.cfgFile, 'utf8')) as Partial<ProactiveConfig>;
-      return {
-        ...def,
-        ...parsed,
-        sceneRules: sanitizeSceneRules(parsed.sceneRules),
-      };
-    } catch {
+      const res = readFileSafe(this.cfgFile);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return def;
+      const parsed = JSON.parse(res.content) as Partial<ProactiveConfig>;
+      return this.sanitizeConfig(def, parsed);
+    } catch (err) {
+      console.warn('[companion-proactive] failed to load proactive_config.json; using defaults:', err instanceof Error ? err.message : String(err));
       return def;
     }
   }
@@ -243,35 +271,27 @@ export class ProactiveEngine {
   }
 
   updateConfig(patch: Partial<ProactiveConfig>): ProactiveConfig {
-    const next: ProactiveConfig = {
-      ...this.config,
-      ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
-      ...(typeof patch.privacyMode === 'boolean' ? { privacyMode: patch.privacyMode } : {}),
-      ...(typeof patch.startupGreeting === 'boolean' ? { startupGreeting: patch.startupGreeting } : {}),
-      ...(typeof patch.breakReminder === 'boolean' ? { breakReminder: patch.breakReminder } : {}),
-      ...(typeof patch.afkDeferEnabled === 'boolean' ? { afkDeferEnabled: patch.afkDeferEnabled } : {}),
-      ...(typeof patch.sceneAwareEnabled === 'boolean' ? { sceneAwareEnabled: patch.sceneAwareEnabled } : {}),
-      ...(typeof patch.gameCompanionEnabled === 'boolean' ? { gameCompanionEnabled: patch.gameCompanionEnabled } : {}),
-      ...(typeof patch.workQuietEnabled === 'boolean' ? { workQuietEnabled: patch.workQuietEnabled } : {}),
-      ...(typeof patch.aiSceneClassifierEnabled === 'boolean' ? { aiSceneClassifierEnabled: patch.aiSceneClassifierEnabled } : {}),
-      intervalMinutes: clampInt(patch.intervalMinutes, 5, 480, this.config.intervalMinutes),
-      breakMinutes: clampInt(patch.breakMinutes, 20, 360, this.config.breakMinutes),
-      quietStartHour: clampInt(patch.quietStartHour, 0, 23, this.config.quietStartHour),
-      quietEndHour: clampInt(patch.quietEndHour, 0, 23, this.config.quietEndHour),
-      afkMinutes: clampInt(patch.afkMinutes, 1, 60, this.config.afkMinutes),
-      gameCooldownMultiplier: clampFloat(patch.gameCooldownMultiplier, 0.15, 1, this.config.gameCooldownMultiplier),
-      gameMinIntervalMinutes: clampInt(patch.gameMinIntervalMinutes, 2, 60, this.config.gameMinIntervalMinutes),
-      intensityWindowSeconds: clampInt(patch.intensityWindowSeconds, 10, 120, this.config.intensityWindowSeconds),
-      sceneRules: patch.sceneRules !== undefined ? sanitizeSceneRules(patch.sceneRules) : this.config.sceneRules,
-    };
-    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
+    const next = this.sanitizeConfig(this.config, patch);
+    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch((err) => {
+      console.warn('[companion-proactive] failed to write proactive_config.json:', err instanceof Error ? err.message : String(err));
+    });
     this.config = next;
     return this.getConfig();
   }
 
-  /** Flushes pending async config & ledger writes to disk. */
+  /** Flushes pending async config & ledger writes to disk (non-throwing, for shutdown). */
   async flush(): Promise<void> {
     await Promise.all([this.writer.flush(), this.ledger.flush()]);
+  }
+
+  /** Flushes pending disk writes and rejects if any write failed (for explicit user config saves). */
+  async flushStrict(): Promise<void> {
+    await Promise.all([this.writer.flushStrict(), this.ledger.flushStrict()]);
+  }
+
+  /** Detaches FocusSignalBus listeners cleanly when the hosting World stops or restarts. */
+  dispose(): void {
+    this.unsubFocusBus();
   }
 
   /** Validates final speech text before display on a proactive turn (prevents main-LLM rewrite bypass). */
@@ -306,15 +326,20 @@ export class ProactiveEngine {
     return true;
   }
 
-  /** Clears a queued proactive delivery that ended silently or failed, WITHOUT burning cooldown or streak. */
-  abortPendingDelivery(): void {
+  /** Clears a queued proactive delivery that ended silently or failed, applying a short backoff so the 60s tick never spin-loops. */
+  abortPendingDelivery(backoffMs = 10 * 60_000): void {
+    if (!this.pendingDelivery) return;
     this.pendingDelivery = null;
+    if (backoffMs > 0) {
+      this.nextAttemptAt = Math.max(this.nextAttemptAt, this.now() + backoffMs);
+    }
   }
 
   /** Returns whether a queued proactive outreach is currently awaiting final speech confirmation. */
   hasPendingDelivery(): boolean {
     if (this.pendingDelivery && this.now() - this.pendingDelivery.queuedAt > 5 * 60_000) {
       this.pendingDelivery = null;
+      this.nextAttemptAt = Math.max(this.nextAttemptAt, this.now() + 10 * 60_000);
     }
     return this.pendingDelivery !== null;
   }
@@ -393,7 +418,8 @@ export class ProactiveEngine {
       if (scene.intensity === 'intense') {
         mins = Math.round(mins * 0.75);
       }
-      mins = Math.max(this.config.gameMinIntervalMinutes, mins);
+      const gameFloor = Math.min(this.config.intervalMinutes, this.config.gameMinIntervalMinutes);
+      mins = Math.max(gameFloor, mins);
     }
     return mins;
   }
@@ -593,6 +619,11 @@ export class ProactiveEngine {
         return { ok: false, reasonCode: 'quiet_hours', scene: scene.scene };
       }
 
+      // 0b2. Deliverability gate BEFORE optional AI scene classifier so hidden pet / paused Core burns zero tokens
+      if (this.deps.canDeliver && !this.deps.canDeliver()) {
+        return { ok: false, reasonCode: 'delivery_failed', scene: scene.scene };
+      }
+
       // 0c. Optional AI classification for unknown apps ONLY when past earliest possible cooldown (guarded + negative-cached)
       if (
         this.config.sceneAwareEnabled
@@ -625,7 +656,8 @@ export class ProactiveEngine {
               this.pruneAiCache(curNow);
               this.aiSceneNegativeCache.set(key, curNow + 30 * 60_000);
             }
-          } catch {
+          } catch (err) {
+            console.warn('[companion-proactive] AI scene classification failed:', err instanceof Error ? err.message : String(err));
             const curNow = this.now();
             this.pruneAiCache(curNow);
             this.aiSceneNegativeCache.set(key, curNow + 30 * 60_000);
@@ -694,6 +726,11 @@ export class ProactiveEngine {
           return { ok: false, reasonCode: 'cooldown_active', scene: scene.scene };
         }
       }
+    }
+
+    // Check deliverability BEFORE calling the recognition LLM so hidden pet / paused Core never spin-burns API tokens
+    if (this.deps.canDeliver && !this.deps.canDeliver()) {
+      return { ok: false, reasonCode: 'delivery_failed', scene: scene.scene };
     }
 
     const candidate = this.selectCandidate(nowMs, opts.force, scene);
@@ -773,12 +810,19 @@ export class ProactiveEngine {
         });
       } catch (err) {
         if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
-        throw err;
+        console.warn('[companion-proactive] deliver() failed:', err instanceof Error ? err.message : String(err));
+        if (!opts.force) this.nextAttemptAt = this.now() + 5 * 60_000;
+        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey };
       }
 
-      if (!delivered || this.engagementSeq !== expectedSeq) {
+      if (this.engagementSeq !== expectedSeq) {
         if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
         return { ok: false, reasonCode: 'preempted_by_user' };
+      }
+      if (!delivered) {
+        if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
+        if (!opts.force) this.nextAttemptAt = this.now() + 5 * 60_000;
+        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey };
       }
 
       if (delivered === 'queued') {
@@ -801,7 +845,8 @@ export class ProactiveEngine {
       });
 
       return { ok: true, reasonCode: 'delivered', text: draft, topicKey: candidate.topicKey };
-    } catch {
+    } catch (err) {
+      console.warn('[companion-proactive] draft generation failed:', err instanceof Error ? err.message : String(err));
       if (!opts.force) this.nextAttemptAt = this.now() + 15 * 60_000;
       return { ok: false, reasonCode: 'draft_empty' };
     } finally {

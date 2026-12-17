@@ -17,7 +17,6 @@
  * 「习惯」 page through the WebUI config API, goes out from `watchLanguage` the moment the live
  * config takes it: to the persona file, to Coopanion's config group titles, to the Electron main
  * process (tray menu, settings window), to the pet's pages, and to the settings window's colour scheme names.
- * `companion.autoUpdate` is sent to the main process at load and on change (`update-settings.ts`).
  *
  * The settings window's colours follow the pet's look (`console-theme.ts`) whenever the dressing page
  * saves one; a start keeps the saved scheme.
@@ -63,8 +62,8 @@ import { providerModules, registerProviderModules } from 'cortico/providers/regi
 import { withWorlds, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
 import { InstanceLockedError } from 'cortico/core/instance-lock.ts';
 import { CONSOLE } from 'cortico/worlds/console/definition.ts';
-import { desktopPetDefinition, figurePacks, type DesktopPetWorld, type PetDialogHandle } from 'cortico-world-desktop-pet';
-import COO, { CHATGPT_PROVIDER, signedIn, usageLimited } from 'cortico-provider-coo';
+import { desktopPetDefinition, figurePacks, type DesktopPetWorld } from 'cortico-world-desktop-pet';
+import COO, { CHATGPT_PROVIDER, protocolOf, signedIn, usageLimited } from 'cortico-provider-coo';
 import { appWebUiAsset, bundledWebUiAssets } from './bundled-panels.ts';
 import { followPetLook, refreshFigureSchemes } from './console-theme.ts';
 import { askForKey, guideDone, runGuide, type GuideDeps } from './guide.ts';
@@ -100,8 +99,9 @@ import { createDesktopSensors } from './desktop-sensors.ts';
 import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
 import { createElectronTtsTransport, TtsEngine } from './tts-engine.ts';
 import { POMODORO_WORLD_ID, pomodoroWorldDefinition } from './plugins/pomodoro-world.ts';
+import { SCREEN_VISION_WORLD_ID, screenVisionWorldDefinition, type ScreenVisionWorld } from './plugins/screen-vision-world.ts';
+import { TTS_WORLD_ID, ttsWorldDefinition } from './plugins/tts-world.ts';
 import { WEB_SEARCH_WORLD_ID, webSearchWorldDefinition, type ProviderCredentialSnapshot } from './plugins/web-search-world.ts';
-import { AUTO_UPDATE_DEFAULT, autoUpdateProperties, watchAutoUpdate, type UpdateConfig } from './update-settings.ts';
 
 /** The active endpoint's key is set in the process environment or the endpoint's `.env`; a ChatGPT plan's endpoint is signed in. */
 function hasKey(config: CoreConfig): boolean {
@@ -126,13 +126,13 @@ function readPrimaryProvider(config: CoreConfig | null): PrimaryChatProviderSnap
   };
 }
 
-/** Resolves saved provider credentials (baseUrl, model, apiKey) matching a search engine family (Gemini or DeepSeek/OpenAI-compat). */
+/** Resolves saved provider credentials (baseUrl, model, apiKey) matching a search engine family (Gemini or DeepSeek/search-compat). */
 function readSearchProviderCreds(config: CoreConfig | null, family: 'gemini' | 'deepseek'): ProviderCredentialSnapshot | null {
   if (!config) return null;
+  const allNames = Object.keys(config.providers);
   const candidates: string[] = [];
   if (config.activeProvider) candidates.push(config.activeProvider);
-  if (family === 'gemini') candidates.push('gemini');
-  else candidates.push('deepseek', 'qwen', 'qwen-intl', 'openrouter');
+  for (const name of allNames) candidates.push(name);
 
   const seen = new Set<string>();
   for (const name of candidates) {
@@ -141,18 +141,19 @@ function readSearchProviderCreds(config: CoreConfig | null, family: 'gemini' | '
     const entry = config.providers[name];
     if (!entry || !entry.baseUrl || !entry.spec?.model) continue;
     if (entry.kind === CHATGPT_PROVIDER.id) continue;
-    const proto = typeof (entry.options as Record<string, unknown> | undefined)?.protocol === 'string'
-      ? String((entry.options as Record<string, unknown>).protocol)
-      : '';
-    // Respect explicit protocol override first (e.g. Gemini routed via OpenAI-Chat relay), else infer by name/host
-    const isGemini = proto
-      ? proto === 'gemini'
-      : (name === 'gemini' || /generativelanguage\.googleapis\.com/i.test(entry.baseUrl));
-    const isAnthropic = proto === 'anthropic' || (!proto && (name === 'anthropic' || /api\.anthropic\.com/i.test(entry.baseUrl)));
-    // Mainland GLM `/api/v1` is Responses-only (Chat completions live at `/api/paas/v4`)
-    const isResponsesOnly = proto !== 'chat' && /open\.bigmodel\.cn\/api\/v1(?:\/|$)/i.test(entry.baseUrl);
-    if (family === 'gemini' && !isGemini) continue;
-    if (family === 'deepseek' && (isGemini || isAnthropic || isResponsesOnly)) continue;
+    const proto = protocolOf(entry, name);
+    const isGemini = proto === 'gemini';
+    const isAnthropic = proto === 'anthropic';
+    if (family === 'gemini') {
+      if (!isGemini) continue;
+    } else {
+      // Only match providers whose host/id/model actually supports DeepSeek/Bailian/Volcengine/OpenRouter search
+      if (isGemini || isAnthropic) continue;
+      const isResponsesOnly = proto !== 'chat' && /open\.bigmodel\.cn\/api\/v1(?:\/|$)/i.test(entry.baseUrl);
+      if (isResponsesOnly) continue;
+      const isSearchCompat = /(?:deepseek|dashscope|volces|ark\.cn-beijing|openrouter|qwen)/i.test(`${name} ${entry.baseUrl} ${entry.spec.model}`);
+      if (!isSearchCompat) continue;
+    }
     const apiKey = entry.secret ? secretReader(join(providersRoot(), name, '.env'))(entry.secret) : '';
     if (!apiKey) continue;
     return { baseUrl: entry.baseUrl, model: entry.spec.model, apiKey };
@@ -261,7 +262,7 @@ const CONTEXT_RING_KEY = 'companion.contextRing';
 const LANGUAGE_OPTIONS = 'coopanion.language';
 
 /**
- * Coopanion's own settings: the app language, manual proxy override, automatic updates, the context ring and the round
+ * Coopanion's own settings: the app language, manual proxy override, the context ring and the round
  * caps. A Persona's config group is not asked for per request, so it is titled in the app language,
  * which the settings window follows; `main` retitles the object in place when the language changes.
  */
@@ -275,9 +276,13 @@ function companionGroup(language: Language): ConfigGroup {
       title: 'Coopanion',
       properties: {
         language: { type: 'string', title: s.language.title, description: s.language.description, enum: [...LANGUAGES], 'x-options': LANGUAGE_OPTIONS, 'x-hot': true },
-        [PROXY_URL_KEY]: { type: 'string', title: '网络代理', description: '留空自动跟随系统代理（支持 HTTP/HTTPS/SOCKS5）；可手动填入如 socks5h://127.0.0.1:1080 或 http://127.0.0.1:7890。', 'x-hot': true },
+        [PROXY_URL_KEY]: {
+          type: 'string',
+          title: '网络代理',
+          description: '留空自动跟随系统代理（支持 HTTP/HTTPS/SOCKS5）；可手动填入如 socks5h://127.0.0.1:1080 或 http://127.0.0.1:7890。',
+          'x-hot': true,
+        },
         [CONTEXT_RING_KEY]: { type: 'boolean', title: s.contextRing.title, description: s.contextRing.description, 'x-hot': true },
-        ...autoUpdateProperties(language),
         // Cormini copies `rounds` when the bot is built, so a change applies from the next start
         'rounds.soft': { type: 'integer', title: s.roundsSoft.title, minimum: 1, 'x-suffix': s.roundsSoft.suffix, 'x-hot': false, description: s.roundsSoft.description },
         'rounds.hard': { type: 'integer', title: s.roundsHard.title, minimum: 1, 'x-suffix': s.roundsHard.suffix, 'x-hot': false, description: s.roundsHard.description },
@@ -287,7 +292,7 @@ function companionGroup(language: Language): ConfigGroup {
 }
 
 /** Watches `config.companion.proxyUrl` so changes apply immediately without restarting Core. */
-function watchManualProxy(config: UpdateConfig & { companion: { proxyUrl?: string } }): void {
+function watchManualProxy(config: { companion: { proxyUrl?: string } }): void {
   const apply = (raw: string) => {
     if (raw && !normalizeProxyUrl(raw)) {
       console.warn(`[proxy] 无效的手动代理地址「${redactProxyUrl(raw)}」（需以 http://、https://、socks5:// 或 socks5h:// 开头），已退回系统代理`);
@@ -401,54 +406,6 @@ export function hintFailures(core: Core<CoreConfig>, config: CoreConfig, pet: ()
   };
 }
 
-interface UpdateStep { phase: 'downloading' | 'ready' | 'failed'; version: string; reason?: string }
-
-/**
- * Says the updater's steps (app/updater.cjs) in the pet's bubble: once each, when the pet page is
- * there and the introduction is not running; a newer step replaces one not yet said.
- */
-function sayUpdates(config: CoreConfig, pet: () => DesktopPetWorld | null, guiding: () => boolean): (step: UpdateStep | null) => void {
-  let pending: UpdateStep | null = null;
-  let dialog: PetDialogHandle | null = null;
-  const said = new Set<string>();
-  const S = () => coreText(appLanguage(config.language)).update;
-  setInterval(() => {
-    const p = pet();
-    if (!pending || guiding() || !p?.petState().connected) return;
-    const step = pending;
-    pending = null;
-    const s = S();
-    const [text, options] = step.phase === 'downloading' ? [s.downloading(step.version), [{ label: s.ok, primary: true }, { label: s.trouble, hover: s.githubByHand }]]
-      : step.phase === 'ready' ? [s.ready(step.version), [{ label: s.install, primary: true }, { label: s.later }]]
-        : [s.failed(step.version, step.reason ?? '?'), [{ label: s.github, primary: true }, { label: s.gotIt }]];
-    dialog?.close();
-    const shown = p.dialog({ text, actions: [step.phase === 'failed' ? 'sad' : 'happy'], closable: true, input: { kind: 'buttons', options } });
-    dialog = shown;
-    void shown.answer.then((a) => {
-      if (dialog !== shown) return;
-      dialog = null;
-      if ('unavailable' in a) { pending ??= step; return; }
-      if (!('index' in a)) return;
-      const github = (step.phase === 'downloading' && a.index === 1) || (step.phase === 'failed' && a.index === 0);
-      if (github) process.send?.({ type: 'companion:releases' });
-      if (step.phase === 'ready' && a.index === 0) process.send?.({ type: 'companion:update-install' });
-    });
-  }, 2000).unref();
-  return (step) => {
-    if (!step) {
-      pending = null;
-      said.clear();
-      dialog?.close();
-      dialog = null;
-      return;
-    }
-    const key = `${step.phase}:${step.version}`;
-    if (said.has(key)) return;
-    said.add(key);
-    pending = step;
-  };
-}
-
 /**
  * The introduction on a first start, then the key asks while no key is set. When no pet page shows
  * up on a first start, the settings window opens at the home page instead, since nothing else would
@@ -495,6 +452,7 @@ export async function main(): Promise<void> {
   let config: CoreConfig | null = null;
   let notice: NoticeWorld | null = null;
   let brain: CompanionBrainWorld | null = null;
+  let visionWorld: ScreenVisionWorld | null = null;
   let coo: CoopanionPersona | null = null;
   /** The introduction is running: the settings it makes are not told as changes. */
   let guiding = false;
@@ -522,7 +480,7 @@ export async function main(): Promise<void> {
     get: () => tierStore.getPublicView(),
     save: async (patch: unknown) => {
       const view = tierStore.update((patch && typeof patch === 'object' ? patch : {}) as Parameters<TierSettingsStore['update']>[0]);
-      await tierStore.flush();
+      await tierStore.flushStrict();
       return view;
     },
     test: (tier: unknown, draft: unknown) => {
@@ -572,8 +530,9 @@ export async function main(): Promise<void> {
     onClickThroughChange: (on) => process.send?.({ type: 'companion:click-through', on }),
     onBotChange: () => (notice as NoticeWorld | null)?.acceptCurrent(),
     onSkin: (skin) => followPetLook(join(deploymentRoot(), DEPLOYMENT), skin, (pet as DesktopPetWorld | null)?.packs() ?? [], language()),
-    suppressTalkSound: () => ttsEngine.getConfig().mode !== 'off',
+    suppressTalkSound: () => ttsEngine.isExternalSpeechActive() || ttsEngine.isSpeechMuted(),
     forceHideFromCapture: () => {
+      if (!screenVision.isWorldEnabled()) return false;
       const vc = screenVision.getConfig();
       return vc.screenVisionEnabled || vc.rollingVideoEnabled;
     },
@@ -591,12 +550,9 @@ export async function main(): Promise<void> {
     deployDir,
     getWorkspaceDir: () => resolvedMemoryDir,
     client: auxClient,
-    tiers: tiersRpc,
     focusBus,
     vision: screenVision,
-    onVisionConfigChange: () => (pet as DesktopPetWorld | null)?.refresh(),
-    tts: ttsEngine,
-    onTtsConfigChange: () => (pet as DesktopPetWorld | null)?.refresh(),
+    onProactivePrivacyChange: () => visionWorld?.syncRecorder(),
     canDeliverProactive: () => {
       const petSt = (pet as DesktopPetWorld | null)?.petState();
       return !(bus?.isPaused() ?? true)
@@ -621,6 +577,25 @@ export async function main(): Promise<void> {
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     onActiveChange: (world) => { brain = world; },
   });
+  const SCREEN_VISION = screenVisionWorldDefinition({
+    vision: screenVision,
+    isPrivacyMode: () => brain?.proactive.getConfig().privacyMode === true,
+    getAfkThresholdMs: () => {
+      const pc = brain?.proactive.getConfig();
+      if (!pc) return 3 * 60_000;
+      return pc.afkDeferEnabled ? pc.afkMinutes * 60_000 : 0;
+    },
+    readForegroundWindow: (includeTitle) => desktopSensors.readForegroundWindow(includeTitle),
+    readInputActivity: (windowSec) => desktopSensors.readInputActivity(windowSec),
+    getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
+    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    onConfigChange: () => (pet as DesktopPetWorld | null)?.refresh(),
+    onActiveChange: (world) => { visionWorld = world; },
+  });
+  const TTS = ttsWorldDefinition({
+    tts: ttsEngine,
+    onConfigChange: () => (pet as DesktopPetWorld | null)?.refresh(),
+  });
   const NOTICE = noticeDefinition({
     version: APP_VERSION,
     notesDir: join(APP_ROOT, 'docs', 'releases'),
@@ -638,9 +613,9 @@ export async function main(): Promise<void> {
   /** Coopanion's config group; the console reads this object, retitled in place when the app language changes. */
   const settingsGroup = companionGroup('zh');
   const base = await cormini();
-  const definitionBase: BotDefinition<CorminiConfig & UpdateConfig & { companion: { proxyUrl?: string } }> = {
+  const definitionBase: BotDefinition<CorminiConfig & { companion: { proxyUrl?: string } }> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_BRAIN.id, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_BRAIN.id, SCREEN_VISION_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],
@@ -659,7 +634,7 @@ export async function main(): Promise<void> {
       // e2e harnesses give their persona
       rounds: { soft: 20, hard: 40 },
       context: { ...base.definition.defaults().context, maxTokens: 128_000, keepRatio: 0.25 },
-      companion: { proxyUrl: '', contextRing: false, autoUpdate: AUTO_UPDATE_DEFAULT },
+      companion: { proxyUrl: '', contextRing: false },
     }),
     // Cormini's own build with Coo's Persona class; the workspace is snapshotted before Coo can write to it
     build: (loaded, worlds) => {
@@ -678,6 +653,10 @@ export async function main(): Promise<void> {
         () => brain,
         () => (core ? core.isWorldVisible(COMPANION_BRAIN_ID) : true),
       );
+      persona.setSpeechHooks({
+        onSpoken: (script) => ttsEngine.speak(script, { append: true }),
+        onUserInteracted: () => ttsEngine.interrupt(),
+      });
       coo = persona;
       const primaryLlm: ResponseClient = {
         bind: () => core!.providers.bind(core!.activeProviderEntry().name),
@@ -708,7 +687,7 @@ export async function main(): Promise<void> {
     focusBus,
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
   });
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, COMPANION_BRAIN, WEB_SEARCH, POMODORO] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, COMPANION_BRAIN, SCREEN_VISION, TTS, WEB_SEARCH, POMODORO] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -720,6 +699,8 @@ export async function main(): Promise<void> {
     { id: DESKTOP_PET.id, packageName: 'cortico-world-desktop-pet' },
   ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION),
   ...appWebUiAsset(COMPANION_BRAIN_ID, join(APP_ROOT, 'build', 'panels', 'companion-brain'), APP_VERSION),
+  ...appWebUiAsset(SCREEN_VISION_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'screen-vision'), APP_VERSION),
+  ...appWebUiAsset(TTS_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'tts'), APP_VERSION),
   ...appWebUiAsset(WEB_SEARCH_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'web-search'), APP_VERSION),
   ...appWebUiAsset(POMODORO_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'pomodoro'), APP_VERSION));
   const definition = withWorlds(definitionBase, [...bundled, ...extensions.worlds]);
@@ -727,7 +708,6 @@ export async function main(): Promise<void> {
   const loaded = loadDeployment(definition, deployDir, repoRoot(), join(repoRoot(), 'bots', 'cormini'), providersRoot());
   resolvedMemoryDir = loaded.memoryDir;
   config = loaded.config;
-  watchAutoUpdate(loaded.config, (enabled) => process.send?.({ type: 'companion:auto-update', enabled }));
   watchManualProxy(loaded.config);
   Object.assign(settingsGroup, companionGroup(language()));
   watchLanguage(loaded.config, (next) => {
@@ -793,10 +773,11 @@ export async function main(): Promise<void> {
     if (stopping) return;
     stopping = true;
     try {
+      // Stop all Worlds & their timers FIRST so 1 Hz vision sync can never respawn the hidden recorder mid-shutdown
+      const report = await bot.shutdown(reason);
       desktopSensors.stop();
       screenVision.stop();
       await ttsEngine.stop();
-      const report = await bot.shutdown(reason);
       await Promise.all([tierStore.flush(), screenVision.flush(), envStore.flush()]);
       await coo?.flushCommits(5_000);
       process.exit(report.complete ? 0 : 1);
@@ -805,14 +786,8 @@ export async function main(): Promise<void> {
       process.exit(1);
     }
   };
-  const update = sayUpdates(loaded.config, () => pet, () => guiding);
-  process.on('message', (msg: { type?: string; step?: UpdateStep | null }) => {
+  process.on('message', (msg: { type?: string }) => {
     if (msg?.type === 'companion:shutdown') void shutdown('应用退出');
-    else if (msg?.type === 'companion:update') {
-      const step = msg.step;
-      if (step === null) update(null);
-      else if (step && typeof step.version === 'string' && (step.phase === 'downloading' || step.phase === 'ready' || step.phase === 'failed')) update(step);
-    }
   });
   process.on('disconnect', () => void shutdown('应用进程已退出'));
   process.on('SIGINT', () => void shutdown('SIGINT'));

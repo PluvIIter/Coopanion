@@ -6,14 +6,15 @@
  * 4. Weekly Behavior Notes (code-verified persona drift protection without touching CONSTITUTION.md)
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, type AuxiliaryModelClient } from 'companion-runtime';
+import { FileWriteQueue, readFileSafe, type AuxiliaryModelClient } from 'companion-runtime';
 import { UserDirectivesStore, type UserDirective } from './directives.ts';
 import { HabitualPhraseStore, type HabitualOverride, type HabitualPhraseRecord, type HabitualTurn } from './habitual.ts';
 import { BehaviorNotesStore, type BehaviorNote } from './introspection.ts';
 import {
   BUILTIN_SLOP_RULES,
+  normalizeSlopFlags,
   SlopFilter,
   validateCustomSlopRule,
   type SlopRule,
@@ -77,16 +78,21 @@ export class ExpressionGuard {
 
   private loadConfig(): ExpressionConfig {
     const def = defaultExpressionConfig();
-    if (!existsSync(this.cfgFile)) return def;
     try {
-      const parsed = JSON.parse(readFileSync(this.cfgFile, 'utf8')) as Partial<ExpressionConfig>;
+      const res = readFileSafe(this.cfgFile);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return def;
+      const parsed = JSON.parse(res.content) as Partial<ExpressionConfig>;
       return {
-        ...def,
-        ...parsed,
+        slopFilterEnabled: typeof parsed.slopFilterEnabled === 'boolean' ? parsed.slopFilterEnabled : def.slopFilterEnabled,
+        habitualRadarEnabled: typeof parsed.habitualRadarEnabled === 'boolean' ? parsed.habitualRadarEnabled : def.habitualRadarEnabled,
+        behaviorNotesEnabled: typeof parsed.behaviorNotesEnabled === 'boolean' ? parsed.behaviorNotesEnabled : def.behaviorNotesEnabled,
+        directivesEnabled: typeof parsed.directivesEnabled === 'boolean' ? parsed.directivesEnabled : def.directivesEnabled,
         disabledSlopRuleIds: Array.isArray(parsed.disabledSlopRuleIds) ? parsed.disabledSlopRuleIds.map(String) : [],
         customSlopRules: Array.isArray(parsed.customSlopRules) ? parsed.customSlopRules : [],
       };
-    } catch {
+    } catch (err) {
+      console.warn('[companion-expression] failed to load expression_config.json; using defaults:', err instanceof Error ? err.message : String(err));
       return def;
     }
   }
@@ -105,6 +111,15 @@ export class ExpressionGuard {
       this.habitual.flush(),
       this.directives.flush(),
       this.behavior.flush(),
+    ]);
+  }
+
+  async flushStrict(): Promise<void> {
+    await Promise.all([
+      this.writer.flushStrict(),
+      this.habitual.flushStrict(),
+      this.directives.flushStrict(),
+      this.behavior.flushStrict(),
     ]);
   }
 
@@ -142,16 +157,21 @@ export class ExpressionGuard {
 
   /** Adds a validated custom slop rule. */
   addCustomSlopRule(input: { name: string; pattern: string; flags?: string; replacements: string[] }): SlopRule {
-    const rule: SlopRule = {
+    const rawFlags = input.flags?.trim();
+    const candidate: SlopRule = {
       id: `CUSTOM_${randomUUID().slice(0, 6).toUpperCase()}`,
       lang: 'custom',
       name: input.name.trim(),
       pattern: input.pattern.trim(),
-      ...(input.flags?.trim() ? { flags: input.flags.trim() } : {}),
+      ...(rawFlags ? { flags: rawFlags } : {}),
       replacements: input.replacements.map((s) => s.trim()).filter(Boolean),
     };
-    const check = validateCustomSlopRule(rule);
+    const check = validateCustomSlopRule(candidate);
     if (!check.ok) throw new Error(check.error);
+    const rule: SlopRule = {
+      ...candidate,
+      flags: normalizeSlopFlags(rawFlags),
+    };
     this.updateConfig({ customSlopRules: [...this.config.customSlopRules, rule] });
     return rule;
   }
@@ -166,21 +186,20 @@ export class ExpressionGuard {
     return true;
   }
 
-  /** Lists all built-in + custom slop rules with their active/disabled state. */
+  /** Lists all built-in + custom slop rules with their compiled active state (SSOT with `activeTotal`). */
   listSlopRules(): SlopRuleStatus[] {
-    const disabled = new Set(this.config.disabledSlopRuleIds);
     return [
       ...BUILTIN_SLOP_RULES.map((r): SlopRuleStatus => ({
         ...r,
         replacements: [...r.replacements],
         builtin: true,
-        enabled: !disabled.has(r.id),
+        enabled: this.slopFilter.hasActiveRule(r.id),
       })),
       ...this.config.customSlopRules.map((r): SlopRuleStatus => ({
         ...r,
         replacements: [...r.replacements],
         builtin: false,
-        enabled: !disabled.has(r.id),
+        enabled: this.slopFilter.hasActiveRule(r.id),
       })),
     ];
   }
@@ -238,6 +257,7 @@ export class ExpressionGuard {
     if (!this.config.habitualRadarEnabled) return false;
     const before = this.renderPrefixBlock();
     await this.habitual.recompute(assistantTurns, constitutionText, client, signal);
+    await this.habitual.flushStrict();
     return this.renderPrefixBlock() !== before;
   }
 
@@ -251,6 +271,7 @@ export class ExpressionGuard {
     if (!this.config.behaviorNotesEnabled) return false;
     const before = this.renderPrefixBlock();
     await this.behavior.reviewBehavior(assistantTurns.map((t) => t.text), constitutionText, client, signal);
+    await this.behavior.flushStrict();
     return this.renderPrefixBlock() !== before;
   }
 
@@ -264,9 +285,11 @@ export class ExpressionGuard {
     const before = this.renderPrefixBlock();
     if (this.config.habitualRadarEnabled) {
       await this.habitual.recompute(assistantTurns, constitutionText, client, signal);
+      await this.habitual.flushStrict();
     }
     if (this.config.behaviorNotesEnabled) {
       await this.behavior.reviewBehavior(assistantTurns.map((t) => t.text), constitutionText, client, signal);
+      await this.behavior.flushStrict();
     }
     return this.renderPrefixBlock() !== before;
   }

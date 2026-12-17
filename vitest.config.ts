@@ -7,7 +7,7 @@ const CORTICO_SRC = fileURLToPath(new URL('./vendor/cortico/src/', import.meta.u
 export default defineConfig({
   resolve: { alias: [{ find: /^cortico\//, replacement: CORTICO_SRC }] },
   // what scripts/stage.ts defines when it builds the settings window (console/app-version.ts)
-  define: { COOPANION_VERSION: JSON.stringify('0.0.0'), COOPANION_CHANNEL: JSON.stringify('github') },
+  define: { COOPANION_VERSION: JSON.stringify('0.0.0') },
   test: {
     setupFiles: ['tests/setup/jsdom-storage.ts'],
     include: ['tests/**/*.test.{ts,js}', 'packages/cortico-provider-coo/tests/**/*.test.ts', 'packages/companion-*/tests/**/*.test.ts'],

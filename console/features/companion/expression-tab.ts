@@ -54,6 +54,7 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
     title: '表达与防崩',
     desc: '在推理上下文层去除客服腔与高频模板复读，不修改屏幕上显示的原始对话记录。',
   });
+  const syncMsg = ui.msgline('');
 
   const slopSw = ui.checkbox('自动改写送给模型的历史上下文套话', {
     onChange: (on) => void callExpr('setConfig', [{ slopFilterEnabled: on }]),
@@ -122,6 +123,7 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
   habitBox.append(habitBar, habitList);
 
   mainSheet.body.append(
+    syncMsg,
     row('反套话重写', slopSw.el),
     row('口头禅雷达', habitSw.el),
     row('行为自省', behavSw.el),
@@ -445,9 +447,16 @@ export function buildExpressionTab(ctx: PageContext, row: RowBuilder): Expressio
       if (inFlightActions > 0) return;
       try {
         const next = await invokePanel<ExpressionSnapshot>(BRAIN_PAGE, 'expression', 'snapshot', [], opts);
-        if (!signal.aborted && inFlightActions === 0) applySnapshot(next);
-      } catch {
-        /* companion-brain may still be warming up */
+        if (!signal.aborted && inFlightActions === 0) {
+          syncMsg.classList.remove('bad');
+          syncMsg.textContent = '';
+          applySnapshot(next);
+        }
+      } catch (err) {
+        if (!signal.aborted) {
+          syncMsg.classList.add('bad');
+          syncMsg.textContent = `读取表达守护状态失败：${errText(err)}`;
+        }
       }
     },
   };

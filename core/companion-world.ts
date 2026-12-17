@@ -34,8 +34,7 @@ import {
   type ProactiveConfig,
 } from 'companion-proactive';
 import type { CompanionBrainBridge } from './persona.ts';
-import { isSensitiveWindow, type ScreenVisionConfig, type ScreenVisionController } from './screen-vision.ts';
-import type { TtsConfig, TtsEngine } from './tts-engine.ts';
+import { isSensitiveWindow, type ScreenVisionController } from './screen-vision.ts';
 
 export const COMPANION_BRAIN_ID = 'companion-brain';
 
@@ -58,30 +57,6 @@ export const RECALL_MEMORY_TOOL_DECL: Omit<ToolDef, 'handler'> = {
       query: { type: 'string', description: 'Natural language keywords or topic to recall.' },
       time: { type: 'string', description: 'Optional time expression like "昨天", "上周", "最近7天", or "YYYY-MM-DD".' },
       limit: { type: 'integer', minimum: 1, maximum: 12, description: 'Maximum hits to return (default 8).' },
-    },
-    required: [],
-  },
-};
-
-const LOOK_SCREEN_TOOL_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'look_screen',
-  tags: ['read', 'snapshot'],
-  description: 'Capture one read-only screenshot of the user\'s current screen along with the foreground window title and app name. Use whenever the user asks about what is currently on their screen (e.g. a game puzzle/boss/map, code error, webpage, or UI). Never moves or clicks the mouse.',
-  parameters: {
-    type: 'object',
-    properties: {},
-    required: [],
-  },
-};
-
-const LOOK_RECENT_VIDEO_TOOL_DECL: Omit<ToolDef, 'handler'> = {
-  name: 'look_recent_video',
-  tags: ['read', 'snapshot'],
-  description: 'Fetch the last N seconds of screen activity from the rolling memory video buffer (as a short video clip on video-capable models like Gemini, or evenly spaced keyframe images on image-only models). Use when the user asks about something that just happened over the past several seconds (e.g. how they died in a game, what combo/action just occurred, or a fast animation).',
-  parameters: {
-    type: 'object',
-    properties: {
-      maxFrames: { type: 'integer', minimum: 2, maximum: 6, description: 'Max keyframe images when falling back on non-video models (default 5).' },
     },
     required: [],
   },
@@ -123,20 +98,10 @@ export interface CompanionBrainAssembly {
   isUserBusy?: () => boolean;
   /** Shared plugin FocusSignal bus (used by Pomodoro & future focus plugins). */
   focusBus?: FocusSignalBus;
-  /** Optional read-only screen vision & rolling video buffer controller (Phase 2B). */
+  /** Read-only handle to check whether `world:screen-vision` is active when enriching proactive prompts. */
   vision?: ScreenVisionController;
-  /** Optional callback when screen vision / rolling video toggles change (syncs pet hideFromCapture). */
-  onVisionConfigChange?: () => void;
-  /** Optional low-latency streaming TTS engine (Phase 2D). */
-  tts?: TtsEngine;
-  /** Optional callback when TTS mode changes (mutes/unmutes desktop-pet babble sound). */
-  onTtsConfigChange?: () => void;
-  /** Optional Layer 0 auxiliary tiers RPC (decouples `#/models` from `NoticeWorld`). */
-  tiers?: {
-    get: () => unknown;
-    save: (patch: unknown) => unknown;
-    test: (tier: unknown, draft?: unknown) => Promise<unknown>;
-  };
+  /** Notifies `world:screen-vision` immediately when proactive `privacyMode` or AFK threshold changes. */
+  onProactivePrivacyChange?: () => void;
   onActiveChange?: (world: CompanionBrainWorld | null) => void;
 }
 
@@ -170,7 +135,6 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
   private running = false;
   private loopIdle = true;
   private proactiveTimer: ReturnType<typeof setInterval> | null = null;
-  private visionSyncTimer: ReturnType<typeof setInterval> | null = null;
   private readonly auxQueue = new BackgroundQueue();
   private lastHabitualAt: number;
   private lastBehaviorAt: number;
@@ -187,7 +151,11 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       client: a.client,
       readConstitution: () => this.readConstitution(),
       onProjectionChanged: a.onSnapshotWritten,
-      onPrefixUpdated: () => { void this.a.reloadPrefix().catch(() => {}); },
+      onPrefixUpdated: () => {
+        void this.a.reloadPrefix().catch((err) => {
+          console.warn('[companion-brain] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
+        });
+      },
     });
     this.expression = new ExpressionGuard(join(a.deployDir, 'expression-guard'));
     const savedHabitual = this.expression.habitual.getLastUpdatedAt();
@@ -208,6 +176,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       isVoiceActive: a.isVoiceActive,
       isUserBusy: a.isUserBusy,
       focusBus: a.focusBus,
+      canDeliver: () => this.loopIdle && (a.canDeliverProactive?.() ?? true),
       deliver: (payload) => {
         if (!this.host || !this.running || !this.loopIdle) return false;
         if (this.a.canDeliverProactive && !this.a.canDeliverProactive()) return false;
@@ -218,7 +187,8 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
             // Drop silently if preempted by user engagement before delivery!
             if (!this.running || !this.proactive.hasPendingDelivery()) return null;
             const privacy = this.proactive.getConfig().privacyMode;
-            const vCfg = this.a.vision?.getConfig();
+            const visionActive = Boolean(this.a.vision?.isWorldEnabled());
+            const vCfg = visionActive ? this.a.vision?.getConfig() : undefined;
             const enabledVisionTools: string[] = [];
             if (!privacy && vCfg?.screenVisionEnabled) enabledVisionTools.push('look_screen');
             if (!privacy && vCfg?.rollingVideoEnabled) enabledVisionTools.push('look_recent_video');
@@ -296,13 +266,10 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     }
 
     if (sawTouch && userUtterances.length === 0) {
-      this.a.tts?.interrupt();
       this.proactive.noteUserEngagement();
     }
 
     if (userUtterances.length > 0) {
-      // Instant 0ms TTS interruption the moment the user speaks or types
-      this.a.tts?.interrupt();
       // If a deferred proactive event was already rendered into this exact batch alongside user input,
       // arm directive-only validation (`mixedWithUser: true`) so user replies are NEVER blocked by proactive anti-repeat
       // and are still recorded as `engaged: true`!
@@ -311,8 +278,8 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       for (const u of userUtterances) {
         this.onUserMessage(u.text, u.source, false);
       }
-      // Inject compact 1-line foreground context when enabled, not in strict privacyMode, and NOT a sensitive window
-      if (this.a.vision?.getConfig().foregroundContextEnabled && !this.proactive.getConfig().privacyMode) {
+      // Inject compact 1-line foreground context when world:screen-vision is active, enabled, not in strict privacyMode, and NOT a sensitive window
+      if (this.a.vision?.isWorldEnabled() && this.a.vision.getConfig().foregroundContextEnabled && !this.proactive.getConfig().privacyMode) {
         const sc = this.proactive.assessCurrentScene();
         const sensitiveHit = isSensitiveWindow(
           { title: sc.title, processName: sc.processName },
@@ -368,8 +335,6 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       this.proactive.confirmPendingDelivery(clean);
     }
     this.memory.recordAssistantTurn(clean, toolName, !isPureProactive);
-    // Queue consecutive pet_say bubbles seamlessly within the same turn without self-interruption
-    this.a.tts?.speak(script, { append: true });
   }
 
   /** Resets per-batch proactive state cleanly at turn/batch end and triggers due extraction AFTER assistant finishes replying. */
@@ -384,7 +349,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
   }
 
   tools(): ToolDef[] {
-    const out: ToolDef[] = [
+    return [
       {
         ...RECALL_MEMORY_TOOL_DECL,
         handler: async (args) => {
@@ -395,76 +360,6 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         },
       },
     ];
-    const vision = this.a.vision;
-    if (vision?.getConfig().screenVisionEnabled) {
-      out.push({
-        ...LOOK_SCREEN_TOOL_DECL,
-        handler: async () => {
-          const privacy = this.proactive.getConfig().privacyMode;
-          const winInfo = this.a.readForegroundWindow
-            ? this.a.readForegroundWindow(!privacy)
-            : { title: privacy ? null : (this.a.readActivitySummary?.() ?? null), processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
-          const res = await vision.captureScreen(winInfo, privacy);
-          if (!res.ok || !res.bytes) {
-            return { text: res.error ?? '未能获取当前屏幕截图', failed: true };
-          }
-          const fg = [winInfo.title, winInfo.processName ? `(${winInfo.processName})` : ''].filter(Boolean).join(' ');
-          const text = `已截取当前屏幕（${res.width ?? '?'}×${res.height ?? '?'}）${fg ? `，前台窗口：${fg}` : ''}。`;
-          return {
-            text,
-            blobs: [{ bytes: res.bytes, mime: 'image/jpeg', name: 'screen.jpg', fallbackText: text }],
-          };
-        },
-      });
-    }
-    if (vision?.getConfig().rollingVideoEnabled) {
-      out.push({
-        ...LOOK_RECENT_VIDEO_TOOL_DECL,
-        handler: async (args) => {
-          const privacy = this.proactive.getConfig().privacyMode;
-          const winInfo = this.a.readForegroundWindow
-            ? this.a.readForegroundWindow(!privacy)
-            : { title: privacy ? null : (this.a.readActivitySummary?.() ?? null), processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
-          const acceptsVideo = this.host?.modelFacts.accepts('video/webm') === true;
-          const maxFrames = typeof args.maxFrames === 'number' ? Math.max(2, Math.min(6, Math.round(args.maxFrames))) : 5;
-          const res = await vision.captureRecentReplay({
-            windowInfo: winInfo,
-            privacyMode: privacy,
-            modelAcceptsVideo: acceptsVideo,
-            maxFrames,
-          });
-          if (!res.ok) {
-            return { text: res.error ?? '未能获取最近录屏回放', failed: true };
-          }
-          const fg = [winInfo.title, winInfo.processName ? `(${winInfo.processName})` : ''].filter(Boolean).join(' ');
-          if (res.mode === 'video' && res.videoBytes) {
-            const text = `已附加最近约 ${res.durationSec ?? 15} 秒的屏幕视频回放${fg ? `（前台：${fg}）` : ''}。`;
-            return {
-              text,
-              blobs: [{
-                bytes: res.videoBytes,
-                mime: res.videoMime || 'video/webm',
-                name: 'recent-screen.webm',
-                fallbackText: text,
-              }],
-            };
-          }
-          const frames = res.frames ?? [];
-          const timeline = frames.map((f) => (f.offsetSec === 0 ? '刚刚' : `${f.offsetSec}秒前`)).join(' → ');
-          const text = `当前模型不支持直接传入视频，已自动抽取最近约 ${res.durationSec ?? 15} 秒内的 ${frames.length} 张连续关键帧（时间轴：${timeline}${fg ? `；前台：${fg}` : ''}）。`;
-          return {
-            text,
-            blobs: frames.map((f, idx) => ({
-              bytes: f.bytes,
-              mime: 'image/jpeg',
-              name: `frame-${idx + 1}.jpg`,
-              fallbackText: `关键帧 #${idx + 1} (${f.offsetSec}s ago)`,
-            })),
-          };
-        },
-      });
-    }
-    return out;
   }
 
   webUi(_language: Language = 'zh'): WorldWebUiDecl {
@@ -490,16 +385,15 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         { id: 'memory', title: '记忆工坊', getMethods: ['snapshot', 'gitHistory'] },
         { id: 'expression', title: '表达与防崩', getMethods: ['snapshot'] },
         { id: 'proactive', title: '主动陪伴', getMethods: ['status'] },
-        ...(this.a.vision ? [{ id: 'vision', title: '屏幕视觉', getMethods: ['status'] }] : []),
-        ...(this.a.tts ? [{ id: 'tts', title: '语音合成', getMethods: ['status'] }] : []),
-        ...(this.a.tiers ? [{ id: 'tiers', title: '辅助模型', getMethods: ['get'] }] : []),
       ],
       invoke: async (panel, method, args) => this.invokePanel(panel, method, args),
     };
   }
 
   private triggerReloadAsync(): void {
-    void this.a.reloadPrefix().catch(() => {});
+    void this.a.reloadPrefix().catch((err) => {
+      console.warn('[companion-brain] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
+    });
   }
 
   private async invokePanel(panel: string, method: string, args: unknown[]): Promise<unknown> {
@@ -515,11 +409,14 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         const res = await this.memory.runExclusive('workspace-git-rollback', async () => {
           const r = await (this.a.rollbackGitSnapshot?.(rev) ?? Promise.resolve({ ok: false, error: 'Git 快照未启用' }));
           if (r.ok) {
-            await this.memory.store.restoreFromWorkspaceSnapshot();
+            const restored = await this.memory.store.restoreFromWorkspaceSnapshot();
+            if (!restored) {
+              return { ok: false, hash: r.hash, error: '工作区已回滚，但结构化记忆快照恢复失败，请检查 .companion-state/memory-state.json' };
+            }
             this.memory.commitRenderedPrefix(Date.now(), false);
           }
           return r;
-        });
+        }, { checkFlush: false });
         if (res.ok) this.triggerReloadAsync();
         return res;
       }
@@ -529,17 +426,20 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       if (method === 'snapshot') return this.expression.getSnapshot();
       if (method === 'setConfig') {
         this.expression.updateConfig((args[0] ?? {}) as Partial<ExpressionConfig>);
+        await this.expression.flushStrict();
         this.triggerReloadAsync();
         return this.expression.getSnapshot();
       }
       if (method === 'addDirective') {
         const arg = (args[0] ?? {}) as { rule?: string; keywords?: string[] };
         this.expression.directives.addManual(String(arg.rule ?? ''), Array.isArray(arg.keywords) ? arg.keywords.map(String) : []);
+        await this.expression.flushStrict();
         this.triggerReloadAsync();
         return this.expression.getSnapshot();
       }
       if (method === 'removeDirective') {
         this.expression.directives.remove(String(args[0] ?? ''));
+        await this.expression.flushStrict();
         this.triggerReloadAsync();
         return this.expression.getSnapshot();
       }
@@ -547,11 +447,13 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         const arg = (args[0] ?? {}) as { phrase?: string; action?: 'allow' | 'ban' | 'clear' };
         const act = arg.action === 'allow' || arg.action === 'ban' || arg.action === 'clear' ? arg.action : 'clear';
         this.expression.habitual.setOverride(String(arg.phrase ?? ''), act);
+        await this.expression.flushStrict();
         this.triggerReloadAsync();
         return this.expression.getSnapshot();
       }
       if (method === 'removeBehaviorNote') {
         this.expression.behavior.remove(String(args[0] ?? ''));
+        await this.expression.flushStrict();
         this.triggerReloadAsync();
         return this.expression.getSnapshot();
       }
@@ -559,6 +461,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         const arg = (args[0] ?? {}) as { id?: string; enabled?: boolean };
         if (typeof arg.id === 'string' && arg.id.trim()) {
           this.expression.toggleSlopRule(arg.id.trim(), Boolean(arg.enabled));
+          await this.expression.flushStrict();
         }
         return this.expression.getSnapshot();
       }
@@ -570,14 +473,17 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           flags: typeof arg.flags === 'string' ? arg.flags : undefined,
           replacements: Array.isArray(arg.replacements) ? arg.replacements.map(String) : [],
         });
+        await this.expression.flushStrict();
         return this.expression.getSnapshot();
       }
       if (method === 'removeSlopRule') {
         this.expression.removeCustomSlopRule(String(args[0] ?? ''));
+        await this.expression.flushStrict();
         return this.expression.getSnapshot();
       }
       if (method === 'runReviewNow') {
         await this.runExpressionReviewNow();
+        await this.expression.flushStrict();
         return this.expression.getSnapshot();
       }
       throw new Error(`no method ${method}`);
@@ -586,91 +492,11 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       if (method === 'status') return this.proactive.getStatus();
       if (method === 'save') {
         this.proactive.updateConfig((args[0] ?? {}) as Partial<ProactiveConfig>);
-        this.syncVisionRecorder();
+        await this.proactive.flushStrict();
+        this.a.onProactivePrivacyChange?.();
         return this.proactive.getStatus();
       }
       if (method === 'triggerNow') return this.proactive.maybeTrigger({ force: true });
-      throw new Error(`no method ${method}`);
-    }
-    if (panel === 'vision' && this.a.vision) {
-      if (method === 'status') {
-        this.syncVisionRecorder();
-        return {
-          ...this.a.vision.getStatus(),
-          modelAcceptsVideo: this.host?.modelFacts.accepts('video/webm') === true,
-          privacyMode: this.proactive.getConfig().privacyMode,
-        };
-      }
-      if (method === 'save') {
-        const { toolsChanged } = this.a.vision.updateConfig((args[0] ?? {}) as Partial<ScreenVisionConfig>);
-        this.syncVisionRecorder();
-        this.a.onVisionConfigChange?.();
-        if (toolsChanged) this.triggerReloadAsync();
-        return {
-          ...this.a.vision.getStatus(),
-          modelAcceptsVideo: this.host?.modelFacts.accepts('video/webm') === true,
-          privacyMode: this.proactive.getConfig().privacyMode,
-        };
-      }
-      if (method === 'testShot') {
-        const privacy = this.proactive.getConfig().privacyMode;
-        const winInfo = this.a.readForegroundWindow
-          ? this.a.readForegroundWindow(!privacy)
-          : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
-        const res = await this.a.vision.captureScreen(winInfo, privacy);
-        return {
-          ok: res.ok,
-          width: res.width,
-          height: res.height,
-          bytes: res.bytes?.byteLength ?? 0,
-          error: res.error,
-        };
-      }
-      if (method === 'testClip') {
-        const privacy = this.proactive.getConfig().privacyMode;
-        const winInfo = this.a.readForegroundWindow
-          ? this.a.readForegroundWindow(!privacy)
-          : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
-        const acceptsVideo = this.host?.modelFacts.accepts('video/webm') === true;
-        const res = await this.a.vision.captureRecentReplay({
-          windowInfo: winInfo,
-          privacyMode: privacy,
-          modelAcceptsVideo: acceptsVideo,
-        });
-        return {
-          ok: res.ok,
-          mode: res.mode,
-          durationSec: res.durationSec,
-          videoBytes: res.videoBytes?.byteLength ?? 0,
-          frameCount: res.frames?.length ?? 0,
-          error: res.error,
-        };
-      }
-      throw new Error(`no method ${method}`);
-    }
-    if (panel === 'tts' && this.a.tts) {
-      if (method === 'status') return this.a.tts.getStatus();
-      if (method === 'save') {
-        const st = this.a.tts.updateConfig((args[0] ?? {}) as Partial<TtsConfig> & { apiKey?: string; clearApiKey?: boolean });
-        await this.a.tts.flush();
-        this.a.onTtsConfigChange?.();
-        return st;
-      }
-      if (method === 'preview') {
-        const sample = typeof args[0] === 'string' ? args[0] : undefined;
-        const draft = args[1] && typeof args[1] === 'object' ? (args[1] as Partial<TtsConfig> & { apiKey?: string }) : undefined;
-        return this.a.tts.preview(sample, draft);
-      }
-      if (method === 'stop') {
-        this.a.tts.interrupt();
-        return this.a.tts.getStatus();
-      }
-      throw new Error(`no method ${method}`);
-    }
-    if (panel === 'tiers' && this.a.tiers) {
-      if (method === 'get') return this.a.tiers.get();
-      if (method === 'save') return this.a.tiers.save(args[0]);
-      if (method === 'test') return this.a.tiers.test(args[0], args[1]);
       throw new Error(`no method ${method}`);
     }
     throw new Error(`no panel ${panel}`);
@@ -706,8 +532,11 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     const changed = await this.expression.runHabitualMining(turns, this.readConstitution(), this.a.client, signal);
     const updated = this.expression.habitual.getLastUpdatedAt();
     if (updated) {
-      this.lastHabitualAt = Date.parse(updated) || now;
-      this.nextHabitualCheckAt = this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS;
+      const parsedTs = Date.parse(updated) || 0;
+      if (parsedTs > this.lastHabitualAt) {
+        this.lastHabitualAt = parsedTs;
+        this.nextHabitualCheckAt = this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS;
+      }
     }
     if (changed) this.triggerReloadAsync();
   }
@@ -739,8 +568,11 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     const changed = await this.expression.runPeriodicReview(turns, this.readConstitution(), this.a.client, signal);
     const updated = this.expression.habitual.getLastUpdatedAt();
     if (updated) {
-      this.lastHabitualAt = Date.parse(updated) || now;
-      this.nextHabitualCheckAt = this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS;
+      const parsedTs = Date.parse(updated) || 0;
+      if (parsedTs > this.lastHabitualAt) {
+        this.lastHabitualAt = parsedTs;
+        this.nextHabitualCheckAt = this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS;
+      }
     }
     const reviewed = this.expression.behavior.getLastReviewedAt();
     if (reviewed) {
@@ -753,39 +585,18 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     if (changed) this.triggerReloadAsync();
   }
 
-  private syncVisionRecorder(): void {
-    const vision = this.a.vision;
-    if (!vision || !vision.isRecorderNeededOrRunning()) return;
-    const privacyMode = this.proactive.getConfig().privacyMode;
-    const winInfo = this.a.readForegroundWindow
-      ? this.a.readForegroundWindow(!privacyMode)
-      : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
-    const cfg = this.proactive.getConfig();
-    const idleMs = this.a.getSystemIdleMs?.() ?? null;
-    const isAway = cfg.afkDeferEnabled && idleMs !== null && idleMs >= cfg.afkMinutes * 60_000;
-    vision.syncRecorderState({
-      privacyMode,
-      isAway,
-      windowInfo: winInfo,
-    });
-  }
-
   async start(host: WorldHost): Promise<void> {
     this.host = host;
     this.running = true;
     this.a.onActiveChange?.(this);
-    this.syncVisionRecorder();
-    // 1 Hz check ONLY does work when rolling video is enabled (early-returns immediately when OFF) -> <=1s sensitive-window purge latency
-    this.visionSyncTimer = setInterval(() => {
-      if (this.running) this.syncVisionRecorder();
-    }, 1_000);
-    this.visionSyncTimer.unref();
     const now0 = Date.now();
     this.nextHabitualCheckAt = this.lastHabitualAt > 0 ? this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS : now0 + 5 * 60_000;
     this.nextBehaviorCheckAt = this.lastBehaviorAt > 0 ? this.lastBehaviorAt + WEEKLY_REVIEW_INTERVAL_MS : now0 + 10 * 60_000;
     this.proactiveTimer = setInterval(() => {
       if (!this.running) return;
-      void this.proactive.maybeTrigger();
+      void this.proactive.maybeTrigger().catch((err) => {
+        console.warn('[companion-brain] proactive tick failed:', err instanceof Error ? err.message : String(err));
+      });
       const now = Date.now();
       const idleMs = this.a.getSystemIdleMs?.() ?? null;
       const isIdleForAux = this.loopIdle && (idleMs === null || idleMs >= 10_000);
@@ -811,26 +622,17 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     this.a.onActiveChange?.(null);
     if (this.proactiveTimer) clearInterval(this.proactiveTimer);
     this.proactiveTimer = null;
-    if (this.visionSyncTimer) clearInterval(this.visionSyncTimer);
-    this.visionSyncTimer = null;
     this.host = null;
-    await Promise.all([this.memory.stop(), this.auxQueue.stop(), this.expression.flush(), this.proactive.flush(), this.a.vision?.flush()]);
+    this.proactive.dispose();
+    await Promise.all([this.memory.stop(), this.auxQueue.stop(), this.expression.flush(), this.proactive.flush()]);
   }
 }
 
 const DESCRIBE: WorldDescribe = {
-  tools: describeTools([RECALL_MEMORY_TOOL_DECL, LOOK_SCREEN_TOOL_DECL, LOOK_RECENT_VIDEO_TOOL_DECL], {
+  tools: describeTools([RECALL_MEMORY_TOOL_DECL], {
     recall_memory: {
       zh: '按关键词或时间范围检索长期历史记忆（BM25 关键词 + 可选向量混合召回）。',
       en: 'Search long-term memory by keyword and/or time window.',
-    },
-    look_screen: {
-      zh: '只读截取当前屏幕画面并附带前台应用与窗口标题（与键鼠操控解耦）。',
-      en: 'Capture a read-only screenshot of the current screen with foreground window info.',
-    },
-    look_recent_video: {
-      zh: '从内存环形录屏缓存提取最近若干秒的视频片段（不支持视频的模型自动降级为连续关键帧）。',
-      en: 'Fetch recent screen replay clip from rolling memory video buffer (with automatic keyframe fallback).',
     },
   }),
   events: [

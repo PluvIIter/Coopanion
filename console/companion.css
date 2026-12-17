@@ -50,10 +50,6 @@ body.companion-sidebar:has(> .modal, > .extension-lightbox[open]) .companion-tit
 .companion-titlebar-release a:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 2px; }
 .companion-version { flex: none; color: var(--ink-dim); app-region: no-drag; }
 .companion-version:hover { color: var(--ink); }
-.companion-update { min-width: 0; }
-.companion-update:empty { display: none; }
-.companion-update .release-hint { display: block; overflow: hidden; text-overflow: ellipsis; color: var(--ink-soft); app-region: no-drag; }
-.companion-update a.release-hint { color: var(--accent); }
 .companion-sidebar-chevron { transform-origin: 15px 12px; transition: transform var(--rail-motion); }
 .companion-sidebar-toggle[aria-expanded="false"] .companion-sidebar-chevron { transform: rotate(180deg); }
 #rail {
@@ -236,10 +232,6 @@ input, textarea, [contenteditable]:not([contenteditable="false"]), [contentedita
 .chat-thread .bubble, .pet-bubble.say, .pet-bubble .b-text, .tlscroll, pre, code {
   -webkit-user-select: text; user-select: text;
 }
-
-/* 语音输入: the pet World's panel; its first card is titled like the page */
-.companion-voicebox .sheet:first-of-type > h3 { display: none; }
-.companion-voicebox .sheet:first-of-type { padding-top: 0; }
 
 /* 控制台: the heading as on 对话; the live band and the timeline keep the content width */
 .featureslot-live { scrollbar-gutter: auto; }
@@ -478,6 +470,7 @@ input:where([type="checkbox"], [type="radio"]):where(:not(.pet-switch, .companio
 .companion-drawer-body > .home-note {
   margin-top: 0;
 }
-.companion-brain-page .companion-control > input:not([type="number"]):not([type="checkbox"]):not([type="radio"]) {
+.companion-brain-page .companion-control > input:not([type="number"]):not([type="checkbox"]):not([type="radio"]),
+.companion-wide-inputs .companion-control > input:not([type="number"]):not([type="checkbox"]):not([type="radio"]) {
   max-width: 440px;
 }

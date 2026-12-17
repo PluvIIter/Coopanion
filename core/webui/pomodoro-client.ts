@@ -66,19 +66,21 @@ const pomodoroPanel: WebUiPanel = {
     ]);
 
     const taskIn = ui.input({ placeholder: '可选：本轮专注目标（例如：写完接口文档）' });
+    const timerControls: Array<{ disabled: boolean }> = [];
     const startBtn = ui.button('开始专注', {
       size: 'sm',
       variant: 'primary',
-      onClick: () => void callMethod('start', [{ task: taskIn.value.trim() }], [startBtn]),
+      onClick: () => void callMethod('start', [{ task: taskIn.value.trim() }], timerControls),
     });
-    const pauseBtn = ui.button('暂停', { size: 'sm', onClick: () => void callMethod('pause', [], [pauseBtn]) });
+    const pauseBtn = ui.button('暂停', { size: 'sm', onClick: () => void callMethod('pause', [], timerControls) });
     pauseBtn.classList.add('companion-btn-outline');
-    const resumeBtn = ui.button('继续', { size: 'sm', variant: 'primary', onClick: () => void callMethod('resume', [], [resumeBtn]) });
-    const extBtn = ui.button('+5 分钟', { size: 'sm', onClick: () => void callMethod('extend', [5], [extBtn]) });
+    const resumeBtn = ui.button('继续', { size: 'sm', variant: 'primary', onClick: () => void callMethod('resume', [], timerControls) });
+    const extBtn = ui.button('+5 分钟', { size: 'sm', onClick: () => void callMethod('extend', [5], timerControls) });
     extBtn.classList.add('companion-btn-outline');
-    const skipBtn = ui.button('跳过本段', { size: 'sm', onClick: () => void callMethod('skip', [], [skipBtn]) });
+    const skipBtn = ui.button('跳过本段', { size: 'sm', onClick: () => void callMethod('skip', [], timerControls) });
     skipBtn.classList.add('companion-btn-outline');
-    const stopBtn = ui.button('结束重置', { size: 'sm', variant: 'danger', onClick: () => void callMethod('stop', [], [stopBtn]) });
+    const stopBtn = ui.button('结束重置', { size: 'sm', variant: 'danger', onClick: () => void callMethod('stop', [], timerControls) });
+    timerControls.push(startBtn, pauseBtn, resumeBtn, extBtn, skipBtn, stopBtn);
 
     const taskBar = ui.rowbar();
     taskIn.style.flex = '1 1 220px';
@@ -135,8 +137,9 @@ const pomodoroPanel: WebUiPanel = {
         }
         inp.value = String(n);
         if (inp.value === inp.dataset.saved) return;
-        inp.dataset.saved = inp.value;
-        void callMethod('save', [{ [key]: n }]);
+        void callMethod('save', [{ [key]: n }]).then((ok) => {
+          if (ok && !signal.aborted) inp.dataset.saved = String(n);
+        });
       }, { signal });
       inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); }, { signal });
       const box = ui.h('div', 'companion-rangebox');
@@ -157,17 +160,20 @@ const pomodoroPanel: WebUiPanel = {
       method: string,
       args: unknown[] = [],
       lockEls: Array<{ disabled: boolean }> = [],
-    ): Promise<void> => {
+    ): Promise<boolean> => {
       inFlight += 1;
       const lock = ui.disable(...lockEls);
       try {
         const next = await ctx.invoke<PomodoroStatusView>(method, args);
-        if (!signal.aborted) applyStatus(next, true);
+        if (signal.aborted) return false;
+        applyStatus(next, true);
+        return true;
       } catch (err) {
         if (!signal.aborted) {
           ui.toast(`操作失败：${errText(err)}`, 'bad');
           if (lastStatus) applyStatus(lastStatus, true);
         }
+        return false;
       } finally {
         lock.dispose();
         inFlight = Math.max(0, inFlight - 1);
@@ -178,7 +184,7 @@ const pomodoroPanel: WebUiPanel = {
       const running = st.phase === 'focus' || st.phase === 'short_break' || st.phase === 'long_break';
       const elapsed = running ? Math.floor((Date.now() - lastSyncedAt) / 1000) : 0;
       const rem = Math.max(0, st.remainingSeconds - elapsed);
-      clockVal.textContent = st.phase === 'idle' ? `${st.config.focusMinutes}:00` : fmtClock(rem);
+      clockVal.textContent = st.phase === 'idle' ? fmtClock(st.config.focusMinutes * 60) : fmtClock(rem);
     };
 
     const applyStatus = (st: PomodoroStatusView, force = false) => {
@@ -198,7 +204,8 @@ const pomodoroPanel: WebUiPanel = {
 
       const doc = ctx.root.ownerDocument;
       const setNum = (inp: HTMLInputElement, val: number) => {
-        if (doc.activeElement !== inp) inp.value = inp.dataset.saved = String(val);
+        inp.dataset.saved = String(val);
+        if (doc.activeElement !== inp) inp.value = String(val);
       };
       setNum(focusRow.inp, st.config.focusMinutes);
       setNum(shortRow.inp, st.config.shortBreakMinutes);
@@ -228,8 +235,14 @@ const pomodoroPanel: WebUiPanel = {
       try {
         const st = await ctx.invoke<PomodoroStatusView>('status');
         if (!signal.aborted && inFlight === 0) applyStatus(st);
-      } catch {
-        /* wait for next tick */
+      } catch (err) {
+        if (!signal.aborted) {
+          lastDigest = '';
+          phasePill.textContent = '读取失败';
+          phasePill.className = 'pill off';
+          activeTaskNote.hidden = false;
+          activeTaskNote.textContent = `读取番茄时钟状态失败：${errText(err)}`;
+        }
       }
     };
 

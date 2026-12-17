@@ -12,10 +12,9 @@
  * API keys are stored in `<deployDir>/.env.companion` (mode 0600 on POSIX) and never written
  * into JSON config files.
  */
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { CompanionEnvStore } from './env-store.ts';
-import { FileWriteQueue } from './fs-utils.ts';
+import { FileWriteQueue, readFileSafe } from './fs-utils.ts';
 
 export type ChatTierName = 'memory' | 'recognition';
 export type TierName = ChatTierName | 'embedding';
@@ -126,7 +125,7 @@ function sanitizeSecret(raw: string): string {
 
 function sanitizeChatTier(raw: unknown, fallback: ChatTierSettings): ChatTierSettings {
   const rec = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
-  const mode = rec.mode === 'custom' ? 'custom' : 'inherit';
+  const mode = rec.mode === 'custom' ? 'custom' : rec.mode === 'inherit' ? 'inherit' : fallback.mode;
   return {
     mode,
     baseUrl: rec.baseUrl !== undefined ? sanitizeBaseUrl(rec.baseUrl) : fallback.baseUrl,
@@ -187,15 +186,21 @@ export class TierSettingsStore {
 
   private load(): CompanionTiersSettings {
     const def = defaultTierSettings();
-    if (!existsSync(this.configFile)) return def;
+    const res = readFileSafe(this.configFile);
+    if (!res.exists) return def;
+    if (res.readError || res.content === null) {
+      console.warn(`[companion-runtime] failed to read ${this.configFile}:`, res.readError);
+      return def;
+    }
     try {
-      const parsed = JSON.parse(readFileSync(this.configFile, 'utf8')) as Record<string, unknown>;
+      const parsed = JSON.parse(res.content) as Record<string, unknown>;
       return {
         memory: sanitizeChatTier(parsed.memory, def.memory),
         recognition: sanitizeChatTier(parsed.recognition, def.recognition),
         embedding: sanitizeEmbeddingTier(parsed.embedding, def.embedding),
       };
-    } catch {
+    } catch (err) {
+      console.warn(`[companion-runtime] invalid JSON in ${this.configFile}, using defaults:`, err);
       return def;
     }
   }
@@ -211,9 +216,14 @@ export class TierSettingsStore {
     this.envStore.set(envKey, cleaned || null);
   }
 
-  /** Awaits all queued asynchronous config/secret writes (used by RPC save, shutdown, and tests). */
+  /** Awaits all queued asynchronous config/secret writes (non-throwing, for shutdown). */
   async flush(): Promise<void> {
     await Promise.all([this.writer.flush(), this.envStore.flush()]);
+  }
+
+  /** Awaits all queued writes and throws if either config or secret persistence failed. */
+  async flushStrict(): Promise<void> {
+    await Promise.all([this.writer.flushStrict(), this.envStore.flushStrict()]);
   }
 
   getSettings(): CompanionTiersSettings {
@@ -259,10 +269,8 @@ export class TierSettingsStore {
       embedding: patch.embedding ? sanitizeEmbeddingTier({ ...this.settings.embedding, ...patch.embedding }, this.settings.embedding) : { ...this.settings.embedding },
     };
 
-    this.settings = next;
-    void this.writer.writeAtomic(this.configFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
-
-    // Batch secret updates through the shared single-owner `.env.companion` store
+    // Batch secret updates FIRST through the shared single-owner `.env.companion` store
+    // so a synchronous secret read/validation failure never leaves `companion-tiers.json` partially committed
     const secretPatch: Record<string, string | null> = {};
     for (const tier of ['memory', 'recognition', 'embedding'] as const) {
       const p = patch[tier];
@@ -277,6 +285,9 @@ export class TierSettingsStore {
     if (Object.keys(secretPatch).length > 0) {
       this.envStore.setMany(secretPatch);
     }
+
+    this.settings = next;
+    void this.writer.writeAtomic(this.configFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
 
     const snap = this.getSettings();
     for (const listener of this.listeners) {

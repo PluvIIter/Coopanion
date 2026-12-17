@@ -6,9 +6,8 @@
  *
  * Invariant: entries are recorded ONLY after `finishDelivery` confirms the outreach actually reached the user.
  */
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue } from 'companion-runtime';
+import { FileWriteQueue, readFileSafe } from 'companion-runtime';
 import { scoreBm25 } from 'companion-memory';
 
 export interface OutreachRecord {
@@ -37,8 +36,16 @@ export class AntiRepeatLedger {
   }
 
   private load(): OutreachRecord[] {
-    if (!existsSync(this.file)) return [];
-    try { return JSON.parse(readFileSync(this.file, 'utf8')) as OutreachRecord[]; } catch { return []; }
+    try {
+      const res = readFileSafe(this.file);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return [];
+      const parsed = JSON.parse(res.content) as unknown;
+      return Array.isArray(parsed) ? (parsed as OutreachRecord[]) : [];
+    } catch (err) {
+      console.warn('[companion-proactive] failed to load proactive_history.json:', err instanceof Error ? err.message : String(err));
+      return [];
+    }
   }
 
   private save(): void {
@@ -47,6 +54,10 @@ export class AntiRepeatLedger {
 
   flush(): Promise<void> {
     return this.writer.flush();
+  }
+
+  flushStrict(): Promise<void> {
+    return this.writer.flushStrict();
   }
 
   /** Checks whether `draftText` / `topicKey` violates any of the 3 anti-repeat layers. Does NOT write to disk. */

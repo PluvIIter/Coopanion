@@ -22,7 +22,6 @@ module.exports = ({ appOutDir, electronPlatformName, targets }) => {
   collect(appOutDir, '');
   for (const required of [
     'Coopanion.exe',
-    'resources\\app-update.yml',
     'resources\\app\\core\\boot.ts',
     'resources\\app\\node_modules\\tsx\\dist\\loader.mjs',
   ]) {

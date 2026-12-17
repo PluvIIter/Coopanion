@@ -45,6 +45,7 @@ const REASON_LABELS: Record<ProactiveReasonCode, string> = {
   blocked_directive: '撞上用户禁令词，已静默拦截',
   blocked_anti_repeat: '与近期话题或内容重复，已拦截',
   preempted_by_user: '你刚好发起互动，已礼貌让位',
+  delivery_failed: '投递至桌宠失败，请检查桌面运行状态',
 };
 
 const SCENE_LABELS: Record<ActivityScene, string> = {
@@ -94,6 +95,7 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
   let lastStatus: ProactiveStatusView | null = null;
   let lastDigest = '';
   let inFlight = 0;
+  let ruleBusy = false;
 
   /* ---------- Live Telemetry StatGrid ---------- */
   const sceneVal = ui.h('span', null, '—');
@@ -175,8 +177,9 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
       }
       inp.value = String(n);
       if (inp.value === inp.dataset.saved) return;
-      inp.dataset.saved = inp.value;
-      void callSave({ [key]: n } as Partial<ProactiveConfig>, inp);
+      void callSave({ [key]: n } as Partial<ProactiveConfig>, inp).then((ok) => {
+        if (ok && !signal.aborted) inp.dataset.saved = String(n);
+      });
     }, { signal });
     inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); }, { signal });
     return inp;
@@ -242,6 +245,16 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
   /* Custom App Rules */
   const rulePatternIn = ui.input({ placeholder: '进程名、路径关键词或窗口标题（如：eldenring.exe / 哔哩哔哩）' });
   const ruleModeSel = ui.select({ value: 'entertainment_game', options: RULE_MODE_OPTIONS });
+  const ruleDelBtns: HTMLButtonElement[] = [];
+  const mutateRules = (nextRules: SceneAppRule[], anchor: HTMLElement, onSuccess?: () => void) => {
+    if (ruleBusy) return;
+    ruleBusy = true;
+    void callSave({ sceneRules: nextRules }, anchor, [ruleAddBtn, rulePatternIn, ruleModeSel, ...ruleDelBtns]).then((ok) => {
+      if (ok && !signal.aborted) onSuccess?.();
+    }).finally(() => {
+      ruleBusy = false;
+    });
+  };
   const ruleAddBtn = ui.button('添加规则', {
     size: 'sm',
     variant: 'primary',
@@ -252,11 +265,9 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
       const existing = lastStatus?.config.sceneRules ?? [];
       const deduped = existing.filter((r) => r.pattern.toLowerCase() !== pattern.toLowerCase());
       const nextRules: SceneAppRule[] = [...deduped, { id: `rule-${Date.now()}`, pattern, mode }];
-      void callSave({ sceneRules: nextRules }, ruleAddBtn, [ruleAddBtn, rulePatternIn]).then((ok) => {
-        if (ok && !signal.aborted) {
-          rulePatternIn.value = '';
-          ui.toast(`已添加规则「${pattern}」`, 'ok');
-        }
+      mutateRules(nextRules, ruleAddBtn, () => {
+        rulePatternIn.value = '';
+        ui.toast(`已添加规则「${pattern}」`, 'ok');
       });
     },
   });
@@ -274,24 +285,29 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
     testResultLine.classList.remove('bad');
     testResultLine.textContent = '正在执行完整门控检验…';
     inFlight += 1;
-    void runLocked(ui, [testBtn], () =>
-      invokePanel<ProactiveOutcome>(BRAIN_PAGE, 'proactive', 'triggerNow', [], opts),
-    ).then((out) => {
-      if (signal.aborted) return;
-      const label = REASON_LABELS[out.reasonCode] ?? out.reasonCode;
-      testResultLine.classList.toggle('bad', !out.ok);
-      testResultLine.textContent = out.ok
-        ? `${label}：${out.text ?? ''}`
-        : `未触发（${label}）`;
-      return sync();
-    }).catch((err) => {
-      if (!signal.aborted) {
-        testResultLine.classList.add('bad');
-        testResultLine.textContent = `测试失败：${errText(err)}`;
+    void (async () => {
+      let okToSync = false;
+      try {
+        const out = await runLocked(ui, [testBtn], () =>
+          invokePanel<ProactiveOutcome>(BRAIN_PAGE, 'proactive', 'triggerNow', [], opts),
+        );
+        if (signal.aborted) return;
+        const label = REASON_LABELS[out.reasonCode] ?? out.reasonCode;
+        testResultLine.classList.toggle('bad', !out.ok);
+        testResultLine.textContent = out.ok
+          ? `${label}：${out.text ?? ''}`
+          : `未触发（${label}）`;
+        okToSync = true;
+      } catch (err) {
+        if (!signal.aborted) {
+          testResultLine.classList.add('bad');
+          testResultLine.textContent = `测试失败：${errText(err)}`;
+        }
+      } finally {
+        inFlight = Math.max(0, inFlight - 1);
       }
-    }).finally(() => {
-      inFlight = Math.max(0, inFlight - 1);
-    });
+      if (okToSync && !signal.aborted) await sync();
+    })();
   });
   const testBar = ui.rowbar();
   testBar.append(testBtn, testResultLine);
@@ -318,6 +334,7 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
   /* ---------- Renderers ---------- */
   function renderRules(rules: SceneAppRule[]): void {
     rulesList.replaceChildren();
+    ruleDelBtns.length = 0;
     if (!rules.length) {
       rulesList.append(emptyInline(ui, '暂无自定义规则（当前自动识别手柄、Steam/Epic 游戏目录、常见 IDE/会议软件与视频站）'));
       return;
@@ -337,9 +354,10 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
           const nextRules = (lastStatus?.config.sceneRules ?? []).filter(
             (x) => x.pattern.toLowerCase() !== r.pattern.toLowerCase(),
           );
-          void callSave({ sceneRules: nextRules }, delBtn, [delBtn]);
+          mutateRules(nextRules, delBtn);
         },
       });
+      ruleDelBtns.push(delBtn);
       head.append(left, delBtn);
       item.append(head);
       rulesList.append(item);
@@ -383,7 +401,8 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
 
     const active = doc.activeElement;
     const setNum = (inp: HTMLInputElement, val: number) => {
-      if (active !== inp) inp.value = inp.dataset.saved = String(val);
+      inp.dataset.saved = String(val);
+      if (active !== inp) inp.value = String(val);
     };
     setNum(intervalRow.inp, c.intervalMinutes);
     setNum(quietStartIn, c.quietStartHour);
@@ -430,8 +449,14 @@ export function buildProactiveTab(ctx: PageContext, row: RowBuilder): ProactiveT
     try {
       const st = await invokePanel<ProactiveStatusView>(BRAIN_PAGE, 'proactive', 'status', [], opts);
       if (!signal.aborted && inFlight === 0) applyStatus(st);
-    } catch {
-      /* companion-brain may still be warming up */
+    } catch (err) {
+      if (!signal.aborted) {
+        lastDigest = '';
+        statusPill.textContent = '读取失败';
+        statusPill.className = 'pill off';
+        sceneDetailNote.hidden = false;
+        sceneDetailNote.textContent = `无法读取主动陪伴状态：${errText(err)}`;
+      }
     }
   }
 

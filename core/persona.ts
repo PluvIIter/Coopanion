@@ -179,11 +179,20 @@ export function coopanionPersona(Base: typeof Cormini) {
     private commits: Promise<unknown> = Promise.resolve();
     private brainProvider: (() => CompanionBrainBridge | null) | null = null;
     private brainVisibleCheck: (() => boolean) | null = null;
+    private speechHooks: {
+      onSpoken?: (script: string) => void;
+      onUserInteracted?: () => void;
+    } | null = null;
 
     /** Attaches the companion brain bridge cleanly using native Persona hooks (zero Core monkey-patching). */
     setBrainBridge(provider: () => CompanionBrainBridge | null, isVisible?: () => boolean): void {
       this.brainProvider = provider;
       this.brainVisibleCheck = isVisible ?? null;
+    }
+
+    /** Attaches independent TTS speech/interruption hooks so `world:tts` works even if `world:companion-brain` is disabled. */
+    setSpeechHooks(hooks: { onSpoken?: (script: string) => void; onUserInteracted?: () => void }): void {
+      this.speechHooks = hooks;
     }
 
     private activeBrain(): CompanionBrainBridge | null {
@@ -405,8 +414,9 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
             }
             const out = await orig(args, ctx);
             const failed = typeof out === 'object' && out !== null && out.failed === true;
-            if (!failed && brain && spoken.trim()) {
-              brain.onAssistantSpeechDelivered(spoken, t.name);
+            if (!failed && spoken.trim()) {
+              brain?.onAssistantSpeechDelivered(spoken, t.name);
+              this.speechHooks?.onSpoken?.(spoken);
             }
             return out;
           },
@@ -416,6 +426,15 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
 
     override async onDelivery(ctx: { events: EventEnvelope[] }): Promise<void> {
       super.onDelivery(ctx);
+      if (this.speechHooks?.onUserInteracted) {
+        const interacted = ctx.events.some((ev) =>
+          ev.type === 'desktop-pet.touch'
+          || ev.type === 'desktop-pet.message'
+          || ev.type === 'desktop-pet.speech'
+          || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true),
+        );
+        if (interacted) this.speechHooks.onUserInteracted();
+      }
       const brain = this.activeBrain();
       if (brain && this.core) {
         const core = this.core;

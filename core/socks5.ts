@@ -9,6 +9,7 @@
 import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
+import type { Duplex } from 'node:stream';
 import tls from 'node:tls';
 import { Agent as UndiciAgent } from 'undici';
 
@@ -426,7 +427,7 @@ function extractNodeTargetPort(options: { host?: string | null; port?: number | 
 /** Creates a `node:http.Agent` and `node:https.Agent` that tunnel non-local targets via SOCKS5/SOCKS5H. */
 export function createSocks5NodeAgents(proxyUrl: string, timeoutMs = 15_000): { httpAgent: http.Agent; httpsAgent: https.Agent } {
   const parsed = parseSocks5ProxyUrl(proxyUrl);
-  const createHttpConnection = (options: http.ClientRequestArgs & { host?: string; port?: number | string }, cb: (err: Error | null, socket?: net.Socket) => void) => {
+  const createHttpConnection = (options: http.ClientRequestArgs, cb: (err: Error | null, stream: Duplex) => void) => {
     const host = extractNodeTargetHost(options);
     const port = extractNodeTargetPort(options, 80);
     if (matchesNoProxy(host)) {
@@ -434,9 +435,12 @@ export function createSocks5NodeAgents(proxyUrl: string, timeoutMs = 15_000): { 
       cb(null, direct);
       return;
     }
-    openSocks5TunnelCallback(parsed, host, port, timeoutMs, cb);
+    openSocks5TunnelCallback(parsed, host, port, timeoutMs, (err, socket) => {
+      if (err || !socket) cb(err ?? new Error('SOCKS5 tunnel failed'), new net.Socket());
+      else cb(null, socket);
+    });
   };
-  const createHttpsConnection = (options: https.RequestOptions & { host?: string; port?: number | string; servername?: string }, cb: (err: Error | null, socket?: tls.TLSSocket) => void) => {
+  const createHttpsConnection = (options: https.RequestOptions & { servername?: string }, cb: (err: Error | null, stream: Duplex) => void) => {
     const host = extractNodeTargetHost(options);
     const port = extractNodeTargetPort(options, 443);
     const servername = (options.servername || (net.isIP(host) ? '' : host)).replace(/^\[|\]$/g, '');
@@ -451,7 +455,7 @@ export function createSocks5NodeAgents(proxyUrl: string, timeoutMs = 15_000): { 
       return;
     }
     openSocks5TunnelCallback(parsed, host, port, timeoutMs, (err, socket) => {
-      if (err || !socket) { cb(err ?? new Error('SOCKS5 tunnel failed')); return; }
+      if (err || !socket) { cb(err ?? new Error('SOCKS5 tunnel failed'), new net.Socket()); return; }
       const tlsSocket = tls.connect({
         ...(options as tls.ConnectionOptions),
         socket,
@@ -460,9 +464,20 @@ export function createSocks5NodeAgents(proxyUrl: string, timeoutMs = 15_000): { 
       cb(null, tlsSocket);
     });
   };
-  const httpAgent = new http.Agent({ keepAlive: true });
-  (httpAgent as unknown as { createConnection: typeof createHttpConnection }).createConnection = createHttpConnection;
-  const httpsAgent = new https.Agent({ keepAlive: true });
-  (httpsAgent as unknown as { createConnection: typeof createHttpsConnection }).createConnection = createHttpsConnection;
-  return { httpAgent, httpsAgent };
+  class SocksHttpAgent extends http.Agent {
+    override createConnection(options: http.ClientRequestArgs, cb?: (err: Error | null, stream: Duplex) => void): Duplex | null | undefined {
+      if (cb) createHttpConnection(options, cb);
+      return undefined;
+    }
+  }
+  class SocksHttpsAgent extends https.Agent {
+    override createConnection(options: https.RequestOptions, cb?: (err: Error | null, stream: Duplex) => void): Duplex | null | undefined {
+      if (cb) createHttpsConnection(options, cb);
+      return undefined;
+    }
+  }
+  return {
+    httpAgent: new SocksHttpAgent({ keepAlive: true }),
+    httpsAgent: new SocksHttpsAgent({ keepAlive: true }),
+  };
 }

@@ -58,11 +58,18 @@
     playing = true;
     setReportedPlaying(true);
     const gen = currentGen;
-    const url = base64ToBlobUrl(item.audioBase64, item.mime);
-    currentUrl = url;
-    const audio = new Audio(url);
-    audio.volume = Math.max(0.05, Math.min(1, Number(item.volume) || 0.85));
-    currentAudio = audio;
+    let audio;
+    try {
+      const url = base64ToBlobUrl(item.audioBase64, item.mime);
+      currentUrl = url;
+      audio = new Audio(url);
+      audio.volume = Math.max(0.05, Math.min(1, Number(item.volume) || 0.85));
+      currentAudio = audio;
+    } catch {
+      cleanupAudio();
+      pump();
+      return;
+    }
 
     let settled = false;
     const done = () => {

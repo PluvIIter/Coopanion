@@ -140,19 +140,19 @@ const tiersSummaryPanel: WebUiPanel = {
       desc: '记忆整理（memory）、轻量判定（recognition）与可选在线向量模型（embedding）配置与草稿连通测试。',
     });
     const summary = ui.msgline('正在加载辅助模型配置…');
-    const bar = ui.h('div', 'companion-panel-jump');
-    bar.style.display = 'flex';
-    bar.style.alignItems = 'center';
+    const bar = ui.rowbar();
     bar.style.justifyContent = 'space-between';
-    bar.style.gap = '12px';
-    bar.style.flexWrap = 'wrap';
     bar.style.marginTop = '10px';
     const goBtn = ui.button('打开「辅助模型」配置页', {
       size: 'sm',
       variant: 'primary',
       onClick: () => {
         const win = root.ownerDocument.defaultView;
-        if (win) win.location.hash = '#/models';
+        if (win) {
+          // Ensure console switches into advanced mode before navigating so Normal mode never redirects back to Home
+          win.dispatchEvent(new CustomEvent('companion-mode-request', { detail: 'advanced' }));
+          win.location.hash = '#/models';
+        }
       },
     });
     bar.append(summary, goBtn);
@@ -171,13 +171,17 @@ const tiersSummaryPanel: WebUiPanel = {
         const mem = view?.memory?.mode === 'custom' ? `自定义(${view.memory.model || '未填'})` : '跟随主模型';
         const rec = view?.recognition?.mode === 'custom' ? `自定义(${view.recognition.model || '未填'})` : '跟随主模型';
         const emb = view?.embedding?.enabled ? `在线向量(${view.embedding.model || '未填'})` : '纯 BM25';
+        summary.classList.remove('bad');
         summary.textContent = `记忆整理：${mem} · 轻量判定：${rec} · 检索模式：${emb}`;
-      } catch {
-        if (!ctx.signal.aborted) summary.textContent = '可点击右侧按钮前往「辅助模型」页配置与测试。';
+      } catch (err) {
+        if (!ctx.signal.aborted) {
+          summary.classList.add('bad');
+          summary.textContent = `读取辅助模型状态失败：${err instanceof Error ? err.message : String(err)}`;
+        }
       }
     };
     void refresh();
-    ctx.interval(() => void refresh(), 8000);
+    ctx.interval(() => { if (!root.ownerDocument.hidden) void refresh(); }, 8000);
   },
 };
 

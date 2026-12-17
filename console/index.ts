@@ -200,7 +200,10 @@ export function boot(doc: Document = document): Disposable {
     const mountPanel = async (pageId: string, panelId: string, box: HTMLElement): Promise<Disposable> => {
       const embedded = consolePageHost({ root: doc.createElement('div'), route: () => [entry.route] });
       await embedded.load();
-      return embedded.mountConnection(pageId, panelId, box, {}, (context) => context);
+      return embedded.mountConnection(pageId, panelId, box, {}, (context) => context, {
+        throwOnError: true,
+        requireActive: true,
+      });
     };
     const run = () => (entry.feature ? entry.feature.mount(ctx) : entry.page!.mount({ ...ctx, mountPanel }));
     void (async () => {

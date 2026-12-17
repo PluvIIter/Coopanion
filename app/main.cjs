@@ -12,10 +12,9 @@
  *   the desktop-pet World through `CORTICO_DESKTOP_PET_HOST` with the app's own switches. It uses its own profile directory.
  *
  * A build is for one channel, `coopanion.channel` in the app's package.json (scripts/pack.ts): `github`
- * (the default) updates itself from the GitHub releases; `steam` is installed and updated by Steam, does
- * not run the updater, and reads figure packs from the Steam Workshop (`steam.cjs`); `portable` is the
- * Windows zip, which runs from wherever it is unpacked, writes nothing outside its folder but its login item,
- * and is updated by hand.
+ * (the default) is the standard standalone installer build; `steam` is installed by Steam and reads figure
+ * packs from the Steam Workshop (`steam.cjs`); `portable` is the Windows zip, which runs from wherever it
+ * is unpacked and writes nothing outside its folder but its login item.
  *
  * Every file the app writes lives under one data directory: on Windows `data\` beside the program when
  * packaged, or for the installed build the data an earlier start used when the program has none beside it
@@ -247,11 +246,9 @@ const { CoreHost } = require('./core-host.cjs');
 const { createVisionCapture } = require('./vision-capture.cjs');
 const { createTtsPlayer } = require('./tts-player.cjs');
 const { configuredLanguage, systemLanguage, textOf } = require('./i18n/index.cjs');
-const { RELEASES_URL, canUpdate, relinkAutostart, startUpdater } = require('./updater.cjs');
 const { takeInstallerFailure } = require('./installer-events.cjs');
 const { watchRenderer } = require(require.resolve('cortico-world-desktop-pet/host/renderer-gone.cjs'));
-/** Steam updates its build, and the portable one is updated by hand: only the others run the updater. */
-const SELF_UPDATE = !STEAM && !PORTABLE && canUpdate();
+const RELEASES_URL = 'https://github.com/Pal-AI-Lab/Coopanion/releases/latest';
 
 const userData = app.getPath('userData');
 const shimDir = join(__dirname, 'shims');
@@ -317,7 +314,6 @@ const core = new CoreHost({
     COOPANION_VERSION: app.getVersion(),
     // the introduction offers the whale's persona outside Steam (core/guide.ts)
     COOPANION_CHANNEL: STEAM ? 'steam' : 'github',
-    COOPANION_SELF_UPDATE: SELF_UPDATE ? '1' : '0',
   },
 });
 visionCapture.setOnStateChange((st) => core.send({ type: 'companion:vision-state', ...st }));
@@ -335,14 +331,6 @@ function shownRoute(win) {
 }
 let tray = null;
 let quitting = false;
-let quittingForInstaller = false;
-/** The quit was asked for from the pet's update bubble: the updated app starts once installed. */
-let restartAfterUpdate = false;
-let updater = null;
-/** The updater's last step, told again to a Core that starts after it (`core/companion.ts` says it in the bubble). */
-let updateStep = null;
-/** What the settings window's version line shows of the updater (`settings-preload.cjs`). */
-const updateLine = () => updateStep && { phase: updateStep.phase, version: updateStep.version };
 
 /** The app language, set once the app is ready (see the module header). */
 let language = 'en';
@@ -372,7 +360,7 @@ const settingsUrl = (path = '') => consoleUrl(`coopanion/${path}`);
  * header nor cookies, so the Origin sent on is the referrer's and no cookie goes along (a console behind a
  * login password does not open here). The answer streams back as it arrives; a redirect comes back as it
  * is, unfollowed. WebSockets do not pass through here; keepRemoteOut keeps the session's other traffic on
- * this machine, apart from the release check and the extension market's images, and its frames too.
+ * this machine, apart from the extension market's images, and its frames too.
  */
 const SETTINGS_PARTITION = 'persist:coopanion-settings';
 const WINDOW_DIR = join(APP_ROOT, 'build', 'console');
@@ -585,9 +573,7 @@ async function ensurePet() {
 
 /**
  * Start at login. Electron's login items cover Windows and macOS; on Linux it is an XDG autostart entry
- * (~/.config/autostart/coopanion.desktop) that runs the AppImage, or the installed executable. An update gives the
- * AppImage another file name: the entry is pointed at the new file when the update installs, and at the running AppImage
- * when it starts and the entry names a file that is gone (`relinkAutostart`).
+ * (~/.config/autostart/coopanion.desktop) that runs the AppImage, or the installed executable.
  * Windows reads `openAtLogin` back only for the value named after the app's id and with the same arguments;
  * the portable build names its value after its folder, so each copy has its own, and reads it from `launchItems`.
  */
@@ -701,31 +687,8 @@ core.on('ready', ({ language: next }) => {
       settings.webContents.reload();
     } else settings.loadURL(next);
   }
-  if (updateStep) core.send({ type: 'companion:update', step: updateStep });
 });
 core.on('language', followLanguage);
-// The saved preference reaches the main process before the first update check.
-core.on('auto-update', (enabled) => {
-  if (!SELF_UPDATE) return;
-  if (updater) { updater.setEnabled(enabled); return; }
-  updater = startUpdater({
-    logDir: join(userData, 'logs'),
-    enabled,
-    autostart: AUTOSTART,
-    tell: (step) => {
-      updateStep = step;
-      core.send({ type: 'companion:update', step });
-      settings?.webContents.send('settings:update', updateLine());
-    },
-  });
-});
-// Stop the Core and remove the tray icon before the installer takes over.
-core.on('update-install', () => {
-  if (!updater?.hasUpdate()) return;
-  restartAfterUpdate = true;
-  app.quit();
-});
-core.on('releases', () => void shell.openExternal(RELEASES_URL));
 // the ChatGPT sign-in page the introduction sends to the system browser; no other address is opened
 core.on('browse', (url) => { if (url.startsWith('https://auth.openai.com/')) void shell.openExternal(url); });
 core.on('state', (state, exit) => {
@@ -749,7 +712,6 @@ const bringBack = () => {
 app.on('second-instance', (_event, _argv, _cwd, data) => {
   if (WINDOWS_INSTALL && typeof data?.installerQuit === 'string') {
     if (samePath(PROGRAM_DIR, data.installerQuit)) {
-      quittingForInstaller = true;
       if (!quitting) app.quit();
     }
     return;
@@ -766,9 +728,7 @@ app.on('before-quit', (e) => {
   tray?.destroy();
   tray = null;
   void core.stop().finally(() => {
-    // a downloaded update installs now; its quit comes back here with quitting set and goes through
-    if (!quittingForInstaller && updater?.installOnQuit(restartAfterUpdate)) setTimeout(() => app.exit(0), 10_000);
-    else app.exit(0);
+    app.exit(0);
   });
 });
 
@@ -801,7 +761,6 @@ ipcMain.on('settings:login-item', (e, on) => {
   if (typeof on === 'boolean') { loginItem.set(on); return; }
   e.returnValue = loginItem.get();
 });
-ipcMain.on('settings:update', (e) => { e.returnValue = { auto: SELF_UPDATE, step: updateLine() }; });
 
 app.whenReady().then(() => {
   const settingsSession = session.fromPartition(SETTINGS_PARTITION);
@@ -822,5 +781,4 @@ app.whenReady().then(() => {
   if (STEAM) core.opts.env.COOPANION_PACK_ROOTS = require('./steam.cjs').workshopPackRoots(BUILD.steamAppId, join(userData, 'logs')).join(delimiter);
   buildTray();
   void core.start();
-  if (app.isPackaged && process.env.APPIMAGE) relinkAutostart(AUTOSTART, process.env.APPIMAGE);
 });

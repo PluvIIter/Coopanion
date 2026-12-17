@@ -382,20 +382,20 @@ export function connectionVendor(connection: { name?: string; module?: string; b
 }
 
 /**
- * Checks whether a model name is multimodal: matches the vendor's curated `vision` list first,
- * then falls back to known multimodal families (handling custom / unlisted / relay-prefixed IDs
- * such as `gemini-2.5-pro`, `google/gemini-2.5-flash`, `gpt-4o`, `claude-sonnet-4-5`, `qwen2.5-vl`).
+ * Explicitly known text-only model families. Any unlisted, newer, or multi-segment relay model
+ * defaults to `multimodal: true` and relies on Cortico's runtime `AttachmentFallback` if an
+ * upstream endpoint rejects image/media parts — avoiding stale static whitelists downgrading new models.
  */
-const LIKELY_VISION_MODEL_RE = /^(?:gemini-|gpt-4o|gpt-4\.1|gpt-4\.5|gpt-5|gpt-6|o3|o4|claude-3|claude-4|claude-5|claude-sonnet|claude-opus|claude-haiku|grok-2-vision|grok-3|grok-4|doubao-seed|kimi-k3|step-|minimax-m3|deepseek-flash|deepseek-v4\.1-flash|qwen.*-vl|glm-4v|glm-4\.6v|glm-5\.3-flash|ernie-.*-vl)/i;
+const KNOWN_TEXT_ONLY_MODEL_RE = /^(?:deepseek-(?:reasoner|r1|chat|v3(?:\.\d+)?|v4-pro)|o1(?:-(?:mini|preview))?|o3-mini|qwen-?qwq|qwq-|gpt-3\.5|text-embedding|embedding-)/i;
 
 export function isLikelyVisionModel(vendor: Vendor, model: string): boolean {
   const clean = model.trim();
   if (!clean) return false;
   const listed = vendor.vision ?? [];
   if (listed.includes(clean)) return true;
-  const bare = clean.replace(/^(?:models\/|[^/]+\/)/, '');
+  const bare = clean.split('/').pop()?.trim() ?? clean;
   if (bare !== clean && listed.includes(bare)) return true;
-  return LIKELY_VISION_MODEL_RE.test(bare);
+  return !KNOWN_TEXT_ONLY_MODEL_RE.test(bare);
 }
 
 /** A new ChatGPT plan endpoint with `model`; it has no key, the sign-in writes the account's tokens to its `.env`. */
@@ -435,10 +435,13 @@ export function vendorEntry(
     // Preserve the vendor's native protocol when routing through a custom relay URL
     options.protocol = site.protocol;
   }
-  if (overrides?.safetyMode === 'relaxed') options.safetyMode = 'relaxed';
-  if (overrides?.mediaResolution && overrides.mediaResolution !== 'default') options.mediaResolution = overrides.mediaResolution;
-  if (overrides?.googleSearch === true) options.googleSearch = true;
-  if (overrides?.urlContext === true) options.urlContext = true;
+  const effectiveProtocol: Protocol = overrides?.protocol ?? site.protocol;
+  if (effectiveProtocol === 'gemini') {
+    if (overrides?.safetyMode === 'relaxed') options.safetyMode = 'relaxed';
+    if (overrides?.mediaResolution && overrides.mediaResolution !== 'default') options.mediaResolution = overrides.mediaResolution;
+    if (overrides?.googleSearch === true) options.googleSearch = true;
+    if (overrides?.urlContext === true) options.urlContext = true;
+  }
 
   const thinking = overrides?.reasoningEffort === 'off' ? false : true;
   const reasoningEffort = overrides?.reasoningEffort === 'off'

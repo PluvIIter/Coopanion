@@ -55,6 +55,7 @@ export class MemoryEngine {
   readonly store: MemoryStore;
   private readonly queue: BackgroundQueue;
   private readonly passive: PassiveRecallTracker;
+  private readonly exclusiveRejects = new Set<(err: Error) => void>();
   private lastRenderedIds = new Set<string>();
 
   constructor(private readonly opts: MemoryEngineOptions) {
@@ -170,33 +171,59 @@ export class MemoryEngine {
     if (personaChanged) this.store.savePersona(undefined, { project: false });
   }
 
-  /** Runs an exclusive async operation serialized on the memory background queue (no maintenance can interleave). */
-  async runExclusive<T>(key: string, fn: () => Promise<T>): Promise<T> {
-    let result!: T;
-    let caught: unknown;
-    let hasError = false;
-    this.queue.enqueue(key, async () => {
-      try {
-        await this.store.flush();
-        result = await fn();
-      } catch (err) {
-        caught = err;
-        hasError = true;
+  /** Runs a serialized job on the memory background queue and awaits ONLY this job's own settlement + strict disk flush. */
+  private enqueueExclusive<T>(
+    key: string,
+    fn: (signal: AbortSignal) => Promise<T>,
+    opts?: { checkFlush?: boolean },
+  ): Promise<T> {
+    const uniqueKey = `${key}:${randomUUID().slice(0, 8)}`;
+    return new Promise<T>((resolve, reject) => {
+      let settled = false;
+      const settleResolve = (val: T) => {
+        if (settled) return;
+        settled = true;
+        this.exclusiveRejects.delete(settleReject);
+        resolve(val);
+      };
+      const settleReject = (err: unknown) => {
+        if (settled) return;
+        settled = true;
+        this.exclusiveRejects.delete(settleReject);
+        reject(err);
+      };
+      this.exclusiveRejects.add(settleReject);
+      const accepted = this.queue.enqueue(uniqueKey, async (signal) => {
+        try {
+          await this.store.flush();
+          const sinceSeq = this.store.markSeq();
+          const out = await fn(signal);
+          if (opts?.checkFlush !== false) {
+            await this.store.flushStrictSince(sinceSeq);
+          }
+          settleResolve(out);
+        } catch (err) {
+          settleReject(err);
+        }
+      });
+      if (!accepted) {
+        settleReject(new Error('记忆后台任务队列已停止或繁忙，请稍后重试'));
       }
     });
-    await this.queue.drain();
-    await this.store.flush();
-    if (hasError) throw caught;
-    return result;
+  }
+
+  /** Runs an exclusive async operation serialized on the memory background queue (no maintenance can interleave). */
+  async runExclusive<T>(key: string, fn: () => Promise<T>, opts?: { checkFlush?: boolean }): Promise<T> {
+    return this.enqueueExclusive(key, () => fn(), opts);
   }
 
   /** Serialized structured-memory restore called immediately after a Git workspace rollback. */
   async restoreFromWorkspaceSnapshot(): Promise<boolean> {
     return this.runExclusive('workspace-rollback-restore', async () => {
       const restored = await this.store.restoreFromWorkspaceSnapshot();
-      this.lastRenderedIds = new Set();
+      if (restored) this.lastRenderedIds = new Set();
       return restored;
-    });
+    }, { checkFlush: false });
   }
 
   /** Schedules a serialized background maintenance pass (deduplicated). */
@@ -217,6 +244,7 @@ export class MemoryEngine {
     introspection?: IntrospectionResult;
   }> {
     if (signal?.aborted) return { addedFacts: 0, synthesized: 0, refined: 0, promoted: 0, disputed: 0, backfilled: 0 };
+    const sinceSeq = this.store.markSeq();
     const outboxId = `ob_${randomUUID().slice(0, 8)}`;
     this.store.appendOutbox({ id: outboxId, op: 'stage1_facts', ts: nowIso, status: 'pending' });
 
@@ -262,21 +290,22 @@ export class MemoryEngine {
     if (!signal?.aborted) {
       this.store.appendOutbox({ id: outboxId, op: 'stage1_facts', ts: nowIso, status: 'done' });
       this.store.compactOutbox();
-      await this.store.flush();
+      await this.store.flushStrictSince(sinceSeq);
     }
     const introChanged = !!introspection && (introspection.suppressed + introspection.rewritten + introspection.merged > 0);
     if (!signal?.aborted && (s1.pinnedChanged || synthesized.length > 0 || refined > 0 || promoted > 0 || disputed > 0 || introChanged)) {
-      await Promise.resolve(this.opts.onPrefixUpdated?.()).catch(() => {});
+      await Promise.resolve(this.opts.onPrefixUpdated?.()).catch((err) => {
+        console.warn('[companion-memory] onPrefixUpdated failed after maintenance:', err instanceof Error ? err.message : String(err));
+      });
     }
     return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, refined, promoted, disputed, backfilled, introspection };
   }
 
   /** Runs weekly memory introspection immediately (serialized through the background queue). */
   async runIntrospectionSerialized(nowIso = new Date().toISOString()): Promise<IntrospectionResult> {
-    let result: IntrospectionResult = { rounds: 0, suppressed: 0, rewritten: 0, merged: 0, rejected: 0 };
     const key = `memory-introspection-${randomUUID().slice(0, 6)}`;
-    this.queue.enqueue(key, async (signal) => {
-      result = await runWeeklyMemoryIntrospection(
+    return this.enqueueExclusive(key, async (signal) => {
+      const result = await runWeeklyMemoryIntrospection(
         this.store,
         this.opts.client,
         this.opts.readConstitution?.() ?? '',
@@ -284,12 +313,12 @@ export class MemoryEngine {
         nowIso,
       );
       if (!signal?.aborted && (result.suppressed + result.rewritten + result.merged > 0)) {
-        await Promise.resolve(this.opts.onPrefixUpdated?.()).catch(() => {});
+        await Promise.resolve(this.opts.onPrefixUpdated?.()).catch((err) => {
+          console.warn('[companion-memory] onPrefixUpdated failed after introspection:', err instanceof Error ? err.message : String(err));
+        });
       }
+      return result;
     });
-    await this.queue.drain();
-    await this.store.flush();
-    return result;
   }
 
   /**
@@ -363,22 +392,8 @@ export class MemoryEngine {
     backfilled: number;
     introspection?: IntrospectionResult;
   }> {
-    let result: {
-      addedFacts: number;
-      synthesized: number;
-      refined: number;
-      promoted: number;
-      disputed: number;
-      backfilled: number;
-      introspection?: IntrospectionResult;
-    } = { addedFacts: 0, synthesized: 0, refined: 0, promoted: 0, disputed: 0, backfilled: 0 };
     const key = `memory-maintenance-manual-${randomUUID().slice(0, 6)}`;
-    this.queue.enqueue(key, async (signal) => {
-      result = await this.runMaintenancePass(signal, nowIso);
-    });
-    await this.queue.drain();
-    await this.store.flush();
-    return result;
+    return this.enqueueExclusive(key, (signal) => this.runMaintenancePass(signal, nowIso));
   }
 
   /**
@@ -398,9 +413,8 @@ export class MemoryEngine {
       return this.getWorkshopSnapshot();
     }
 
-    let snapshot!: MemoryWorkshopSnapshot;
     const key = `workshop-${action.type}-${randomUUID().slice(0, 6)}`;
-    this.queue.enqueue(key, async () => {
+    return this.enqueueExclusive(key, async () => {
       const nowIso = new Date().toISOString();
       let prefixDirty = false;
 
@@ -544,14 +558,12 @@ export class MemoryEngine {
       }
 
       if (prefixDirty) {
-        void Promise.resolve(this.opts.onPrefixUpdated?.()).catch(() => {});
+        void Promise.resolve(this.opts.onPrefixUpdated?.()).catch((err) => {
+          console.warn('[companion-memory] onPrefixUpdated failed:', err instanceof Error ? err.message : String(err));
+        });
       }
-      snapshot = this.getWorkshopSnapshot();
+      return this.getWorkshopSnapshot();
     });
-
-    await this.queue.drain();
-    await this.store.flush();
-    return snapshot ?? this.getWorkshopSnapshot();
   }
 
   /** Waits for any queued background memory maintenance & pending disk writes to settle. */
@@ -563,6 +575,11 @@ export class MemoryEngine {
   /** Stops background maintenance cleanly and flushes pending disk writes on shutdown. */
   async stop(): Promise<void> {
     await this.queue.stop();
+    const stopErr = new Error('记忆后台任务队列已停止');
+    for (const rejectPending of [...this.exclusiveRejects]) {
+      rejectPending(stopErr);
+    }
+    this.exclusiveRejects.clear();
     await this.store.flush();
   }
 }

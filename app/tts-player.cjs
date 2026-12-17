@@ -108,8 +108,12 @@ function createTtsPlayer(opts = {}) {
   function stop(generationId) {
     queued = [];
     emitPlayback(false);
-    if (win && !win.isDestroyed() && ready) {
-      try { win.webContents.send('tts:stop', { generationId }); } catch { destroyWindow(); }
+    if (win && !win.isDestroyed()) {
+      if (ready) {
+        try { win.webContents.send('tts:stop', { generationId }); } catch { destroyWindow(); }
+      } else {
+        queued.push({ channel: 'tts:stop', payload: { generationId } });
+      }
     }
   }
 

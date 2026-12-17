@@ -1,6 +1,6 @@
 /**
  * English: text of the Core process that people read: the introduction in the pet's bubble, the notes
- * on failed requests and updates, Coopanion's own settings, and what the status bubble says. The keys
+ * on failed requests, Coopanion's own settings, and what the status bubble says. The keys
  * are zh.ts's; a language other than zh-Hant reads the top-level keys its file leaves out from here.
  */
 import type { CoreText } from './index.ts';
@@ -10,9 +10,7 @@ const MAC = process.platform === 'darwin';
 const en: CoreText = {
   /** Coopanion's own settings, on the Habits page and in the advanced settings. */
   settings: {
-    autoUpdate: { title: "Automatic updates", description: "Download updates automatically and install them when you quit. Turning this off stops checks and downloads immediately and prevents downloaded updates from installing automatically." },
     language: { title: 'Language', description: 'The interface and Coo use this language. Takes effect at once.' },
-    telemetry: { title: 'Anonymous usage statistics', description: 'Sends usage counts and settings, never conversations, to help improve Coopanion. The fields are listed in docs/TELEMETRY.md.' },
     contextRing: { title: 'Context ring', description: "Shows a ring in the Chat page's input box with how far the conversation is from being tidied up." },
     roundsSoft: { title: 'Wrap-up reminder', suffix: 'requests', description: 'After this many model requests in one wake-up, Coo is reminded to finish the current task and end the turn.' },
     roundsHard: { title: 'Requests per wake-up', suffix: 'requests', description: 'The most model requests in one wake-up; the turn ends when it is reached.' },
@@ -29,15 +27,6 @@ const en: CoreText = {
     },
     open: 'Open settings',
     ok: 'OK',
-  },
-
-  /** The steps of an automatic update, said in the pet's bubble. */
-  update: {
-    downloading: (v: string) => `Version ${v} is out and downloading in the background; I'll tell you when it's ready.`,
-    ready: (v: string) => `Version ${v} is downloaded. Restart to update now? Otherwise it installs the next time you quit the app.`,
-    failed: (v: string, why: string) => `Version ${v} did not download: ${why}. You can get it from GitHub yourself.`,
-    ok: 'OK', github: 'Download from GitHub', install: 'Restart and update', later: 'Later', gotIt: 'OK',
-    trouble: 'Having trouble?', githubByHand: 'Download from GitHub by hand',
   },
 
   /** The power button in the pet menu's header. */
@@ -63,15 +52,11 @@ const en: CoreText = {
 
   /** The introduction: what Coo says in its bubble, step by step, on the first start. */
   guide: {
-    /** Answers to "Where did you hear about me?" and the ids the statistics report (docs/TELEMETRY.md); the last one skips. */
-    sources: [['Steam', 'steam'], ['YouTube', 'youtube'], ['Reddit', 'reddit'], ['X', 'x'], ['Instagram', 'instagram'], ['TikTok', 'tiktok'], ['GitHub', 'github'], ['A friend', 'friend'], ['Somewhere else', 'other'], ['I\'d rather not say', 'skip']],
     hello: 'Hi! I\'m Coo, and I live along the bottom of your screen now. Coo...',
     helloReply: 'Hi, Coo!',
     askName: 'What should I call you?',
     nameSend: 'Call me that',
     gotName: (name: string) => `${name}, got it!`,
-    askSource: 'Where did you hear about me?',
-    sourceThanks: 'Oh, I see. Coo...',
     askPersona: 'What do you think I should be...',
     /** The persona cards: the words on each, and what Coo says when it is picked. */
     personas: {

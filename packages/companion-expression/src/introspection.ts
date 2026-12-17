@@ -12,9 +12,8 @@
  *   (requiring >= 2 verified turns; or >= 3 when sample size >= 8) before admitting a note.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
+import { FileWriteQueue, readFileSafe, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
 
 export interface BehaviorNote {
   id: string;
@@ -62,8 +61,17 @@ export class BehaviorNotesStore {
   }
 
   private load(): StoredBehaviorNotes {
-    if (!existsSync(this.file)) return { lastReviewedAt: null, notes: [] };
-    try { return JSON.parse(readFileSync(this.file, 'utf8')) as StoredBehaviorNotes; } catch {
+    try {
+      const res = readFileSafe(this.file);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return { lastReviewedAt: null, notes: [] };
+      const parsed = JSON.parse(res.content) as Partial<StoredBehaviorNotes>;
+      return {
+        lastReviewedAt: typeof parsed.lastReviewedAt === 'string' ? parsed.lastReviewedAt : null,
+        notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+      };
+    } catch (err) {
+      console.warn('[companion-expression] failed to load behavior_notes.json:', err instanceof Error ? err.message : String(err));
       return { lastReviewedAt: null, notes: [] };
     }
   }
@@ -74,6 +82,10 @@ export class BehaviorNotesStore {
 
   flush(): Promise<void> {
     return this.writer.flush();
+  }
+
+  flushStrict(): Promise<void> {
+    return this.writer.flushStrict();
   }
 
   listActive(nowMs = Date.now()): BehaviorNote[] {

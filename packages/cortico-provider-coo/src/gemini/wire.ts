@@ -208,20 +208,33 @@ export function geminiInput(request: Request, options: GenerateOptions, opts: { 
   return { contents, ...(systems.length ? { systemInstruction: { role: 'user', parts: [{ text: systems.join('\n') }] } } : {}) };
 }
 
-const legacy = (model: string): boolean => /(?:^|\/)gemini-2\./i.test(model);
+/** Gemini 1.x / 2.0 models do not accept `thinkingConfig`. */
+const NON_THINKING_GEMINI = /(?:^|\/)gemini-(?:1\.|2\.0)/i;
+
+/** Gemini 2.5 models use `thinkingBudget`; Gemini 3+ use `thinkingLevel`. */
+const GEMINI_25 = /(?:^|\/)gemini-2\.5/i;
+
+/** Gemini 1.x / 2.x models still accept `temperature` and `topP`; Gemini 3+ deprecate them. */
+const LEGACY_SAMPLING = /(?:^|\/)gemini-(?:1\.|2\.)/i;
 
 /** Gemini 2.5 Pro cannot disable thinking completely (minimum budget is 128 tokens). */
 const GEMINI_25_PRO = /(?:^|\/)gemini-2\.5-pro/i;
 
-/** Flash-Lite models take `minimal`, which the other Gemini 3 models reject. */
+/** Flash-Lite models take `minimal`, which the other Gemini 3+ models reject. */
 const MINIMAL = /flash-lite/i;
 
 /** Models whose top level is `xhigh`; the others top out at `high`. */
 const XHIGH = /(?:^|\/)gemini-4-(hydrogen|neon)/i;
 
-/** Gemini 3 and 4 levels. They cannot turn thinking off: `thinking: false` sends the lowest level the model takes. */
-export function thinkingConfig(spec: ModelSpec): Record<string, unknown> {
-  if (legacy(spec.model)) {
+/**
+ * Gemini thinking config:
+ * - Gemini 1.x / 2.0: returns `undefined` (model rejects `thinkingConfig`).
+ * - Gemini 2.5: uses `thinkingBudget` (2.5 Pro minimum is 128).
+ * - Gemini 3+ (no upper version cap): uses `thinkingLevel` (`thinking: false` sends lowest accepted level).
+ */
+export function thinkingConfig(spec: ModelSpec): Record<string, unknown> | undefined {
+  if (NON_THINKING_GEMINI.test(spec.model)) return undefined;
+  if (GEMINI_25.test(spec.model)) {
     const offBudget = GEMINI_25_PRO.test(spec.model) ? 128 : 0;
     const budget = !spec.thinking
       ? offBudget
@@ -258,9 +271,11 @@ export function geminiRequest(
   opts: { media?: CompatMediaOptions; keepThinking?: () => boolean; native?: GeminiNativeOptions } = {},
 ): Record<string, unknown> {
   const spec = requestSpec(request, options);
-  const generationConfig: Record<string, unknown> = { thinkingConfig: thinkingConfig(spec) };
-  // Gemini 3 deprecates the sampling parameters; only 2.x models receive them.
-  if (legacy(spec.model)) {
+  const generationConfig: Record<string, unknown> = {};
+  const tc = thinkingConfig(spec);
+  if (tc) generationConfig.thinkingConfig = tc;
+  // Gemini 3+ deprecates the sampling parameters; only 1.x / 2.x models receive them.
+  if (LEGACY_SAMPLING.test(spec.model)) {
     if (spec.temperature !== undefined) generationConfig.temperature = spec.temperature;
     if (request.top_p != null) generationConfig.topP = request.top_p;
   }

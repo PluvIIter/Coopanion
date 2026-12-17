@@ -11,9 +11,9 @@
  * - `foregroundContextEnabled` (default true): attaches a compact 1-line `[当前前台]` context on user turns
  *   when proactive `privacyMode === false`.
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue } from 'companion-runtime';
+import { FileWriteQueue, readFileSafe } from 'companion-runtime';
 import type { ForegroundWindowInfo } from 'companion-proactive';
 
 export interface ScreenVisionConfig {
@@ -126,6 +126,7 @@ export function isSensitiveWindow(info: Pick<ForegroundWindowInfo, 'title' | 'pr
 /** Electron parent-process IPC transport for screenshots & rolling video capture. */
 export function createElectronVisionTransport(): ScreenVisionTransport {
   let seq = 0;
+  let disposed = false;
   const pendingShot = new Map<number, { resolve: (r: ScreenshotCaptureResult) => void; timer: ReturnType<typeof setTimeout> }>();
   const pendingClip = new Map<number, { resolve: (r: RollingClipResult) => void; timer: ReturnType<typeof setTimeout> }>();
   const stateListeners = new Set<(state: VisionRecorderStateEvent) => void>();
@@ -173,7 +174,7 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
 
   return {
     captureScreenshot(opts) {
-      if (!process.send) {
+      if (disposed || !process.send) {
         return Promise.resolve({ ok: false, error: '当前运行在无桌面宿主模式下，无法采集屏幕画面' });
       }
       return new Promise((resolve) => {
@@ -188,14 +189,14 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
     },
 
     configureRecorder(cfg) {
-      if (!process.send) return;
+      if (disposed || !process.send) return;
       try {
         process.send({ type: 'companion:vision-recorder', config: cfg });
       } catch { /* channel closing */ }
     },
 
     captureClip(opts) {
-      if (!process.send) {
+      if (disposed || !process.send) {
         return Promise.resolve({ ok: false, error: '当前运行在无桌面宿主模式下，无法读取环形录屏' });
       }
       return new Promise((resolve) => {
@@ -215,6 +216,7 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
     },
 
     dispose() {
+      disposed = true;
       process.off('message', onMessage);
       stateListeners.clear();
       for (const [, e] of pendingShot) { clearTimeout(e.timer); e.resolve({ ok: false, error: '已关闭' }); }
@@ -235,6 +237,7 @@ export class ScreenVisionController {
   private recorderError: string | null = null;
   private consecutiveErrors = 0;
   private retryAfterMs = 0;
+  private worldEnabled = true;
   private unsubState: (() => void) | null = null;
 
   constructor(
@@ -261,17 +264,57 @@ export class ScreenVisionController {
 
   private loadConfig(): ScreenVisionConfig {
     const def = defaultScreenVisionConfig();
-    if (!existsSync(this.cfgFile)) return def;
-    try {
-      const parsed = JSON.parse(readFileSync(this.cfgFile, 'utf8')) as Partial<ScreenVisionConfig>;
-      return {
-        ...def,
-        ...parsed,
-        sensitivePatterns: sanitizePatterns(parsed.sensitivePatterns),
-      };
-    } catch {
+    const res = readFileSafe(this.cfgFile);
+    if (!res.exists) return def;
+    if (res.readError || res.content === null) {
+      console.warn(`[screen-vision] failed to read ${this.cfgFile}:`, res.readError);
       return def;
     }
+    try {
+      const parsed = JSON.parse(res.content) as Partial<ScreenVisionConfig>;
+      return {
+        screenVisionEnabled: typeof parsed.screenVisionEnabled === 'boolean' ? parsed.screenVisionEnabled : def.screenVisionEnabled,
+        foregroundContextEnabled: typeof parsed.foregroundContextEnabled === 'boolean' ? parsed.foregroundContextEnabled : def.foregroundContextEnabled,
+        rollingVideoEnabled: typeof parsed.rollingVideoEnabled === 'boolean' ? parsed.rollingVideoEnabled : def.rollingVideoEnabled,
+        proactiveAttachVisual: typeof parsed.proactiveAttachVisual === 'boolean' ? parsed.proactiveAttachVisual : def.proactiveAttachVisual,
+        videoDurationSec: clampInt(parsed.videoDurationSec, 10, 30, def.videoDurationSec),
+        videoFps: clampInt(parsed.videoFps, 1, 5, def.videoFps),
+        maxWidth: clampInt(parsed.maxWidth, 640, 1920, def.maxWidth),
+        maxHeight: clampInt(parsed.maxHeight, 360, 1080, def.maxHeight),
+        jpegQuality: clampInt(parsed.jpegQuality, 40, 95, def.jpegQuality),
+        sensitivePatterns: sanitizePatterns(parsed.sensitivePatterns),
+      };
+    } catch (err) {
+      console.warn(`[screen-vision] invalid JSON in ${this.cfgFile}, using defaults:`, err);
+      return def;
+    }
+  }
+
+  /** Tracks whether the owning `world:screen-vision` plugin is active; disabling immediately destroys the recorder. */
+  setWorldEnabled(enabled: boolean): void {
+    this.worldEnabled = enabled;
+    if (!enabled) {
+      this.pausedReason = '屏幕视觉插件已停用';
+      this.lastRecorderKey = '';
+      this.recorderRunning = false;
+      this.recorderError = null;
+      this.consecutiveErrors = 0;
+      this.retryAfterMs = 0;
+      this.transport.configureRecorder({
+        enabled: false,
+        durationSec: this.config.videoDurationSec,
+        fps: this.config.videoFps,
+        maxWidth: this.config.maxWidth,
+        maxHeight: this.config.maxHeight,
+        jpegQuality: this.config.jpegQuality,
+      });
+    } else if (this.pausedReason === '屏幕视觉插件已停用') {
+      this.pausedReason = null;
+    }
+  }
+
+  isWorldEnabled(): boolean {
+    return this.worldEnabled;
   }
 
   getConfig(): ScreenVisionConfig {
@@ -295,7 +338,7 @@ export class ScreenVisionController {
   } {
     return {
       config: this.getConfig(),
-      recorderActive: this.config.rollingVideoEnabled && this.pausedReason === null && !this.recorderError,
+      recorderActive: this.worldEnabled && this.config.rollingVideoEnabled && this.pausedReason === null && !this.recorderError,
       recorderRunning: this.recorderRunning,
       recorderError: this.recorderError,
       pausedReason: this.pausedReason,
@@ -333,6 +376,25 @@ export class ScreenVisionController {
 
   /** Synchronizes background rolling recorder with AFK, privacy, and sensitive-window state. */
   syncRecorderState(opts: { privacyMode: boolean; isAway: boolean; windowInfo: ForegroundWindowInfo }): void {
+    if (!this.worldEnabled) {
+      this.pausedReason = '屏幕视觉插件已停用';
+      if (this.lastRecorderKey !== '' || this.recorderRunning) {
+        this.lastRecorderKey = '';
+        this.recorderRunning = false;
+        this.recorderError = null;
+        this.consecutiveErrors = 0;
+        this.retryAfterMs = 0;
+        this.transport.configureRecorder({
+          enabled: false,
+          durationSec: this.config.videoDurationSec,
+          fps: this.config.videoFps,
+          maxWidth: this.config.maxWidth,
+          maxHeight: this.config.maxHeight,
+          jpegQuality: this.config.jpegQuality,
+        });
+      }
+      return;
+    }
     let reason: string | null = null;
     if (!this.config.rollingVideoEnabled) {
       reason = null;
@@ -392,6 +454,9 @@ export class ScreenVisionController {
     height?: number;
     error?: string;
   }> {
+    if (!this.worldEnabled) {
+      return { ok: false, error: '屏幕视觉插件已停用' };
+    }
     if (!this.config.screenVisionEnabled) {
       return { ok: false, error: '屏幕视觉感知开关未开启' };
     }
@@ -432,6 +497,9 @@ export class ScreenVisionController {
     frames?: Array<{ bytes: Buffer; offsetSec: number }>;
     error?: string;
   }> {
+    if (!this.worldEnabled) {
+      return { ok: false, error: '屏幕视觉插件已停用' };
+    }
     if (!this.config.rollingVideoEnabled) {
       return { ok: false, error: '后台环形录屏开关未开启' };
     }
@@ -492,5 +560,9 @@ export class ScreenVisionController {
 
   flush(): Promise<void> {
     return this.writer.flush();
+  }
+
+  flushStrict(): Promise<void> {
+    return this.writer.flushStrict();
   }
 }

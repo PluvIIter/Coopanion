@@ -3,7 +3,7 @@ name: release
 # Pushing a tag v<version> builds the Windows installer and portable zip (x64 and Arm, both built on the x64 runner),
 # the macOS downloads (Apple silicon and Intel, both built on the Apple silicon runner) and the Linux AppImage and deb,
 # and attaches them to that tag's release. The Windows on Arm build is started once on an Arm runner before anything
-# is published. The portable zips are updated by hand, so they stay out of latest.yml and latest-arm64.yml.
+# is published. Auto-update metadata is intentionally disabled for custom builds.
 # Once the repository has the Steam variable and secrets (docs/STEAM.md), the same tag also builds the Steam
 # version for Windows and uploads it to the Steam branch `staging`; it goes to everyone when set live in Steamworks.
 on:
@@ -21,14 +21,14 @@ jobs:
         include:
           - os: windows-latest
             arch: x64
-            files: dist/Coopanion-Setup-*.exe dist/Coopanion-Setup-*.exe.blockmap dist/latest.yml
+            files: dist/Coopanion-Setup-*.exe
           - os: windows-latest
             arch: x64
             channel: portable
             files: dist/Coopanion-*-win-x64-portable.zip
           - os: windows-latest
             arch: arm64
-            files: dist/Coopanion-Setup-*-arm64.exe dist/Coopanion-Setup-*-arm64.exe.blockmap dist/latest-arm64.yml
+            files: dist/Coopanion-Setup-*-arm64.exe
           - os: windows-latest
             arch: arm64
             channel: portable
@@ -41,7 +41,7 @@ jobs:
             files: dist/Coopanion-*-mac-x64.dmg dist/Coopanion-*-mac-x64.zip
           - os: ubuntu-latest
             arch: x64
-            files: dist/Coopanion-*-linux-x64.AppImage dist/Coopanion-*-linux-x64.deb dist/latest-linux.yml
+            files: dist/Coopanion-*-linux-x64.AppImage dist/Coopanion-*-linux-x64.deb
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -130,7 +130,7 @@ jobs:
           version="${GITHUB_REF_NAME#v}"
           cd release-artifacts
           files=("Coopanion-Setup-${version}.exe" "Coopanion-Setup-${version}-arm64.exe" "Coopanion-${version}-win-x64-portable.zip" "Coopanion-${version}-win-arm64-portable.zip" "Coopanion-${version}-mac-arm64.dmg" "Coopanion-${version}-mac-arm64.zip" "Coopanion-${version}-mac-x64.dmg" "Coopanion-${version}-mac-x64.zip" "Coopanion-${version}-linux-x64.AppImage" "Coopanion-${version}-linux-x64.deb")
-          for file in "${files[@]}" latest.yml latest-arm64.yml latest-linux.yml; do test -s "$file"; done
+          for file in "${files[@]}"; do test -s "$file"; done
           sha256sum "${files[@]}" > SHA256SUMS.txt
           cd ..
           notes="docs/releases/${GITHUB_REF_NAME}.md"

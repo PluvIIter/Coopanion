@@ -468,7 +468,7 @@ export class AuxiliaryModelClient {
         tier,
         messages: [{ role: 'user', content: 'Reply with OK.' }],
         maxCompletionTokens: 512,
-        thinking: false,
+        thinking: ep.thinking,
         timeoutMs,
       }, { updateBreaker: !isDraftProbe, diagnostic: true });
       const ok = !!res && res.text.trim().length > 0;

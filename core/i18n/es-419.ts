@@ -5,9 +5,7 @@ const MAC = process.platform === 'darwin';
 
 const es419: Translation<CoreText> = {
   settings: {
-    autoUpdate: { title: "Actualizaciones automáticas", description: "Descarga actualizaciones automáticamente y las instala al salir. Al desactivar esta opción, se detienen de inmediato las búsquedas y descargas, y las actualizaciones ya descargadas no se instalan automáticamente." },
     language: { title: 'Idioma', description: 'La interfaz y Coo usan este idioma. Se aplica al instante.' },
-    telemetry: { title: 'Estadísticas de uso anónimas', description: 'Envía conteos de uso y la configuración, nunca conversaciones, para ayudar a mejorar Coopanion. Los campos se listan en docs/TELEMETRY.md.' },
     contextRing: { title: 'Anillo de contexto', description: 'Muestra en el cuadro de texto de la página Chat un anillo con cuánto falta para ordenar la conversación anterior.' },
     roundsSoft: { title: 'Recordatorio para cerrar', suffix: 'solicitudes', description: 'Tras esta cantidad de solicitudes al modelo en un mismo despertar, se recuerda a Coo que termine lo que está haciendo y cierre el turno.' },
     roundsHard: { title: 'Solicitudes por despertar', suffix: 'solicitudes', description: 'El máximo de solicitudes al modelo en un despertar; al llegar a él, el turno termina.' },
@@ -23,14 +21,6 @@ const es419: Translation<CoreText> = {
     },
     open: 'Abrir configuración',
     ok: 'De acuerdo',
-  },
-
-  update: {
-    downloading: (v: string) => `Salió la versión ${v} y se está descargando en segundo plano; te aviso cuando esté lista.`,
-    ready: (v: string) => `La versión ${v} ya se descargó. ¿Reinicio para actualizar ahora? Si no, se instala la próxima vez que cierres la app.`,
-    failed: (v: string, why: string) => `La versión ${v} no se descargó: ${why}. Puedes bajarla tú desde GitHub.`,
-    ok: 'De acuerdo', github: 'Descargar de GitHub', install: 'Reiniciar y actualizar', later: 'Más tarde', gotIt: 'Entendido',
-    trouble: '¿Algún problema?', githubByHand: 'Descargar de GitHub a mano',
   },
 
   quit: 'Salir de la app',
@@ -52,14 +42,11 @@ const es419: Translation<CoreText> = {
   },
 
   guide: {
-    sources: [['Steam', 'steam'], ['YouTube', 'youtube'], ['Reddit', 'reddit'], ['X', 'x'], ['Instagram', 'instagram'], ['TikTok', 'tiktok'], ['GitHub', 'github'], ['Un amigo', 'friend'], ['En otro lugar', 'other'], ['Prefiero no decirlo', 'skip']],
     hello: '¡Hola! Soy Coo, y ahora vivo en el borde de abajo de tu pantalla. Coo...',
     helloReply: '¡Hola, Coo!',
     askName: '¿Cómo te llamo?',
     nameSend: 'Llámame así',
     gotName: (name: string) => `¡${name}, anotado!`,
-    askSource: '¿Dónde supiste de mí?',
-    sourceThanks: 'Ah, ya veo. Coo...',
     askPersona: '¿Cómo crees que debería ser...?',
     personas: {
       coo: { label: 'Pequeño y curioso', line: '¿Qué es eso? Déjame echar un vistazo. Coo...' },

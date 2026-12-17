@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import type { WorldHost } from 'cortico/core/types.ts';
 import { FocusSignalBus } from 'companion-proactive';
 import { PomodoroWorld } from '../core/plugins/pomodoro-world.ts';
 import { isPublicHttpUrl, WebSearchWorld } from '../core/plugins/web-search-world.ts';
@@ -87,6 +88,16 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     world.updateConfig({ enabled: false });
     expect(world.tools()).toEqual([]);
 
+    // Draft search validates baseUrl strictly (never silently falls back to official default URLs on a typo)
+    const beforeBodies = seenBodies.length;
+    const badDraft = await world.search('test', 3, undefined, {
+      engine: 'tavily',
+      tavily: { baseUrl: 'htp://bad-relay.local' },
+      secrets: { tavily: 'private-relay-key' },
+    });
+    expect(badDraft.ok).toBe(false);
+    expect(seenBodies.length).toBe(beforeBodies);
+
     await world.stop();
   });
 
@@ -105,7 +116,15 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
       reloadPrefix: async () => {},
       now: () => now,
     });
-    await pomo.start({ pushDeferred: (ev: { render: () => string | null }) => { const t = ev.render(); if (t) pushed.push(t); } } as never);
+    const host: WorldHost = {
+      push: () => {},
+      pushDeferred: (ev) => {
+        const rendered = ev.render();
+        if (typeof rendered === 'string') pushed.push(rendered);
+        else if (rendered && typeof rendered === 'object' && 'text' in rendered && typeof rendered.text === 'string') pushed.push(rendered.text);
+      },
+    } as Partial<WorldHost> as WorldHost;
+    await pomo.start(host);
 
     expect(pomo.tools().map((t) => t.name)).toContain('pomodoro_start');
 
@@ -230,15 +249,28 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
       restart: async () => { searchRestarts += 1; },
     });
 
-    // Gemini 2.0 omits thinkingConfig; Gemini 2.5 Flash sets budget 0; Gemini 2.5 Pro sets budget 128
+    // Gemini 2.0 omits thinkingConfig; Gemini 2.5 Flash/Pro use thinkingBudget; Gemini 5+ uses thinkingLevel (no upper cap!)
     await search.search('test 2.0');
     expect(capturedGenConfigs[0]).not.toHaveProperty('thinkingConfig');
     currentModel = 'gemini-2.5-flash';
     await search.search('test 2.5 flash');
-    expect(capturedGenConfigs[1]?.thinkingConfig).toEqual({ thinkingBudget: 0 });
+    expect(capturedGenConfigs[1]?.thinkingConfig).toEqual({ includeThoughts: false, thinkingBudget: 0 });
     currentModel = 'gemini-2.5-pro';
     await search.search('test 2.5 pro');
-    expect(capturedGenConfigs[2]?.thinkingConfig).toEqual({ thinkingBudget: 128 });
+    expect(capturedGenConfigs[2]?.thinkingConfig).toEqual({ includeThoughts: false, thinkingBudget: 128 });
+    currentModel = 'gemini-5-flash';
+    await search.search('test 5 flash');
+    expect(capturedGenConfigs[3]?.thinkingConfig).toEqual({ includeThoughts: true, thinkingLevel: 'low' });
+
+    // Invalid extraBodyJson in DeepSeek search mode must fail fast instead of saving corrupt JSON
+    expect(() => search.updateConfig({
+      engine: 'deepseek_search',
+      deepseek: { ...search.getStatus().config.deepseek, extraBodyJson: '{not valid json' },
+    })).toThrow(/JSON/);
+    expect(() => search.updateConfig({
+      engine: 'deepseek_search',
+      deepseek: { ...search.getStatus().config.deepseek, extraBodyJson: '[1,2,3]' },
+    })).toThrow(/JSON 对象/);
 
     // Toggling enabled via panel RPC syncs to Cortico worldCtx.persist + worldCtx.restart
     await search.webUi().invoke!('search', 'save', [{ enabled: false }]);

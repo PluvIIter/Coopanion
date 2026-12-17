@@ -5,9 +5,6 @@
  *
  * window.coopanionWindow supplies the platform, sends the page palette to the native window controls and,
  * in a packaged app, reads and sets the start at login.
- *
- * In a build that updates itself (app/updater.cjs), the page also gets `window.coopanionUpdate`: the
- * updater's last step and its later ones, which the version line shows (console/features/release.ts).
  */
 const { contextBridge, ipcRenderer } = require('electron');
 
@@ -25,14 +22,3 @@ contextBridge.exposeInMainWorld('coopanionWindow', {
 try {
   localStorage.setItem('cortico.console.language', ipcRenderer.sendSync('settings:language'));
 } catch { /* a page without storage (the starting page) */ }
-
-if (ipcRenderer.sendSync('settings:update').auto) {
-  contextBridge.exposeInMainWorld('coopanionUpdate', {
-    step: () => ipcRenderer.sendSync('settings:update').step,
-    onStep: (listener) => {
-      const handler = (_e, step) => listener(step);
-      ipcRenderer.on('settings:update', handler);
-      return () => ipcRenderer.removeListener('settings:update', handler);
-    },
-  });
-}

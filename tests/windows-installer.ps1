@@ -56,7 +56,7 @@ try {
     Set-Content -LiteralPath "$data\memory.txt" -Value 'user data'
     Set-Content -LiteralPath "$install\notes.txt" -Value 'user file'
     Set-Content -LiteralPath "$deployment\deployment.json" -Value '{"bot":"cormini"}'
-    Set-Content -LiteralPath "$deployment\config.json" -Value '{"companion":{"telemetry":false,"autoUpdate":false}}'
+    Set-Content -LiteralPath "$deployment\config.json" -Value '{"companion":{}}'
     Set-Content -LiteralPath "$resources\partial.txt" -Value 'partial payload'
     Set-Content -LiteralPath "$install\icudtl.dat" -Value 'partial payload'
     if ((Test-Path $installKey) -or (Test-Path $uninstallKey) -or (Test-Path -LiteralPath $exe)) {

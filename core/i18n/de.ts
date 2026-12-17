@@ -5,9 +5,7 @@ const MAC = process.platform === 'darwin';
 
 const de: Translation<CoreText> = {
   settings: {
-    autoUpdate: { title: "Automatische Updates", description: "Updates werden automatisch heruntergeladen und beim Beenden installiert. Ausschalten stoppt sofort die Suche und Downloads und verhindert die automatische Installation bereits heruntergeladener Updates." },
     language: { title: 'Sprache', description: 'Die Oberfläche und Coo verwenden diese Sprache. Gilt sofort.' },
-    telemetry: { title: 'Anonyme Nutzungsstatistik', description: 'Sendet Nutzungszahlen und Einstellungen, nie Unterhaltungen, um Coopanion zu verbessern. Die Felder stehen in docs/TELEMETRY.md.' },
     contextRing: { title: 'Kontextring', description: 'Zeigt im Eingabefeld der Chat-Seite einen Ring, wie weit es noch ist, bis das frühere Gespräch aufgeräumt wird.' },
     roundsSoft: { title: 'Abschluss-Erinnerung', suffix: 'Anfragen', description: 'Nach so vielen Modellanfragen in einem Aufwachen wird Coo erinnert, das Laufende abzuschließen und die Runde zu beenden.' },
     roundsHard: { title: 'Anfragen pro Aufwachen', suffix: 'Anfragen', description: 'Höchstzahl der Modellanfragen in einem Aufwachen; ist sie erreicht, endet die Runde.' },
@@ -23,14 +21,6 @@ const de: Translation<CoreText> = {
     },
     open: 'Einstellungen öffnen',
     ok: 'OK',
-  },
-
-  update: {
-    downloading: (v: string) => `Version ${v} ist da und wird im Hintergrund heruntergeladen; ich sag dir Bescheid, wenn sie bereit ist.`,
-    ready: (v: string) => `Version ${v} ist heruntergeladen. Jetzt neu starten und aktualisieren? Sonst wird sie installiert, wenn du die App das nächste Mal beendest.`,
-    failed: (v: string, why: string) => `Version ${v} wurde nicht heruntergeladen: ${why}. Du kannst sie selbst von GitHub holen.`,
-    ok: 'OK', github: 'Von GitHub herunterladen', install: 'Neu starten und aktualisieren', later: 'Später', gotIt: 'OK',
-    trouble: 'Probleme?', githubByHand: 'Manuell von GitHub herunterladen',
   },
 
   quit: 'App beenden',
@@ -52,14 +42,11 @@ const de: Translation<CoreText> = {
   },
 
   guide: {
-    sources: [['Steam', 'steam'], ['YouTube', 'youtube'], ['Reddit', 'reddit'], ['X', 'x'], ['Instagram', 'instagram'], ['TikTok', 'tiktok'], ['GitHub', 'github'], ['Freunde', 'friend'], ['Woanders', 'other'], ['Sag ich lieber nicht', 'skip']],
     hello: 'Hi! Ich bin Coo und wohne jetzt unten am Rand deines Bildschirms. Coo...',
     helloReply: 'Hi, Coo!',
     askName: 'Wie soll ich dich nennen?',
     nameSend: 'Nenn mich so',
     gotName: (name: string) => `${name}, gemerkt!`,
-    askSource: 'Wie hast du von mir erfahren?',
-    sourceThanks: 'Ach so. Coo...',
     askPersona: 'Was meinst du, wie soll ich sein...',
     personas: {
       coo: { label: 'Klein und neugierig', line: 'Was ist das? Ich schau mal nach. Coo...' },

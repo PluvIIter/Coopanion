@@ -8,13 +8,5 @@ export const S: Partial<typeof en> = {
   clearing: "Neues Gespräch wird gestartet…",
   cleared: "Neues Gespräch gestartet",
   // release.ts
-  updateShort: (version: string) => `v${version} verfügbar`,
-  updateDownloadingShort: (version: string) => `v${version} wird geladen`,
-  updateReadyShort: (version: string) => `v${version} bereit`,
-  updateFailedShort: (version: string) => `v${version} herunterladen`,
   repoHint: 'Das Coopanion-Projekt auf GitHub öffnen',
-  update: (latest: string) => `Coopanion ${latest} ist da: Update herunterladen`,
-  updateDownloading: (version: string) => `Coopanion ${version} wird im Hintergrund heruntergeladen`,
-  updateReady: (version: string) => `Coopanion ${version} ist heruntergeladen und wird beim Beenden installiert`,
-  updateFailed: (version: string) => `Coopanion ${version} wurde nicht heruntergeladen: manuell herunterladen`,
 };

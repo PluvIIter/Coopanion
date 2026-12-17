@@ -42,6 +42,7 @@ export {
   atomicWriteFile,
   atomicWriteFileAsync,
   FileWriteQueue,
+  readFileSafe,
   type AtomicWriteOptions,
 } from './fs-utils.ts';
 

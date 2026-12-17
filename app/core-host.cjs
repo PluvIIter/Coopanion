@@ -10,17 +10,15 @@
  * (`companion:ports-busy`), which a restart would meet again and so is not restarted, and one
  * before `companion:ready` with ERR_MODULE_NOT_FOUND on stderr, which waits longer each time (MISSING_MODULE_DELAYS_MS).
  * A child that exits unasked before it is ready leaves the app's arguments, its parent PID and whether the entry
- * and tsx are on disk in the log. A start after the host gave up (`failed`) begins with a full budget. The next
- * child started after an unexpected exit gets its exit code or signal in `COOPANION_CORE_EXIT`, for
- * the usage statistics. The child asks for the system proxy per host as its requests go out (`companion:proxy`,
+ * and tsx are on disk in the log. A start after the host gave up (`failed`) begins with a full budget. The child asks for
+ * the system proxy per host as its requests go out (`companion:proxy`,
  * answered by lookupProxy), unless the environment has proxy variables of its own.
  *
  * Events: `ready` ({ port, keyMissing, language }), `language` (the app language after a change),
  * `state` (the state, and for an unexpected exit `{ kind: 'restarting', code }` or, once it stops
  * retrying, `{ kind: 'failed', times, code, logFile }`, or `{ kind: 'incomplete', logFile }` when the exits were
  * ERR_MODULE_NOT_FOUND and the entry or tsx is still missing, for a lock held elsewhere `{ kind: 'locked', pid, file }`, or for
- * the console ports `{ kind: 'ports-busy', from, to }`), and the Core's requests `open`, `hide`,
- * `quit`, `update-install`, `releases` and `auto-update` (the saved boolean preference).
+ * the console ports `{ kind: 'ports-busy', from, to }`), and the Core's requests `open`, `hide`, `quit` and `browse`.
  */
 const { fork } = require('node:child_process');
 const { coreEnvironment, lookupProxy, proxySource } = require('./core-env.cjs');
@@ -77,8 +75,6 @@ class CoreHost extends EventEmitter {
      * directory's lock (`companion:locked`, its PID and the lock file), or every console port is taken (`companion:ports-busy`).
      */
     this.blocked = null;
-    /** Exit code or signal of the last child that exited unasked, not yet handed to a new one. */
-    this.unexpectedExit = null;
     /** core.log while a child writes to it. */
     this.log = null;
     this.state = 'stopped';
@@ -101,7 +97,6 @@ class CoreHost extends EventEmitter {
       env: coreEnvironment({ ...this.opts.env }),
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
-    this.unexpectedExit = null;
     child.stdout.pipe(log, { end: false });
     child.stderr.pipe(log, { end: false });
     let missingModule = false;
@@ -133,12 +128,20 @@ class CoreHost extends EventEmitter {
       } else if (msg?.type === 'companion:vision-screenshot' && this.opts.vision) {
         void this.opts.vision.captureScreenshot(msg).then((res) => {
           try { child.send({ type: 'companion:vision-screenshot', id: msg.id, ...res }); } catch { /* channel closing */ }
+        }).catch((err) => {
+          const error = err instanceof Error ? err.message : String(err);
+          try { child.send({ type: 'companion:vision-screenshot', id: msg.id, ok: false, error }); } catch { /* channel closing */ }
         });
       } else if (msg?.type === 'companion:vision-recorder' && this.opts.vision) {
-        void this.opts.vision.configureRecorder(msg.config);
+        void this.opts.vision.configureRecorder(msg.config).catch((err) => {
+          this.warn(`vision configureRecorder failed: ${err instanceof Error ? err.message : String(err)}`);
+        });
       } else if (msg?.type === 'companion:vision-clip' && this.opts.vision) {
         void this.opts.vision.captureClip(msg).then((res) => {
           try { child.send({ type: 'companion:vision-clip', id: msg.id, ...res }); } catch { /* channel closing */ }
+        }).catch((err) => {
+          const error = err instanceof Error ? err.message : String(err);
+          try { child.send({ type: 'companion:vision-clip', id: msg.id, ok: false, error }); } catch { /* channel closing */ }
         });
       } else if (msg?.type === 'companion:tts-chunk' && this.opts.tts) {
         this.opts.tts.enqueueChunk(msg);
@@ -149,8 +152,6 @@ class CoreHost extends EventEmitter {
         this.opts.tts.reset();
       } else if (msg?.type === 'companion:language') {
         this.emit('language', msg.language);
-      } else if (msg?.type === 'companion:auto-update' && typeof msg.enabled === 'boolean') {
-        this.emit('auto-update', msg.enabled);
       } else if (msg?.type === 'cortico:ready') {
         this.dataDir = msg.dataDir;
       } else if (msg?.type === 'companion:locked') {
@@ -171,10 +172,6 @@ class CoreHost extends EventEmitter {
         this.emit('click-through', msg.on);
       } else if (msg?.type === 'companion:quit') {
         this.emit('quit');
-      } else if (msg?.type === 'companion:update-install') {
-        this.emit('update-install');
-      } else if (msg?.type === 'companion:releases') {
-        this.emit('releases');
       } else if (msg?.type === 'companion:browse' && typeof msg.url === 'string') {
         this.emit('browse', msg.url);
       }
@@ -210,7 +207,6 @@ class CoreHost extends EventEmitter {
         this.emit('state', this.state, blocked);
         return;
       }
-      this.unexpectedExit = code ?? signal;
       if (startFailed && missingModule) {
         if (this.missingModuleExits < MISSING_MODULE_DELAYS_MS.length) {
           const delay = MISSING_MODULE_DELAYS_MS[this.missingModuleExits++];

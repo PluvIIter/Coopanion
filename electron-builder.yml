@@ -20,13 +20,6 @@ npmRebuild: false
 nodeGypRebuild: false
 files:
   - "**/*"
-# where app/updater.cjs looks for releases; with --publish never this only writes latest.yml (latest-arm64.yml
-# for Windows on Arm, scripts/pack.ts) and latest-linux.yml next to the installers (and app-update.yml into the
-# app), which the release workflow uploads
-publish:
-  provider: github
-  owner: Pal-AI-Lab
-  repo: Coopanion
 win:
   # x64 or arm64, whichever scripts/pack.ts asks for
   target:

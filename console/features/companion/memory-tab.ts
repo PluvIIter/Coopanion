@@ -79,14 +79,18 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
 
   const statusLine = ui.msgline('');
 
-  const callAction = async (action: Record<string, unknown>, lockEls: Array<{ disabled: boolean }> = []): Promise<boolean> => {
+  const callAction = async (
+    action: Record<string, unknown>,
+    lockEls: Array<{ disabled: boolean }> = [],
+    renderOpts?: { forcePersona?: boolean; forceFacts?: boolean },
+  ): Promise<boolean> => {
     inFlightActions += 1;
     try {
       const next = await runLocked(ui, lockEls, () =>
         invokePanel<MemoryWorkshopSnapshot>(BRAIN_PAGE, 'memory', 'action', [action], opts),
       );
       if (signal.aborted) return false;
-      applySnapshot(next, true);
+      applySnapshot(next, true, renderOpts);
       return true;
     } catch (err) {
       if (!signal.aborted) {
@@ -186,6 +190,47 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     contraRow,
   );
 
+  /* ---------- 1.5 Tuning Sheet (Folded, Auto-Save) ---------- */
+  const tuningSheet = ui.foldSheet('companion-memory-tuning', {
+    title: '提取与召回节奏',
+    desc: '调整后台记忆提取、反思归纳与被动召回的触发频率；修改后按回车或移开焦点自动保存。',
+  });
+  const doc = ctx.root.ownerDocument;
+  const makeTuningRow = (
+    label: string,
+    key: 'extractEveryUserTurns' | 'synthesisMinFacts' | 'passiveCooldownTurns',
+    min: number,
+    max: number,
+    unit: string,
+    hint: string,
+  ) => {
+    const inp = ui.input({ type: 'number' });
+    inp.min = String(min);
+    inp.max = String(max);
+    inp.step = '1';
+    inp.addEventListener('change', () => {
+      const n = Math.round(Number(inp.value));
+      if (!inp.value.trim() || !Number.isFinite(n) || n < min || n > max) {
+        inp.value = inp.dataset.saved ?? '';
+        ui.toast(`${label}须在 ${min}–${max} 之间`, 'bad');
+        return;
+      }
+      inp.value = String(n);
+      if (inp.value === inp.dataset.saved) return;
+      void callAction({ type: 'setConfig', patch: { [key]: n } }).then((ok) => {
+        if (ok && !signal.aborted) inp.dataset.saved = String(n);
+      });
+    }, { signal });
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); }, { signal });
+    const box = ui.h('div', 'companion-rangebox');
+    box.append(inp, ui.h('span', 'companion-rangeval', unit));
+    return { el: row(label, box, hint), inp };
+  };
+  const extractRow = makeTuningRow('提取间隔', 'extractEveryUserTurns', 1, 20, '轮用户发言', '累计多少轮用户消息后在后台提炼一批原子事实。');
+  const synthRow = makeTuningRow('归纳阈值', 'synthesisMinFacts', 2, 30, '条原子事实', '未归纳原子事实达到该数量时尝试归纳相处反思。');
+  const passiveCoolRow = makeTuningRow('被动召回冷却', 'passiveCooldownTurns', 1, 20, '轮对话', '同一条记忆被静默召回后间隔多少轮才允许再次浮现。');
+  tuningSheet.body.append(extractRow.el, synthRow.el, passiveCoolRow.el);
+
   /* ---------- 2. Persona (FoldSheet, defaultOpen: true) ---------- */
   const personaSheet = ui.foldSheet('companion-memory-persona', {
     title: '长期沉淀印象',
@@ -261,7 +306,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
   const factPager = ui.h('div', 'companion-pager');
   factSheet.body.append(factToolbar, factList, factPager);
 
-  wrap.append(mainSheet.el, personaSheet.el, reflSheet.el, factSheet.el);
+  wrap.append(mainSheet.el, tuningSheet.el, personaSheet.el, reflSheet.el, factSheet.el);
 
   /* ---------- Renderers ---------- */
   function renderPager(
@@ -300,7 +345,9 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     timesNote.textContent = `反思归纳：${fmtTime(s.lastSynthesisAt)} · 反驳巡检：${fmtTime(s.lastRebuttalScanAt)} · 每周自省：${fmtTime(s.lastIntrospectionAt)}`;
     personaSheet.note.textContent = `${snap.persona.length} 条`;
     reflSheet.note.textContent = `${snap.reflections.length} 条`;
-    factSheet.note.textContent = `${snap.facts.length} 条`;
+    factSheet.note.textContent = s.activeFacts > snap.facts.length
+      ? `显示前 ${snap.facts.length} / 共 ${s.activeFacts} 条`
+      : `${snap.facts.length} 条`;
   }
 
   function renderPinned(): void {
@@ -410,7 +457,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
           onClick: () => {
             const nextText = input.value.trim();
             if (!nextText) return;
-            void callAction({ type: 'editPersona', id: entry.id, text: nextText }, [saveBtn, input]).then((ok) => {
+            void callAction({ type: 'editPersona', id: entry.id, text: nextText }, [saveBtn, input], { forcePersona: true }).then((ok) => {
               if (ok && !signal.aborted) {
                 editingPersonaId = null;
                 ui.toast('已更新长期印象（旧版已留存）', 'ok');
@@ -555,7 +602,7 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
           onClick: () => {
             const nextText = input.value.trim();
             if (!nextText) return;
-            void callAction({ type: 'editFact', id: f.id, text: nextText }, [saveBtn, input]).then((ok) => {
+            void callAction({ type: 'editFact', id: f.id, text: nextText }, [saveBtn, input], { forceFacts: true }).then((ok) => {
               if (ok && !signal.aborted) {
                 editingFactId = null;
                 ui.toast('已修正原子事实', 'ok');
@@ -604,7 +651,11 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     }
   }
 
-  function applySnapshot(next: MemoryWorkshopSnapshot, forceRender = false): void {
+  function applySnapshot(
+    next: MemoryWorkshopSnapshot,
+    forceRender = false,
+    renderOpts?: { forcePersona?: boolean; forceFacts?: boolean },
+  ): void {
     const digest = JSON.stringify(next);
     if (!forceRender && digest === lastSnapDigest) return;
     lastSnapDigest = digest;
@@ -612,13 +663,20 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
     memEnabled.setChecked(next.config.enabled);
     memPowerful.setChecked(next.config.powerfulMemory);
     memPassive.setChecked(next.config.passiveTurnRecall);
+    const setNum = (inp: HTMLInputElement, val: number) => {
+      inp.dataset.saved = String(val);
+      if (doc.activeElement !== inp) inp.value = String(val);
+    };
+    setNum(extractRow.inp, next.config.extractEveryUserTurns);
+    setNum(synthRow.inp, next.config.synthesisMinFacts);
+    setNum(passiveCoolRow.inp, next.config.passiveCooldownTurns);
     if (editingPersonaId && !next.persona.some((e) => e.id === editingPersonaId)) editingPersonaId = null;
     if (editingFactId && !next.facts.some((f) => f.id === editingFactId)) editingFactId = null;
     renderStats();
     renderPinned();
-    if (forceRender || !editingPersonaId) renderPersona();
+    if (!editingPersonaId || renderOpts?.forcePersona) renderPersona();
     renderReflections();
-    if (forceRender || !editingFactId) renderFacts();
+    if (!editingFactId || renderOpts?.forceFacts) renderFacts();
     renderContradictions();
   }
 
@@ -628,9 +686,18 @@ export function buildMemoryTab(ctx: PageContext, row: RowBuilder): MemoryTabHand
       if (inFlightActions > 0) return;
       try {
         const next = await invokePanel<MemoryWorkshopSnapshot>(BRAIN_PAGE, 'memory', 'snapshot', [], opts);
-        if (!signal.aborted && inFlightActions === 0) applySnapshot(next);
+        if (!signal.aborted && inFlightActions === 0) {
+          if (statusLine.classList.contains('bad')) {
+            statusLine.classList.remove('bad');
+            statusLine.textContent = '';
+          }
+          applySnapshot(next);
+        }
       } catch (err) {
         if (!signal.aborted) {
+          lastSnapDigest = '';
+          statusPill.textContent = '加载失败';
+          statusPill.className = 'pill off';
           statusLine.classList.add('bad');
           statusLine.textContent = `记忆加载失败：${errText(err)}`;
         }

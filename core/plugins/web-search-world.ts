@@ -12,12 +12,13 @@
  *   3. `tavily` | `bocha` | `searxng`: standard search engine APIs.
  * - API keys are stored in `<deployDir>/.env.companion` (mode 0600 on POSIX), never in JSON config files.
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldContext, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import { CompanionEnvStore, FileWriteQueue, stripThinkingBlocks, truncateToTokens } from 'companion-runtime';
+import { geminiThinkingConfig } from 'cortico-provider-coo';
+import { CompanionEnvStore, FileWriteQueue, readFileSafe, stripThinkingBlocks, truncateToTokens } from 'companion-runtime';
 
 export const WEB_SEARCH_WORLD_ID = 'web-search';
 
@@ -188,13 +189,24 @@ function stripModelsPrefix(model: string): string {
   return model.trim().replace(/^models\//i, '');
 }
 
-/** Returns `thinkingConfig` ONLY for Gemini 2.5 / 3 / 4 thinking-capable models (omitted for 2.0 / 1.5 models which reject it with 400). */
-function geminiSearchThinkingConfig(model: string): Record<string, unknown> | undefined {
-  const bare = stripModelsPrefix(model);
-  if (/(?:^|\/)gemini-2\.5-pro/i.test(bare)) return { thinkingBudget: 128 };
-  if (/(?:^|\/)gemini-2\.5/i.test(bare)) return { thinkingBudget: 0 };
-  if (/(?:^|\/)gemini-[34]/i.test(bare)) return { thinkingLevel: 'low' };
-  return undefined;
+function validateExtraBodyJson(raw: string, strict: boolean): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      if (strict) throw new Error('扩展请求体必须是合法的 JSON 对象（例如 {"search_options": {}}）');
+      return '';
+    }
+    return trimmed;
+  } catch (err) {
+    if (strict) {
+      throw err instanceof Error && err.message.startsWith('扩展请求体')
+        ? err
+        : new Error('扩展请求体不是合法的 JSON 格式，请检查引号与括号');
+    }
+    return '';
+  }
 }
 
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
@@ -322,33 +334,48 @@ export class WebSearchWorld implements World {
 
   private loadConfig(): WebSearchConfig {
     const def = defaultWebSearchConfig();
-    if (!existsSync(this.cfgFile)) return def;
     try {
-      const parsed = JSON.parse(readFileSync(this.cfgFile, 'utf8')) as Partial<WebSearchConfig>;
+      const res = readFileSafe(this.cfgFile);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return def;
+      const parsed = JSON.parse(res.content) as Partial<WebSearchConfig>;
       return {
-        ...def,
-        ...parsed,
+        enabled: typeof parsed.enabled === 'boolean' ? parsed.enabled : def.enabled,
         engine: parsed.engine && VALID_ENGINES.has(parsed.engine) ? parsed.engine : def.engine,
         maxResults: Math.max(1, Math.min(10, Math.round(Number(parsed.maxResults) || def.maxResults))),
         gemini: {
-          ...def.gemini,
-          ...(parsed.gemini ?? {}),
+          usePrimaryEndpoint: typeof parsed.gemini?.usePrimaryEndpoint === 'boolean'
+            ? parsed.gemini.usePrimaryEndpoint
+            : def.gemini.usePrimaryEndpoint,
           baseUrl: sanitizeHttpUrl(parsed.gemini?.baseUrl, def.gemini.baseUrl, false),
+          model: typeof parsed.gemini?.model === 'string' && parsed.gemini.model.trim()
+            ? parsed.gemini.model.trim()
+            : def.gemini.model,
+          enableUrlContext: typeof parsed.gemini?.enableUrlContext === 'boolean'
+            ? parsed.gemini.enableUrlContext
+            : def.gemini.enableUrlContext,
         },
         deepseek: {
-          ...def.deepseek,
-          ...(parsed.deepseek ?? {}),
+          usePrimaryEndpoint: typeof parsed.deepseek?.usePrimaryEndpoint === 'boolean'
+            ? parsed.deepseek.usePrimaryEndpoint
+            : def.deepseek.usePrimaryEndpoint,
           baseUrl: sanitizeHttpUrl(parsed.deepseek?.baseUrl, def.deepseek.baseUrl, false),
+          model: typeof parsed.deepseek?.model === 'string' && parsed.deepseek.model.trim()
+            ? parsed.deepseek.model.trim()
+            : def.deepseek.model,
           searchMode: parsed.deepseek?.searchMode && VALID_DS_MODES.has(parsed.deepseek.searchMode)
             ? parsed.deepseek.searchMode
             : def.deepseek.searchMode,
-          extraBodyJson: typeof parsed.deepseek?.extraBodyJson === 'string' ? parsed.deepseek.extraBodyJson.trim() : '',
+          extraBodyJson: typeof parsed.deepseek?.extraBodyJson === 'string'
+            ? validateExtraBodyJson(parsed.deepseek.extraBodyJson, false)
+            : '',
         },
         tavily: { baseUrl: sanitizeHttpUrl(parsed.tavily?.baseUrl, def.tavily.baseUrl, false) },
         bocha: { baseUrl: sanitizeHttpUrl(parsed.bocha?.baseUrl, def.bocha.baseUrl, false) },
         searxng: { baseUrl: sanitizeHttpUrl(parsed.searxng?.baseUrl, '', true) },
       };
-    } catch {
+    } catch (err) {
+      console.warn('[web-search] failed to load plugins/web-search.json; using defaults:', err instanceof Error ? err.message : String(err));
       return def;
     }
   }
@@ -403,7 +430,7 @@ export class WebSearchWorld implements World {
           ? patch.deepseek.searchMode
           : base.deepseek.searchMode,
         extraBodyJson: typeof patch.deepseek?.extraBodyJson === 'string'
-          ? patch.deepseek.extraBodyJson.trim()
+          ? validateExtraBodyJson(patch.deepseek.extraBodyJson, strict && targetEngine === 'deepseek_search')
           : (base.deepseek.extraBodyJson ?? ''),
       },
       tavily: {
@@ -442,16 +469,31 @@ export class WebSearchWorld implements World {
     };
   }
 
-  updateConfig(patch: WebSearchConfigPatch): { status: WebSearchStatusView; toolsChanged: boolean } {
+  updateConfig(
+    patch: WebSearchConfigPatch,
+    opts?: { deferWorldPersist?: boolean },
+  ): { status: WebSearchStatusView; toolsChanged: boolean; pendingWorldEnabled?: boolean } {
     const prevEnabled = this.isEnabled();
     const next = this.mergeConfig(this.config, patch, true);
     if (patch.secrets) this.updateSecrets(patch.secrets);
     this.config = next;
+    let pendingWorldEnabled: boolean | undefined;
     if (typeof patch.enabled === 'boolean' && this.worldCtx && patch.enabled !== this.worldCtx.cfg.enabled) {
-      this.worldCtx.persist({ enabled: patch.enabled });
+      if (opts?.deferWorldPersist) {
+        pendingWorldEnabled = patch.enabled;
+      } else {
+        this.worldCtx.persist({ enabled: patch.enabled });
+      }
     }
-    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
-    return { status: this.getStatus(), toolsChanged: prevEnabled !== this.isEnabled() };
+    // Single source of truth for `enabled`: when managed by Cortico World config, do not persist a shadow copy in plugins/web-search.json
+    const diskPayload = this.worldCtx
+      ? (({ enabled: _omit, ...rest }) => rest)(next)
+      : next;
+    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(diskPayload, null, 2)}\n`).catch((err) => {
+      console.warn('[web-search] failed to write plugins/web-search.json:', err instanceof Error ? err.message : String(err));
+    });
+    const nextEnabled = pendingWorldEnabled !== undefined ? pendingWorldEnabled : this.isEnabled();
+    return { status: this.getStatus(), toolsChanged: prevEnabled !== nextEnabled, pendingWorldEnabled };
   }
 
   private resolveGeminiCreds(cfg = this.config, draftSecrets?: WebSearchConfigPatch['secrets']): ProviderCredentialSnapshot | null {
@@ -487,12 +529,12 @@ export class WebSearchWorld implements World {
   ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
     const q = query.trim();
     if (!q) return { ok: false, text: '搜索关键词不能为空', sources: [] };
-    const cfg = draft ? this.mergeConfig(this.config, draft) : this.config;
     const limit = Math.max(1, Math.min(10, Math.round(maxResults)));
     const timeoutSig = AbortSignal.timeout(22_000);
     const sig = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
 
     try {
+      const cfg = draft ? this.mergeConfig(this.config, draft, true) : this.config;
       switch (cfg.engine) {
         case 'gemini_google':
           return await this.searchGeminiGoogle(q, limit, sig, cfg, draft?.secrets);
@@ -524,7 +566,7 @@ export class WebSearchWorld implements World {
     }
     const modelId = stripModelsPrefix(creds.model);
     const url = `${creds.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(modelId)}:generateContent`;
-    const thinking = geminiSearchThinkingConfig(modelId);
+    const thinking = geminiThinkingConfig({ model: modelId, thinking: false });
     const body = {
       contents: [{
         role: 'user',
@@ -613,7 +655,7 @@ export class WebSearchWorld implements World {
         const extra = JSON.parse(cfg.deepseek.extraBodyJson) as unknown;
         if (extra && typeof extra === 'object' && !Array.isArray(extra)) {
           for (const [k, v] of Object.entries(extra as Record<string, unknown>)) {
-            if (k === 'temperature' || k === 'messages' || k === 'model') continue;
+            if (k === 'temperature' || k === 'messages' || k === 'model' || k === 'stream') continue;
             body[k] = v;
           }
         }
@@ -757,7 +799,7 @@ export class WebSearchWorld implements World {
           const prompt = focus?.trim()
             ? `请阅读网页 ${cleanUrl}，围绕「${focus.trim()}」提取关键要点（不超过 500 字）。`
             : `请阅读网页 ${cleanUrl} 并用简明中文总结核心内容（不超过 500 字）。`;
-          const thinking = geminiSearchThinkingConfig(modelId);
+          const thinking = geminiThinkingConfig({ model: modelId, thinking: false });
           const res = await this.fetchImpl(endpoint, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'x-goog-api-key': creds.apiKey },
@@ -865,13 +907,19 @@ export class WebSearchWorld implements World {
         if (panel !== 'search') throw new Error(`no panel ${panel}`);
         if (method === 'status') return this.getStatus();
         if (method === 'save') {
-          const { status, toolsChanged } = this.updateConfig((args[0] ?? {}) as WebSearchConfigPatch);
-          await Promise.all([this.writer.flush(), this.envStore.flush()]);
-          if (toolsChanged) {
-            if (this.worldCtx) await this.worldCtx.restart().catch(() => {});
-            else void this.a.reloadPrefix().catch(() => {});
+          const { toolsChanged, pendingWorldEnabled } = this.updateConfig(
+            (args[0] ?? {}) as WebSearchConfigPatch,
+            { deferWorldPersist: true },
+          );
+          await Promise.all([this.writer.flushStrict(), this.envStore.flushStrict()]);
+          if (pendingWorldEnabled !== undefined && this.worldCtx) {
+            this.worldCtx.persist({ enabled: pendingWorldEnabled });
           }
-          return status;
+          if (toolsChanged) {
+            if (this.worldCtx) await this.worldCtx.restart();
+            else await this.a.reloadPrefix();
+          }
+          return this.getStatus();
         }
         if (method === 'test') {
           const q = typeof args[0] === 'string' && args[0].trim() ? args[0].trim() : '今天北京天气';

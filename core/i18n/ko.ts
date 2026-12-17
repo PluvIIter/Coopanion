@@ -5,9 +5,7 @@ const MAC = process.platform === 'darwin';
 
 const ko: Translation<CoreText> = {
   settings: {
-    autoUpdate: { title: "자동 업데이트", description: "업데이트를 자동으로 다운로드하고 앱 종료 시 설치합니다. 끄면 확인과 다운로드가 즉시 중지되며, 이미 다운로드한 업데이트도 자동 설치되지 않습니다." },
     language: { title: '언어', description: '인터페이스와 Coo가 이 언어를 사용합니다. 바로 적용됩니다.' },
-    telemetry: { title: '익명 사용 통계', description: '대화 내용 없이 사용 횟수와 설정을 보내 Coopanion 개선에 도움을 줍니다. 보내는 항목은 docs/TELEMETRY.md에 있습니다.' },
     contextRing: { title: '컨텍스트 링', description: '대화 페이지 입력란에 이전 대화를 정리하기까지 얼마나 남았는지 원으로 표시합니다.' },
     roundsSoft: { title: '마무리 알림', suffix: '회', description: '한 번 깨어난 동안 모델 요청이 이만큼 쌓이면 Coo에게 하던 일을 마치고 턴을 끝내라고 알립니다.' },
     roundsHard: { title: '한 번 깨어날 때 요청 한도', suffix: '회', description: '한 번 깨어난 동안 보낼 수 있는 최대 모델 요청 수이며, 도달하면 턴이 끝납니다.' },
@@ -23,14 +21,6 @@ const ko: Translation<CoreText> = {
     },
     open: '설정 열기',
     ok: '확인',
-  },
-
-  update: {
-    downloading: (v: string) => `${v} 버전이 나와서 백그라운드에서 다운로드하고 있습니다. 준비되면 알려 드리겠습니다.`,
-    ready: (v: string) => `${v} 버전을 다운로드했습니다. 지금 다시 시작해서 업데이트하시겠습니까? 아니면 다음에 앱을 종료할 때 설치됩니다.`,
-    failed: (v: string, why: string) => `${v} 버전을 다운로드하지 못했습니다: ${why}. GitHub에서 직접 받을 수 있습니다.`,
-    ok: '확인', github: 'GitHub에서 다운로드', install: '다시 시작하고 업데이트', later: '나중에', gotIt: '확인',
-    trouble: '문제가 있나요?', githubByHand: 'GitHub에서 직접 다운로드',
   },
 
   quit: '앱 종료',
@@ -52,14 +42,11 @@ const ko: Translation<CoreText> = {
   },
 
   guide: {
-    sources: [['Steam', 'steam'], ['YouTube', 'youtube'], ['Reddit', 'reddit'], ['X', 'x'], ['Instagram', 'instagram'], ['TikTok', 'tiktok'], ['GitHub', 'github'], ['친구', 'friend'], ['다른 곳', 'other'], ['안 알려줄래', 'skip']],
     hello: '안녕! 나는 Coo야. 이제부터 네 화면 아래쪽에서 지낼 거야, Coo...',
     helloReply: '안녕, Coo!',
     askName: '너를 뭐라고 부르면 될까?',
     nameSend: '이렇게 불러 줘',
     gotName: (name: string) => `${name}, 기억했어!`,
-    askSource: '나를 어디서 알게 됐어?',
-    sourceThanks: '아, 그렇구나, Coo...',
     askPersona: '내가 어떤 모습이었으면 좋겠어...?',
     personas: {
       coo: { label: '작고 호기심 많은', line: '이건 뭐야? 가까이 가서 한번 볼래, Coo...' },

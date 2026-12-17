@@ -7,11 +7,17 @@ import { invokePanel } from '../../base/api.ts';
 import type { PageContext } from '../../base/page.ts';
 import { BRAIN_PAGE, emptyInline, errText, fmtTime, outlineButton, runLocked } from './shared.ts';
 
+let activeDrawerClose: (() => void) | null = null;
+
 export function openSnapshotsDrawer(
   ctx: PageContext,
-  _opener: HTMLElement,
+  opener: HTMLElement,
   onAfterRollback: () => Promise<void>,
 ): void {
+  if (activeDrawerClose) {
+    activeDrawerClose();
+    activeDrawerClose = null;
+  }
   const { ui, signal } = ctx;
   const opts = { signal };
   const body = ui.h('div', 'companion-drawer-body');
@@ -22,6 +28,7 @@ export function openSnapshotsDrawer(
   const statusLine = ui.msgline('');
   let rollingBack = false;
   let closed = false;
+  const rollbackBtns: HTMLButtonElement[] = [];
 
   const refreshBtn = outlineButton(ui, '刷新快照', () => void runLocked(ui, [refreshBtn], () => load()));
   const topBar = ui.rowbar();
@@ -43,6 +50,7 @@ export function openSnapshotsDrawer(
     });
     if (!yes || signal.aborted || closed || rollingBack) return;
     rollingBack = true;
+    for (const b of rollbackBtns) b.disabled = true;
     statusLine.classList.remove('bad');
     statusLine.textContent = `正在回滚到 ${label}…`;
     try {
@@ -53,8 +61,7 @@ export function openSnapshotsDrawer(
       if (res.ok) {
         statusLine.textContent = `已回滚至 ${label}（安全提交：${res.hash ?? 'done'}）。`;
         ui.toast(`已回滚至 ${label}`, 'ok');
-        rollingBack = false;
-        await Promise.all([load(), onAfterRollback()]);
+        await Promise.all([load(true), onAfterRollback()]);
       } else {
         statusLine.classList.add('bad');
         statusLine.textContent = `回滚失败：${res.error ?? '未知错误'}`;
@@ -66,12 +73,14 @@ export function openSnapshotsDrawer(
       }
     } finally {
       rollingBack = false;
+      for (const b of rollbackBtns) b.disabled = false;
     }
   };
 
   const render = (history: GitSnapshotHistoryView) => {
     tagsList.replaceChildren();
     commitsList.replaceChildren();
+    rollbackBtns.length = 0;
     if (!history.available) {
       tagsList.append(emptyInline(ui, '当前工作区未启用 Git 快照（系统未检测到 git 或尚未初始化仓库）'));
       commitsList.append(emptyInline(ui, '暂无快照记录'));
@@ -86,6 +95,7 @@ export function openSnapshotsDrawer(
         head.append(ui.h('div', 'companion-item-text', `${t.name}${t.message ? ` — ${t.message}` : ''}`));
         const btn = outlineButton(ui, '回滚', () => void doRollback(t.name, `标签 ${t.name}`, btn));
         btn.disabled = rollingBack;
+        rollbackBtns.push(btn);
         head.append(btn);
         const meta = ui.h('div', 'companion-item-meta');
         meta.append(ui.chip(t.hash, 'accent'), ui.h('span', null, fmtTime(t.date)));
@@ -105,6 +115,7 @@ export function openSnapshotsDrawer(
         } else {
           const btn = outlineButton(ui, '回滚', () => void doRollback(c.fullHash || c.hash, c.hash, btn));
           btn.disabled = rollingBack;
+          rollbackBtns.push(btn);
           head.append(btn);
         }
         const meta = ui.h('div', 'companion-item-meta');
@@ -115,11 +126,17 @@ export function openSnapshotsDrawer(
     }
   };
 
-  const load = async () => {
-    if (rollingBack || closed) return;
+  const load = async (allowDuringRollback = false) => {
+    if ((!allowDuringRollback && rollingBack) || closed) return;
     try {
       const history = await invokePanel<GitSnapshotHistoryView>(BRAIN_PAGE, 'memory', 'gitHistory', [], opts);
-      if (!signal.aborted && !closed) render(history);
+      if (!signal.aborted && !closed) {
+        if (statusLine.classList.contains('bad')) {
+          statusLine.classList.remove('bad');
+          statusLine.textContent = '';
+        }
+        render(history);
+      }
     } catch (err) {
       if (!signal.aborted && !closed) {
         statusLine.classList.add('bad');
@@ -129,6 +146,30 @@ export function openSnapshotsDrawer(
   };
 
   const handle = ui.drawer('工作区快照与回滚', body);
-  signal.addEventListener('abort', () => { closed = true; handle.dispose(); }, { once: true });
+  const doc = ctx.root.ownerDocument;
+  let observer: MutationObserver | null = null;
+  const markClosed = () => {
+    if (closed) return;
+    closed = true;
+    signal.removeEventListener('abort', closeDrawer);
+    observer?.disconnect();
+    observer = null;
+    if (activeDrawerClose === closeDrawer) activeDrawerClose = null;
+    if (opener.isConnected) {
+      try { opener.focus(); } catch { /* ignore */ }
+    }
+  };
+  const closeDrawer = () => {
+    markClosed();
+    handle.dispose();
+  };
+  activeDrawerClose = closeDrawer;
+  if (typeof MutationObserver !== 'undefined' && doc.body) {
+    observer = new MutationObserver(() => {
+      if (!body.isConnected) markClosed();
+    });
+    observer.observe(doc.body, { childList: true, subtree: true });
+  }
+  signal.addEventListener('abort', closeDrawer, { once: true });
   void load();
 }

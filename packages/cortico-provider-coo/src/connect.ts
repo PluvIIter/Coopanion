@@ -246,21 +246,29 @@ export async function connectVendor(
         } else if (customUrl !== undefined && finalUrl === site.baseUrl && options.protocol === site.protocol) {
           delete options.protocol;
         }
-        if (opts?.safetyMode !== undefined && GEMINI_SAFETY_MODES.includes(opts.safetyMode)) {
-          if (opts.safetyMode === 'relaxed') options.safetyMode = 'relaxed';
-          else delete options.safetyMode;
-        }
-        if (opts?.mediaResolution !== undefined && GEMINI_MEDIA_RESOLUTIONS.includes(opts.mediaResolution)) {
-          if (opts.mediaResolution !== 'default') options.mediaResolution = opts.mediaResolution;
-          else delete options.mediaResolution;
-        }
-        if (opts?.googleSearch !== undefined) {
-          if (opts.googleSearch) options.googleSearch = true;
-          else delete options.googleSearch;
-        }
-        if (opts?.urlContext !== undefined) {
-          if (opts.urlContext) options.urlContext = true;
-          else delete options.urlContext;
+        const effectiveProtocol = (typeof options.protocol === 'string' && options.protocol ? options.protocol : site.protocol) as Protocol;
+        if (effectiveProtocol === 'gemini') {
+          if (opts?.safetyMode !== undefined && GEMINI_SAFETY_MODES.includes(opts.safetyMode)) {
+            if (opts.safetyMode === 'relaxed') options.safetyMode = 'relaxed';
+            else delete options.safetyMode;
+          }
+          if (opts?.mediaResolution !== undefined && GEMINI_MEDIA_RESOLUTIONS.includes(opts.mediaResolution)) {
+            if (opts.mediaResolution !== 'default') options.mediaResolution = opts.mediaResolution;
+            else delete options.mediaResolution;
+          }
+          if (opts?.googleSearch !== undefined) {
+            if (opts.googleSearch) options.googleSearch = true;
+            else delete options.googleSearch;
+          }
+          if (opts?.urlContext !== undefined) {
+            if (opts.urlContext) options.urlContext = true;
+            else delete options.urlContext;
+          }
+        } else {
+          delete options.safetyMode;
+          delete options.mediaResolution;
+          delete options.googleSearch;
+          delete options.urlContext;
         }
         entry.options = options;
       }

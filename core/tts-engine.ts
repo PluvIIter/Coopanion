@@ -18,11 +18,11 @@
  * - API keys stored via the shared single-owner `CompanionEnvStore` (`<deployDir>/.env.companion`, mode 0600).
  */
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import https from 'node:https';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import { CompanionEnvStore, FileWriteQueue } from 'companion-runtime';
+import { CompanionEnvStore, FileWriteQueue, readFileSafe } from 'companion-runtime';
 
 export type TtsMode = 'off' | 'muted' | 'openai_compat' | 'edge_tts';
 export type TtsAudioFormat = 'mp3' | 'wav' | 'opus';
@@ -46,6 +46,8 @@ export interface TtsConfig {
 export interface TtsPlaybackTransport {
   enqueueChunk(chunk: { generationId: number; seq: number; mime: string; audioBase64: string; volume: number }): void;
   stop(generationId: number): void;
+  /** Releases the hidden audio renderer process when disabled/off/muted while keeping IPC listeners ready for later re-enable. */
+  release?(): void;
   onPlaybackState?(listener: (playing: boolean) => void): () => void;
   dispose(): void;
 }
@@ -307,7 +309,11 @@ export function synthesizeEdgeTts(
         }
         return;
       }
-      const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+      const buf = Buffer.isBuffer(data)
+        ? data
+        : Array.isArray(data)
+          ? Buffer.concat(data)
+          : Buffer.from(data as ArrayBuffer);
       if (buf.byteLength < 2) return;
       const headerLen = buf.readUInt16BE(0);
       const header = buf.subarray(2, 2 + headerLen).toString('utf8');
@@ -353,6 +359,12 @@ export function createElectronTtsTransport(): TtsPlaybackTransport {
         process.send({ type: 'companion:tts-stop', generationId });
       } catch { /* channel closing */ }
     },
+    release() {
+      if (!process.send) return;
+      try {
+        process.send({ type: 'companion:tts-dispose' });
+      } catch { /* channel closing */ }
+    },
     onPlaybackState(listener) {
       playbackListeners.add(listener);
       return () => { playbackListeners.delete(listener); };
@@ -390,6 +402,7 @@ export class TtsEngine {
   private lastChunkEmittedAt = 0;
   private lastNotifiedSpeaking = false;
   private lastError: string | null = null;
+  private worldEnabled = true;
   private activeTasks = new Set<Promise<void>>();
   private unsubPlayback: (() => void) | null = null;
   private readonly speakingListeners = new Set<(speaking: boolean) => void>();
@@ -432,28 +445,56 @@ export class TtsEngine {
 
   private loadConfig(): TtsConfig {
     const def = defaultTtsConfig();
-    if (!existsSync(this.cfgFile)) return def;
+    const res = readFileSafe(this.cfgFile);
+    if (!res.exists) return def;
+    if (res.readError || res.content === null) {
+      console.warn(`[tts-engine] failed to read ${this.cfgFile}:`, res.readError);
+      return def;
+    }
     try {
-      const parsed = JSON.parse(readFileSync(this.cfgFile, 'utf8')) as Partial<TtsConfig>;
+      const parsed = JSON.parse(res.content) as Partial<TtsConfig>;
       return {
         mode: parsed.mode && VALID_MODES.has(parsed.mode) ? parsed.mode : def.mode,
         volume: clampFloat(parsed.volume, 0.1, 1.0, def.volume),
         speed: clampFloat(parsed.speed, 0.5, 2.0, def.speed),
         openai: {
-          ...def.openai,
-          ...(parsed.openai ?? {}),
           baseUrl: validateHttpUrl(parsed.openai?.baseUrl, { allowEmpty: true, fallback: def.openai.baseUrl }),
+          model: typeof parsed.openai?.model === 'string' && parsed.openai.model.trim() ? parsed.openai.model.trim() : def.openai.model,
+          voice: typeof parsed.openai?.voice === 'string' && parsed.openai.voice.trim() ? parsed.openai.voice.trim() : def.openai.voice,
           format: parsed.openai?.format && VALID_FORMATS.has(parsed.openai.format) ? parsed.openai.format : def.openai.format,
         },
         edge: {
-          ...def.edge,
-          ...(parsed.edge ?? {}),
+          voice: typeof parsed.edge?.voice === 'string' && parsed.edge.voice.trim() ? parsed.edge.voice.trim() : def.edge.voice,
           pitch: normalizeEdgePitch(parsed.edge?.pitch, def.edge.pitch, false),
         },
       };
-    } catch {
+    } catch (err) {
+      console.warn(`[tts-engine] invalid JSON in ${this.cfgFile}, using defaults:`, err);
       return def;
     }
+  }
+
+  /** Tracks whether the owning `world:tts` plugin is active; disabling immediately stops playback, releases hidden player & restores native pet audio. */
+  setWorldEnabled(enabled: boolean): void {
+    this.worldEnabled = enabled;
+    if (!enabled) {
+      this.interrupt();
+      this.transport.release?.();
+    }
+  }
+
+  isWorldEnabled(): boolean {
+    return this.worldEnabled;
+  }
+
+  /** True when external TTS should handle desktop speech (World enabled & mode is `edge_tts` or `openai_compat`). */
+  isExternalSpeechActive(): boolean {
+    return this.worldEnabled && (this.config.mode === 'edge_tts' || this.config.mode === 'openai_compat');
+  }
+
+  /** True when TTS plugin explicitly mutes desktop speech (`muted` mode while World enabled). */
+  isSpeechMuted(): boolean {
+    return this.worldEnabled && this.config.mode === 'muted';
   }
 
   private getApiKey(): string {
@@ -507,7 +548,10 @@ export class TtsEngine {
 
     this.config = next;
     this.lastError = null;
-    if (next.mode === 'off' || next.mode === 'muted') this.interrupt();
+    if (next.mode === 'off' || next.mode === 'muted') {
+      this.interrupt();
+      this.transport.release?.();
+    }
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
     return this.getStatus();
   }
@@ -621,7 +665,7 @@ export class TtsEngine {
    * smoothly instead of interrupting each other.
    */
   speak(rawText: string, opts: { append?: boolean } = {}): void {
-    if (this.config.mode === 'off' || this.config.mode === 'muted') return;
+    if (!this.worldEnabled || this.config.mode === 'off' || this.config.mode === 'muted') return;
     const sentences = splitSentencesForStreaming(rawText);
     if (sentences.length === 0) return;
 
@@ -666,15 +710,15 @@ export class TtsEngine {
           volume: clampFloat(draft.volume, 0.1, 1.0, this.config.volume),
           speed: clampFloat(draft.speed, 0.5, 2.0, this.config.speed),
           openai: {
-            ...this.config.openai,
-            ...(draft.openai ?? {}),
             baseUrl: draft.openai?.baseUrl !== undefined
               ? validateHttpUrl(draft.openai.baseUrl, { allowEmpty: true, strict: targetMode === 'openai_compat', fallback: this.config.openai.baseUrl })
               : this.config.openai.baseUrl,
+            model: typeof draft.openai?.model === 'string' ? draft.openai.model.trim() : this.config.openai.model,
+            voice: typeof draft.openai?.voice === 'string' ? draft.openai.voice.trim() : this.config.openai.voice,
+            format: draft.openai?.format && VALID_FORMATS.has(draft.openai.format) ? draft.openai.format : this.config.openai.format,
           },
           edge: {
-            ...this.config.edge,
-            ...(draft.edge ?? {}),
+            voice: typeof draft.edge?.voice === 'string' && draft.edge.voice.trim() ? draft.edge.voice.trim() : this.config.edge.voice,
             pitch: draft.edge?.pitch !== undefined
               ? normalizeEdgePitch(draft.edge.pitch, this.config.edge.pitch, targetMode === 'edge_tts')
               : this.config.edge.pitch,
@@ -735,5 +779,9 @@ export class TtsEngine {
 
   async flush(): Promise<void> {
     await Promise.all([this.writer.flush(), this.envStore.flush()]);
+  }
+
+  async flushStrict(): Promise<void> {
+    await Promise.all([this.writer.flushStrict(), this.envStore.flushStrict()]);
   }
 }

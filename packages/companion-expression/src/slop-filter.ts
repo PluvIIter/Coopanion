@@ -36,7 +36,8 @@ export function loadBuiltinSlopRules(): readonly SlopRule[] {
   try {
     const raw = JSON.parse(readFileSync(RULES_JSON_PATH, 'utf8')) as { rules?: SlopRule[] };
     return Array.isArray(raw.rules) ? raw.rules : [];
-  } catch {
+  } catch (err) {
+    console.warn('[companion-expression] failed to load builtin slop-rules.json:', err instanceof Error ? err.message : String(err));
     return [];
   }
 }
@@ -110,6 +111,12 @@ export function hasReDoSRisk(pattern: string): boolean {
   return false;
 }
 
+export function normalizeSlopFlags(raw?: string): string {
+  const clean = (raw ?? '').trim().toLowerCase().replace(/[^gimu]/g, '');
+  const deduped = [...new Set(clean.split(''))].join('');
+  return deduped.includes('g') ? deduped : `${deduped}g`;
+}
+
 /** Validates a user-authored custom slop rule (syntax, ReDoS guard, non-empty match). */
 export function validateCustomSlopRule(rule: SlopRule): { ok: true } | { ok: false; error: string } {
   if (!rule.name?.trim()) return { ok: false, error: '规则名称不能为空' };
@@ -121,12 +128,11 @@ export function validateCustomSlopRule(rule: SlopRule): { ok: true } | { ok: fal
   if (hasReDoSRisk(rule.pattern)) {
     return { ok: false, error: '正则表达式包含嵌套量词或高回溯风险结构，请简化' };
   }
-  if (rule.flags && !/^[gimu]*$/i.test(rule.flags)) {
+  if (rule.flags && !/^[gimu]*$/i.test(rule.flags.trim())) {
     return { ok: false, error: '正则标志仅允许 g / i / m / u（不支持 sticky y 标志）' };
   }
   try {
-    const safeFlags = (rule.flags ?? '').replace(/[^gimu]/g, '');
-    const flags = safeFlags.includes('g') ? safeFlags : `${safeFlags}g`;
+    const flags = normalizeSlopFlags(rule.flags);
     const re = new RegExp(rule.pattern, flags);
     if (re.test('')) return { ok: false, error: '正则不能匹配空字符串' };
     return { ok: true };
@@ -168,13 +174,14 @@ export class SlopFilter {
       if (!r.pattern || r.pattern.length > MAX_CUSTOM_PATTERN_LEN || !r.replacements.length) return;
       if (isCustom && hasReDoSRisk(r.pattern)) return;
       try {
-        const rawFlags = isCustom ? (r.flags ?? '').replace(/[^gimu]/g, '') : (r.flags ?? '');
-        const flags = rawFlags.includes('g') ? rawFlags : `${rawFlags}g`;
+        const flags = isCustom ? normalizeSlopFlags(r.flags) : ((r.flags ?? '').includes('g') ? (r.flags ?? '') : `${r.flags ?? ''}g`);
         const regex = new RegExp(r.pattern, flags);
         if (regex.test('')) return;
         regex.lastIndex = 0;
         this.compiled.push({ id: r.id, regex, replacements: r.replacements, isCustom });
-      } catch { /* skip malformed regex */ }
+      } catch (err) {
+        console.warn(`[companion-expression] skipping invalid slop rule ${r.id}:`, err instanceof Error ? err.message : String(err));
+      }
     };
 
     if (includeBuiltins) {
@@ -185,6 +192,10 @@ export class SlopFilter {
 
   get activeRuleCount(): number {
     return this.compiled.length;
+  }
+
+  hasActiveRule(id: string): boolean {
+    return this.compiled.some((r) => r.id === id);
   }
 
   /**

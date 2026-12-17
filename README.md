@@ -72,7 +72,7 @@ Every release page has a `SHA256SUMS.txt` for checking the downloads.
   ```
 
   The script downloads the installer for your processor. If antivirus software blocks the graphical installer, the script keeps the downloaded installer and prints its path. Run the downloaded installer with `/S` for a silent install, or add Coopanion to your antivirus's allowed list and try again. A fresh silent install defaults to `%USERPROFILE%\Coopanion`.
-- **Portable**: download `Coopanion-<version>-win-x64-portable.zip` (`…-win-arm64-portable.zip` for an Arm processor) from the [latest release](https://github.com/Pal-AI-Lab/Coopanion/releases/latest), unpack it anywhere and run `Coopanion.exe`. Its data is kept in the folder's `data`. Copy the whole folder and you have a second Coo with its own memory and settings; up to 5 can run at once, installed and portable together. The portable version does not update itself: unpack the new version into a new folder and copy the old `data` over.
+- **Portable**: download `Coopanion-<version>-win-x64-portable.zip` (`…-win-arm64-portable.zip` for an Arm processor) from the [latest release](https://github.com/Pal-AI-Lab/Coopanion/releases/latest), unpack it anywhere and run `Coopanion.exe`. Its data is kept in the folder's `data`. Copy the whole folder and you have a second Coo with its own memory and settings; up to 5 can run at once, installed and portable together. To upgrade the portable version, unpack the new release into a new folder and copy the old `data` over.
 
 ### macOS
 
@@ -98,7 +98,7 @@ While the App Store is in front, Coo drops behind other windows so it doesn't co
 ## Getting started
 
 1. **Start**: Coo drops to the bottom of the screen and an icon appears in the tray (the menu bar on Mac, the status bar on Linux). No window opens.
-2. **Follow the guide**: in its bubbles, Coo asks for the interface language, what it should call you, where you heard about it (you can skip this), what Coo is like, how often it walks around, which touches it should answer and which model service to use. If a local speech model is missing, the guide offers to download FunASR (about 230 MiB), or Whisper (about 360 MiB) for French, German, Spanish, Portuguese, Italian or Russian. It tries ModelScope first and then Hugging Face. You can skip the download and still choose which buttons appear when you hover over Coo. **Back** at the top left of the bubble returns to the step before, with your earlier answer in place. The × ends the guide, and **Guide** on the Start page runs it again. To change Coo's personality or the way it talks afterwards, just tell it; it writes the persona into its prompt itself.
+2. **Follow the guide**: in its bubbles, Coo asks for the interface language, what it should call you, what Coo is like, how often it walks around, which touches it should answer and which model service to use. If a local speech model is missing, the guide offers to download FunASR (about 230 MiB), or Whisper (about 360 MiB) for French, German, Spanish, Portuguese, Italian or Russian. It tries ModelScope first and then Hugging Face. You can skip the download and still choose which buttons appear when you hover over Coo. **Back** at the top left of the bubble returns to the step before, with your earlier answer in place. The × ends the guide, and **Guide** on the Start page runs it again. To change Coo's personality or the way it talks afterwards, just tell it; it writes the persona into its prompt itself.
 3. **Say hello**: tap **Left Alt** (**Left Option** on Mac), then press and hold it, say "hello", and let go to send. Allow microphone access when asked.
 
 <details>
@@ -139,7 +139,6 @@ These are the defaults from the app's [vendor table](packages/cortico-provider-c
 - **Changing keys**: the talk key and the typing key can each be another key, a key combination or a mouse side button, pressed one to three times. When both use the same key, a quick double tap opens the typing box; holding the last press for more than 300 ms starts listening instead and does not open the box. What you say during those 300 ms is kept; with **Open the microphone only while held** on, the microphone opens only at that point, so wait for the listening bubble before speaking. The click-through pause key holds Right Ctrl by default. Set to the talk key's key (say, a tap of Left Alt and then a hold to talk, and a hold of Left Alt to pause), tapping first only listens and a plain hold only pauses click-through. **Habits** says so when the pause key is pressed exactly as the talk key.
 - **Bubbles**: move the pointer into an open speech bubble to keep it open until the pointer leaves; the opening guide keeps its own timing. Click what Coo is saying to skip the rest of that line. Click a question that is still typing to show the whole question and its options. Coo plays a chime when it asks you to confirm something, such as using your computer; clear **Alerts** under **Habits → Sounds** to silence it. Activity bubbles, input bubbles, bubble and text size, and how fast the text appears are under **Habits → Bubbles**, where **Play sample** plays one exchange with the current settings. So is how long speech and input bubbles stay: **Auto**, or **Fixed** at 1–60 seconds, counted from when a speech bubble has typed out or an input bubble was sent or recognized; a question or guide card waiting behind a speech bubble ends a fixed hold at the Auto time.
 - **Alarms**: the alarms Coo has set are listed under **Alarms** on the App notifications page, where you can delete them; Coo is told when you do. Daily alarms keep ringing at the same local time across daylight-saving changes. Alarms missed while the app was closed go off the next time it starts.
-- **Holidays**: on Christmas Day and on January 1, 2027, Coo learns it is a holiday when it first appears on your desktop that day, or at midnight if it is already there. When it learns of the New Year, Coo can light fireworks behind itself that spell out 2027, once.
 - **Touch**: click to poke Coo, rub back and forth over its head to pat it, or drag to pick it up. Let go mid-swing to throw it; drop it on another display and it stays there. **Habits → Response mode** decides which touches Coo answers right away.
 
 Speech is recognized locally by default: FunASR for Chinese, English, Japanese and Korean, Whisper for French, German, Spanish, Portuguese, Italian and Russian, and on Windows you can also use the system recognizer. You can switch to an **OpenAI-compatible** transcription service on the Voice input page instead; each sentence you say is then sent to that service as audio.
@@ -204,7 +203,7 @@ Open the settings window from the tray icon or from Coo's right-click menu.
 | Page | What's there |
 | --- | --- |
 | Start | Model connection, showing or hiding the pet, interface colors, the first-run guide |
-| Habits | Language and names, automatic updates, usage statistics, walking and touch responses, which settings Coo may change itself, shortcuts, display (including motion), sound, computer use, OBS overlay |
+| Habits | Language and names, proxy settings, walking and touch responses, which settings Coo may change itself, shortcuts, display (including motion), sound, screen vision, computer use, OBS overlay |
 | Dress up | Figure, colors and accessories; import or uninstall figure packs |
 | Voice input | Recognition engine or transcription service, model download, talk key, microphone, listening mode, speech threshold |
 | System prompt | Persona and prompt templates; Ctrl+S saves, and **Apply now** puts the new prompt into the current conversation |
@@ -242,19 +241,17 @@ If you quit the app while an extension is being installed or uninstalled, it wai
 
 ### Updates
 
-The Windows installer build and the AppImage download new versions in the background, and Coo asks whether to restart and update when one is ready. Choose **Later** and it installs when you quit. To stop automatic updates, turn off **Habits → General → Automatic updates**: Coopanion then stops checking and downloading, and an update that was already downloaded is not installed.
+Coopanion does not poll GitHub or self-update in the background. To upgrade, download a newer release and install it manually (the settings window's title bar links directly to the repository).
 
-On Windows, the installer verifies the new files before replacing the current version. If installation is interrupted, run the full installer again in the same folder to recover. Installation errors are recorded in `data\logs\installer.log`. If an update fails during quit after you choose **Later**, Coopanion shows the failed version and the log location the next time it starts.
-
-The Mac version, the deb and the Windows portable version do not update themselves. When a new version is out, a download link appears in the settings window's title bar; download it and install it yourself.
+On Windows, the installer verifies the new files before replacing the current version. If installation is interrupted, run the full installer again in the same folder to recover. Installation errors are recorded in `data\logs\installer.log`.
 
 ## Cost and privacy
 
 - **Cost**: Coopanion is free. The model service you choose bills you for usage, which you can see on the Usage & cost page. DeepSeek, OpenAI, Anthropic, Gemini's paid tier and xAI have built-in prices, and amounts can be shown in another currency at the current exchange rate (or a built-in rate when it can't be fetched). When you sign in with ChatGPT, usage counts toward the plan and no cost is shown.
 - **Model requests** send your messages, attached images, interactions with Coo and screenshots taken during computer use to the model service you configure. With multimodal input enabled, Coo Pet Provider includes supported attachments in each request while they remain in context. This can resend earlier screenshots and recordings. If the service rejects the attachments, the provider retries once without them.
-- **Local data** includes API keys, ChatGPT sign-in data, memory, chat history, settings and logs. Speech recognition runs locally by default. If you select a transcription service, it receives the audio for each sentence. With **Voice input → Send the recording** on, recordings sent to an audio-capable model are also saved in the local data folder.
-- **Anonymous usage statistics**: sent to `survey.palailab.org`. They contain the app version, an outline of the system and hardware, which model service and model you use, which extensions are installed, how often and how long you use the app, settings, where in the program a crash happened, and a randomly generated install ID; no conversations, screenshots, keys, error messages or files. Every field is listed in [docs/TELEMETRY.md](docs/TELEMETRY.md). Turn them off under **Habits → General → Usage statistics**.
-- **Other network access**: checking GitHub for new versions (the Windows installer build and the AppImage check at start and every 6 hours while automatic updates are on; the other builds check when the settings window opens); npm and the official extension index on GitHub for the extension market, and GitHub for votes and comments; ModelScope, falling back to Hugging Face, when downloading the speech model.
+- **Local data** includes API keys, ChatGPT sign-in data, memory, chat history, settings and logs. Speech recognition runs locally by default. If you select a transcription service, it receives the audio for each sentence. With **Voice → Send the recording** on, recordings sent to an audio-capable model are also saved in the local data folder.
+- **No telemetry or unsolicited auto-updates**: this build removes outbound usage statistics and automatic GitHub self-updates.
+- **Other network access**: npm and the official extension index on GitHub when browsing the extension market; ModelScope, falling back to Hugging Face, when downloading the speech model; and whichever LLM/search/TTS endpoints you explicitly configure.
 
 ## Data and uninstalling
 
@@ -307,7 +304,7 @@ After 5 failed model requests in a row, Coo tells you what went wrong in a bubbl
 <details>
 <summary><b>I need a proxy</b></summary>
 
-Coopanion uses the system proxy (HTTP or HTTPS; SOCKS proxies are not used) as it is set at the moment of each request, so turning a proxy app on or off needs no restart, and a PAC script picks the proxy per site. If `HTTP_PROXY` / `HTTPS_PROXY` are set in the environment Coopanion starts from, those take precedence. Local traffic inside the app skips the proxy.
+Coopanion follows the system proxy (HTTP, HTTPS, and SOCKS5 / `socks5h://`) as it is set at the moment of each request, so turning a proxy app on or off needs no restart, and a PAC script picks the proxy per site. You can also set a manual hot-reloadable proxy override under **Habits → General → Proxy** (`http://`, `https://`, `socks5://`, or `socks5h://`), or start Coopanion with `HTTP_PROXY` / `HTTPS_PROXY` in the environment. Local traffic inside the app always skips the proxy.
 
 </details>
 

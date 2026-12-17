@@ -5,9 +5,7 @@ const MAC = process.platform === 'darwin';
 
 const ptBR: Translation<CoreText> = {
   settings: {
-    autoUpdate: { title: "Atualizações automáticas", description: "Baixa atualizações automaticamente e as instala ao sair. Desativar esta opção interrompe imediatamente a busca e os downloads e impede a instalação automática de atualizações já baixadas." },
     language: { title: 'Idioma', description: 'A interface e Coo usam este idioma. Vale na hora.' },
-    telemetry: { title: 'Estatísticas de uso anônimas', description: 'Envia contagens de uso e configurações, nunca conversas, para ajudar a melhorar o Coopanion. Os campos estão listados em docs/TELEMETRY.md.' },
     contextRing: { title: 'Anel de contexto', description: 'Mostra na caixa de texto da página Chat um anel com quanto falta para organizar a conversa anterior.' },
     roundsSoft: { title: 'Lembrete para encerrar', suffix: 'solicitações', description: 'Depois dessa quantidade de solicitações ao modelo em um mesmo despertar, Coo recebe um lembrete para terminar o que está fazendo e encerrar o turno.' },
     roundsHard: { title: 'Solicitações por despertar', suffix: 'solicitações', description: 'O máximo de solicitações ao modelo em um despertar; ao chegar nele, o turno termina.' },
@@ -23,14 +21,6 @@ const ptBR: Translation<CoreText> = {
     },
     open: 'Abrir configurações',
     ok: 'OK',
-  },
-
-  update: {
-    downloading: (v: string) => `A versão ${v} saiu e está sendo baixada em segundo plano; eu aviso quando estiver pronta.`,
-    ready: (v: string) => `A versão ${v} foi baixada. Reiniciar para atualizar agora? Se não, ela é instalada na próxima vez que você fechar o app.`,
-    failed: (v: string, why: string) => `A versão ${v} não foi baixada: ${why}. Você mesmo pode baixá-la no GitHub.`,
-    ok: 'OK', github: 'Baixar do GitHub', install: 'Reiniciar e atualizar', later: 'Depois', gotIt: 'Entendi',
-    trouble: 'Algum problema?', githubByHand: 'Baixar manualmente do GitHub',
   },
 
   quit: 'Sair do app',
@@ -52,14 +42,11 @@ const ptBR: Translation<CoreText> = {
   },
 
   guide: {
-    sources: [['Steam', 'steam'], ['YouTube', 'youtube'], ['Reddit', 'reddit'], ['X', 'x'], ['Instagram', 'instagram'], ['TikTok', 'tiktok'], ['GitHub', 'github'], ['Um amigo', 'friend'], ['Outro lugar', 'other'], ['Prefiro não dizer', 'skip']],
     hello: 'Oi! Eu sou Coo, e agora moro na parte de baixo da sua tela. Coo...',
     helloReply: 'Oi, Coo!',
     askName: 'Como devo chamar você?',
     nameSend: 'Pode me chamar assim',
     gotName: (name: string) => `${name}, anotado!`,
-    askSource: 'Onde você ouviu falar de mim?',
-    sourceThanks: 'Ah, entendi. Coo...',
     askPersona: 'O que você acha que eu deveria ser...',
     personas: {
       coo: { label: 'Pequeno e curioso', line: 'O que é isso? Deixa eu dar uma espiada. Coo...' },

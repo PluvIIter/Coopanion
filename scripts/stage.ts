@@ -80,6 +80,8 @@ const esbuild = await import('esbuild');
 const PANEL_BUNDLES = [
   { entry: join(ROOT, 'core', 'webui', 'client.ts'), outDir: join(ROOT, 'build', 'panels', 'coopanion') },
   { entry: join(ROOT, 'core', 'webui', 'companion-brain-client.ts'), outDir: join(ROOT, 'build', 'panels', 'companion-brain') },
+  { entry: join(ROOT, 'core', 'webui', 'screen-vision-client.ts'), outDir: join(ROOT, 'build', 'panels', 'screen-vision') },
+  { entry: join(ROOT, 'core', 'webui', 'tts-client.ts'), outDir: join(ROOT, 'build', 'panels', 'tts') },
   { entry: join(ROOT, 'core', 'webui', 'web-search-client.ts'), outDir: join(ROOT, 'build', 'panels', 'web-search') },
   { entry: join(ROOT, 'core', 'webui', 'pomodoro-client.ts'), outDir: join(ROOT, 'build', 'panels', 'pomodoro') },
 ];
@@ -99,8 +101,7 @@ for (const b of PANEL_BUNDLES) {
 }
 
 // the settings window: one ES module bundle (the CSS it imports becomes index.css), its stylesheet, the page.
-// The version and the build's channel (COOPANION_CHANNEL as scripts/pack.ts writes it into the app, github
-// by default) go in for the release check in the title bar.
+// The version goes in for the static version link in the title bar.
 const { version } = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as { version: string };
 rmSync(WINDOW_OUT, { recursive: true, force: true });
 mkdirSync(WINDOW_OUT, { recursive: true });
@@ -117,7 +118,6 @@ await esbuild.build({
   jsx: 'automatic',
   define: {
     COOPANION_VERSION: JSON.stringify(version),
-    COOPANION_CHANNEL: JSON.stringify(process.env.COOPANION_CHANNEL === 'steam' ? 'steam' : 'github'),
     'process.env.NODE_ENV': '"production"',
   },
   logLevel: 'warning',

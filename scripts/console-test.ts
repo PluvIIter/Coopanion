@@ -3,7 +3,7 @@
  *
  * 1. A Core of this checkout on port 17790, with its own deployment home in the system temp
  *    directory (`coopanion-console-test/`, seeded as a new install on the first run and kept
- *    after that), telemetry off, and no pet window.
+ *    after that), and no pet window.
  * 2. `build/console` under `/coopanion/` on port 17791, every other request (HTTP and WebSocket)
  *    forwarded to that Core with the Core's origin, as app/main.cjs `serveWindow` does for the
  *    settings window; the page gets the deployment's language as settings-preload.cjs gives it,
@@ -51,7 +51,6 @@ seed(HOME, 'zh');
 const config = JSON.parse(readFileSync(configFile, 'utf8'));
 if (fresh) {
   config.web = { ...config.web, port: CORE_PORT };
-  config.companion = { ...config.companion, telemetry: false };
   writeFileSync(configFile, JSON.stringify(config, null, 2) + '\n');
 }
 const language: string = config.language ?? 'zh';
@@ -66,7 +65,6 @@ const core = spawn(process.execPath, ['--import', 'tsx', join(ROOT, 'core', 'boo
     CORTICO_EXTENSIONS_DIR: join(DATA, 'extensions'),
     // the pet window command exits at once, so no second pet appears
     CORTICO_DESKTOP_PET_HOST: JSON.stringify([process.execPath, '-e', '']),
-    COOPANION_TELEMETRY_URL: 'http://127.0.0.1:9/',
     COOPANION_SYSTEM_LANGUAGE: language,
   },
 });

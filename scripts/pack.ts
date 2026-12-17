@@ -22,7 +22,7 @@
  * installer (`dist/win-unpacked`, `dist/linux-unpacked`), which Steam installs and updates, carrying
  * steamworks.js for the Workshop (app/steam.cjs) and without the whale pack, which goes out through the Workshop.
  * steamworks.js has x64 libraries only. `COOPANION_CHANNEL=portable` (Windows) builds the portable zip,
- * `dist/Coopanion-<version>-win-<arch>-portable.zip`: the app directory to unpack anywhere, without the updater.
+ * `dist/Coopanion-<version>-win-<arch>-portable.zip`: the self-contained app directory to unpack anywhere.
  * The channel and app id go into the app's package.json as `coopanion` (app/main.cjs).
  */
 import { createHash } from 'node:crypto';
@@ -69,17 +69,20 @@ const WORKSPACE = [
   'companion-proactive',
 ];
 /**
- * Runtime dependencies: Core (express, ws, undici for the per-host system proxy), the TypeScript loader, pnpm for extension installs, the updater
- * (app/updater.cjs, not in the portable build) or for Steam steamworks.js (app/steam.cjs), and the workspace packages' own.
+ * Runtime dependencies: Core (express, ws, undici for the per-host system proxy), the TypeScript loader, pnpm for extension installs,
+ * steamworks.js for Steam builds (app/steam.cjs), and the workspace packages' own.
  */
 const DEPS: Record<string, string> = {
   express: '^4.22.3', ws: '^8.21.3', undici: '7.29.1', tsx: '^4.23.15', pnpm: '11.28.6',
-  ...STEAM ? { 'steamworks.js': '0.4.0' } : PORTABLE ? {} : { 'electron-updater': '^6.8.9' },
+  ...STEAM ? { 'steamworks.js': '0.4.0' } : {},
 };
 for (const name of WORKSPACE) {
   const pkg = JSON.parse(readFileSync(join(ROOT, 'packages', name, 'package.json'), 'utf8')) as { dependencies?: Record<string, string> };
   // a workspace package one of them depends on is copied in below; npm cannot fetch a `workspace:` version
-  for (const [dep, version] of Object.entries(pkg.dependencies ?? {})) if (!WORKSPACE.includes(dep)) DEPS[dep] = version;
+  // preserve pinned root versions (e.g. `ws: '^8.21.3'`) instead of letting older workspace sub-deps downgrade them
+  for (const [dep, version] of Object.entries(pkg.dependencies ?? {})) {
+    if (!WORKSPACE.includes(dep) && !(dep in DEPS)) DEPS[dep] = version;
+  }
 }
 /**
  * sherpa-onnx-node loads its Windows on Arm binary from the package beside it and, at this version, does not
@@ -175,12 +178,11 @@ console.log(`app directory ready: ${relative(ROOT, OUT)}`);
 
 const target = process.platform === 'darwin' ? '--mac' : process.platform === 'linux' ? '--linux' : '--win';
 /**
- * The Windows on Arm installer has its own file name and its own update file, `latest-arm64.yml`: the channel goes
- * into the app's app-update.yml, where electron-updater reads which file to fetch. The x64 installer keeps the
- * names in electron-builder.yml, which the installed x64 copies update from.
+ * The Windows on Arm installer uses an explicit `-arm64` artifact name while x64 keeps the default name in
+ * `electron-builder.yml`. Auto-update metadata is intentionally disabled for custom builds.
  */
 const WIN_ARM64 = process.platform === 'win32' && ARCH === 'arm64'
-  ? [`-c.nsis.artifactName=Coopanion-Setup-${rootPkg.version}-arm64.exe`, '-c.publish.channel=latest-arm64'] : [];
+  ? [`-c.nsis.artifactName=Coopanion-Setup-${rootPkg.version}-arm64.exe`] : [];
 /**
  * 7za compresses Arm64 executables through its ARM64 filter, which the installer's unpacker (nsis7z.dll) does not
  * know: it leaves those files out, and the install directory has no Coopanion.exe and no DLL. BCJ is a filter it

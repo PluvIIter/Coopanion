@@ -15,31 +15,15 @@ import type {
 } from 'companion-runtime';
 import { invokePanel } from '../../base/api.ts';
 import type { Page, PageContext } from '../../base/page.ts';
-import { ConsoleInvokeError } from '../../base/protocol.ts';
 import { sectionTabs } from '../../base/ui/section-tabs.ts';
 import { errText, makeRowBuilder, outlineButton, runLocked } from '../companion/shared.ts';
 import { intro } from '../intro.ts';
 
-const TIERS_PRIMARY_PAGE = 'world:companion-brain';
-const TIERS_FALLBACK_PAGE = 'world:coopanion';
+/** Single SSOT owner of auxiliary model tiers RPC: the always-on `world:coopanion` host World. */
+const TIERS_PAGE = 'world:coopanion';
 
-function shouldFallbackToNotice(err: unknown): boolean {
-  if ((err as { name?: unknown } | null)?.name === 'AbortError') return false;
-  if (err instanceof ConsoleInvokeError) {
-    if (err.status === 404 || err.status === 503) return true;
-    return /no panel|not found|unknown page|unavailable|disabled|stopped/i.test(err.message);
-  }
-  return false;
-}
-
-async function invokeTiers<T>(method: string, args: unknown[], opts: { signal: AbortSignal }): Promise<T> {
-  try {
-    return await invokePanel<T>(TIERS_PRIMARY_PAGE, 'tiers', method, args, opts);
-  } catch (err) {
-    // Never mask aborts, validation errors, or failed connectivity probes by re-running on the fallback page
-    if (opts.signal.aborted || !shouldFallbackToNotice(err)) throw err;
-    return await invokePanel<T>(TIERS_FALLBACK_PAGE, 'tiers', method, args, opts);
-  }
+function invokeTiers<T>(method: string, args: unknown[], opts: { signal: AbortSignal }): Promise<T> {
+  return invokePanel<T>(TIERS_PAGE, 'tiers', method, args, opts);
 }
 
 function validateUrl(raw: string): string | null {
@@ -198,7 +182,8 @@ async function mount(ctx: PageContext): Promise<void> {
 
     const doSave = async () => {
       const err = validateDraft();
-      if (err) { msgLine.textContent = err; return; }
+      if (err) { msgLine.classList.add('bad'); msgLine.textContent = err; return; }
+      msgLine.classList.remove('bad');
       msgLine.textContent = '正在保存…';
       try {
         const next = await runLocked(ui, [saveBtn, testBtn], () =>
@@ -213,13 +198,14 @@ async function mount(ctx: PageContext): Promise<void> {
         // Only this sheet cleared `dirty = false`; preserve unsaved drafts on sibling sheets
         applyView(next);
       } catch (e) {
-        if (!signal.aborted) msgLine.textContent = `保存失败：${errText(e)}`;
+        if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = `保存失败：${errText(e)}`; }
       }
     };
 
     const doTest = async () => {
       const err = validateDraft();
-      if (err) { msgLine.textContent = err; return; }
+      if (err) { msgLine.classList.add('bad'); msgLine.textContent = err; return; }
+      msgLine.classList.remove('bad');
       msgLine.textContent = dirty ? '正在测试当前草稿连通性…' : '正在测试连通性…';
       try {
         // Unsaved draft passes draft override (isolated from breaker); saved tier passes no draft so breaker can reset on success
@@ -228,11 +214,12 @@ async function mount(ctx: PageContext): Promise<void> {
           invokeTiers<ConnectivityResult>('test', testArgs, opts),
         );
         if (signal.aborted) return;
+        msgLine.classList.toggle('bad', !res.ok);
         msgLine.textContent = res.ok
           ? `连通成功（${res.latencyMs} ms）${res.model ? ` · 模型 ${res.model}` : ''}`
           : `连通失败：${res.error ?? '未知错误'}`;
       } catch (e) {
-        if (!signal.aborted) msgLine.textContent = `测试失败：${errText(e)}`;
+        if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = `测试失败：${errText(e)}`; }
       }
     };
 
@@ -380,7 +367,8 @@ async function mount(ctx: PageContext): Promise<void> {
 
     const doSave = async () => {
       const built = buildDraft();
-      if (!built.ok) { msgLine.textContent = built.error; return; }
+      if (!built.ok) { msgLine.classList.add('bad'); msgLine.textContent = built.error; return; }
+      msgLine.classList.remove('bad');
       msgLine.textContent = '正在保存…';
       try {
         const next = await runLocked(ui, [saveBtn, testBtn], () =>
@@ -394,13 +382,14 @@ async function mount(ctx: PageContext): Promise<void> {
         msgLine.textContent = enabledSw.checked ? '已保存并启用在线向量混合召回。' : '已保存（当前使用纯 BM25 关键词检索）。';
         applyView(next);
       } catch (e) {
-        if (!signal.aborted) msgLine.textContent = `保存失败：${errText(e)}`;
+        if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = `保存失败：${errText(e)}`; }
       }
     };
 
     const doTest = async () => {
       const built = buildDraft();
-      if (!built.ok) { msgLine.textContent = built.error; return; }
+      if (!built.ok) { msgLine.classList.add('bad'); msgLine.textContent = built.error; return; }
+      msgLine.classList.remove('bad');
       msgLine.textContent = dirty ? '正在测试当前草稿向量连通性…' : '正在测试向量连通性…';
       try {
         const testArgs = dirty ? ['embedding', built.draft] : ['embedding'];
@@ -408,6 +397,7 @@ async function mount(ctx: PageContext): Promise<void> {
           invokeTiers<ConnectivityResult>('test', testArgs, opts),
         );
         if (signal.aborted) return;
+        msgLine.classList.toggle('bad', !res.ok);
         if (res.ok) {
           const warn = res.dimensionsMismatch ? ' ⚠️ 注意：接口返回维度与填写的目标维度不一致' : '';
           msgLine.textContent = `向量连通成功（${res.latencyMs} ms，返回维度 ${res.dimensions ?? '?'}）${warn}`;
@@ -415,7 +405,7 @@ async function mount(ctx: PageContext): Promise<void> {
           msgLine.textContent = `向量连通失败：${res.error ?? '未知错误'}`;
         }
       } catch (e) {
-        if (!signal.aborted) msgLine.textContent = `测试失败：${errText(e)}`;
+        if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = `测试失败：${errText(e)}`; }
       }
     };
 

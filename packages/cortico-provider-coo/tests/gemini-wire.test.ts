@@ -91,6 +91,14 @@ describe('geminiRequest', () => {
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true })).toEqual({ includeThoughts: true, thinkingBudget: -1 });
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingBudget: 8192 });
     expect(thinkingConfig({ model: 'gemini-4-hydrogen', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingLevel: 'medium' });
+    // Gemini 1.x / 2.0 do not accept thinkingConfig at all
+    expect(thinkingConfig({ model: 'gemini-2.0-flash', thinking: true })).toBeUndefined();
+    expect(thinkingConfig({ model: 'models/gemini-1.5-pro', thinking: false })).toBeUndefined();
+    const g20Body = geminiRequest(
+      { model: 'gemini-2.0-flash' },
+      { context: [message('user', 'hi')] },
+    );
+    expect((g20Body.generationConfig as Record<string, unknown>).thinkingConfig).toBeUndefined();
   });
 
   it('skips native googleSearch/urlContext on companion-aux.* roles and json_schema responses, and uses only 4 universal safety categories', () => {

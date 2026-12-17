@@ -10,10 +10,10 @@
  * - Every durable mutation projects a clean human-readable `<workspaceDir>/MEMORY_SNAPSHOT.md`
  *   and invokes `onProjectionChanged(message)` so Coopanion's Git workspace commits a versioned snapshot.
  */
-import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { FileWriteQueue } from 'companion-runtime';
+import { FileWriteQueue, readFileSafe } from 'companion-runtime';
 import { evaluateEvidence, hasUserBacking } from './evidence.ts';
 import {
   defaultMemoryConfig,
@@ -34,12 +34,33 @@ export const MEMORY_SNAPSHOT_FILE = 'MEMORY_SNAPSHOT.md';
 const MAX_JOURNAL_IN_MEMORY = 2000;
 
 function readJson<T>(file: string, fallback: T): T {
-  if (!existsSync(file)) return fallback;
   try {
-    return JSON.parse(readFileSync(file, 'utf8')) as T;
-  } catch {
+    const res = readFileSafe(file);
+    if (res.readError) throw res.readError;
+    if (!res.exists || res.content === null) return fallback;
+    return JSON.parse(res.content) as T;
+  } catch (err) {
+    console.warn(`[companion-memory] failed to read ${file}; using fallback:`, err instanceof Error ? err.message : String(err));
     return fallback;
   }
+}
+
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof val === 'number' ? val : Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function sanitizeMemoryConfig(base: MemoryEngineConfig, patch?: Partial<MemoryEngineConfig>): MemoryEngineConfig {
+  if (!patch) return { ...base };
+  return {
+    enabled: typeof patch.enabled === 'boolean' ? patch.enabled : base.enabled,
+    powerfulMemory: typeof patch.powerfulMemory === 'boolean' ? patch.powerfulMemory : base.powerfulMemory,
+    passiveTurnRecall: typeof patch.passiveTurnRecall === 'boolean' ? patch.passiveTurnRecall : base.passiveTurnRecall,
+    extractEveryUserTurns: clampInt(patch.extractEveryUserTurns, 1, 20, base.extractEveryUserTurns),
+    synthesisMinFacts: clampInt(patch.synthesisMinFacts, 2, 30, base.synthesisMinFacts),
+    passiveCooldownTurns: clampInt(patch.passiveCooldownTurns, 1, 20, base.passiveCooldownTurns),
+  };
 }
 
 export interface MemoryStoreOptions {
@@ -80,7 +101,7 @@ export class MemoryStore {
     this.onProjectionChanged = opts.onProjectionChanged;
     mkdirSync(this.engineDir, { recursive: true });
 
-    this.config = { ...defaultMemoryConfig(), ...readJson<Partial<MemoryEngineConfig>>(this.path('config.json'), {}) };
+    this.config = sanitizeMemoryConfig(defaultMemoryConfig(), readJson<Partial<MemoryEngineConfig>>(this.path('config.json'), {}));
     const loadedCursors = readJson<Partial<MemoryCursors>>(this.path('cursors.json'), {});
     const { rows, maxSeq } = this.loadJournal();
     this.journal = rows;
@@ -125,9 +146,11 @@ export class MemoryStore {
 
   private loadJournal(): { rows: JournalRow[]; maxSeq: number } {
     const file = this.path('journal.ndjson');
-    if (!existsSync(file)) return { rows: [], maxSeq: 0 };
     try {
-      const lines = readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
+      const res = readFileSafe(file);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return { rows: [], maxSeq: 0 };
+      const lines = res.content.split(/\r?\n/).filter(Boolean);
       const out: JournalRow[] = [];
       let maxSeq = 0;
       for (const line of lines) {
@@ -155,19 +178,35 @@ export class MemoryStore {
         void this.writer.writeAtomic(file, compacted);
       }
       return { rows: trimmed, maxSeq };
-    } catch {
+    } catch (err) {
+      console.warn('[companion-memory] failed to read journal.ndjson:', err instanceof Error ? err.message : String(err));
       return { rows: [], maxSeq: 0 };
     }
   }
 
-  /** Awaits all pending asynchronous disk writes in FIFO order. */
+  /** Returns the current write watermark for pairing with `flushStrictSince()`. */
+  markSeq(): number {
+    return this.writer.markSeq();
+  }
+
+  /** Awaits all pending asynchronous disk writes in FIFO order (non-throwing, for shutdown). */
   flush(): Promise<void> {
     return this.writer.flush();
   }
 
+  /** Awaits all pending disk writes and rejects if any write failed (for explicit user mutations). */
+  flushStrict(): Promise<void> {
+    return this.writer.flushStrict();
+  }
+
+  /** Awaits all pending disk writes and rejects if any write since `sinceSeq` failed. */
+  flushStrictSince(sinceSeq: number): Promise<void> {
+    return this.writer.flushStrictSince(sinceSeq);
+  }
+
   getConfig(): MemoryEngineConfig { return { ...this.config }; }
   setConfig(patch: Partial<MemoryEngineConfig>): MemoryEngineConfig {
-    this.config = { ...this.config, ...patch };
+    this.config = sanitizeMemoryConfig(this.config, patch);
     void this.writer.writeAtomic(this.path('config.json'), `${JSON.stringify(this.config, null, 2)}\n`);
     return this.getConfig();
   }
@@ -206,9 +245,11 @@ export class MemoryStore {
   /** Reads unfinished (`pending` without matching `done`) outbox entries left over from a prior crash. */
   readPendingOutbox(): OutboxEntry[] {
     const file = this.path('outbox.ndjson');
-    if (!existsSync(file)) return [];
     try {
-      const lines = readFileSync(file, 'utf8').split(/\r?\n/).filter(Boolean);
+      const res = readFileSafe(file);
+      if (res.readError) throw res.readError;
+      if (!res.exists || res.content === null) return [];
+      const lines = res.content.split(/\r?\n/).filter(Boolean);
       const pending = new Map<string, OutboxEntry>();
       for (const line of lines) {
         try {
@@ -219,7 +260,8 @@ export class MemoryStore {
         } catch { /* skip corrupt tail line */ }
       }
       return [...pending.values()];
-    } catch {
+    } catch (err) {
+      console.warn('[companion-memory] failed to read outbox.ndjson:', err instanceof Error ? err.message : String(err));
       return [];
     }
   }
@@ -417,35 +459,59 @@ export class MemoryStore {
     const ws = this.resolveWorkspaceDir();
     if (!ws) return false;
     const stateFile = join(ws, '.companion-state', 'memory-state.json');
-    if (existsSync(stateFile)) {
-      try {
-        const raw = await readFile(stateFile, 'utf8');
-        const parsed = JSON.parse(raw) as {
-          pinned?: PinnedFactRecord[];
-          facts?: FactRecord[];
-          factsArchive?: FactRecord[];
-          reflections?: ReflectionRecord[];
-          persona?: PersonaEntry[];
-          contradictions?: ContradictionItem[];
-        };
-        this.pinned = Array.isArray(parsed.pinned) ? parsed.pinned : [];
-        this.facts = Array.isArray(parsed.facts) ? parsed.facts : [];
-        this.factsArchive = Array.isArray(parsed.factsArchive) ? parsed.factsArchive : [];
-        this.reflections = Array.isArray(parsed.reflections) ? parsed.reflections : [];
-        this.persona = Array.isArray(parsed.persona) ? parsed.persona : [];
-        this.contradictions = Array.isArray(parsed.contradictions) ? parsed.contradictions : [];
-      } catch {
+    let nextPinned: PinnedFactRecord[] = [];
+    let nextFacts: FactRecord[] = [];
+    let nextFactsArchive: FactRecord[] = [];
+    let nextReflections: ReflectionRecord[] = [];
+    let nextPersona: PersonaEntry[] = [];
+    let nextContradictions: ContradictionItem[] = [];
+    try {
+      const raw = await readFile(stateFile, 'utf8');
+      const parsed = JSON.parse(raw) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        console.warn('[companion-memory] invalid workspace memory-state.json (expected object)');
         return false;
       }
-    } else {
+      const rec = parsed as {
+        pinned?: PinnedFactRecord[];
+        facts?: FactRecord[];
+        factsArchive?: FactRecord[];
+        reflections?: ReflectionRecord[];
+        persona?: PersonaEntry[];
+        contradictions?: ContradictionItem[];
+      };
+      nextPinned = Array.isArray(rec.pinned) ? rec.pinned : [];
+      nextFacts = Array.isArray(rec.facts) ? rec.facts : [];
+      nextFactsArchive = Array.isArray(rec.factsArchive) ? rec.factsArchive : [];
+      nextReflections = Array.isArray(rec.reflections) ? rec.reflections : [];
+      nextPersona = Array.isArray(rec.persona) ? rec.persona : [];
+      nextContradictions = Array.isArray(rec.contradictions) ? rec.contradictions : [];
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      if (code !== 'ENOENT') {
+        // Non-ENOENT errors (EACCES, EPERM, EBUSY, invalid JSON) must NEVER wipe in-memory or on-disk memory layers
+        console.warn('[companion-memory] failed to restore workspace memory-state.json:', err instanceof Error ? err.message : String(err));
+        return false;
+      }
       // Rolling back to a commit before any memory state snapshot existed restores an empty structured memory state
-      this.pinned = [];
-      this.facts = [];
-      this.factsArchive = [];
-      this.reflections = [];
-      this.persona = [];
-      this.contradictions = [];
     }
+
+    const prev = {
+      pinned: this.pinned,
+      facts: this.facts,
+      factsArchive: this.factsArchive,
+      reflections: this.reflections,
+      persona: this.persona,
+      contradictions: this.contradictions,
+      cursors: this.cursors,
+    };
+    const sinceSeq = this.writer.markSeq();
+    this.pinned = nextPinned;
+    this.facts = nextFacts;
+    this.factsArchive = nextFactsArchive;
+    this.reflections = nextReflections;
+    this.persona = nextPersona;
+    this.contradictions = nextContradictions;
     // Reset stale pipeline cursors (`rejectedRefinePairs`, `skippedPromotionIds`, periodic timestamps) after rollback
     this.saveCursors({
       ...this.cursors,
@@ -461,8 +527,21 @@ export class MemoryStore {
     this.writer.writeAtomic(this.path('reflections.json'), JSON.stringify(this.reflections));
     this.writer.writeAtomic(this.path('persona.json'), JSON.stringify(this.persona));
     this.writer.writeAtomic(this.path('contradictions.json'), `${JSON.stringify(this.contradictions, null, 2)}\n`);
-    await this.writer.flush();
-    return true;
+    try {
+      await this.writer.flushStrictSince(sinceSeq);
+      return true;
+    } catch (err) {
+      // Restore previous in-memory view on disk write failure to avoid silent split-brain
+      this.pinned = prev.pinned;
+      this.facts = prev.facts;
+      this.factsArchive = prev.factsArchive;
+      this.reflections = prev.reflections;
+      this.persona = prev.persona;
+      this.contradictions = prev.contradictions;
+      this.cursors = prev.cursors;
+      console.warn('[companion-memory] failed to persist restored memory state to disk:', err instanceof Error ? err.message : String(err));
+      return false;
+    }
   }
 
   /** Asynchronously writes `MEMORY_SNAPSHOT.md` + `.companion-state/memory-state.json` into the workspace and triggers optional Git commit hook. */
@@ -472,12 +551,18 @@ export class MemoryStore {
     const content = this.renderMarkdownSnapshot();
     const stateJson = this.renderWorkspaceStateSnapshot();
     const statePath = join(ws, '.companion-state', 'memory-state.json');
-    void this.writer.writeAtomic(statePath, stateJson).catch(() => {});
+    void this.writer.writeAtomic(statePath, stateJson).catch((err) => {
+      console.warn('[companion-memory] failed to write workspace memory-state.json:', err instanceof Error ? err.message : String(err));
+    });
     void this.writer.writeAtomic(join(ws, MEMORY_SNAPSHOT_FILE), content).then(() => {
       if (this.onProjectionChanged) {
-        void Promise.resolve(this.onProjectionChanged(commitMessage)).catch(() => {});
+        void Promise.resolve(this.onProjectionChanged(commitMessage)).catch((err) => {
+          console.warn('[companion-memory] workspace projection hook failed:', err instanceof Error ? err.message : String(err));
+        });
       }
-    }).catch(() => { /* projection failure must never break structured memory persistence */ });
+    }).catch((err) => {
+      console.warn('[companion-memory] failed to project MEMORY_SNAPSHOT.md:', err instanceof Error ? err.message : String(err));
+    });
   }
 
   getWorkshopSnapshot(nowMs = Date.now()): MemoryWorkshopSnapshot {

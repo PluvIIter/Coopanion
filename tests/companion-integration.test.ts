@@ -35,14 +35,18 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
     });
     tierStore.update({ recognition: { thinking: true } });
 
-    // 1. Diagnostic probe disables thinking to prevent 64-token failure, while normal chat honors `thinking: true`
+    // 1. Both diagnostic probe and normal chat honor the configured `ep.thinking` flag (prevents breaking thinking-only models)
     const probe = await client.testConnectivity('recognition');
     expect(probe.ok).toBe(true);
     expect(probe.model).toBe('claude-3-7-sonnet');
-    expect(seenThinkingFlags[0]).toBe(false);
+    expect(seenThinkingFlags[0]).toBe(true);
+    tierStore.update({ recognition: { thinking: false } });
+    await client.testConnectivity('recognition');
+    expect(seenThinkingFlags[1]).toBe(false);
+    tierStore.update({ recognition: { thinking: true } });
     await client.chat({ tier: 'recognition', messages: [{ role: 'user', content: 'hi' }], maxCompletionTokens: 64, timeoutMs: 5_000 });
-    expect(seenThinkingFlags[1]).toBe(true);
-    expect(invokedPrimary).toBe(2);
+    expect(seenThinkingFlags[2]).toBe(true);
+    expect(invokedPrimary).toBe(3);
 
     const workspaceDir = join(dir, 'custom-memory-dir');
     const brain = new CompanionBrainWorld({

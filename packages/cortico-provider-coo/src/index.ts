@@ -109,29 +109,32 @@ function contextOverflow(error: { status: number; body: string }): boolean {
     || (error.status === 400 && /prompt is too long|exceeds? the (model's )?context|input token count.*exceeds the maximum/i.test(error.body));
 }
 
-function optionsGroup(name: string, t: CooText): ConfigGroup {
+function optionsGroup(name: string, isGemini: boolean, t: CooText): ConfigGroup {
+  const properties: ConfigGroup['schema']['properties'] = {
+    [`providers.${name}.options.protocol`]: {
+      type: 'string', enum: [...PROTOCOLS], title: t.protocol, description: t.protocolHint,
+    },
+  };
+  if (isGemini) {
+    properties[`providers.${name}.options.safetyMode`] = {
+      type: 'string', enum: [...GEMINI_SAFETY_MODES], title: 'Gemini 安全过滤', description: 'default 使用官方默认审查；relaxed 放宽安全过滤以减少情感聊天/游戏吐槽误截断。',
+    };
+    properties[`providers.${name}.options.mediaResolution`] = {
+      type: 'string', enum: [...GEMINI_MEDIA_RESOLUTIONS], title: 'Gemini 画面清晰度', description: '控制图片/视频的原生分辨率档位（low 省 Token，high 更清晰）。',
+    };
+    properties[`providers.${name}.options.googleSearch`] = {
+      type: 'boolean', title: 'Gemini 直挂 Google 搜索', description: '在主对话直接附加 googleSearch（部分中转站不支持与自定义工具混用）。',
+    };
+    properties[`providers.${name}.options.urlContext`] = {
+      type: 'boolean', title: 'Gemini 直挂 URL 网页直读', description: '允许 Gemini 直接读取对话中附带的网页链接。',
+    };
+  }
   return {
     id: `llm.coo.${name}`,
     owner: 'provider:coo',
     schema: {
       type: 'object', title: name,
-      properties: {
-        [`providers.${name}.options.protocol`]: {
-          type: 'string', enum: [...PROTOCOLS], title: t.protocol, description: t.protocolHint,
-        },
-        [`providers.${name}.options.safetyMode`]: {
-          type: 'string', enum: [...GEMINI_SAFETY_MODES], title: 'Gemini 安全过滤', description: 'default 使用官方默认审查；relaxed 放宽安全过滤以减少情感聊天/游戏吐槽误截断。',
-        },
-        [`providers.${name}.options.mediaResolution`]: {
-          type: 'string', enum: [...GEMINI_MEDIA_RESOLUTIONS], title: 'Gemini 画面清晰度', description: '控制图片/视频的原生分辨率档位（low 省 Token，high 更清晰）。',
-        },
-        [`providers.${name}.options.googleSearch`]: {
-          type: 'boolean', title: 'Gemini 直挂 Google 搜索', description: '在主对话直接附加 googleSearch（部分中转站不支持与自定义工具混用）。',
-        },
-        [`providers.${name}.options.urlContext`]: {
-          type: 'boolean', title: 'Gemini 直挂 URL 网页直读', description: '允许 Gemini 直接读取对话中附带的网页链接。',
-        },
-      },
+      properties,
     },
   };
 }
@@ -139,10 +142,18 @@ function optionsGroup(name: string, t: CooText): ConfigGroup {
 function normalize(entry: LLMProviderEntry): LLMProviderEntry {
   const options: Record<string, unknown> = { ...entry.options };
   if (options.protocol === '') delete options.protocol;
-  if (options.safetyMode === '' || options.safetyMode === 'default') delete options.safetyMode;
-  if (options.mediaResolution === '' || options.mediaResolution === 'default') delete options.mediaResolution;
-  if (options.googleSearch === false) delete options.googleSearch;
-  if (options.urlContext === false) delete options.urlContext;
+  const proto = protocolOf({ ...entry, options });
+  if (proto !== 'gemini') {
+    delete options.safetyMode;
+    delete options.mediaResolution;
+    delete options.googleSearch;
+    delete options.urlContext;
+  } else {
+    if (options.safetyMode === '' || options.safetyMode === 'default') delete options.safetyMode;
+    if (options.mediaResolution === '' || options.mediaResolution === 'default') delete options.mediaResolution;
+    if (options.googleSearch === false) delete options.googleSearch;
+    if (options.urlContext === false) delete options.urlContext;
+  }
   return { ...entry, options };
 }
 
@@ -171,7 +182,7 @@ export const COO = {
   reasoningTiers: tiers(cooText('en').tiers, 'en'),
   serviceTiers: [],
   normalize,
-  config: (name, _entry, language) => [optionsGroup(name, cooText(language))],
+  config: (name, entry, language) => [optionsGroup(name, protocolOf(entry, name) === 'gemini', cooText(language))],
   validateEntry: (entry, language) => {
     const { protocol, safetyMode, mediaResolution } = cooOptions(entry);
     if (protocol !== undefined && !PROTOCOLS.includes(protocol))
@@ -278,6 +289,7 @@ export const COO = {
 } satisfies ProviderModule;
 
 export default COO;
+export { thinkingConfig as geminiThinkingConfig } from './gemini/wire.ts';
 export { OFF_PEAK } from './pricing.ts';
 export { plainRemote } from './address.ts';
 export {

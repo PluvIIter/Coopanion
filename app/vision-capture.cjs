@@ -61,6 +61,10 @@ function createVisionCapture(opts = {}) {
 
   const onState = (ev, next) => {
     if (!win || win.isDestroyed() || ev.sender !== win.webContents) return;
+    if (!next?.running && next?.error) {
+      destroyRecorder(String(next.error));
+      return;
+    }
     setState(next);
   };
 
@@ -181,7 +185,9 @@ function createVisionCapture(opts = {}) {
           activeSourceId = nextId;
           try { win.webContents.send('vision:config', { ...lastConfig, sourceId: nextId }); } catch { /* ignore */ }
         }
-      }).catch(() => {});
+      }).catch((err) => {
+        console.warn('[vision-capture] display-follow source switch failed:', err instanceof Error ? err.message : String(err));
+      });
     }, 5_000);
     if (typeof displayFollowTimer.unref === 'function') displayFollowTimer.unref();
   }
@@ -192,12 +198,12 @@ function createVisionCapture(opts = {}) {
     try {
       sourceId = await pickActiveSourceId();
     } catch (err) {
-      if (seq === configSeq) setState({ running: false, error: err instanceof Error ? err.message : String(err) });
+      if (seq === configSeq) destroyRecorder(err instanceof Error ? err.message : String(err));
       return;
     }
     if (disposed || seq !== configSeq || !win || win.isDestroyed() || !winReady) return;
     if (!sourceId) {
-      setState({ running: false, error: '未找到可录制的屏幕源' });
+      destroyRecorder('未找到可录制的屏幕源');
       return;
     }
     activeSourceId = sourceId;
@@ -218,6 +224,10 @@ function createVisionCapture(opts = {}) {
     if (disposed || !cfg || !cfg.enabled) {
       destroyRecorder(null);
       return { running: false, error: null };
+    }
+    // Clear any prior failure error so a repeated identical failure always transitions `null -> err` and notifies Core
+    if (state.error !== null) {
+      setState({ running: state.running, error: null });
     }
     if (!win || win.isDestroyed()) {
       winReady = false;
@@ -269,6 +279,9 @@ function createVisionCapture(opts = {}) {
   function captureClip(reqOpts = {}) {
     if (disposed || !win || win.isDestroyed() || !winReady || !lastConfig?.enabled) {
       return Promise.resolve({ ok: false, error: state.error || '后台环形录屏未开启或已暂停' });
+    }
+    if (state.error || !state.running) {
+      return Promise.resolve({ ok: false, error: state.error || '后台环形录屏尚未就绪，请稍候重试' });
     }
     return new Promise((resolve) => {
       const id = ++clipSeq;

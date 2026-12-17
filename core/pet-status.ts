@@ -70,6 +70,41 @@ export function petToolDescriber(language: () => Language): DescribeTool {
       }
       case 'alarm_list': return show('alarm', s.alarmList);
       case 'alarm_cancel': return show('alarm', s.alarmCancel);
+      case 'recall_memory': {
+        const zh = app === 'zh' || app === 'zh-Hant';
+        return show('search', zh ? '翻找记忆' : 'Recalling memory', stringArg(args, 'query'));
+      }
+      case 'look_screen': {
+        const zh = app === 'zh' || app === 'zh-Hant';
+        return show('look', zh ? '看一眼屏幕' : 'Looking at screen');
+      }
+      case 'look_recent_video': {
+        const zh = app === 'zh' || app === 'zh-Hant';
+        return show('look', zh ? '回看刚才的画面' : 'Reviewing recent screen clip');
+      }
+      case 'web_search': {
+        const zh = app === 'zh' || app === 'zh-Hant';
+        return show('search', zh ? '联网搜索' : 'Searching the web', stringArg(args, 'query'));
+      }
+      case 'web_fetch': {
+        const zh = app === 'zh' || app === 'zh-Hant';
+        return show('read', zh ? '阅读网页' : 'Reading webpage');
+      }
+      case 'pomodoro_start': {
+        const zh = app === 'zh' || app === 'zh-Hant';
+        const mins = numberArg(args, 'minutes');
+        const detail = stringArg(args, 'task') || (mins !== undefined ? (zh ? `${mins} 分钟` : `${mins}m`) : undefined);
+        return show('alarm', zh ? '开启番茄专注' : 'Starting focus timer', detail);
+      }
+      case 'pomodoro_pause': return show('alarm', app === 'zh' || app === 'zh-Hant' ? '暂停番茄时钟' : 'Pausing timer');
+      case 'pomodoro_resume': return show('alarm', app === 'zh' || app === 'zh-Hant' ? '继续番茄专注' : 'Resuming timer');
+      case 'pomodoro_extend': {
+        const zh = app === 'zh' || app === 'zh-Hant';
+        const mins = numberArg(args, 'minutes');
+        return show('alarm', zh ? '延长番茄专注' : 'Extending timer', mins !== undefined ? `+${mins}${zh ? '分钟' : 'm'}` : undefined);
+      }
+      case 'pomodoro_stop': return show('alarm', app === 'zh' || app === 'zh-Hant' ? '结束番茄时钟' : 'Stopping timer');
+      case 'pomodoro_status': return show('alarm', app === 'zh' || app === 'zh-Hant' ? '查看番茄状态' : 'Checking timer');
       case 'console_send': case 'end_turn': return null;
       default: return undefined;
     }

@@ -124,7 +124,7 @@ describe('the introduction goes back a step and skips acquisition survey', () =>
     await run;
     expect(shown[0]!.back).toBeUndefined();
     // Acquisition survey must NEVER be shown
-    expect(shown.filter((d) => d.text === S.askSource)).toHaveLength(0);
+    expect(shown.filter((d) => /认识我|hear about me/i.test(d.text))).toHaveLength(0);
     const names = shown.filter((d) => d.text === S.askName);
     expect(names).toHaveLength(2);
     expect(names[1]!.back).toBe(S.back);

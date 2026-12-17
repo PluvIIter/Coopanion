@@ -8,13 +8,5 @@ export const S: Partial<typeof en> = {
   clearing: "새 대화 시작 중…",
   cleared: "새 대화를 시작했습니다",
   // release.ts
-  updateShort: (version: string) => `v${version} 업데이트 가능`,
-  updateDownloadingShort: (version: string) => `v${version} 다운로드 중`,
-  updateReadyShort: (version: string) => `v${version} 준비 완료`,
-  updateFailedShort: (version: string) => `v${version} 다운로드`,
   repoHint: 'GitHub에서 Coopanion 프로젝트 열기',
-  update: (latest: string) => `Coopanion ${latest} 출시: 업데이트 다운로드`,
-  updateDownloading: (version: string) => `Coopanion ${version} 백그라운드에서 다운로드 중`,
-  updateReady: (version: string) => `Coopanion ${version} 다운로드 완료, 종료할 때 자동 설치`,
-  updateFailed: (version: string) => `Coopanion ${version} 자동 다운로드 실패: 직접 다운로드`,
 };

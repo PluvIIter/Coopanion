@@ -46,6 +46,7 @@ function makeRow(ui: WebUi) {
 const searchPanel: WebUiPanel = {
   mount(ctx) {
     const { ui, signal } = ctx;
+    ctx.root.classList.add('companion-wide-inputs');
     const row = makeRow(ui);
 
     let lastStatus: WebSearchStatusView | null = null;
@@ -90,7 +91,7 @@ const searchPanel: WebUiPanel = {
     /* ---------- Engine-Specific Rows ---------- */
     // Gemini
     const gUsePrimarySw = ui.checkbox('复用主模型的 Gemini 接口与密钥', {
-      onChange: () => { dirty = true; updateVisibility(); },
+      onChange: () => { clearSecretSlot = null; dirty = true; updateVisibility(); },
     });
     const gUrlCtxSw = ui.checkbox('web_fetch 优先使用 Gemini 原生 URL Context', {
       onChange: () => { dirty = true; },
@@ -101,7 +102,7 @@ const searchPanel: WebUiPanel = {
 
     // DeepSeek
     const dUsePrimarySw = ui.checkbox('复用主模型的 DeepSeek / 兼容端点', {
-      onChange: () => { dirty = true; updateVisibility(); },
+      onChange: () => { clearSecretSlot = null; dirty = true; updateVisibility(); },
     });
     const dModeSel = ui.select({ value: 'enable_search', options: DS_MODE_OPTIONS, onChange: () => { dirty = true; } });
     const dBaseUrlIn = ui.input({ placeholder: 'https://dashscope.aliyuncs.com/compatible-mode/v1', onInput: () => { dirty = true; } });
@@ -153,7 +154,14 @@ const searchPanel: WebUiPanel = {
     });
     clearKeyBtn.hidden = true;
 
-    const validateExtraJson = (target: HTMLElement): boolean => {
+    const validateForm = (target: HTMLElement): boolean => {
+      const rawMax = maxResIn.value.trim();
+      const parsedMax = Number(rawMax);
+      if (!rawMax || !Number.isInteger(parsedMax) || parsedMax < 1 || parsedMax > 10) {
+        target.textContent = '来源上限必须为 1–10 之间的整数。';
+        target.classList.add('bad');
+        return false;
+      }
       if (currentEngine !== 'deepseek_search' || !dExtraIn.value.trim()) return true;
       try {
         const parsed = JSON.parse(dExtraIn.value.trim());
@@ -172,12 +180,24 @@ const searchPanel: WebUiPanel = {
 
     const buildPatch = (): Partial<WebSearchConfig> & { secrets?: Record<string, string | null> } => {
       const secrets: Record<string, string | null> = {};
-      if (clearSecretSlot) secrets[clearSecretSlot] = null;
-      if (gKeyIn.value.trim()) secrets.gemini = gKeyIn.value.trim();
-      if (dKeyIn.value.trim()) secrets.deepseek = dKeyIn.value.trim();
-      if (extKeyIn.value.trim()) {
-        if (currentEngine === 'tavily') secrets.tavily = extKeyIn.value.trim();
-        if (currentEngine === 'bocha') secrets.bocha = extKeyIn.value.trim();
+      const activeSlot = currentEngine === 'gemini_google'
+        ? (!gUsePrimarySw.checked ? 'gemini' : null)
+        : currentEngine === 'deepseek_search'
+          ? (!dUsePrimarySw.checked ? 'deepseek' : null)
+          : currentEngine === 'tavily'
+            ? 'tavily'
+            : currentEngine === 'bocha'
+              ? 'bocha'
+              : null;
+      if (clearSecretSlot && clearSecretSlot === activeSlot) secrets[clearSecretSlot] = null;
+      if (currentEngine === 'gemini_google' && !gUsePrimarySw.checked && gKeyIn.value.trim()) {
+        secrets.gemini = gKeyIn.value.trim();
+      } else if (currentEngine === 'deepseek_search' && !dUsePrimarySw.checked && dKeyIn.value.trim()) {
+        secrets.deepseek = dKeyIn.value.trim();
+      } else if (currentEngine === 'tavily' && extKeyIn.value.trim()) {
+        secrets.tavily = extKeyIn.value.trim();
+      } else if (currentEngine === 'bocha' && extKeyIn.value.trim()) {
+        secrets.bocha = extKeyIn.value.trim();
       }
       return {
         engine: currentEngine,
@@ -206,7 +226,7 @@ const searchPanel: WebUiPanel = {
       size: 'sm',
       variant: 'primary',
       onClick: () => {
-        if (!validateExtraJson(saveMsg)) return;
+        if (!validateForm(saveMsg)) return;
         saveMsg.classList.remove('bad');
         void savePatch(buildPatch(), [saveBtn], true).then((ok) => {
           if (ok && !signal.aborted) {
@@ -253,7 +273,7 @@ const searchPanel: WebUiPanel = {
     const testBtn = ui.button('立即测试', {
       size: 'sm',
       onClick: () => {
-        if (!validateExtraJson(testMsg)) return;
+        if (!validateForm(testMsg)) return;
         testMsg.classList.remove('bad');
         testMsg.textContent = '正在执行联网搜索…';
         inFlight += 1;
@@ -380,17 +400,30 @@ const searchPanel: WebUiPanel = {
 
       statusPill.textContent = st.config.enabled ? '已启用' : '已关闭';
       statusPill.className = st.config.enabled ? 'pill on' : 'pill off';
+      readyHint.classList.remove('bad');
 
       if (!st.config.enabled) {
         readyHint.textContent = '已从上下文卸载全部联网工具。';
       } else if (st.config.engine === 'gemini_google') {
-        readyHint.textContent = st.primaryGeminiReady
-          ? `将复用主模型 Gemini（${st.primaryGeminiModel}）。`
-          : st.hasSecrets.gemini ? '使用已保存的独立 Gemini 密钥。' : '请先在「开始」页连接 Gemini 或填写下方独立密钥。';
+        if (st.config.gemini.usePrimaryEndpoint && st.primaryGeminiReady) {
+          readyHint.textContent = `将复用主模型 Gemini（${st.primaryGeminiModel}）。`;
+        } else if (st.hasSecrets.gemini) {
+          readyHint.textContent = `使用独立 Gemini 端点（${st.config.gemini.model || '未填模型'}）。`;
+        } else {
+          readyHint.textContent = st.config.gemini.usePrimaryEndpoint
+            ? '请先在「开始」页连接 Gemini，或关闭复用并填写下方独立密钥。'
+            : '请在下方填写独立 Gemini 接口、模型与 API Key。';
+        }
       } else if (st.config.engine === 'deepseek_search') {
-        readyHint.textContent = st.primaryDeepSeekReady
-          ? `可复用主模型端点（${st.primaryDeepSeekModel}）。`
-          : st.hasSecrets.deepseek ? '使用已保存的独立 DeepSeek / 中转密钥。' : '请在下方配置兼容联网端点与密钥。';
+        if (st.config.deepseek.usePrimaryEndpoint && st.primaryDeepSeekReady) {
+          readyHint.textContent = `将复用主模型联网端点（${st.primaryDeepSeekModel}）。`;
+        } else if (st.hasSecrets.deepseek) {
+          readyHint.textContent = `使用独立联网端点（${st.config.deepseek.model || '未填模型'}）。`;
+        } else {
+          readyHint.textContent = st.config.deepseek.usePrimaryEndpoint
+            ? '主模型尚未检测到支持联网的兼容端点，请关闭复用并在下方配置。'
+            : '请在下方配置兼容联网端点、模型与密钥。';
+        }
       } else {
         readyHint.textContent = `当前使用外部搜索引擎：${st.config.engine}。`;
       }
@@ -421,7 +454,13 @@ const searchPanel: WebUiPanel = {
         const st = await ctx.invoke<WebSearchStatusView>('status');
         if (!signal.aborted && inFlight === 0) applyStatus(st);
       } catch (err) {
-        if (!signal.aborted) readyHint.textContent = `读取状态失败：${errText(err)}`;
+        if (!signal.aborted) {
+          lastDigest = '';
+          statusPill.textContent = '读取失败';
+          statusPill.className = 'pill off';
+          readyHint.classList.add('bad');
+          readyHint.textContent = `读取状态失败：${errText(err)}`;
+        }
       }
     };
 

@@ -14,6 +14,7 @@
  * - Window title and executable path are NEVER queried when `includeTitle === false` (`privacyMode === true`).
  */
 import { execFile } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { basename } from 'node:path';
 import type {
@@ -254,13 +255,26 @@ function createUnixSensors(): DesktopSensors {
     const task = process.platform === 'darwin'
       ? execQuick('osascript', [
           '-e',
-          'tell application "System Events" to return name of (first application process whose frontmost is true)',
+          'tell application "System Events"\nset p to first application process whose frontmost is true\nset n to name of p\ntry\nset t to name of front window of p\non error\nset t to ""\nend try\nreturn n & linefeed & t\nend tell',
         ]).then((out) => {
-          cachedProc = out?.trim() || null;
-          cachedTitle = sanitizeTitle(out);
+          const lines = (out ?? '').split(/\r?\n/);
+          const proc = lines[0]?.trim() || null;
+          const winTitle = lines[1]?.trim() || proc;
+          cachedProc = proc && !OWN_WINDOW_RE.test(proc) ? proc : null;
+          cachedTitle = sanitizeTitle(winTitle);
         })
-      : execQuick('xdotool', ['getactivewindow', 'getwindowname']).then((out) => {
-          cachedTitle = sanitizeTitle(out);
+      : Promise.all([
+          execQuick('xdotool', ['getactivewindow', 'getwindowname']),
+          execQuick('xdotool', ['getactivewindow', 'getwindowpid']),
+        ]).then(async ([winName, pidOut]) => {
+          cachedTitle = sanitizeTitle(winName);
+          const pid = pidOut ? Number(pidOut.trim()) : NaN;
+          if (Number.isInteger(pid) && pid > 0) {
+            const comm = await readFile(`/proc/${pid}/comm`, 'utf8').then((s) => s.trim()).catch(() => '');
+            cachedProc = comm && !OWN_WINDOW_RE.test(comm) ? comm : null;
+          } else {
+            cachedProc = null;
+          }
         });
     void task.finally(() => { fgPending = false; });
   };
@@ -268,6 +282,7 @@ function createUnixSensors(): DesktopSensors {
   return {
     start() {
       if (timer) return;
+      refreshIdle();
       timer = setInterval(refreshIdle, 4_000);
       timer.unref();
     },

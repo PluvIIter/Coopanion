@@ -7,7 +7,7 @@ const [app, data] = process.argv.slice(2).map((path) => resolve(path));
 const home = join(data, 'home');
 const deploy = join(home, 'companion');
 mkdirSync(deploy, { recursive: true });
-writeFileSync(join(deploy, 'config.json'), JSON.stringify({ companion: { telemetry: false, autoUpdate: false } }));
+writeFileSync(join(deploy, 'config.json'), JSON.stringify({ companion: {} }));
 
 const core = fork(join(app, 'core', 'boot.ts'), [], {
   cwd: app,
