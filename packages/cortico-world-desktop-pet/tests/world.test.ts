@@ -1198,34 +1198,3 @@ describe('size on screen', () => {
   });
 });
 
-describe('holidays', () => {
-  afterEach(() => vi.useRealTimers());
-
-  it('tells the bot of New Year once that day; that turn lights the fireworks once', async () => {
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(new Date(2027, 0, 1, 12));
-    const fireworks = { name: 'pet_act', args: { actions: ['fireworks_2027'] } };
-    const model = new ScriptedModel((turn) => (turn.n === 0 ? { calls: [fireworks, fireworks] } : { calls: [{ name: 'end_turn' }] }));
-    const bot = await startBot({
-      worlds: [DESKTOP_PET as never], model,
-      sections: { 'desktop-pet': { port: 0, window: { ...DESKTOP_PET_DEFAULTS.window, enabled: false }, asr: { ...DESKTOP_PET_DEFAULTS.asr, enabled: false } } },
-    });
-    cleanup.push(() => bot.stop());
-    const world = bot.assembly.mounted.find((w) => w.id === 'desktop-pet') as unknown as DesktopPetWorld;
-    const page = await windowPage(world);
-    cleanup.push(() => page.close());
-    const seen = (n: number) => JSON.stringify(model.turns[n]?.records ?? []);
-
-    await expect.poll(() => model.turns.length, { timeout: 20_000 }).toBeGreaterThanOrEqual(2);
-    expect(seen(0)).toContain('fireworks_2027');
-    expect(seen(1)).toContain('[pet_act 没执行]');
-
-    // shown again the same day: the stored event keeps it from being sent twice
-    page.send({ t: 'visibility', hidden: true });
-    page.send({ t: 'visibility', hidden: false });
-    page.send({ t: 'text', text: 'later' });
-    await expect.poll(() => model.turns.some((t) => JSON.stringify(t.records).includes('later')), { timeout: 20_000 }).toBe(true);
-    expect(bot.core.store.range({ source: 'desktop-pet' }).filter((e) => e.type === 'desktop-pet.holiday')).toHaveLength(1);
-    expect(page.messages.filter((m) => m.t === 'act').map((m) => m.actions)).toEqual([['fireworks_2027']]);
-  });
-});

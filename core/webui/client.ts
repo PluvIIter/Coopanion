@@ -132,5 +132,13 @@ const alarmsPanel: WebUiPanel = {
   },
 };
 
-const bundle: WebUiClientBundle = { panels: { alarms: alarmsPanel } };
+const tiersSummaryPanel: WebUiPanel = {
+  mount(ctx) {
+    const { ui, root } = ctx;
+    const card = ui.sheet({ title: '辅助模型与向量', desc: '辅助模型（记忆整理 / 轻量判定 / 在线向量）请在「习惯 → 辅助模型」页进行配置与测试。' });
+    root.appendChild(card.el);
+  },
+};
+
+const bundle: WebUiClientBundle = { panels: { alarms: alarmsPanel, tiers: tiersSummaryPanel } };
 export default bundle;

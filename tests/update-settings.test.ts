@@ -62,26 +62,27 @@ async function save(enabled: boolean): Promise<void> {
 }
 
 describe('the saved automatic-update preference', () => {
-  it('defaults an existing deployment to enabled and reports the initial preference', async () => {
+  it('defaults an existing deployment to disabled and reports the initial preference', async () => {
     expect((await values())[AUTO_UPDATE_KEY]).toBe(AUTO_UPDATE_DEFAULT);
+    expect(AUTO_UPDATE_DEFAULT).toBe(false);
     expect(changes).toEqual([AUTO_UPDATE_DEFAULT]);
   });
 
-  it('applies API changes immediately and preserves a disabled preference after reload', async () => {
-    await save(false);
-    expect((await values())[AUTO_UPDATE_KEY]).toBe(false);
-    expect(changes.at(-1)).toBe(false);
+  it('applies API changes immediately and preserves preference after reload', async () => {
+    await save(true);
+    expect((await values())[AUTO_UPDATE_KEY]).toBe(true);
+    expect(changes.at(-1)).toBe(true);
     const persisted = JSON.parse(readFileSync(join(dir, 'config.json'), 'utf8'));
-    expect(persisted.companion).toMatchObject({ autoUpdate: false, telemetry: false });
+    expect(persisted.companion).toMatchObject({ autoUpdate: true, telemetry: false });
     const loaded = loadDeployment(definition, dir, CORTICO);
     const afterReload: boolean[] = [];
     watchAutoUpdate(loaded.config, (enabled) => afterReload.push(enabled));
-    expect(afterReload).toEqual([false]);
+    expect(afterReload).toEqual([true]);
 
-    await save(true);
-    expect((await values())[AUTO_UPDATE_KEY]).toBe(true);
-    expect(changes).toEqual([AUTO_UPDATE_DEFAULT, false, true]);
-    expect(loadDeployment(definition, dir, CORTICO).config.companion.autoUpdate).toBe(true);
+    await save(false);
+    expect((await values())[AUTO_UPDATE_KEY]).toBe(false);
+    expect(changes).toEqual([AUTO_UPDATE_DEFAULT, true, false]);
+    expect(loadDeployment(definition, dir, CORTICO).config.companion.autoUpdate).toBe(false);
   });
 
   it('offers no switch in a build that cannot install its own updates', () => {

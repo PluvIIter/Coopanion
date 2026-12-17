@@ -1,0 +1,14 @@
+{
+  "name": "companion-runtime",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared runtime foundation for auxiliary LLM/embedding tiers, token budgets, circuit breakers, and background idle queues",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  }
+}

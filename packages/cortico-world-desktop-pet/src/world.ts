@@ -792,7 +792,6 @@ export class DesktopPetWorld implements World {
     await this.syncThroughPauseKey();
     this.prefsKey = this.prefsSignature();
     this.prefsTimer = setInterval(() => this.syncPrefs(), PREFS_SYNC_MS);
-    this.holidayTimer = setInterval(() => { if (this.desktopTold) this.tellHoliday(); }, HOLIDAY_CHECK_MS);
   }
 
   async stop(): Promise<void> {
@@ -1491,7 +1490,6 @@ export class DesktopPetWorld implements World {
     if (on === this.desktopTold) return;
     this.desktopTold = on;
     this.opts.onDesktopChange?.(on);
-    if (on) this.tellHoliday();
   }
 
   /** Tells the bot of today's holiday once that day; a reconnect or a restart finds the event already stored. */

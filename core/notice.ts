@@ -77,6 +77,12 @@ export interface NoticeAssembly {
   refreshTools: () => Promise<void>;
   /** The instance, once created, for the introduction to hand its record to. */
   onCreate?: (world: NoticeWorld) => void;
+  /** Optional auxiliary model tier RPC handler (get/save/test). */
+  tiers?: {
+    get(): unknown;
+    save(patch: unknown): unknown;
+    test(tier: unknown): Promise<unknown>;
+  };
   /** Its name when Core assembles the Worlds, in the app language of that moment (core/i18n `noticeLabel`). */
   label: () => string;
 }
@@ -450,12 +456,21 @@ export class NoticeWorld implements World {
   webUi(language: Language = 'zh'): WorldWebUiDecl {
     return {
       label: coreText(language).noticeLabel,
-      panels: [{ id: 'alarms', title: panelText(language).title, getMethods: ['list'] }],
+      panels: [
+        { id: 'alarms', title: panelText(language).title, getMethods: ['list'] },
+        ...(this.a.tiers ? [{ id: 'tiers', title: '辅助模型', getMethods: ['get'] }] : []),
+      ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
     };
   }
 
-  private invoke(panel: string, method: string, args: unknown[]): AlarmsState {
+  private async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
+    if (panel === 'tiers' && this.a.tiers) {
+      if (method === 'get') return this.a.tiers.get();
+      if (method === 'save') return this.a.tiers.save(args[0]);
+      if (method === 'test') return this.a.tiers.test(args[0]);
+      throw new Error(`no method ${method}`);
+    }
     if (panel !== 'alarms') throw new Error(`no panel ${panel}`);
     if (method === 'cancel') {
       const alarm = this.alarms.cancel(args[0]);

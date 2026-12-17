@@ -19,10 +19,8 @@ if (!existsSync(join(CORTICO, 'src', 'core'))) {
   console.error(`Cortico not found: ${CORTICO} (from source, run pnpm run build:cortico first)`);
   process.exit(2);
 }
-if (process.env.COOPANION_SYSTEM_PROXY === '1') {
-  const { SystemProxy, askAppProcess, installSystemProxy } = await import('./system-proxy.ts');
-  await installSystemProxy(new SystemProxy(askAppProcess()));
-}
+const { SystemProxy, askAppProcess, askEnvProxy, installSystemProxy } = await import('./system-proxy.ts');
+await installSystemProxy(new SystemProxy(process.env.COOPANION_SYSTEM_PROXY === '1' ? askAppProcess() : askEnvProxy()));
 process.env.CORTICO_HOME ??= join(APP, 'build', 'home');
 process.env.CORTICO_EXTENSIONS_DIR ??= join(APP, 'build', 'data', 'extensions');
 

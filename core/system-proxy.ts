@@ -1,49 +1,86 @@
 /**
- * The system proxy for the Core's requests, asked of the app process per host as they go out
- * (`companion:proxy`, answered from the default session's `resolveProxy` in app/core-host.cjs), so
- * a proxy app turned on or off reaches a running Core, and a PAC script's answer for one host is not
- * used for another. Installed by boot.ts when the app sets `COOPANION_SYSTEM_PROXY` (no proxy
- * variables of the person's own).
+ * The network proxy router for Core's outbound requests.
  *
- * fetch goes through a global dispatcher that looks the request's origin up, each answer kept for
- * PROXY_TTL_MS. node:http and node:https global agents, and the proxy variables a child process
- * inherits (pnpm installing an extension), cannot wait for a lookup: they follow the answer for the
- * npm registry, looked up again every PROXY_TTL_MS. A lookup that fails or goes unanswered goes direct.
+ * Priority per non-loopback / non-NO_PROXY origin:
+ * 1. Manual override configured in settings (`companion.proxyUrl`, hot-reloadable via `setManualProxy`).
+ * 2. System proxy asked of the Electron app process per host (`companion:proxy`, honoring PAC scripts),
+ *    or initial environment proxy variables (`HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`) captured at boot.
+ *
+ * Supports HTTP, HTTPS, and SOCKS5 / SOCKS5H proxies seamlessly for both `fetch` (undici)
+ * and `node:http` / `node:https`. Loopback & NO_PROXY origins always go direct.
+ * Embedded proxy credentials are redacted from all log output.
  */
 import http from 'node:http';
 import https from 'node:https';
 import { Agent, Dispatcher, ProxyAgent, setGlobalDispatcher } from 'undici';
+import {
+  createSocks5NodeAgents,
+  createSocks5UndiciAgent,
+  isSocks5ProxyUrl,
+  matchesNoProxy,
+  normalizeProxyUrl,
+  redactProxyUrl,
+} from './socks5.ts';
 
 /** How long an answer for an origin is used before it is asked again. */
 export const PROXY_TTL_MS = 10_000;
 /** An answer the app process has not given after this long counts as direct. */
 export const ASK_MS = 6_000;
+/** Max cached origin answers to keep memory bounded. */
+const MAX_CACHED_ORIGINS = 256;
 /** The origin whose answer node:http, node:https and child processes follow. */
 const SHARED_ORIGIN = 'https://registry.npmjs.org';
 const PROXY_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'] as const;
-const LOOPBACK = /^(localhost|127(\.\d+){3}|\[?::1\]?)$/i;
 
 /** The app process's answer: a proxy URL Node can use, or null for direct, and the rule it came from. */
 export interface ProxyAnswer { proxy: string | null; rule: string }
 export type AskProxy = (url: string) => Promise<ProxyAnswer>;
 
+/** Active global SystemProxy controller (installed by boot.ts or companion.ts). */
+let activeSystemProxy: SystemProxy | null = null;
+let activeRefreshShared: (() => Promise<void>) | null = null;
+
+/** Updates the manual proxy override at runtime (empty/null returns to system/env proxy). */
+export function setManualProxy(rawProxyUrl: string | null | undefined): string | null {
+  const normalized = normalizeProxyUrl(rawProxyUrl);
+  activeSystemProxy?.setManualProxy(normalized);
+  void activeRefreshShared?.();
+  return normalized;
+}
+
 /** Answers per origin, asked again once PROXY_TTL_MS old; one question per origin at a time. Never rejects. */
 export class SystemProxy {
   private readonly answers = new Map<string, { proxy: string | null; rule: string; at: number }>();
   private readonly asking = new Map<string, Promise<string | null>>();
+  private manualProxy: string | null = null;
 
   constructor(
     private readonly ask: AskProxy,
     private readonly log: (line: string) => void = (line) => console.log(line),
     private readonly ttlMs = PROXY_TTL_MS,
     private readonly now: () => number = Date.now,
+    private readonly noProxyEnv: () => string = () => process.env.NO_PROXY || process.env.no_proxy || '',
   ) {}
+
+  /** Sets or clears a manual proxy override (`http://`, `https://`, `socks5://`, `socks5h://`). */
+  setManualProxy(proxyUrl: string | null): void {
+    const next = normalizeProxyUrl(proxyUrl);
+    if (next === this.manualProxy) return;
+    this.manualProxy = next;
+    this.answers.clear();
+    this.log(`proxy: manual override ${next ? redactProxyUrl(next) : 'OFF (follow system/env)'}`);
+  }
+
+  getManualProxy(): string | null {
+    return this.manualProxy;
+  }
 
   /** The proxy URL for `origin`, or null to go direct. */
   lookup(origin: string): Promise<string | null> {
     let host: string;
     try { host = new URL(origin).hostname; } catch { return Promise.resolve(null); }
-    if (LOOPBACK.test(host)) return Promise.resolve(null);
+    if (matchesNoProxy(host, this.noProxyEnv())) return Promise.resolve(null);
+    if (this.manualProxy) return Promise.resolve(this.manualProxy);
     const known = this.answers.get(origin);
     if (known && this.now() - known.at < this.ttlMs) return Promise.resolve(known.proxy);
     const pending = this.asking.get(origin);
@@ -51,8 +88,11 @@ export class SystemProxy {
     const asked = this.ask(origin)
       .catch((e: unknown): ProxyAnswer => ({ proxy: null, rule: `DIRECT (no answer: ${e instanceof Error ? e.message : e})` }))
       .then(({ proxy, rule }) => {
-        // a line per change, so core.log shows when a proxy came and went
         if (!known || known.rule !== rule) this.log(`proxy: ${origin} ${rule}`);
+        if (this.answers.size >= MAX_CACHED_ORIGINS && !this.answers.has(origin)) {
+          const oldest = this.answers.keys().next().value;
+          if (oldest !== undefined) this.answers.delete(oldest);
+        }
         this.answers.set(origin, { proxy, rule, at: this.now() });
         this.asking.delete(origin);
         return proxy;
@@ -63,11 +103,12 @@ export class SystemProxy {
 }
 
 type Handler = Dispatcher.DispatchHandler & { onError?: (err: Error) => void };
+const MAX_PROXY_AGENTS = 16;
 
-/** fetch's dispatcher: each request goes direct or through the proxy its origin has now. */
+/** fetch's dispatcher: each request goes direct or through the HTTP/HTTPS/SOCKS5 proxy its origin has now. */
 export class SystemProxyDispatcher extends Dispatcher {
   private readonly direct = new Agent();
-  private readonly proxies = new Map<string, ProxyAgent>();
+  private readonly proxies = new Map<string, Dispatcher>();
 
   constructor(private readonly system: SystemProxy) { super(); }
 
@@ -85,7 +126,18 @@ export class SystemProxyDispatcher extends Dispatcher {
   private route(proxy: string | null): Dispatcher {
     if (!proxy) return this.direct;
     let agent = this.proxies.get(proxy);
-    if (!agent) this.proxies.set(proxy, agent = new ProxyAgent(proxy));
+    if (!agent) {
+      if (this.proxies.size >= MAX_PROXY_AGENTS) {
+        const oldestKey = this.proxies.keys().next().value;
+        if (oldestKey !== undefined) {
+          const evicted = this.proxies.get(oldestKey);
+          this.proxies.delete(oldestKey);
+          void evicted?.close().catch(() => {});
+        }
+      }
+      agent = isSocks5ProxyUrl(proxy) ? createSocks5UndiciAgent(proxy) : new ProxyAgent(proxy);
+      this.proxies.set(proxy, agent);
+    }
     return agent;
   }
 
@@ -112,14 +164,45 @@ export class SystemProxyDispatcher extends Dispatcher {
 
 /** Points node:http, node:https and the proxy variables of child processes at `proxy`, or direct for null. */
 function shareProxy(proxy: string | null): void {
-  for (const key of PROXY_VARS) {
-    if (proxy) process.env[key] = proxy;
-    else delete process.env[key];
+  const prevHttp = http.globalAgent;
+  const prevHttps = https.globalAgent;
+  if (proxy && isSocks5ProxyUrl(proxy)) {
+    for (const key of PROXY_VARS) delete process.env[key];
+    process.env.ALL_PROXY = proxy;
+    process.env.all_proxy = proxy;
+    const { httpAgent, httpsAgent } = createSocks5NodeAgents(proxy);
+    http.globalAgent = httpAgent;
+    https.globalAgent = httpsAgent;
+  } else {
+    delete process.env.ALL_PROXY;
+    delete process.env.all_proxy;
+    for (const key of PROXY_VARS) {
+      if (proxy) process.env[key] = proxy;
+      else delete process.env[key];
+    }
+    const proxyEnv = proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: process.env.NO_PROXY ?? '' } : {};
+    http.globalAgent = new http.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
+    https.globalAgent = new https.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
   }
-  // Node reads proxyEnv when an agent is made, so a change takes new agents (NODE_USE_ENV_PROXY is read once, at start)
-  const proxyEnv = proxy ? { HTTP_PROXY: proxy, HTTPS_PROXY: proxy, NO_PROXY: process.env.NO_PROXY ?? '' } : {};
-  http.globalAgent = new http.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
-  https.globalAgent = new https.Agent({ keepAlive: true, proxyEnv } as https.AgentOptions);
+  try { prevHttp.destroy(); } catch { /* ignore */ }
+  try { prevHttps.destroy(); } catch { /* ignore */ }
+}
+
+/**
+ * Snapshot-based fallback proxy resolver that reads initial process env variables ONCE
+ * (`HTTPS_PROXY`, `HTTP_PROXY`, `ALL_PROXY`) so mutations by `shareProxy()` never feed back.
+ */
+export function askEnvProxy(initialEnv: NodeJS.ProcessEnv = process.env): AskProxy {
+  const snapshot = {
+    https: normalizeProxyUrl(initialEnv.HTTPS_PROXY || initialEnv.https_proxy || ''),
+    http: normalizeProxyUrl(initialEnv.HTTP_PROXY || initialEnv.http_proxy || ''),
+    all: normalizeProxyUrl(initialEnv.ALL_PROXY || initialEnv.all_proxy || ''),
+  };
+  return async (url) => {
+    const isHttps = url.startsWith('https:');
+    const proxy = (isHttps ? snapshot.https : snapshot.http) || snapshot.all;
+    return { proxy, rule: proxy ? `ENV ${redactProxyUrl(proxy)}` : 'DIRECT' };
+  };
 }
 
 /** Asks the app process over the IPC channel; an answer that does not come within ASK_MS counts as direct. */
@@ -143,14 +226,19 @@ export function askAppProcess(): AskProxy {
 /**
  * Routes fetch per origin through `system` and keeps node:http, node:https and child processes on the
  * shared answer, refreshed every `ttlMs`. Resolves once the first shared answer is in.
+ * Returns a disposer that stops the refresh timer.
  */
-export async function installSystemProxy(system: SystemProxy, ttlMs = PROXY_TTL_MS): Promise<void> {
+export async function installSystemProxy(system: SystemProxy, ttlMs = PROXY_TTL_MS): Promise<() => void> {
+  activeSystemProxy = system;
   setGlobalDispatcher(new SystemProxyDispatcher(system));
   let shared: string | null | undefined;
   const refresh = async () => {
     const proxy = await system.lookup(SHARED_ORIGIN);
     if (proxy !== shared) shareProxy(shared = proxy);
   };
+  activeRefreshShared = refresh;
   await refresh();
-  setInterval(() => void refresh(), ttlMs).unref();
+  const timer = setInterval(() => void refresh(), ttlMs);
+  timer.unref();
+  return () => clearInterval(timer);
 }

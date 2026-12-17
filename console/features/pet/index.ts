@@ -50,13 +50,13 @@ import { motionLevel } from '../../base/motion.ts';
 import { MOTION_GROUP, MOTION_KEY, useMotionChoice } from '../../base/motion-choice.ts';
 import type { MotionChoice } from 'cortico-world-desktop-pet/web/motion-level.js';
 import { bubblePreview } from './bubble-preview.ts';
+import { tiersSection } from './tiers.ts';
 
 const GROUP = 'world:desktop-pet';
 const SOUND_GROUP = 'world:desktop-pet:sound';
 const STATS_GROUP = 'companion';
-const STATS_KEY = 'companion.telemetry';
+const PROXY_URL_KEY = 'companion.proxyUrl';
 const AUTO_UPDATE_KEY = 'companion.autoUpdate';
-const STATS_DOC = 'https://github.com/Pal-AI-Lab/Coopanion/blob/main/docs/TELEMETRY.md';
 /** Whether the Chat page shows its context ring (features/chat/context.ts), in the `companion` group; off by default. */
 const RING_KEY = 'companion.contextRing';
 /** The app language: a key of the `companion` group, its choices from the Core. */
@@ -438,13 +438,39 @@ async function mount(ctx: PageContext): Promise<void> {
   }
   const typeKey = keyRow('setTypeKey', { on: S.typeKey, hint: S.typeKeyHint, capture: S.typeKeyCapture, presses: S.typeKeyPresses });
   const throughPauseKey = keyRow('setThroughPauseKey', { on: S.throughPauseKey, hint: S.throughPauseKeyHint, capture: S.throughPauseKeyCapture, presses: S.throughPauseKeyPresses });
-  const stats = ui.checkbox(S.stats, { onChange: (on) => void save(STATS_KEY, on, STATS_GROUP, stats.el) });
-  const statsDoc = ui.h('a', 'home-link companion-statsdoc', S.statsDoc);
-  statsDoc.href = STATS_DOC;
-  statsDoc.target = '_blank';
-  statsDoc.rel = 'noreferrer';
-  const statsBox = ui.h('div', 'companion-switchbox');
-  statsBox.append(stats.el, statsDoc);
+  const proxyUrl = ui.input({ placeholder: '留空跟随系统代理，如 socks5h://127.0.0.1:1080' });
+  const validateProxyInput = (val: string): string | null => {
+    if (!val) return null;
+    try {
+      const u = new URL(val);
+      const proto = u.protocol.toLowerCase();
+      if (!['http:', 'https:', 'socks:', 'socks5:', 'socks5h:'].includes(proto)) {
+        return '代理协议仅支持 http://、https://、socks5:// 或 socks5h://';
+      }
+      if (!u.hostname) return '代理地址缺少主机名';
+      if (u.port) {
+        const p = Number(u.port);
+        if (!Number.isInteger(p) || p < 1 || p > 65535) return '代理端口需为 1–65535';
+      }
+      return null;
+    } catch {
+      return '代理格式无效，例如 socks5h://127.0.0.1:1080 或 http://127.0.0.1:7890';
+    }
+  };
+  const saveProxyUrl = async () => {
+    const next = proxyUrl.value.trim();
+    const err = validateProxyInput(next);
+    if (err) {
+      problem(proxyUrl, err);
+      return;
+    }
+    if (next === (proxyUrl.dataset.saved ?? '')) return;
+    if (await save(PROXY_URL_KEY, next, STATS_GROUP, proxyUrl)) {
+      proxyUrl.dataset.saved = next;
+    }
+  };
+  proxyUrl.addEventListener('change', () => void saveProxyUrl(), { signal });
+  proxyUrl.addEventListener('keydown', (e) => { if (e.key === 'Enter') proxyUrl.blur(); }, { signal });
   // hover buttons: one round toggle per action, in the menu's order; picked ones are lit
   let picked: string[] = [];
   const hoverBox = ui.h('div', 'companion-hoverpick');
@@ -511,7 +537,7 @@ async function mount(ctx: PageContext): Promise<void> {
     row(S.botName, botName, S.botNameHint),
     launchAtLoginRow,
     autoUpdateRow,
-    row(S.statsLabel, statsBox, S.statsHint),
+    row('网络代理', proxyUrl, '留空自动跟随系统代理（支持 HTTP / HTTPS / SOCKS5）；手动填写立即生效，无需重启。'),
   );
   const behavior = ui.sheet({ title: S.groupBehavior });
   behavior.body.append(
@@ -660,7 +686,8 @@ async function mount(ctx: PageContext): Promise<void> {
     speedRow,
   );
   const cua = cuaSection(ctx, row);
-  root.append(sounds.el, bubbles.el, speechSheet.el, cua.el);
+  const tiers = tiersSection(ctx, row);
+  root.append(sounds.el, bubbles.el, speechSheet.el, cua.el, tiers.el);
 
   /* ---------- other: the OBS overlay, the context ring ---------- */
   const other = ui.sheet({ title: S.groupOther });
@@ -686,6 +713,7 @@ async function mount(ctx: PageContext): Promise<void> {
     { value: 'bubbles', label: S.groupBubbles, el: bubbles.el },
     { value: 'speech', label: S.speechTitle, el: speechSheet.el },
     { value: 'cua', label: CUA.title, el: cua.el },
+    { value: 'tiers', label: '辅助模型', el: tiers.el },
     { value: 'other', label: S.groupOther, el: other.el },
   ]).el);
 
@@ -767,7 +795,10 @@ async function mount(ctx: PageContext): Promise<void> {
       nameValues = d.groups?.find((g) => g.group.id === NAME_GROUP)?.values ?? {};
       cua.sync(d.groups?.find((g) => g.group.id === CUA_GROUP)?.values ?? {});
     } catch { return; }
-    if (typeof statsValues[STATS_KEY] === 'boolean') stats.setChecked(statsValues[STATS_KEY] as boolean);
+    if (typeof statsValues[PROXY_URL_KEY] === 'string' && document.activeElement !== proxyUrl) {
+      proxyUrl.value = statsValues[PROXY_URL_KEY] as string;
+      proxyUrl.dataset.saved = proxyUrl.value;
+    }
     autoUpdateRow.hidden = typeof statsValues[AUTO_UPDATE_KEY] !== 'boolean';
     if (!autoUpdateRow.hidden) autoUpdate.setChecked(statsValues[AUTO_UPDATE_KEY] as boolean);
     ring.setChecked(statsValues[RING_KEY] === true);
@@ -837,6 +868,7 @@ async function mount(ctx: PageContext): Promise<void> {
       picked = (values[KEYS.hover] as string).split(',').map((x) => x.trim()).filter((x) => ACTIONS.some(([a]) => a === x));
       renderHover();
     }
+    await tiers.sync();
   };
 
   await refreshValues();

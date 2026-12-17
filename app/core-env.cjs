@@ -9,7 +9,7 @@ function coreEnvironment(env) {
   return { ...env, ELECTRON_RUN_AS_NODE: '1', NODE_USE_ENV_PROXY: '1', NO_PROXY: bypass, no_proxy: bypass, ...(own ? {} : { COOPANION_SYSTEM_PROXY: '1' }) };
 }
 
-const PROXY_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy'];
+const PROXY_VARS = ['HTTP_PROXY', 'HTTPS_PROXY', 'http_proxy', 'https_proxy', 'ALL_PROXY', 'all_proxy'];
 /** A lookup still unanswered after this long (an unreachable PAC script) counts as failed, and the request goes direct. */
 const PROXY_LOOKUP_MS = 5000;
 
@@ -21,8 +21,8 @@ function proxySource(env) {
 /**
  * The system proxy for `url`, as the Core asks for it (`companion:proxy`): `proxy` is the URL Node can use, or null
  * to go direct, and `rule` the first entry of the answer for the log. `resolveProxy` answers in Chromium's form
- * (`PROXY host:port; DIRECT`), PAC scripts included; its first entry decides. Node speaks HTTP and HTTPS proxies
- * only, so a SOCKS entry goes direct. A lookup that fails or outlasts PROXY_LOOKUP_MS goes direct too.
+ * (`PROXY host:port; DIRECT`), PAC scripts included; its first entry decides. Supports HTTP, HTTPS and SOCKS5/SOCKS
+ * proxies (resolved remotely via `socks5h://`). A lookup that fails or outlasts PROXY_LOOKUP_MS goes direct.
  * @param {string} url
  * @param {(url: string) => Promise<string>} resolveProxy
  * @returns {Promise<{ proxy: string | null, rule: string }>}
@@ -41,7 +41,8 @@ async function lookupProxy(url, resolveProxy) {
   const first = String(answer).split(';')[0].trim();
   const [scheme, host] = first.split(/\s+/);
   if ((scheme === 'PROXY' || scheme === 'HTTPS') && host) return { proxy: `${scheme === 'HTTPS' ? 'https' : 'http'}://${host}`, rule: first };
-  if (scheme?.startsWith('SOCKS')) return { proxy: null, rule: `DIRECT (system proxy ${first} is SOCKS, which Node cannot use)` };
+  if ((scheme === 'SOCKS5' || scheme === 'SOCKS') && host) return { proxy: `socks5h://${host}`, rule: first };
+  if (scheme?.startsWith('SOCKS')) return { proxy: null, rule: `DIRECT (unsupported SOCKS scheme ${first})` };
   return { proxy: null, rule: 'DIRECT' };
 }
 

@@ -11,12 +11,14 @@ const { coreEnvironment, lookupProxy, PROXY_LOOKUP_MS } = require('../app/core-e
 };
 
 describe('Core proxy environment', () => {
-  it('answers HTTP and HTTPS system proxies, and DIRECT for DIRECT, SOCKS and a failed or unanswered lookup', async () => {
+  it('answers HTTP, HTTPS and SOCKS5 system proxies, and DIRECT for DIRECT, unsupported SOCKS and failed or unanswered lookups', async () => {
     const proxy = async (rule: string | Error) => (await lookupProxy('https://api.test/', async () => { if (rule instanceof Error) throw rule; return rule; })).proxy;
     expect(await proxy('PROXY proxy.test:7890; DIRECT')).toBe('http://proxy.test:7890');
     expect(await proxy('HTTPS proxy.test:443')).toBe('https://proxy.test:443');
     expect(await proxy('DIRECT')).toBeNull();
-    expect(await proxy('SOCKS5 proxy.test:1080')).toBeNull();
+    expect(await proxy('SOCKS5 proxy.test:1080')).toBe('socks5h://proxy.test:1080');
+    expect(await proxy('SOCKS proxy.test:1080')).toBe('socks5h://proxy.test:1080');
+    expect(await proxy('SOCKS4 proxy.test:1080')).toBeNull();
     expect(await proxy(new Error('lookup failed'))).toBeNull();
     vi.useFakeTimers();
     try {

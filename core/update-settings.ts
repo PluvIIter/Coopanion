@@ -4,7 +4,7 @@ import type { Language } from 'cortico/core/language.ts';
 import { coreText } from './i18n/index.ts';
 
 export const AUTO_UPDATE_KEY = 'companion.autoUpdate';
-export const AUTO_UPDATE_DEFAULT = true;
+export const AUTO_UPDATE_DEFAULT = false;
 export interface UpdateConfig { companion: { autoUpdate?: boolean } }
 
 /** The app declares whether its build can install updates; other builds have no switch. */

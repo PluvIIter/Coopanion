@@ -95,8 +95,5 @@ export function mountRelease(doc: Document, container: Element, signal: AbortSig
     signal.addEventListener('abort', stop, { once: true });
     return;
   }
-  void checkRelease().then((update) => {
-    if (signal.aborted || !update) return;
-    status.append(hint(doc, S.updateShort(update.version), S.update(update.version), update.url));
-  });
+  // Disabled unsolicited outbound GitHub API check on window open; manual updates only.
 }
