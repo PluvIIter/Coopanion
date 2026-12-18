@@ -6,6 +6,8 @@ import {
   cleanTtsText,
   splitSentencesForStreaming,
   TtsEngine,
+  wrapPcmAsWav,
+  type TtsAudioChunk,
   type TtsPlaybackTransport,
 } from '../core/tts-engine.ts';
 
@@ -222,5 +224,111 @@ describe('Phase 2D: Streaming TTS Engine', () => {
     expect(engine.getStatus().speaking).toBe(false);
 
     await engine.stop();
+  });
+
+  it('streams audio bytes incrementally before stream EOF, preserves ordering across lookahead sentences, wraps PCM preview as WAV, and terminates cleanly on mid-stream error', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-tts-stream-'));
+    dirs.push(dir);
+    const emitted: TtsAudioChunk[] = [];
+    const transport: TtsPlaybackTransport = {
+      enqueueChunk: (c) => emitted.push(c),
+      stop: () => {},
+      dispose: () => {},
+    };
+
+    // 1. Real ReadableStream chunked HTTP response: first chunk MUST arrive BEFORE second chunk is pushed!
+    let releaseSecondChunk: (() => void) | null = null;
+    const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { input: string; response_format: string };
+      if (body.response_format === 'pcm') {
+        const pcmData = Buffer.alloc(4800, 0x11);
+        return new Response(pcmData, {
+          status: 200,
+          headers: { 'content-type': 'audio/pcm; rate=24000' },
+        });
+      }
+      if (body.input.includes('第一句')) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(2400).fill(0xaa)); // >= FIRST_STREAM_CHUNK_BYTES (2048)
+            releaseSecondChunk = () => {
+              controller.enqueue(new Uint8Array(1200).fill(0xbb));
+              controller.close();
+            };
+          },
+        });
+        return new Response(stream, { status: 200, headers: { 'content-type': 'audio/mpeg' } });
+      }
+      // Lookahead sentence 1 returns generic `application/octet-stream` -> MUST normalize to `audio/mpeg` so MSE streaming still engages
+      return new Response(new Uint8Array(3000).fill(0xcc), {
+        status: 200,
+        headers: { 'content-type': 'application/octet-stream' },
+      });
+    }) as typeof fetch;
+
+    const engine = new TtsEngine({ deployDir: dir, transport, fetchImpl: fakeFetch });
+    engine.updateConfig({
+      mode: 'openai_compat',
+      openai: { baseUrl: 'https://tts.stream.test/v1', model: 'tts-1', voice: 'nova', format: 'mp3' },
+    });
+
+    engine.speak('这是第一句流式音频。这是第二句预取音频！');
+    // Wait briefly: sentence 0's FIRST streaming chunk must already be emitted while stream 0 is STILL OPEN!
+    await new Promise((r) => setTimeout(r, 40));
+    expect(emitted.length).toBe(1);
+    expect(emitted[0]!.seq).toBe(0);
+    expect(emitted[0]!.partSeq).toBe(0);
+    expect(emitted[0]!.final).toBe(false);
+    expect(Buffer.from(emitted[0]!.audioBase64, 'base64').byteLength).toBe(2400);
+
+    // Now release the tail of sentence 0 -> sentence 0 closes (`final: true`) AND buffered lookahead sentence 1 flushes immediately!
+    releaseSecondChunk!();
+    await new Promise((r) => setTimeout(r, 50));
+    const seq0Parts = emitted.filter((c) => c.seq === 0);
+    const seq1Parts = emitted.filter((c) => c.seq === 1);
+    expect(seq0Parts.map((c) => [c.partSeq, c.final])).toEqual([[0, false], [1, true]]);
+    expect(Buffer.from(seq0Parts[1]!.audioBase64, 'base64').byteLength).toBe(1200);
+    expect(seq1Parts.length).toBeGreaterThanOrEqual(1);
+    expect(seq1Parts[0]!.mime).toBe('audio/mpeg');
+    expect(seq1Parts.at(-1)!.final).toBe(true);
+    const seq1TotalBytes = seq1Parts.reduce((sum, c) => sum + Buffer.from(c.audioBase64, 'base64').byteLength, 0);
+    expect(seq1TotalBytes).toBe(3000);
+
+    // 2. PCM preview automatically wraps raw PCM in a 44-byte RIFF/WAVE header so browser <audio> can play it
+    const pcmPrev = await engine.preview('试听极速流式', {
+      mode: 'openai_compat',
+      openai: { baseUrl: 'https://tts.stream.test/v1', model: 'tts-1', voice: 'nova', format: 'pcm' },
+    });
+    expect(pcmPrev.ok).toBe(true);
+    expect(pcmPrev.mime).toBe('audio/wav');
+    const wavBuf = Buffer.from(pcmPrev.audioBase64!, 'base64');
+    expect(wavBuf.subarray(0, 4).toString('ascii')).toBe('RIFF');
+    expect(wavBuf.subarray(8, 12).toString('ascii')).toBe('WAVE');
+    expect(wavBuf.readUInt32LE(24)).toBe(24_000);
+    expect(wavBuf.byteLength).toBe(44 + 4800);
+    expect(wrapPcmAsWav(Buffer.alloc(100), 16_000).readUInt32LE(24)).toBe(16_000);
+
+    // 3. Mid-stream error on an already-streaming sentence emits a clean `final: true` terminator so player never hangs
+    const errEmitted: TtsAudioChunk[] = [];
+    const errEngine = new TtsEngine({
+      deployDir: dir,
+      transport: { enqueueChunk: (c) => errEmitted.push(c), stop: () => {}, dispose: () => {} },
+      edgeSynthesizer: async (_text, opts) => {
+        opts.onChunk?.(Buffer.alloc(2400, 0x55));
+        await new Promise((r) => setTimeout(r, 15));
+        throw new Error('stream dropped mid-sentence');
+      },
+    });
+    errEngine.updateConfig({ mode: 'edge_tts' });
+    errEngine.speak('流式中断测试。');
+    await new Promise((r) => setTimeout(r, 60));
+    expect(errEmitted.length).toBe(2);
+    expect(errEmitted[0]!.final).toBe(false);
+    expect(errEmitted[1]!.final).toBe(true);
+    expect(errEmitted[1]!.audioBase64).toBe('');
+    expect(errEngine.getStatus().lastError).toContain('stream dropped mid-sentence');
+
+    await engine.stop();
+    await errEngine.stop();
   });
 });

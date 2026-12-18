@@ -1,6 +1,6 @@
 <!doctype html>
 <html>
-<head><meta charset="utf-8"><title>TTS Audio Player</title></head>
+<head><meta charset="utf-8"><title>TTS Streaming Audio Player</title></head>
 <body>
 <script>
 (() => {
@@ -9,11 +9,15 @@
 
   let currentGen = 0;
   let nextSeq = 0;
-  let playing = false;
   let reportedPlaying = false;
-  let currentAudio = null;
-  let currentUrl = null;
-  const pending = new Map();
+  let activePlayer = null;
+  let activeSeq = -1;
+  const sentences = new Map();
+
+  // Shared Web Audio context for 0ms-gap PCM / streaming WAV playback across chunks & sentences
+  let audioCtx = null;
+  let masterGain = null;
+  let pcmNextTime = 0;
 
   function setReportedPlaying(next) {
     if (reportedPlaying === next) return;
@@ -21,67 +25,507 @@
     api.reportPlayback?.(next);
   }
 
-  function cleanupAudio() {
-    if (currentAudio) {
-      const a = currentAudio;
-      currentAudio = null;
-      // Detach handlers BEFORE clearing `src` so Chromium's async empty-src MEDIA_ERR never triggers `done()` for the next chunk
-      a.onended = null;
-      a.onerror = null;
-      try { a.pause(); a.removeAttribute('src'); a.load(); } catch {}
-    }
-    if (currentUrl) {
-      const u = currentUrl;
-      currentUrl = null;
-      try { URL.revokeObjectURL(u); } catch {}
-    }
-    playing = false;
+  function clampVol(v) {
+    const n = Number(v);
+    return Number.isFinite(n) ? Math.max(0.05, Math.min(1, n)) : 0.85;
   }
 
-  function base64ToBlobUrl(b64, mime) {
+  function decodeBase64(b64) {
+    if (!b64) return new Uint8Array(0);
     const raw = atob(b64);
     const bytes = new Uint8Array(raw.length);
     for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
-    return URL.createObjectURL(new Blob([bytes], { type: mime || 'audio/mpeg' }));
+    return bytes;
+  }
+
+  function concatUint8(list) {
+    if (list.length === 0) return new Uint8Array(0);
+    if (list.length === 1) return list[0];
+    let total = 0;
+    for (const a of list) total += a.byteLength;
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const a of list) {
+      out.set(a, offset);
+      offset += a.byteLength;
+    }
+    return out;
+  }
+
+  function ascii4(buf, offset) {
+    return String.fromCharCode(buf[offset], buf[offset + 1], buf[offset + 2], buf[offset + 3]);
+  }
+
+  /** Parses RIFF/WAVE header incrementally (handles streaming WAV servers with 0xFFFFFFFF data size). */
+  function parseWavHeader(buf) {
+    if (buf.byteLength < 12) return { status: 'need_more' };
+    if (ascii4(buf, 0) !== 'RIFF' || ascii4(buf, 8) !== 'WAVE') return { status: 'unsupported' };
+    const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+    let offset = 12;
+    let fmt = null;
+    while (offset + 8 <= buf.byteLength) {
+      const id = ascii4(buf, offset);
+      const size = dv.getUint32(offset + 4, true);
+      if (id === 'data') {
+        if (!fmt) return { status: 'unsupported' };
+        const supported = (fmt.audioFormat === 1 && (fmt.bitsPerSample === 16 || fmt.bitsPerSample === 8))
+          || (fmt.audioFormat === 3 && fmt.bitsPerSample === 32);
+        if (!supported) return { status: 'unsupported' };
+        return { status: 'ready', ...fmt, dataOffset: offset + 8, dataSize: size };
+      }
+      if (size > 262_144) return { status: 'unsupported' };
+      const chunkEnd = offset + 8 + size;
+      if (chunkEnd > buf.byteLength) return { status: 'need_more' };
+      if (id === 'fmt ' && size >= 16) {
+        const audioFormat = dv.getUint16(offset + 8, true);
+        const channels = dv.getUint16(offset + 10, true);
+        const sampleRate = dv.getUint32(offset + 12, true);
+        const bitsPerSample = dv.getUint16(offset + 22, true);
+        if (channels >= 1 && channels <= 2 && sampleRate >= 8_000 && sampleRate <= 96_000) {
+          fmt = { audioFormat, channels, sampleRate, bitsPerSample };
+        }
+      }
+      offset = chunkEnd + (size & 1);
+    }
+    if (buf.byteLength > 65_536) return { status: 'unsupported' };
+    return { status: 'need_more' };
+  }
+
+  function ensureAudioContext(vol) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    if (!audioCtx || audioCtx.state === 'closed') {
+      audioCtx = new Ctx();
+      masterGain = audioCtx.createGain();
+      masterGain.connect(audioCtx.destination);
+      pcmNextTime = 0;
+    }
+    if (audioCtx.state === 'suspended') {
+      void audioCtx.resume().catch(() => {});
+    }
+    masterGain.gain.setValueAtTime(clampVol(vol), audioCtx.currentTime);
+    return audioCtx;
+  }
+
+  /* ---------- Player A: Whole-Sentence / Fallback Blob <audio> Player ---------- */
+  function createBlobPlayer(mime, volume, onDone) {
+    const chunks = [];
+    let aborted = false;
+    let audio = null;
+    let url = null;
+    let settled = false;
+
+    const cleanup = () => {
+      if (audio) {
+        const a = audio;
+        audio = null;
+        a.onended = null;
+        a.onerror = null;
+        try { a.pause(); a.removeAttribute('src'); a.load(); } catch {}
+      }
+      if (url) {
+        const u = url;
+        url = null;
+        try { URL.revokeObjectURL(u); } catch {}
+      }
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!aborted) onDone();
+    };
+
+    return {
+      push(bytes) {
+        if (!aborted && bytes.byteLength > 0) chunks.push(bytes);
+      },
+      end() {
+        if (aborted || settled) return;
+        if (chunks.length === 0) {
+          finish();
+          return;
+        }
+        try {
+          url = URL.createObjectURL(new Blob(chunks, { type: mime || 'audio/mpeg' }));
+          chunks.length = 0;
+          audio = new Audio(url);
+          audio.volume = clampVol(volume);
+          audio.onended = finish;
+          audio.onerror = finish;
+          audio.play().catch(finish);
+        } catch {
+          finish();
+        }
+      },
+      abort() {
+        aborted = true;
+        chunks.length = 0;
+        cleanup();
+      },
+    };
+  }
+
+  /* ---------- Player B: MSE True Byte-Streaming MP3 Player ---------- */
+  function createMseMp3Player(volume, onDone) {
+    let aborted = false;
+    let settled = false;
+    let ended = false;
+    let hasAppended = false;
+    let startedPlaying = false;
+    let totalAppended = 0;
+    const pendingBuffers = [];
+    let mediaSource = null;
+    let sourceBuffer = null;
+    let audio = null;
+    let url = null;
+
+    const cleanup = () => {
+      if (sourceBuffer) {
+        try { sourceBuffer.onupdateend = null; sourceBuffer.onerror = null; } catch {}
+        sourceBuffer = null;
+      }
+      if (mediaSource) {
+        try { mediaSource.onsourceopen = null; } catch {}
+        mediaSource = null;
+      }
+      if (audio) {
+        const a = audio;
+        audio = null;
+        a.onended = null;
+        a.onerror = null;
+        try { a.pause(); a.removeAttribute('src'); a.load(); } catch {}
+      }
+      if (url) {
+        const u = url;
+        url = null;
+        try { URL.revokeObjectURL(u); } catch {}
+      }
+      pendingBuffers.length = 0;
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (!aborted) onDone();
+    };
+
+    const pumpMse = () => {
+      if (aborted || settled || !sourceBuffer || sourceBuffer.updating) return;
+      if (pendingBuffers.length > 0) {
+        const merged = concatUint8(pendingBuffers.splice(0));
+        if (merged.byteLength > 0) {
+          try {
+            sourceBuffer.appendBuffer(merged);
+            hasAppended = true;
+            totalAppended += merged.byteLength;
+          } catch {
+            finish();
+          }
+          return;
+        }
+      }
+      if (ended) {
+        if (totalAppended === 0) {
+          finish();
+          return;
+        }
+        if (mediaSource && mediaSource.readyState === 'open') {
+          try { mediaSource.endOfStream(); } catch { finish(); }
+        }
+      }
+    };
+
+    try {
+      mediaSource = new MediaSource();
+      url = URL.createObjectURL(mediaSource);
+      audio = new Audio();
+      audio.volume = clampVol(volume);
+      audio.onended = finish;
+      audio.onerror = finish;
+      mediaSource.onsourceopen = () => {
+        if (aborted || settled || !mediaSource) return;
+        try {
+          sourceBuffer = mediaSource.addSourceBuffer('audio/mpeg');
+          sourceBuffer.mode = 'sequence';
+          sourceBuffer.onupdateend = () => {
+            if (aborted || settled) return;
+            if (hasAppended && !startedPlaying && audio) {
+              startedPlaying = true;
+              audio.play().catch(finish);
+            }
+            pumpMse();
+          };
+          sourceBuffer.onerror = finish;
+          pumpMse();
+        } catch {
+          finish();
+        }
+      };
+      audio.src = url;
+    } catch {
+      cleanup();
+      return createBlobPlayer('audio/mpeg', volume, onDone);
+    }
+
+    return {
+      push(bytes) {
+        if (aborted || settled || bytes.byteLength === 0) return;
+        pendingBuffers.push(bytes);
+        pumpMse();
+      },
+      end() {
+        if (aborted || settled) return;
+        ended = true;
+        pumpMse();
+      },
+      abort() {
+        aborted = true;
+        cleanup();
+      },
+    };
+  }
+
+  /* ---------- Player C: Web Audio Zero-Gap PCM / Streaming WAV Player ---------- */
+  function createPcmStreamPlayer(isWav, volume, initSampleRate, initChannels, onDone) {
+    let aborted = false;
+    let settled = false;
+    let ended = false;
+    let fallbackBlob = null;
+    let headerReady = !isWav;
+    let wavHeaderBuf = new Uint8Array(0);
+    let remainingDataBytes = null;
+    let fmt = {
+      audioFormat: 1,
+      channels: initChannels || 1,
+      sampleRate: initSampleRate || 24_000,
+      bitsPerSample: 16,
+    };
+    let leftover = new Uint8Array(0);
+    const activeSources = new Set();
+
+    const ctx = ensureAudioContext(volume);
+    if (!ctx) {
+      return createBlobPlayer(isWav ? 'audio/wav' : 'audio/pcm', volume, onDone);
+    }
+
+    const stopSources = () => {
+      for (const src of activeSources) {
+        src.onended = null;
+        try { src.stop(); src.disconnect(); } catch {}
+      }
+      activeSources.clear();
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      if (!aborted) onDone();
+    };
+
+    const schedulePcm = (rawBytes) => {
+      if (aborted || settled || rawBytes.byteLength === 0) return;
+      let slice = rawBytes;
+      if (remainingDataBytes !== null) {
+        if (remainingDataBytes <= 0) return;
+        if (slice.byteLength > remainingDataBytes) {
+          slice = slice.subarray(0, remainingDataBytes);
+        }
+        remainingDataBytes -= slice.byteLength;
+      }
+      const bytesPerSample = fmt.bitsPerSample / 8;
+      const frameBytes = bytesPerSample * fmt.channels;
+      const combined = leftover.byteLength > 0 ? concatUint8([leftover, slice]) : slice;
+      const usableBytes = combined.byteLength - (combined.byteLength % frameBytes);
+      leftover = usableBytes < combined.byteLength ? combined.slice(usableBytes) : new Uint8Array(0);
+      if (usableBytes === 0) return;
+
+      const frameCount = usableBytes / frameBytes;
+      const audioBuf = ctx.createBuffer(fmt.channels, frameCount, fmt.sampleRate);
+      const dv = new DataView(combined.buffer, combined.byteOffset, usableBytes);
+
+      for (let ch = 0; ch < fmt.channels; ch++) {
+        const out = audioBuf.getChannelData(ch);
+        if (fmt.audioFormat === 3 && fmt.bitsPerSample === 32) {
+          for (let i = 0; i < frameCount; i++) {
+            out[i] = dv.getFloat32((i * fmt.channels + ch) * 4, true);
+          }
+        } else if (fmt.bitsPerSample === 16) {
+          for (let i = 0; i < frameCount; i++) {
+            out[i] = dv.getInt16((i * fmt.channels + ch) * 2, true) / 32768;
+          }
+        } else {
+          for (let i = 0; i < frameCount; i++) {
+            out[i] = (combined[i * fmt.channels + ch] - 128) / 128;
+          }
+        }
+      }
+
+      const src = ctx.createBufferSource();
+      src.buffer = audioBuf;
+      src.connect(masterGain);
+      const now = ctx.currentTime;
+      const startAt = Math.max(now + 0.015, pcmNextTime);
+      pcmNextTime = startAt + audioBuf.duration;
+      activeSources.add(src);
+      src.onended = () => {
+        activeSources.delete(src);
+        try { src.disconnect(); } catch {}
+        if (!aborted && ended && activeSources.size === 0) {
+          finish();
+        }
+      };
+      try {
+        src.start(startAt);
+      } catch {
+        activeSources.delete(src);
+        if (!aborted && ended && activeSources.size === 0) finish();
+      }
+    };
+
+    const switchToBlobFallback = () => {
+      fallbackBlob = createBlobPlayer('audio/wav', volume, finish);
+      if (wavHeaderBuf.byteLength > 0) {
+        fallbackBlob.push(wavHeaderBuf);
+        wavHeaderBuf = new Uint8Array(0);
+      }
+    };
+
+    return {
+      push(bytes) {
+        if (aborted || settled || bytes.byteLength === 0) return;
+        if (fallbackBlob) {
+          fallbackBlob.push(bytes);
+          return;
+        }
+        if (!headerReady) {
+          wavHeaderBuf = wavHeaderBuf.byteLength > 0 ? concatUint8([wavHeaderBuf, bytes]) : bytes;
+          const parsed = parseWavHeader(wavHeaderBuf);
+          if (parsed.status === 'need_more') return;
+          if (parsed.status === 'unsupported') {
+            switchToBlobFallback();
+            return;
+          }
+          fmt = {
+            audioFormat: parsed.audioFormat,
+            channels: parsed.channels,
+            sampleRate: parsed.sampleRate,
+            bitsPerSample: parsed.bitsPerSample,
+          };
+          // Treat finite RIFF data sizes strictly so trailing metadata chunks (LIST/INFO/id3) never decode as PCM noise;
+          // streaming WAV sentinels (0 or >= 0x7FFF0000 such as 0x7FFFFFFF / 0xFFFFFFFF) stay unbounded.
+          remainingDataBytes = parsed.dataSize > 0 && parsed.dataSize < 0x7FFF0000 ? parsed.dataSize : null;
+          headerReady = true;
+          const pcmTail = wavHeaderBuf.subarray(parsed.dataOffset);
+          wavHeaderBuf = new Uint8Array(0);
+          schedulePcm(pcmTail);
+          return;
+        }
+        schedulePcm(bytes);
+      },
+      end() {
+        if (aborted || settled) return;
+        ended = true;
+        if (fallbackBlob) {
+          fallbackBlob.end();
+          return;
+        }
+        if (!headerReady && wavHeaderBuf.byteLength > 0) {
+          switchToBlobFallback();
+          fallbackBlob.end();
+          return;
+        }
+        if (activeSources.size === 0) {
+          finish();
+        }
+      },
+      abort() {
+        aborted = true;
+        stopSources();
+        if (fallbackBlob) fallbackBlob.abort();
+        pcmNextTime = 0;
+      },
+    };
+  }
+
+  function abortActive() {
+    if (activePlayer) {
+      const p = activePlayer;
+      activePlayer = null;
+      activeSeq = -1;
+      try { p.abort(); } catch {}
+    }
+    pcmNextTime = 0;
+  }
+
+  function createStreamPlayer(sentence, firstPart, gen) {
+    const mime = String(sentence.mime || 'audio/mpeg').toLowerCase();
+    const onDone = () => {
+      if (gen !== currentGen) return;
+      activePlayer = null;
+      activeSeq = -1;
+      sentences.delete(sentence.seq);
+      nextSeq = sentence.seq + 1;
+      pump();
+    };
+
+    if (mime === 'audio/pcm') {
+      return createPcmStreamPlayer(false, sentence.volume, sentence.sampleRate, sentence.channels, onDone);
+    }
+    if (mime === 'audio/wav' || mime === 'audio/x-wav') {
+      return createPcmStreamPlayer(true, sentence.volume, sentence.sampleRate, sentence.channels, onDone);
+    }
+    const canMseMp3 = (mime === 'audio/mpeg' || mime === 'audio/mp3')
+      && !firstPart.final
+      && typeof MediaSource !== 'undefined'
+      && MediaSource.isTypeSupported('audio/mpeg');
+    if (canMseMp3) {
+      return createMseMp3Player(sentence.volume, onDone);
+    }
+    return createBlobPlayer(mime, sentence.volume, onDone);
+  }
+
+  function drainSentenceParts(sentence, player) {
+    while (sentence.parts.has(sentence.nextPartSeq)) {
+      if (activePlayer !== player) return;
+      const part = sentence.parts.get(sentence.nextPartSeq);
+      sentence.parts.delete(sentence.nextPartSeq);
+      sentence.nextPartSeq += 1;
+      if (part.bytes.byteLength > 0) player.push(part.bytes);
+      if (part.final) {
+        sentence.ended = true;
+        player.end();
+        return;
+      }
+    }
   }
 
   function pump() {
-    if (playing) return;
-    const item = pending.get(nextSeq);
-    if (!item) {
-      if (pending.size === 0) setReportedPlaying(false);
+    if (activePlayer) {
+      const activeSentence = sentences.get(activeSeq);
+      if (activeSentence && !activeSentence.ended) {
+        drainSentenceParts(activeSentence, activePlayer);
+      }
       return;
     }
-    pending.delete(nextSeq);
-    nextSeq += 1;
 
-    playing = true;
+    const sentence = sentences.get(nextSeq);
+    if (!sentence || !sentence.parts.has(0)) {
+      if (sentences.size === 0) {
+        pcmNextTime = 0;
+        setReportedPlaying(false);
+      }
+      return;
+    }
+
+    const firstPart = sentence.parts.get(0);
     setReportedPlaying(true);
-    const gen = currentGen;
-    let audio;
-    try {
-      const url = base64ToBlobUrl(item.audioBase64, item.mime);
-      currentUrl = url;
-      audio = new Audio(url);
-      audio.volume = Math.max(0.05, Math.min(1, Number(item.volume) || 0.85));
-      currentAudio = audio;
-    } catch {
-      cleanupAudio();
-      pump();
-      return;
-    }
-
-    let settled = false;
-    const done = () => {
-      if (settled) return;
-      settled = true;
-      if (gen !== currentGen || currentAudio !== audio) return;
-      cleanupAudio();
-      pump();
-    };
-    audio.onended = done;
-    audio.onerror = done;
-    audio.play().catch(done);
+    activeSeq = sentence.seq;
+    const player = createStreamPlayer(sentence, firstPart, currentGen);
+    activePlayer = player;
+    drainSentenceParts(sentence, player);
   }
 
   api.onStop((payload) => {
@@ -89,8 +533,8 @@
     if (gen >= currentGen) {
       currentGen = gen;
       nextSeq = 0;
-      pending.clear();
-      cleanupAudio();
+      sentences.clear();
+      abortActive();
       setReportedPlaying(false);
     }
   });
@@ -102,10 +546,30 @@
     if (gen > currentGen) {
       currentGen = gen;
       nextSeq = 0;
-      pending.clear();
-      cleanupAudio();
+      sentences.clear();
+      abortActive();
     }
-    pending.set(Number(chunk.seq) || 0, chunk);
+    const seq = Number(chunk.seq) || 0;
+    if (seq < nextSeq) return;
+    let sentence = sentences.get(seq);
+    if (!sentence) {
+      sentence = {
+        seq,
+        mime: chunk.mime || 'audio/mpeg',
+        volume: chunk.volume,
+        sampleRate: chunk.sampleRate,
+        channels: chunk.channels,
+        nextPartSeq: 0,
+        parts: new Map(),
+        ended: false,
+      };
+      sentences.set(seq, sentence);
+    }
+    const partSeq = Number.isInteger(chunk.partSeq) && chunk.partSeq >= 0 ? chunk.partSeq : 0;
+    sentence.parts.set(partSeq, {
+      bytes: decodeBase64(chunk.audioBase64),
+      final: chunk.final !== false,
+    });
     pump();
   });
 })();

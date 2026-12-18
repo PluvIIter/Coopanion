@@ -41,7 +41,7 @@ const ttsPanel: WebUiPanel = {
     const wrap = ui.h('div', 'companion-section-group companion-wide-inputs');
     const sheet = ui.sheet({
       title: '语音播报',
-      desc: '按标点流式切句并发合成人声，自动过滤【动作标签】；你开口说话或打字时立刻打断。',
+      desc: '按标点切句并支持边生成边播的音频流式播放（Edge-TTS / MP3 / WAV / PCM），自动过滤【动作标签】；你开口或打字时 0ms 打断。',
     });
     const statusPill = ui.pill('读取中', 'off');
     sheet.el.querySelector(':scope > h3')?.append(statusPill);
@@ -213,8 +213,9 @@ const ttsPanel: WebUiPanel = {
     const oaFmtSel = ui.select({
       value: 'mp3',
       options: [
-        { value: 'mp3', label: 'MP3（通用低带宽）' },
-        { value: 'wav', label: 'WAV（无损低延迟）' },
+        { value: 'mp3', label: 'MP3（流式 MSE · 通用低带宽）' },
+        { value: 'pcm', label: 'PCM（Web Audio 极速流式 · 最低延迟）' },
+        { value: 'wav', label: 'WAV（无损流式 · 兼容本地网关）' },
         { value: 'opus', label: 'Opus（极致轻量）' },
       ],
       onChange: () => { oaDirty = true; },

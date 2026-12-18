@@ -85,9 +85,24 @@ function createTtsPlayer(opts = {}) {
     if (!ready) {
       if (channel === 'tts:chunk') {
         const gen = Number(payload?.generationId) || 0;
-        // Drop superseded generations first; never shift seq:0 of the active generation (would stall nextSeq)
+        // Drop superseded generations first; never shift seq:0/partSeq:0 of the active generation (would stall nextSeq)
         queued = queued.filter((m) => m.channel !== 'tts:chunk' || (Number(m.payload?.generationId) || 0) >= gen);
-        if (queued.length >= 128) return;
+        if (queued.length >= 2048) {
+          // If the last queued sentence is still open (`final: false`), close it cleanly once so the player never stalls
+          const last = queued[queued.length - 1];
+          if (last && last.channel === 'tts:chunk' && last.payload?.final === false) {
+            queued.push({
+              channel: 'tts:chunk',
+              payload: {
+                ...last.payload,
+                partSeq: (Number(last.payload.partSeq) || 0) + 1,
+                final: true,
+                audioBase64: '',
+              },
+            });
+          }
+          return;
+        }
       }
       queued.push({ channel, payload });
       return;
