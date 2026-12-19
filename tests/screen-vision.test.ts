@@ -888,6 +888,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     let onBookmarkCb: ((req: Record<string, unknown>) => void) | null = null;
     let onCaptureClipCb: ((req: Record<string, unknown>) => void) | null = null;
     const replies: Array<{ id: number; payload: Record<string, unknown> }> = [];
+    const reportedStates: Array<Record<string, unknown>> = [];
     const intervals: Array<{ fn: () => void; ms: number }> = [];
     const timeouts: Array<{ fn: () => void; ms: number; at: number; fired?: boolean }> = [];
     let activeRecorders = 0;
@@ -938,7 +939,11 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     }
 
     const fakeDate = Object.assign(function FakeDate() { return new Date(now); }, { now: () => now });
-    const fakeTrack = { readyState: 'live', onended: null, stop: () => { fakeTrack.readyState = 'ended'; } };
+    const fakeTrack: { readyState: string; onended: (() => void) | null; stop: () => void } = {
+      readyState: 'live',
+      onended: null,
+      stop: () => { fakeTrack.readyState = 'ended'; },
+    };
     const fakeStream = { getTracks: () => [fakeTrack], getVideoTracks: () => [fakeTrack] };
     const sandbox = {
       Date: fakeDate,
@@ -963,7 +968,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
           onBookmark: (cb: (req: Record<string, unknown>) => void) => { onBookmarkCb = cb; },
           onCaptureClip: (cb: (req: Record<string, unknown>) => void) => { onCaptureClipCb = cb; },
           replyClip: (id: number, payload: Record<string, unknown>) => { replies.push({ id, payload }); },
-          reportState: () => {},
+          reportState: (st: Record<string, unknown>) => { reportedStates.push(st); },
         },
       },
     };
@@ -1072,8 +1077,13 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(liveReply.ok).toBe(true);
     expect(Number(liveReply.clipEndAt)).toBe(now);
 
+    // track.onended emits current hostSeq (2) after retention-only fast-path update (not stale 1)
+    fakeTrack.onended?.();
+    await flush();
+    expect(reportedStates.at(-1)).toMatchObject({ running: false, hostSeq: 2 });
+
     // Disabling clears clipHistory, keyframes, and activeBookmark immediately
-    onConfigCb!({ enabled: false, hostSeq: 2 });
+    onConfigCb!({ enabled: false, hostSeq: 3 });
     await flush();
     onCaptureClipCb!({ id: 4, wantVideo: true, maxFrames: 4, targetEndAt: anchorAt + 3_000, bookmarkId: 'turn_2' });
     await flush();

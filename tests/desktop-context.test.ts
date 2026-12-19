@@ -1660,9 +1660,19 @@ describe('EnvironmentWorld integration', () => {
       }], () => {});
       expect(bookmarkOps.at(-1)?.anchorAt).toBe(utt2);
 
-      // 7. Follow-up markUserSpeechStart during active turn preserves active turn bookmark until idle
+      // 7. Follow-up markUserSpeechStart during active turn preserves active turn bookmark until idle;
+      //    mid-turn non-user delivery (e.g. watch/timer) does NOT clear active turn bookmark.
       world.onRunPhase({ state: 'running' } as never);
       const activeTurnId = bookmarkOps.filter((b) => b.action === 'pin').at(-1)!.id;
+      await world.handleDelivery([{
+        cursor: 90,
+        type: DESKTOP_WATCH_EVENT_TYPE,
+        ts: new Date().toISOString(),
+        source: 'environment',
+        origin: 'internal',
+        text: '[订阅触发]',
+      }], () => {});
+      expect(bookmarkOps.at(-1)?.id).toBe(activeTurnId);
       const followUp = Date.now() - 500;
       world.markUserSpeechStart(followUp);
       expect(bookmarkOps.filter((b) => b.action === 'pin').at(-1)!.id).toBe(activeTurnId);
@@ -1670,12 +1680,20 @@ describe('EnvironmentWorld integration', () => {
       expect(bookmarkOps.at(-1)).toMatchObject({ action: 'pin', anchorAt: followUp });
       expect(bookmarkOps.at(-1)!.id).toMatch(/^speech_/);
 
-      // 8. Batched speech events drain matching FIFO count
+      // 8. Batched speech events drain matching FIFO count (non-vacuous with 2 distinct queued starts)
+      await world.handleDelivery([
+        { cursor: 5, type: 'desktop-pet.message', ts: new Date().toISOString(), source: 'desktop-pet.chat', origin: 'internal', text: 'reset' },
+      ], () => {});
+      const batchStart1 = Date.now() - 20_000;
+      const batchStart2 = Date.now() - 12_000;
+      world.markUserSpeechStart(batchStart1);
+      world.markUserSpeechStart(batchStart2);
       await world.handleDelivery([
         { cursor: 6, type: 'desktop-pet.speech', ts: new Date().toISOString(), source: 'desktop-pet.voice', origin: 'internal', text: 'a' },
         { cursor: 7, type: 'desktop-pet.speech', ts: new Date().toISOString(), source: 'desktop-pet.voice', origin: 'internal', text: 'b' },
       ], () => {});
-      const postBatchSpeech = Date.now() - 100;
+      expect(bookmarkOps.at(-1)?.anchorAt).toBe(batchStart1);
+      const postBatchSpeech = Date.now() - 2_000;
       await world.handleDelivery([
         { cursor: 8, type: 'desktop-pet.speech', ts: new Date(postBatchSpeech).toISOString(), source: 'desktop-pet.voice', origin: 'internal', text: 'c' },
       ], () => {});

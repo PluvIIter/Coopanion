@@ -344,7 +344,6 @@ export class EnvironmentWorld implements World {
   private snapshotInFlight = false;
   private snapshotClearEpoch = 0;
   private pendingSpeechStarts: number[] = [];
-  private pendingSpeechId: string | null = null;
   private turnAnchor: { anchorAt: number; bookmarkId: string; recordedAt: number } | null = null;
   private bookmarkSeq = 0;
   private prevVoiceActive = false;
@@ -413,7 +412,6 @@ export class EnvironmentWorld implements World {
     // Do not overwrite an active turn's frozen bookmark while that turn is still executing
     if (!this.turnAnchor && this.a.vision.getConfig().rollingVideoEnabled) {
       const id = `speech_${++this.bookmarkSeq}`;
-      this.pendingSpeechId = id;
       this.a.vision.pinBookmark(id, this.pendingSpeechStarts[0]!, 180_000);
     }
   }
@@ -422,7 +420,6 @@ export class EnvironmentWorld implements World {
     if (voiceActive || this.pendingSpeechStarts.length === 0) return;
     this.pendingSpeechStarts = this.pendingSpeechStarts.filter((t) => now - t <= maxAgeMs);
     if (this.pendingSpeechStarts.length === 0 && !this.turnAnchor) {
-      this.pendingSpeechId = null;
       this.a.vision.clearBookmark();
     }
   }
@@ -431,7 +428,6 @@ export class EnvironmentWorld implements World {
     this.turnAnchor = null;
     if (clearPendingSpeech) {
       this.pendingSpeechStarts = [];
-      this.pendingSpeechId = null;
     }
     this.a.vision.clearBookmark();
   }
@@ -441,14 +437,14 @@ export class EnvironmentWorld implements World {
     this.loopIdle = phase.state === 'idle';
     if (!wasIdle && this.loopIdle) {
       const now = Date.now();
-      this.pendingSpeechStarts = this.pendingSpeechStarts.filter((t) => now - t <= 15_000);
+      if (this.a.isVoiceActive?.() !== true) {
+        this.pendingSpeechStarts = this.pendingSpeechStarts.filter((t) => now - t <= 15_000);
+      }
       this.turnAnchor = null;
       if (this.pendingSpeechStarts.length === 0) {
-        this.pendingSpeechId = null;
         this.a.vision.clearBookmark();
       } else if (this.a.engine.policy.getConfig().enabled && this.a.vision.getConfig().rollingVideoEnabled && !this.a.guardrails.isPrivacyMode()) {
         const id = `speech_${++this.bookmarkSeq}`;
-        this.pendingSpeechId = id;
         this.a.vision.pinBookmark(id, this.pendingSpeechStarts[0]!, 180_000);
       }
     }
@@ -1202,15 +1198,12 @@ export class EnvironmentWorld implements World {
       }
       const bookmarkId = `turn_${++this.bookmarkSeq}`;
       this.turnAnchor = { anchorAt, bookmarkId, recordedAt: now };
-      this.pendingSpeechId = this.pendingSpeechStarts.length > 0 ? bookmarkId : null;
       if (this.a.vision.getConfig().rollingVideoEnabled) {
         this.a.vision.pinBookmark(bookmarkId, anchorAt, 180_000);
       }
-    } else if (!sawTouch) {
-      this.turnAnchor = null;
+    } else if (!sawTouch && !this.turnAnchor) {
       this.expirePendingSpeech(now, 15_000, this.a.isVoiceActive?.() === true);
       if (this.pendingSpeechStarts.length === 0) {
-        this.pendingSpeechId = null;
         this.a.vision.clearBookmark();
       }
     }
