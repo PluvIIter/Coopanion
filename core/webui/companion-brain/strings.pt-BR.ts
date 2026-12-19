@@ -45,6 +45,13 @@ export const S: CompanionStrings = {
 
   memTitle: 'Oficina de memória',
   memDesc: 'Memória em quatro camadas (diário → fatos → reflexões → impressões duradouras), organizada em segundo plano.',
+  memTabBrowse: 'Browse',
+  memTabPinned: 'Pinned',
+  memTabSettings: 'Settings',
+  memSubPersona: 'Impressions',
+  memSubRefl: 'Reflections',
+  memSubFacts: 'Facts',
+  memSettingsTitle: 'Memory engine & maintenance',
   statJournal: 'Diário',
   statFacts: 'Fatos ativos',
   statPinned: 'Fixados',

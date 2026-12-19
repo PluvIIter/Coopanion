@@ -29,6 +29,9 @@ const STATUS_TONES: Record<string, 'accent' | 'warn' | undefined> = {
   archived: undefined,
 };
 
+type MemTab = 'browse' | 'pinned' | 'settings';
+type BrowseLayer = 'persona' | 'reflections' | 'facts';
+
 export const memoryPanel: WebUiPanel = {
   mount(ctx) {
     const { ui, signal, language } = ctx;
@@ -55,18 +58,40 @@ export const memoryPanel: WebUiPanel = {
     const deactivatedNotice = createDeactivatedNotice(ui, t, () => openWorldsPage(doc));
     wrap.append(deactivatedNotice);
 
-    /* ---------- 1. Core Memory Overview & Toggles ---------- */
-    const mainSheet = ui.sheet({
-      title: t.memTitle,
-      desc: t.memDesc,
-    });
+    /* ---------- 1. Persistent Overview Header ---------- */
+    const overviewSheet = ui.sheet({ title: '' });
+    overviewSheet.el.classList.add('companion-overview-sheet');
+    const overviewHead = ui.h('div', 'companion-sheet-head');
+    const overviewTitleWrap = ui.h('div', 'companion-sheet-title');
     const statusPill = ui.pill(t.statusLoading, 'off');
-    mainSheet.el.querySelector(':scope > h3')?.append(statusPill);
+    overviewTitleWrap.append(ui.h('h3', null, t.memTitle), statusPill);
+
+    let activeSnapshotsDrawer: Disposable | null = null;
+    ctx.own({
+      dispose() {
+        activeSnapshotsDrawer?.dispose();
+        activeSnapshotsDrawer = null;
+      },
+    });
+    const snapshotsBtn = outlineButton(ui, t.snapshotsBtn, () => {
+      activeSnapshotsDrawer?.dispose();
+      activeSnapshotsDrawer = openSnapshotsDrawer(ctx, t, () => sync());
+    });
+    snapshotsBtn.title = t.snapshotsBtnHint;
+    overviewHead.append(overviewTitleWrap, snapshotsBtn);
+
+    const overviewDesc = ui.h('p', 'sh-desc', t.memDesc);
+    const oldHeading = overviewSheet.el.querySelector(':scope > h3');
+    if (oldHeading) oldHeading.replaceWith(overviewHead);
+    else overviewSheet.el.prepend(overviewHead);
+    overviewHead.after(overviewDesc);
 
     let snap: MemorySnapshotView | null = null;
     let lastSnapDigest = '';
     let inFlightActions = 0;
     let opSeq = 0;
+    let activeTab: MemTab = 'browse';
+    let activeLayer: BrowseLayer = 'persona';
 
     let personaQuery = '';
     let personaEntity = 'all';
@@ -82,6 +107,8 @@ export const memoryPanel: WebUiPanel = {
     let factPage = 0;
     let editingFactId: string | null = null;
 
+    const syncErrLine = ui.msgline('', true);
+    syncErrLine.hidden = true;
     const statusLine = ui.msgline('');
 
     const callAction = async (
@@ -126,51 +153,163 @@ export const memoryPanel: WebUiPanel = {
       { k: t.statPinned, v: pinnedVal },
       { k: t.statPersona, v: personaVal, accent: true },
     ]);
+    overviewSheet.body.append(statGrid);
 
-    /* Individual Toggles */
-    const memEnabled = ui.checkbox(t.memEnabledCheck, {
-      onChange: (on) => void callAction({ type: 'setConfig', patch: { enabled: on } }, [memEnabled.input]),
+    /* ---------- 1.5 Conditional Contradictions Alert Card ---------- */
+    const contraSheet = ui.sheet({
+      title: t.memContraLabel,
+      desc: t.memContraHint,
     });
-    const memPowerful = ui.checkbox(t.memPowerfulCheck, {
-      onChange: (on) => void callAction({ type: 'setConfig', patch: { powerfulMemory: on } }, [memPowerful.input]),
-    });
-    const memPassive = ui.checkbox(t.memPassiveCheck, {
-      onChange: (on) => void callAction({ type: 'setConfig', patch: { passiveTurnRecall: on } }, [memPassive.input]),
-    });
+    contraSheet.el.classList.add('companion-alert-sheet');
+    const contraList = ui.h('div', 'companion-card-list');
+    contraSheet.body.append(contraList);
+    contraSheet.el.hidden = true;
 
-    let activeSnapshotsDrawer: Disposable | null = null;
-    ctx.own({
-      dispose() {
-        activeSnapshotsDrawer?.dispose();
-        activeSnapshotsDrawer = null;
+    /* ---------- Top-Level 3-Tab Switcher ---------- */
+    const memTabBar = ui.segmented([
+      { value: 'browse', label: t.memTabBrowse },
+      { value: 'pinned', label: t.memTabPinned },
+      { value: 'settings', label: t.memTabSettings },
+    ], {
+      size: 'sm',
+      value: activeTab,
+      onSelect: (val) => {
+        activeTab = val as MemTab;
+        syncTabs();
       },
     });
+    memTabBar.el.style.alignSelf = 'flex-start';
 
-    const timesNote = ui.h('p', 'home-note');
-    const runMaintBtn = outlineButton(ui, t.memRunMaintBtn, () => {
-      statusLine.classList.remove('bad');
-      statusLine.textContent = t.memRunningMaint;
-      void callAction({ type: 'runMaintenanceNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
-        if (ok && !signal.aborted) statusLine.textContent = t.memDoneMaint;
-      });
-    });
-    const runIntroBtn = outlineButton(ui, t.memRunIntroBtn, () => {
-      statusLine.classList.remove('bad');
-      statusLine.textContent = t.memRunningIntro;
-      void callAction({ type: 'runIntrospectionNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
-        if (ok && !signal.aborted) statusLine.textContent = t.memDoneIntro;
-      });
-    });
-    const snapshotsBtn = outlineButton(ui, t.snapshotsBtn, () => {
-      activeSnapshotsDrawer?.dispose();
-      activeSnapshotsDrawer = openSnapshotsDrawer(ctx, t, () => sync());
-    });
-    snapshotsBtn.title = t.snapshotsBtnHint;
+    const tabBrowseWrap = ui.h('div', 'companion-section-group');
+    const tabPinnedWrap = ui.h('div', 'companion-section-group');
+    const tabSettingsWrap = ui.h('div', 'companion-section-group');
 
-    const maintBar = ui.rowbar();
-    maintBar.append(runMaintBtn, runIntroBtn, snapshotsBtn, statusLine);
+    const syncTabs = () => {
+      tabBrowseWrap.hidden = activeTab !== 'browse';
+      tabPinnedWrap.hidden = activeTab !== 'pinned';
+      tabSettingsWrap.hidden = activeTab !== 'settings';
+    };
+    syncTabs();
 
-    /* Pinned Facts */
+    /* ==================== TAB 1: Browse Memory Layers ==================== */
+    const browseSheet = ui.sheet({ title: t.memTabBrowse });
+    const browseSubbar = ui.h('div', 'companion-subbar');
+    const browseLayerBar = ui.segmented([
+      { value: 'persona', label: t.memSubPersona },
+      { value: 'reflections', label: t.memSubRefl },
+      { value: 'facts', label: t.memSubFacts },
+    ], {
+      size: 'sm',
+      value: activeLayer,
+      onSelect: (val) => {
+        activeLayer = val as BrowseLayer;
+        syncBrowseLayers();
+      },
+    });
+    const browseCountNote = ui.h('span', 'home-note', '');
+    browseSubbar.append(browseLayerBar.el, browseCountNote);
+
+    const personaPane = ui.h('div');
+    const personaDesc = ui.h('p', 'home-note', t.memPersonaDesc);
+    const personaSearch = ui.input({
+      type: 'search',
+      placeholder: t.memPersonaSearchPlaceholder,
+      onInput: (v) => { personaQuery = v.trim().toLowerCase(); personaPage = 0; renderPersona(); },
+    });
+    const personaFilter = ui.select({
+      value: 'all',
+      options: [
+        { value: 'all', label: t.memEntityAll },
+        { value: 'partner', label: t.memEntities.partner },
+        { value: 'self', label: t.memEntities.self },
+        { value: 'relationship', label: t.memEntities.relationship },
+      ],
+      onChange: (v) => { personaEntity = v; personaPage = 0; renderPersona(); },
+    });
+    const personaToolbar = ui.rowbar();
+    personaSearch.style.flex = '1 1 220px';
+    personaToolbar.append(personaSearch, personaFilter);
+    const personaList = ui.h('div', 'companion-card-list');
+    const personaPager = ui.h('div', 'companion-pager');
+    personaPane.append(personaDesc, personaToolbar, personaList, personaPager);
+
+    const reflPane = ui.h('div');
+    const reflDesc = ui.h('p', 'home-note', t.memReflDesc);
+    const reflFilter = ui.select({
+      value: 'all',
+      options: [
+        { value: 'all', label: t.memStatusAll },
+        { value: 'pending', label: t.memStatuses.pending },
+        { value: 'confirmed', label: t.memStatuses.confirmed },
+        { value: 'promoted', label: t.memStatuses.promoted },
+      ],
+      onChange: (v) => { reflStatus = v; reflPage = 0; renderReflections(); },
+    });
+    const reflToolbar = ui.rowbar();
+    reflToolbar.append(reflFilter);
+    const reflList = ui.h('div', 'companion-card-list');
+    const reflPager = ui.h('div', 'companion-pager');
+    reflPane.append(reflDesc, reflToolbar, reflList, reflPager);
+
+    const factPane = ui.h('div');
+    const factDesc = ui.h('p', 'home-note', t.memFactDesc);
+    const factSearch = ui.input({
+      type: 'search',
+      placeholder: t.memFactSearchPlaceholder,
+      onInput: (v) => { factQuery = v.trim().toLowerCase(); factPage = 0; renderFacts(); },
+    });
+    const factFilter = ui.select({
+      value: 'all',
+      options: [
+        { value: 'all', label: t.memSourceAll },
+        { value: 'user', label: t.memSourceUser },
+        { value: 'ai_disclosure', label: t.memSourceAi },
+      ],
+      onChange: (v) => { factSource = v; factPage = 0; renderFacts(); },
+    });
+    const factToolbar = ui.rowbar();
+    factSearch.style.flex = '1 1 220px';
+    factToolbar.append(factSearch, factFilter);
+    const factList = ui.h('div', 'companion-card-list');
+    const factPager = ui.h('div', 'companion-pager');
+    factPane.append(factDesc, factToolbar, factList, factPager);
+
+    personaDesc.style.margin = '0 0 8px';
+    reflDesc.style.margin = '0 0 8px';
+    factDesc.style.margin = '0 0 8px';
+
+    const updateBrowseCount = () => {
+      if (!snap) {
+        browseCountNote.textContent = '';
+        return;
+      }
+      if (activeLayer === 'persona') {
+        browseCountNote.textContent = t.memCount(snap.persona.length);
+      } else if (activeLayer === 'reflections') {
+        browseCountNote.textContent = t.memCount(snap.reflections.length);
+      } else {
+        browseCountNote.textContent = snap.stats.activeFacts > snap.facts.length
+          ? t.memFactCountPartial(snap.facts.length, snap.stats.activeFacts)
+          : t.memCount(snap.facts.length);
+      }
+    };
+
+    const syncBrowseLayers = () => {
+      personaPane.hidden = activeLayer !== 'persona';
+      reflPane.hidden = activeLayer !== 'reflections';
+      factPane.hidden = activeLayer !== 'facts';
+      updateBrowseCount();
+    };
+    syncBrowseLayers();
+
+    browseSheet.body.append(browseSubbar, personaPane, reflPane, factPane);
+    tabBrowseWrap.append(browseSheet.el);
+
+    /* ==================== TAB 2: Pinned Facts ==================== */
+    const pinnedSheet = ui.sheet({
+      title: t.memPinnedLabel,
+      desc: t.memPinnedHint,
+    });
     const pinCat = ui.select({ value: 'explicit', options: pinCategories });
     const pinLife = ui.select({ value: '90', options: pinLifetimes });
     const pinInput = ui.input({ placeholder: t.memPinnedPlaceholder });
@@ -195,25 +334,48 @@ export const memoryPanel: WebUiPanel = {
     pinInput.style.flex = '1 1 200px';
     pinBar.append(pinCat, pinLife, pinInput, pinAddBtn);
     const pinnedList = ui.h('div', 'companion-card-list');
-    const pinnedBox = ui.h('div');
-    pinnedBox.append(pinBar, pinnedList);
+    pinnedSheet.body.append(pinBar, pinnedList);
+    tabPinnedWrap.append(pinnedSheet.el);
 
-    /* Contradictions */
-    const contraList = ui.h('div', 'companion-card-list');
-    const contraRow = row(t.memContraLabel, contraList, t.memContraHint);
-    contraRow.hidden = true;
+    /* ==================== TAB 3: Settings & Maintenance ==================== */
+    const settingsSheet = ui.sheet({ title: t.memSettingsTitle });
+    const memEnabled = ui.checkbox(t.memEnabledCheck, {
+      onChange: (on) => void callAction({ type: 'setConfig', patch: { enabled: on } }, [memEnabled.input]),
+    });
+    const memPowerful = ui.checkbox(t.memPowerfulCheck, {
+      onChange: (on) => void callAction({ type: 'setConfig', patch: { powerfulMemory: on } }, [memPowerful.input]),
+    });
+    const memPassive = ui.checkbox(t.memPassiveCheck, {
+      onChange: (on) => void callAction({ type: 'setConfig', patch: { passiveTurnRecall: on } }, [memPassive.input]),
+    });
 
-    mainSheet.body.append(
-      statGrid,
-      row(t.memEnabledLabel, memEnabled.el),
-      row(t.memPowerfulLabel, memPowerful.el),
-      row(t.memPassiveLabel, memPassive.el),
-      row(t.memMaintLabel, maintBar, timesNote),
-      row(t.memPinnedLabel, pinnedBox, t.memPinnedHint),
-      contraRow,
-    );
+    const timesNote = ui.h('p', 'home-note');
+    const runMaintBtn = outlineButton(ui, t.memRunMaintBtn, () => {
+      statusLine.classList.remove('bad');
+      statusLine.textContent = t.memRunningMaint;
+      void callAction({ type: 'runMaintenanceNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
+        if (ok && !signal.aborted) statusLine.textContent = t.memDoneMaint;
+      });
+    });
+    const runIntroBtn = outlineButton(ui, t.memRunIntroBtn, () => {
+      statusLine.classList.remove('bad');
+      statusLine.textContent = t.memRunningIntro;
+      void callAction({ type: 'runIntrospectionNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
+        if (ok && !signal.aborted) statusLine.textContent = t.memDoneIntro;
+      });
+    });
+    const maintBar = ui.rowbar();
+    maintBar.style.marginBottom = '0';
+    maintBar.append(runMaintBtn, runIntroBtn, statusLine);
 
-    /* ---------- 1.5 Tuning Sheet (Folded, Auto-Save) ---------- */
+    const enabledRow = row(t.memEnabledLabel, memEnabled.el);
+    const powerfulRow = row(t.memPowerfulLabel, memPowerful.el);
+    const passiveRow = row(t.memPassiveLabel, memPassive.el);
+    const maintRow = row(t.memMaintLabel, maintBar, timesNote);
+    settingsSheet.body.append(enabledRow, powerfulRow, passiveRow, maintRow);
+    tabSettingsWrap.append(settingsSheet.el);
+
+    /* ---------- Tuning Sheet (Folded, Auto-Save) ---------- */
     const tuningSheet = ui.foldSheet('companion-memory-tuning', {
       title: t.memTuningTitle,
       desc: t.memTuningDesc,
@@ -252,83 +414,17 @@ export const memoryPanel: WebUiPanel = {
     const synthRow = makeTuningRow(t.memSynthLabel, 'synthesisMinFacts', 2, 30, t.memSynthUnit, t.memSynthHint);
     const passiveCoolRow = makeTuningRow(t.memPassiveCoolLabel, 'passiveCooldownTurns', 1, 20, t.memPassiveCoolUnit, t.memPassiveCoolHint);
     tuningSheet.body.append(extractRow.el, synthRow.el, passiveCoolRow.el);
+    tabSettingsWrap.append(tuningSheet.el);
 
-    /* ---------- 2. Persona (FoldSheet, defaultOpen: true) ---------- */
-    const personaSheet = ui.foldSheet('companion-memory-persona', {
-      title: t.memPersonaTitle,
-      desc: t.memPersonaDesc,
-      defaultOpen: true,
-    });
-    const personaSearch = ui.input({
-      type: 'search',
-      placeholder: t.memPersonaSearchPlaceholder,
-      onInput: (v) => { personaQuery = v.trim().toLowerCase(); personaPage = 0; renderPersona(); },
-    });
-    const personaFilter = ui.select({
-      value: 'all',
-      options: [
-        { value: 'all', label: t.memEntityAll },
-        { value: 'partner', label: t.memEntities.partner },
-        { value: 'self', label: t.memEntities.self },
-        { value: 'relationship', label: t.memEntities.relationship },
-      ],
-      onChange: (v) => { personaEntity = v; personaPage = 0; renderPersona(); },
-    });
-    const personaToolbar = ui.rowbar();
-    personaSearch.style.flex = '1 1 220px';
-    personaToolbar.append(personaSearch, personaFilter);
-    const personaList = ui.h('div', 'companion-card-list');
-    const personaPager = ui.h('div', 'companion-pager');
-    personaSheet.body.append(personaToolbar, personaList, personaPager);
-
-    /* ---------- 3. Reflections (FoldSheet) ---------- */
-    const reflSheet = ui.foldSheet('companion-memory-reflections', {
-      title: t.memReflTitle,
-      desc: t.memReflDesc,
-    });
-    const reflFilter = ui.select({
-      value: 'all',
-      options: [
-        { value: 'all', label: t.memStatusAll },
-        { value: 'pending', label: t.memStatuses.pending },
-        { value: 'confirmed', label: t.memStatuses.confirmed },
-        { value: 'promoted', label: t.memStatuses.promoted },
-      ],
-      onChange: (v) => { reflStatus = v; reflPage = 0; renderReflections(); },
-    });
-    const reflToolbar = ui.rowbar();
-    reflToolbar.append(reflFilter);
-    const reflList = ui.h('div', 'companion-card-list');
-    const reflPager = ui.h('div', 'companion-pager');
-    reflSheet.body.append(reflToolbar, reflList, reflPager);
-
-    /* ---------- 4. Atomic Facts (FoldSheet) ---------- */
-    const factSheet = ui.foldSheet('companion-memory-facts', {
-      title: t.memFactTitle,
-      desc: t.memFactDesc,
-    });
-    const factSearch = ui.input({
-      type: 'search',
-      placeholder: t.memFactSearchPlaceholder,
-      onInput: (v) => { factQuery = v.trim().toLowerCase(); factPage = 0; renderFacts(); },
-    });
-    const factFilter = ui.select({
-      value: 'all',
-      options: [
-        { value: 'all', label: t.memSourceAll },
-        { value: 'user', label: t.memSourceUser },
-        { value: 'ai_disclosure', label: t.memSourceAi },
-      ],
-      onChange: (v) => { factSource = v; factPage = 0; renderFacts(); },
-    });
-    const factToolbar = ui.rowbar();
-    factSearch.style.flex = '1 1 220px';
-    factToolbar.append(factSearch, factFilter);
-    const factList = ui.h('div', 'companion-card-list');
-    const factPager = ui.h('div', 'companion-pager');
-    factSheet.body.append(factToolbar, factList, factPager);
-
-    wrap.append(mainSheet.el, tuningSheet.el, personaSheet.el, reflSheet.el, factSheet.el);
+    wrap.append(
+      overviewSheet.el,
+      syncErrLine,
+      contraSheet.el,
+      memTabBar.el,
+      tabBrowseWrap,
+      tabPinnedWrap,
+      tabSettingsWrap,
+    );
     ctx.root.appendChild(wrap);
 
     /* ---------- Renderers ---------- */
@@ -378,11 +474,7 @@ export const memoryPanel: WebUiPanel = {
         formatTime(s.lastRebuttalScanAt),
         formatTime(s.lastIntrospectionAt),
       );
-      personaSheet.note.textContent = t.memCount(snap.persona.length);
-      reflSheet.note.textContent = t.memCount(snap.reflections.length);
-      factSheet.note.textContent = s.activeFacts > snap.facts.length
-        ? t.memFactCountPartial(snap.facts.length, s.activeFacts)
-        : t.memCount(snap.facts.length);
+      updateBrowseCount();
     }
 
     function renderPinned(): void {
@@ -679,7 +771,7 @@ export const memoryPanel: WebUiPanel = {
     function renderContradictions(): void {
       contraList.replaceChildren();
       const items = snap?.contradictions ?? [];
-      contraRow.hidden = items.length === 0;
+      contraSheet.el.hidden = items.length === 0;
       for (const c of items) {
         const item = ui.h('div', 'companion-item-row');
         const head = ui.h('div', 'companion-item-head');
@@ -714,6 +806,10 @@ export const memoryPanel: WebUiPanel = {
       memEnabled.setChecked(next.config.enabled);
       memPowerful.setChecked(next.config.powerfulMemory);
       memPassive.setChecked(next.config.passiveTurnRecall);
+      powerfulRow.hidden = !next.config.enabled;
+      passiveRow.hidden = !next.config.enabled;
+      tuningSheet.el.hidden = !next.config.enabled;
+      passiveCoolRow.el.hidden = !next.config.passiveTurnRecall;
       const setNum = (inp: HTMLInputElement, val: number) => {
         inp.dataset.saved = String(val);
         if (doc.activeElement !== inp) inp.value = String(val);
@@ -737,6 +833,8 @@ export const memoryPanel: WebUiPanel = {
       try {
         const next = await ctx.invoke<MemorySnapshotView>('snapshot');
         if (!signal.aborted && inFlightActions === 0 && syncAt === opSeq) {
+          syncErrLine.hidden = true;
+          syncErrLine.textContent = '';
           if (statusLine.classList.contains('bad')) {
             statusLine.classList.remove('bad');
             statusLine.textContent = '';
@@ -745,11 +843,14 @@ export const memoryPanel: WebUiPanel = {
         }
       } catch (err) {
         if (!signal.aborted && syncAt === opSeq) {
+          const msg = t.memLoadFailed(errText(err));
           lastSnapDigest = '';
           statusPill.textContent = t.statusLoadFailed;
           statusPill.className = 'pill off';
+          syncErrLine.hidden = false;
+          syncErrLine.textContent = msg;
           statusLine.classList.add('bad');
-          statusLine.textContent = t.memLoadFailed(errText(err));
+          statusLine.textContent = msg;
         }
       }
     }

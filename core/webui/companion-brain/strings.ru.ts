@@ -45,6 +45,13 @@ export const S: CompanionStrings = {
 
   memTitle: 'Мастерская памяти',
   memDesc: 'Четыре уровня памяти (журнал → факты → размышления → впечатления) обрабатываются в фоне, не задерживая ответы.',
+  memTabBrowse: 'Browse',
+  memTabPinned: 'Pinned',
+  memTabSettings: 'Settings',
+  memSubPersona: 'Impressions',
+  memSubRefl: 'Reflections',
+  memSubFacts: 'Facts',
+  memSettingsTitle: 'Memory engine & maintenance',
   statJournal: 'Журнал',
   statFacts: 'Активные факты',
   statPinned: 'Закреплено',

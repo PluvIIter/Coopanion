@@ -2,7 +2,7 @@
  * Unified console panel bundle for `world:environment` (`environment`),
  * built by `scripts/stage.ts` into `build/panels/environment/`.
  *
- * Organized into 3 tabs (`感知与视觉`, `规则与屏蔽`, `实时与订阅`) beneath a read-only
+ * Organized into 4 tabs (`桌面感知`, `屏幕视觉`, `事件与实时`, `规则与屏蔽`) beneath a read-only
  * global guardrails bar linking to `#/pet`.
  */
 import type {
@@ -50,7 +50,7 @@ function openHash(doc: Document, hash: string): void {
   if (win) win.location.hash = hash;
 }
 
-type EnvTab = 'sensing' | 'rules' | 'live';
+type EnvTab = 'sensing' | 'vision' | 'live' | 'rules';
 
 export const environmentPanel: WebUiPanel = {
   mount(ctx) {
@@ -168,11 +168,12 @@ export const environmentPanel: WebUiPanel = {
     );
     wrap.append(guardrailsBar, syncErrNote);
 
-    /* ---------- 3-Tab Switcher ---------- */
+    /* ---------- 4-Tab Switcher ---------- */
     const tabBar = ui.segmented([
       { value: 'sensing', label: t.tabSensing },
-      { value: 'rules', label: t.tabRules },
+      { value: 'vision', label: t.tabVision },
       { value: 'live', label: t.tabLive },
+      { value: 'rules', label: t.tabRules },
     ], {
       size: 'sm',
       value: activeTab,
@@ -185,18 +186,20 @@ export const environmentPanel: WebUiPanel = {
     wrap.append(tabBar.el);
 
     const tabSensingWrap = ui.h('div', 'companion-section-group');
-    const tabRulesWrap = ui.h('div', 'companion-section-group');
+    const tabVisionWrap = ui.h('div', 'companion-section-group');
     const tabLiveWrap = ui.h('div', 'companion-section-group');
-    wrap.append(tabSensingWrap, tabRulesWrap, tabLiveWrap);
+    const tabRulesWrap = ui.h('div', 'companion-section-group');
+    wrap.append(tabSensingWrap, tabVisionWrap, tabLiveWrap, tabRulesWrap);
 
     const syncTabs = () => {
       tabSensingWrap.hidden = activeTab !== 'sensing';
-      tabRulesWrap.hidden = activeTab !== 'rules';
+      tabVisionWrap.hidden = activeTab !== 'vision';
       tabLiveWrap.hidden = activeTab !== 'live';
+      tabRulesWrap.hidden = activeTab !== 'rules';
     };
     syncTabs();
 
-    /* ==================== TAB 1: Sensing & Vision ==================== */
+    /* ==================== TAB 1: Desktop Sensing ==================== */
     const sensingSheet = ui.sheet({ title: t.sensingTitle, desc: t.sensingDesc });
     const statusPill = ui.pill(t.statusLoading, 'off');
     sensingSheet.el.querySelector(':scope > h3')?.append(statusPill);
@@ -214,22 +217,39 @@ export const environmentPanel: WebUiPanel = {
     const maxEntries = makeNumInput(3, 30, t.entriesUnit, (v, el) => void callSavePolicy({ maxTimelineEntries: v }, [el]));
     const afkMin = makeNumInput(1, 60, t.minutesUnit, (v, el) => void callSavePolicy({ afkMinutes: v }, [el]));
 
+    const enabledRow = row(t.enabledLabel, enabledSw.el);
+    const trackWinRow = row(t.trackWindowsLabel, trackWinSw.el);
+    const trackBrowserRow = row(t.trackBrowserLabel, trackBrowserSw.el);
+    const fgInjRow = row(t.fgInjectionLabel, fgInjSw.el, t.fgInjectionHint);
+    const touchVisRow = row(t.touchVisualLabel, touchVisSw.el, t.touchVisualHint);
+    const habitSumRow = row(t.habitSummaryLabel, habitSumSw.el, t.habitSummaryHint);
+    const afkDeferRow = row(t.afkDeferLabel, afkDeferSw.el);
+    const afkMinRow = row(t.afkMinutesLabel, afkMin.box);
+
     sensingSheet.body.append(
-      row(t.enabledLabel, enabledSw.el),
-      row(t.trackWindowsLabel, trackWinSw.el),
-      row(t.trackBrowserLabel, trackBrowserSw.el),
-      row(t.fgInjectionLabel, fgInjSw.el, t.fgInjectionHint),
-      row(t.touchVisualLabel, touchVisSw.el, t.touchVisualHint),
-      row(t.habitSummaryLabel, habitSumSw.el, t.habitSummaryHint),
-      row(t.minDwellLabel, minDwell.box),
-      row(t.timelineWindowLabel, tlWindow.box),
-      row(t.maxEntriesLabel, maxEntries.box),
-      row(t.afkDeferLabel, afkDeferSw.el),
-      row(t.afkMinutesLabel, afkMin.box),
+      enabledRow,
+      trackWinRow,
+      trackBrowserRow,
+      fgInjRow,
+      touchVisRow,
+      habitSumRow,
+      afkDeferRow,
+      afkMinRow,
     );
     tabSensingWrap.append(sensingSheet.el);
 
+    const sensingAdvSheet = ui.foldSheet('env-sensing-advanced', { title: t.sensingAdvTitle });
+    sensingAdvSheet.body.append(
+      row(t.minDwellLabel, minDwell.box),
+      row(t.timelineWindowLabel, tlWindow.box),
+      row(t.maxEntriesLabel, maxEntries.box),
+    );
+    tabSensingWrap.append(sensingAdvSheet.el);
+
+    /* ==================== TAB 2: Screen Vision ==================== */
     const visionSheet = ui.sheet({ title: t.visionTitle, desc: t.visionDesc });
+    const visionSensingOffNote = ui.h('p', 'home-note bad', t.visionSensingOffNote);
+    visionSensingOffNote.hidden = true;
     const screenVisionSw = ui.checkbox(t.screenVisionCheck, { onChange: (on) => void callSaveVision({ screenVisionEnabled: on }, [screenVisionSw.input]) });
     const rollingVideoSw = ui.checkbox(t.rollingVideoCheck, { onChange: (on) => void callSaveVision({ rollingVideoEnabled: on }, [rollingVideoSw.input]) });
     const snapArchiveSw = ui.checkbox(t.snapshotArchiveCheck, { onChange: (on) => void callSaveVision({ snapshotArchiveEnabled: on }, [snapArchiveSw.input]) });
@@ -292,27 +312,115 @@ export const environmentPanel: WebUiPanel = {
       },
     });
     const testBar = ui.rowbar();
+    testBar.style.marginBottom = '0';
     testBar.append(testShotBtn, testClipBtn);
     testShotBtn.disabled = true;
     testClipBtn.disabled = true;
+    const visionTestBox = ui.h('div');
+    visionTestBox.append(testBar, testResultLine);
+
+    const recorderStateRow = row(t.recorderStateLabel, recorderStateText);
+    const snapStatsRow = row(t.snapshotArchiveCountLabel, snapStatsBar);
+    const visionTestRow = row(t.visionTestLabel, visionTestBox);
 
     visionSheet.body.append(
+      visionSensingOffNote,
       row(t.screenVisionLabel, screenVisionSw.el),
       row(t.rollingVideoLabel, rollingVideoSw.el, videoCapNote),
-      row(t.videoDurationLabel, vidDur.box),
-      row(t.videoFpsLabel, vidFps.box),
-      row(t.jpegQualityLabel, jpgQual.box),
+      recorderStateRow,
       row(t.snapshotArchiveLabel, snapArchiveSw.el),
-      row(t.snapshotIntervalLabel, snapInterval.box),
-      row(t.snapshotMaxCountLabel, snapMax.box),
-      row(t.snapshotArchiveCountLabel, snapStatsBar),
-      row(t.recorderStateLabel, recorderStateText),
-      testBar,
-      testResultLine,
+      snapStatsRow,
+      visionTestRow,
     );
-    tabSensingWrap.append(visionSheet.el);
+    tabVisionWrap.append(visionSheet.el);
 
-    /* ==================== TAB 2: Rules & Blocklist ==================== */
+    const visionAdvSheet = ui.foldSheet('env-vision-advanced', { title: t.visionAdvTitle });
+    const jpgQualRow = row(t.jpegQualityLabel, jpgQual.box);
+    const vidDurRow = row(t.videoDurationLabel, vidDur.box);
+    const vidFpsRow = row(t.videoFpsLabel, vidFps.box);
+    const snapIntervalRow = row(t.snapshotIntervalLabel, snapInterval.box);
+    const snapMaxRow = row(t.snapshotMaxCountLabel, snapMax.box);
+    visionAdvSheet.body.append(
+      jpgQualRow,
+      vidDurRow,
+      vidFpsRow,
+      snapIntervalRow,
+      snapMaxRow,
+    );
+    tabVisionWrap.append(visionAdvSheet.el);
+
+    /* ==================== TAB 3: Live & Watches ==================== */
+    const liveSheet = ui.sheet({ title: t.liveTitle, desc: t.liveDesc });
+    liveSheet.el.classList.add('companion-overview-sheet');
+    const statSceneVal = ui.h('span', null, '—');
+    const statAppVal = ui.h('span', null, '—');
+    const statWatchesVal = ui.h('span', null, '0');
+    const statTodayVal = ui.h('span', null, '0m');
+    liveSheet.body.append(ui.statgrid([
+      { k: t.statScene, v: statSceneVal, accent: true },
+      { k: t.statApp, v: statAppVal },
+      { k: t.statWatches, v: statWatchesVal },
+      { k: t.statToday, v: statTodayVal },
+    ]));
+    tabLiveWrap.append(liveSheet.el);
+
+    const watchesSheet = ui.sheet({ title: t.watchesTitle, desc: t.watchesDesc });
+    const watchesEnabledSw = ui.checkbox(t.watchesEnabledCheck, { onChange: (on) => void callSavePolicy({ watchesEnabled: on }, [watchesEnabledSw.input]) });
+    const selfWatchesSw = ui.checkbox(t.selfWatchesCheck, { onChange: (on) => void callSavePolicy({ allowSelfInitiatedWatches: on }, [selfWatchesSw.input]) });
+    const watchShotSw = ui.checkbox(t.watchShotCheck, { onChange: (on) => void callSavePolicy({ watchAttachScreenshot: on }, [watchShotSw.input]) });
+    const maxWatches = makeNumInput(1, 16, t.entriesUnit, (v, el) => void callSavePolicy({ maxActiveWatches: v }, [el]));
+    const maxPermWatches = makeNumInput(0, 20, t.entriesUnit, (v, el) => void callSavePolicy({ maxPermanentWatches: v }, [el]));
+    const defaultTtl = makeNumInput(1, 24, t.hoursUnit, (v, el) => void callSavePolicy({ defaultWatchTtlHours: v }, [el]));
+    const watchCd = makeNumInput(15, 1800, t.secondsUnit, (v, el) => void callSavePolicy({ watchCooldownSec: v }, [el]));
+
+    const watchesEnabledRow = row(t.watchesEnabledLabel, watchesEnabledSw.el);
+    const selfWatchesRow = row(t.selfWatchesLabel, selfWatchesSw.el, t.selfWatchesHint);
+    const watchShotRow = row(t.watchShotLabel, watchShotSw.el);
+
+    const clearWatchesBtn = ui.button(t.clearWatchesBtn, {
+      size: 'sm',
+      onClick: () => {
+        void ui.confirm({ title: t.clearWatchesBtn, body: t.clearWatchesConfirm }).then((ok) => {
+          if (!ok) return;
+          void callRpc<EnvironmentStatusView>(
+            () => ctx.invoke<EnvironmentStatusView>('clearWatches', []),
+            [clearWatchesBtn],
+            (next) => applyStatus(next, true),
+          );
+        });
+      },
+    });
+    clearWatchesBtn.disabled = true;
+    const watchesActiveCount = ui.h('span', 'home-note', `0 ${t.entriesUnit}`);
+    const watchesListHead = ui.h('div', 'companion-list-head');
+    const watchesListTitleWrap = ui.h('div', 'companion-sheet-title');
+    watchesListTitleWrap.append(ui.h('span', 'companion-label', t.watchesActiveHeading), watchesActiveCount);
+    watchesListHead.append(watchesListTitleWrap, clearWatchesBtn);
+    const watchesList = ui.h('div', 'companion-card-list');
+    watchesSheet.body.append(
+      watchesEnabledRow,
+      selfWatchesRow,
+      watchShotRow,
+      watchesListHead,
+      watchesList,
+    );
+    tabLiveWrap.append(watchesSheet.el);
+
+    const watchesAdvSheet = ui.foldSheet('env-watches-advanced', { title: t.watchesAdvTitle });
+    watchesAdvSheet.body.append(
+      row(t.maxWatchesLabel, maxWatches.box),
+      row(t.maxPermanentWatchesLabel, maxPermWatches.box),
+      row(t.defaultTtlLabel, defaultTtl.box),
+      row(t.watchCooldownLabel, watchCd.box),
+    );
+    tabLiveWrap.append(watchesAdvSheet.el);
+
+    const tlSheet = ui.foldSheet('env-recent-timeline', { title: t.timelineTitle, defaultOpen: true });
+    const tlList = ui.h('div', 'companion-card-list');
+    tlSheet.body.append(tlList);
+    tabLiveWrap.append(tlSheet.el);
+
+    /* ==================== TAB 4: Rules & Blocklist ==================== */
     const sensitiveSheet = ui.sheet({ title: t.sensitiveTitle, desc: t.sensitiveDesc });
     const sensInp = ui.input({ placeholder: t.sensitivePlaceholder });
     const sensAddBtn = ui.button(t.addBtn, {
@@ -330,7 +438,7 @@ export const environmentPanel: WebUiPanel = {
     sensAddBtn.disabled = true;
     const sensAddBar = ui.rowbar();
     sensAddBar.append(sensInp, sensAddBtn);
-    const sensList = ui.h('div', 'companion-card-list');
+    const sensList = ui.h('div', 'companion-chip-list');
     sensitiveSheet.body.append(sensAddBar, sensList);
     tabRulesWrap.append(sensitiveSheet.el);
 
@@ -363,62 +471,6 @@ export const environmentPanel: WebUiPanel = {
     const ruleList = ui.h('div', 'companion-card-list');
     rulesSheet.body.append(ruleAddBar, ruleList);
     tabRulesWrap.append(rulesSheet.el);
-
-    /* ==================== TAB 3: Live & Watches ==================== */
-    const liveSheet = ui.sheet({ title: t.liveTitle, desc: t.liveDesc });
-    const statSceneVal = ui.h('span', null, '—');
-    const statAppVal = ui.h('span', null, '—');
-    const statWatchesVal = ui.h('span', null, '0');
-    const statTodayVal = ui.h('span', null, '0m');
-    liveSheet.body.append(ui.statgrid([
-      { k: t.statScene, v: statSceneVal, accent: true },
-      { k: t.statApp, v: statAppVal },
-      { k: t.statWatches, v: statWatchesVal },
-      { k: t.statToday, v: statTodayVal },
-    ]));
-    tabLiveWrap.append(liveSheet.el);
-
-    const watchesSheet = ui.sheet({ title: t.watchesTitle, desc: t.watchesDesc });
-    const watchesEnabledSw = ui.checkbox(t.watchesEnabledCheck, { onChange: (on) => void callSavePolicy({ watchesEnabled: on }, [watchesEnabledSw.input]) });
-    const selfWatchesSw = ui.checkbox(t.selfWatchesCheck, { onChange: (on) => void callSavePolicy({ allowSelfInitiatedWatches: on }, [selfWatchesSw.input]) });
-    const watchShotSw = ui.checkbox(t.watchShotCheck, { onChange: (on) => void callSavePolicy({ watchAttachScreenshot: on }, [watchShotSw.input]) });
-    const maxWatches = makeNumInput(1, 16, t.entriesUnit, (v, el) => void callSavePolicy({ maxActiveWatches: v }, [el]));
-    const maxPermWatches = makeNumInput(0, 20, t.entriesUnit, (v, el) => void callSavePolicy({ maxPermanentWatches: v }, [el]));
-    const defaultTtl = makeNumInput(1, 24, t.hoursUnit, (v, el) => void callSavePolicy({ defaultWatchTtlHours: v }, [el]));
-    const watchCd = makeNumInput(15, 1800, t.secondsUnit, (v, el) => void callSavePolicy({ watchCooldownSec: v }, [el]));
-
-    const clearWatchesBtn = ui.button(t.clearWatchesBtn, {
-      size: 'sm',
-      onClick: () => {
-        void ui.confirm({ title: t.clearWatchesBtn, body: t.clearWatchesConfirm }).then((ok) => {
-          if (!ok) return;
-          void callRpc<EnvironmentStatusView>(
-            () => ctx.invoke<EnvironmentStatusView>('clearWatches', []),
-            [clearWatchesBtn],
-            (next) => applyStatus(next, true),
-          );
-        });
-      },
-    });
-    clearWatchesBtn.disabled = true;
-    const watchesList = ui.h('div', 'companion-card-list');
-    watchesSheet.body.append(
-      row(t.watchesEnabledLabel, watchesEnabledSw.el),
-      row(t.selfWatchesLabel, selfWatchesSw.el, t.selfWatchesHint),
-      row(t.watchShotLabel, watchShotSw.el),
-      row(t.maxWatchesLabel, maxWatches.box),
-      row(t.maxPermanentWatchesLabel, maxPermWatches.box),
-      row(t.defaultTtlLabel, defaultTtl.box),
-      row(t.watchCooldownLabel, watchCd.box),
-      clearWatchesBtn,
-      watchesList,
-    );
-    tabLiveWrap.append(watchesSheet.el);
-
-    const tlSheet = ui.sheet({ title: t.timelineTitle });
-    const tlList = ui.h('div', 'companion-card-list');
-    tlSheet.body.append(tlList);
-    tabLiveWrap.append(tlSheet.el);
 
     /* ---------- Render helpers ---------- */
     const sceneLabel = (scene: string) => (
@@ -528,7 +580,17 @@ export const environmentPanel: WebUiPanel = {
       syncNum(maxEntries.inp, p.maxTimelineEntries);
       syncNum(afkMin.inp, p.afkMinutes);
 
+      trackWinRow.hidden = !p.enabled;
+      trackBrowserRow.hidden = !p.enabled || !p.trackWindows;
+      fgInjRow.hidden = !p.enabled;
+      touchVisRow.hidden = !p.enabled;
+      habitSumRow.hidden = !p.enabled;
+      afkDeferRow.hidden = !p.enabled;
+      afkMinRow.hidden = !p.enabled || !p.afkDeferEnabled;
+      sensingAdvSheet.el.hidden = !p.enabled || !p.trackWindows;
+
       const v = st.vision;
+      visionSensingOffNote.hidden = p.enabled;
       screenVisionSw.setChecked(v.config.screenVisionEnabled);
       rollingVideoSw.setChecked(v.config.rollingVideoEnabled);
       snapArchiveSw.setChecked(v.config.snapshotArchiveEnabled);
@@ -543,6 +605,14 @@ export const environmentPanel: WebUiPanel = {
         ? t.snapshotArchiveStats(archCount, ((arch?.totalBytes ?? 0) / (1024 * 1024)).toFixed(1))
         : t.snapshotArchiveEmpty;
       clearSnapsBtn.disabled = archCount === 0;
+      recorderStateRow.hidden = !v.config.rollingVideoEnabled && !v.recorderError;
+      snapStatsRow.hidden = !v.config.snapshotArchiveEnabled && archCount === 0;
+      testClipBtn.hidden = !v.config.rollingVideoEnabled;
+      vidDurRow.hidden = !v.config.rollingVideoEnabled;
+      vidFpsRow.hidden = !v.config.rollingVideoEnabled;
+      snapIntervalRow.hidden = !v.config.snapshotArchiveEnabled;
+      snapMaxRow.hidden = !v.config.snapshotArchiveEnabled;
+      visionAdvSheet.el.hidden = !v.config.screenVisionEnabled && !v.config.rollingVideoEnabled && !v.config.snapshotArchiveEnabled;
       testShotBtn.disabled = !st.worldRunning || privacy || !p.enabled || !v.config.screenVisionEnabled;
       testClipBtn.disabled = !st.worldRunning || privacy || !p.enabled || !v.config.rollingVideoEnabled;
       sensAddBtn.disabled = false;
@@ -555,24 +625,29 @@ export const environmentPanel: WebUiPanel = {
 
       sensList.replaceChildren(...(p.sensitivePatterns.length
         ? p.sensitivePatterns.map((kw) => {
-          const item = ui.h('div', 'companion-item-row companion-item-head');
-          const rm = ui.button(t.removeBtn, {
-            size: 'sm',
-            onClick: () => void callSavePolicy({ sensitivePatterns: p.sensitivePatterns.filter((x) => x !== kw) }, [rm]),
-          });
-          item.append(ui.h('span', null, kw), rm);
-          return item;
+          const tag = ui.h('span', 'companion-tag');
+          const rm = ui.h('button', 'companion-tag-x', '×');
+          rm.type = 'button';
+          rm.setAttribute('aria-label', t.removeBtn);
+          rm.title = t.removeBtn;
+          rm.addEventListener('click', () => {
+            void callSavePolicy({ sensitivePatterns: p.sensitivePatterns.filter((x) => x !== kw) }, [rm]);
+          }, { signal });
+          tag.append(ui.h('span', null, kw), rm);
+          return tag;
         })
         : [ui.h('div', 'companion-empty-inline', t.sensitiveEmpty)]));
 
       ruleList.replaceChildren(...(p.sceneRules.length
         ? p.sceneRules.map((rule) => {
           const item = ui.h('div', 'companion-item-row companion-item-head');
+          const left = ui.h('div', 'companion-item-inline');
+          left.append(ui.h('span', 'companion-item-title', rule.pattern), ui.chip(modeLabel(rule.mode)));
           const rm = ui.button(t.removeBtn, {
             size: 'sm',
             onClick: () => void callSavePolicy({ sceneRules: p.sceneRules.filter((r) => r.id !== rule.id) }, [rm]),
           });
-          item.append(ui.h('span', null, `${rule.pattern} · ${modeLabel(rule.mode)}`), rm);
+          item.append(left, rm);
           return item;
         })
         : [ui.h('div', 'companion-empty-inline', t.ruleEmpty)]));
@@ -590,12 +665,17 @@ export const environmentPanel: WebUiPanel = {
       syncNum(maxPermWatches.inp, p.maxPermanentWatches);
       syncNum(defaultTtl.inp, p.defaultWatchTtlHours);
       syncNum(watchCd.inp, p.watchCooldownSec);
+      selfWatchesRow.hidden = !p.watchesEnabled;
+      watchShotRow.hidden = !p.watchesEnabled;
+      watchesAdvSheet.el.hidden = !p.watchesEnabled;
+      watchesActiveCount.textContent = `${st.watches.length} ${t.entriesUnit}`;
       clearWatchesBtn.disabled = st.watches.length === 0;
       watchesList.replaceChildren(...(st.watches.length
         ? st.watches.map(renderWatchItem)
         : [ui.h('div', 'companion-empty-inline', t.watchesEmpty)]));
 
       const sessions = st.recentSessions.slice(-12).reverse();
+      tlSheet.note.textContent = `${sessions.length} ${t.entriesUnit}`;
       tlList.replaceChildren(...(sessions.length
         ? sessions.map((s) => {
           const line = ui.h('div', 'companion-item-row');

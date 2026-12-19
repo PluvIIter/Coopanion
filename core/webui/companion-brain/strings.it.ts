@@ -45,6 +45,13 @@ export const S: CompanionStrings = {
 
   memTitle: 'Laboratorio memoria',
   memDesc: 'Memoria su quattro livelli (diario → fatti → riflessioni → impressioni), organizzata in background senza rallentare le risposte.',
+  memTabBrowse: 'Browse',
+  memTabPinned: 'Pinned',
+  memTabSettings: 'Settings',
+  memSubPersona: 'Impressions',
+  memSubRefl: 'Reflections',
+  memSubFacts: 'Facts',
+  memSettingsTitle: 'Memory engine & maintenance',
   statJournal: 'Diario',
   statFacts: 'Fatti attivi',
   statPinned: 'Fissati',

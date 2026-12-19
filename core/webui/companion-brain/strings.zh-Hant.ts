@@ -45,6 +45,13 @@ export const S: CompanionStrings = {
 
   memTitle: '記憶工坊',
   memDesc: '四層記憶（對話日誌 → 原子事實 → 相處反思 → 長期印象），背景非同步整理，不阻塞回覆。',
+  memTabBrowse: '記憶瀏覽',
+  memTabPinned: '常駐事項',
+  memTabSettings: '設定與維護',
+  memSubPersona: '長期印象',
+  memSubRefl: '相處反思',
+  memSubFacts: '原子事實',
+  memSettingsTitle: '記憶引擎與維護',
   statJournal: '對話日誌',
   statFacts: '活躍事實',
   statPinned: '常駐事項',

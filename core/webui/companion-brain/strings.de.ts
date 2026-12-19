@@ -45,6 +45,13 @@ export const S: CompanionStrings = {
 
   memTitle: 'Gedächtnis-Werkstatt',
   memDesc: 'Vierstufiges Gedächtnis (Protokoll → Fakten → Reflexionen → Langzeiteindrücke), asynchron im Hintergrund.',
+  memTabBrowse: 'Browse',
+  memTabPinned: 'Pinned',
+  memTabSettings: 'Settings',
+  memSubPersona: 'Impressions',
+  memSubRefl: 'Reflections',
+  memSubFacts: 'Facts',
+  memSettingsTitle: 'Memory engine & maintenance',
   statJournal: 'Protokoll',
   statFacts: 'Aktive Fakten',
   statPinned: 'Angeheftet',

@@ -447,7 +447,7 @@ describe('environment-client', () => {
     expect(window.location.hash).toBe('#/world');
   });
 
-  it('renders localized labels in zh, en, and ja and switches between all 3 tabs', async () => {
+  it('renders localized labels in zh, en, and ja and switches between all 4 tabs', async () => {
     for (const lang of ['zh', 'en', 'ja'] as const) {
       const { root, unmount } = mountPanel(environmentBundle.panels.environment, {
         language: lang,
@@ -455,21 +455,47 @@ describe('environment-client', () => {
       });
       const t = ENVIRONMENT_TEXT[lang];
       await vi.waitFor(() => expect(root.textContent).toContain(t.sensingTitle));
-      expect(root.textContent).toContain(t.visionTitle);
-      expect(root.textContent).toContain(t.testShotBtn);
       expect(root.textContent).toContain(t.tabSensing);
-      expect(root.textContent).toContain(t.tabRules);
+      expect(root.textContent).toContain(t.tabVision);
       expect(root.textContent).toContain(t.tabLive);
+      expect(root.textContent).toContain(t.tabRules);
 
+      const visionTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabVision)!;
       const rulesTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabRules)!;
       const liveTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabLive)!;
+
+      const findTabPane = (title: string) =>
+        [...root.querySelectorAll<HTMLElement>('.sheet')].find(
+          (s) => s.querySelector(':scope > h3')?.textContent?.startsWith(title),
+        )!.parentElement!;
+
+      const sensingPane = findTabPane(t.sensingTitle);
+      const visionPane = findTabPane(t.visionTitle);
+      const livePane = findTabPane(t.watchesTitle);
+      const rulesPane = findTabPane(t.sensitiveTitle);
+
+      expect(sensingPane.hidden).toBe(false);
+      expect(visionPane.hidden).toBe(true);
+      expect(livePane.hidden).toBe(true);
+      expect(rulesPane.hidden).toBe(true);
+
+      visionTab.click();
+      expect(sensingPane.hidden).toBe(true);
+      expect(visionPane.hidden).toBe(false);
+      expect(visionPane.textContent).toContain(t.testShotBtn);
+
       rulesTab.click();
-      expect(root.textContent).toContain(t.sensitiveTitle);
-      expect(root.textContent).toContain(t.rulesTitle);
+      expect(visionPane.hidden).toBe(true);
+      expect(rulesPane.hidden).toBe(false);
+      expect(rulesPane.textContent).toContain(t.sensitiveTitle);
+      expect(rulesPane.textContent).toContain(t.rulesTitle);
+
       liveTab.click();
-      expect(root.textContent).toContain(t.watchesTitle);
-      expect(root.textContent).toContain(t.watchPermanent);
-      expect(root.textContent).toContain(t.watchDelayBadge(25));
+      expect(rulesPane.hidden).toBe(true);
+      expect(livePane.hidden).toBe(false);
+      expect(livePane.textContent).toContain(t.watchesTitle);
+      expect(livePane.textContent).toContain(t.watchPermanent);
+      expect(livePane.textContent).toContain(t.watchDelayBadge(25));
       unmount();
     }
   });
@@ -1225,7 +1251,7 @@ describe('environment-client tabs, rules, and watches', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(enabledCheck.checked).toBe(false);
 
-      // Privacy mode disables testShotBtn
+    // Privacy mode disables testShotBtn
       const { root: privRoot } = mountPanel(environmentBundle.panels.environment, {
         language: 'zh',
         invoke: async () => sampleEnvironmentStatus({ guardrails: { privacyMode: true, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 } }),
@@ -1237,5 +1263,77 @@ describe('environment-client tabs, rules, and watches', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('hides dependent controls when parent switches are off and keeps clearSnapshots visible with leftover files', async () => {
+    const savedPatches: Array<Record<string, unknown>> = [];
+    const base = sampleEnvironmentStatus();
+    const { root } = mountPanel(environmentBundle.panels.environment, {
+      language: 'zh',
+      invoke: async (method, args = []) => {
+        if (method === 'status') {
+          return {
+            ...base,
+            policy: { ...base.policy, enabled: false, watchesEnabled: false },
+            vision: {
+              ...base.vision,
+              recorderError: null,
+              config: {
+                ...base.vision.config,
+                screenVisionEnabled: true,
+                rollingVideoEnabled: false,
+                snapshotArchiveEnabled: false,
+              },
+            },
+            snapshotArchive: { count: 3, totalBytes: 2 * 1024 * 1024 },
+          };
+        }
+        if (method === 'savePolicy') {
+          const patch = (args[0] ?? {}) as Record<string, unknown>;
+          savedPatches.push(patch);
+          return { ...base, policy: { ...base.policy, ...patch } };
+        }
+        throw new Error(`unexpected method ${method}`);
+      },
+    });
+
+    const t = ENVIRONMENT_TEXT.zh;
+    const findRow = (label: string) =>
+      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
+        (r) => r.querySelector('.companion-label')?.textContent === label,
+      )!;
+    const findFold = (title: string) =>
+      [...root.querySelectorAll<HTMLElement>('details.sheet.fold')].find(
+        (d) => d.querySelector('summary')?.textContent?.includes(title),
+      )!;
+
+    await vi.waitFor(() => expect(findRow(t.trackWindowsLabel).hidden).toBe(true));
+    expect(findRow(t.trackBrowserLabel).hidden).toBe(true);
+    expect(findRow(t.afkDeferLabel).hidden).toBe(true);
+    expect(findFold(t.sensingAdvTitle).hidden).toBe(true);
+
+    // Vision tab: sensing-off notice shown, video controls hidden, leftover archive row stays visible
+    expect(root.textContent).toContain(t.visionSensingOffNote);
+    const offNote = [...root.querySelectorAll<HTMLElement>('p.home-note.bad')].find(
+      (p) => p.textContent === t.visionSensingOffNote,
+    )!;
+    expect(offNote.hidden).toBe(false);
+    expect(findRow(t.recorderStateLabel).hidden).toBe(true);
+    expect(findRow(t.videoDurationLabel).hidden).toBe(true);
+    expect(findRow(t.snapshotIntervalLabel).hidden).toBe(true);
+    expect(findRow(t.snapshotArchiveCountLabel).hidden).toBe(false);
+    const testClipBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testClipBtn)!;
+    expect(testClipBtn.hidden).toBe(true);
+
+    // Watches tab: sub-toggles and advanced sheet hidden when watchesEnabled is false
+    expect(findRow(t.selfWatchesLabel).hidden).toBe(true);
+    expect(findRow(t.watchShotLabel).hidden).toBe(true);
+    expect(findFold(t.watchesAdvTitle).hidden).toBe(true);
+
+    // Rules tab: sensitive patterns render as removable tag chips
+    const tagRemoveBtn = root.querySelector<HTMLButtonElement>('.companion-tag .companion-tag-x')!;
+    expect(tagRemoveBtn).not.toBeNull();
+    tagRemoveBtn.click();
+    await vi.waitFor(() => expect(savedPatches).toEqual([{ sensitivePatterns: [] }]));
   });
 });

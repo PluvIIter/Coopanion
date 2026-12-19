@@ -45,6 +45,13 @@ export const S: CompanionStrings = {
 
   memTitle: '기억 공방',
   memDesc: '4계층 기억(대화 로그 → 원자 사실 → 회고 → 장기 인상)을 백그라운드에서 정리해 응답을 막지 않습니다.',
+  memTabBrowse: 'Browse',
+  memTabPinned: 'Pinned',
+  memTabSettings: 'Settings',
+  memSubPersona: 'Impressions',
+  memSubRefl: 'Reflections',
+  memSubFacts: 'Facts',
+  memSettingsTitle: 'Memory engine & maintenance',
   statJournal: '대화 로그',
   statFacts: '활성 사실',
   statPinned: '고정 항목',

@@ -45,6 +45,13 @@ export const S: CompanionStrings = {
 
   memTitle: '記憶工房',
   memDesc: '4 層記憶（対話ログ → 事実 → 振り返り → 長期印象）をバックグラウンドで整理し、応答を遅らせません。',
+  memTabBrowse: 'Browse',
+  memTabPinned: 'Pinned',
+  memTabSettings: 'Settings',
+  memSubPersona: 'Impressions',
+  memSubRefl: 'Reflections',
+  memSubFacts: 'Facts',
+  memSettingsTitle: 'Memory engine & maintenance',
   statJournal: '対話ログ',
   statFacts: '有効な事実',
   statPinned: '固定メモ',

@@ -64,7 +64,14 @@ const zh = {
 
   // Memory tab
   memTitle: '记忆工坊',
-  memDesc: '四层记忆（对话日志 → 原子事实 → 相处反思 → 长期印象），后台异步整理，不阻塞回复。',
+  memDesc: '对话日志 → 原子事实 → 相处反思 → 长期印象，后台异步整理。',
+  memTabBrowse: '记忆浏览',
+  memTabPinned: '常驻事项',
+  memTabSettings: '设置与维护',
+  memSubPersona: '长期印象',
+  memSubRefl: '相处反思',
+  memSubFacts: '原子事实',
+  memSettingsTitle: '记忆引擎与维护',
   statJournal: '对话日志',
   statFacts: '活跃事实',
   statPinned: '常驻事项',
@@ -104,7 +111,7 @@ const zh = {
   memContraPair: (oldText: string, newText: string) => `旧：「${oldText}」\n新：「${newText}」`,
   memContraDefaultReason: '新旧印象冲突',
   memTuningTitle: '提取与召回节奏',
-  memTuningDesc: '调整后台记忆提取、反思归纳与被动召回的触发频率；修改后按回车或移开焦点自动保存。',
+  memTuningDesc: '按回车或移开焦点自动保存。',
   memExtractLabel: '提取间隔',
   memExtractUnit: '轮用户发言',
   memExtractHint: '累计多少轮用户消息后在后台提炼一批原子事实。',
@@ -115,7 +122,7 @@ const zh = {
   memPassiveCoolUnit: '轮对话',
   memPassiveCoolHint: '同一条记忆被静默召回后间隔多少轮才允许再次浮现。',
   memPersonaTitle: '长期沉淀印象',
-  memPersonaDesc: '支持检索筛选、直接编辑修正、锁定保护（永不衰减）以及历史版本回溯。',
+  memPersonaDesc: '支持检索、编辑、锁定保护与版本回溯。',
   memPersonaSearchPlaceholder: '搜索长期印象…',
   memEntityAll: '全部对象',
   memEntities: {
@@ -148,7 +155,7 @@ const zh = {
   memVersionItem: (num: number, time: string, reason: string | undefined, text: string) =>
     `v${num} (${time}${reason ? ` · ${reason}` : ''})：${text}`,
   memReflTitle: '近期相处反思',
-  memReflDesc: '多条原子事实归纳出的规律，经跨时段印证后晋升为长期印象。',
+  memReflDesc: '跨时段印证后晋升为长期印象。',
   memStatusAll: '全部状态',
   memStatuses: {
     pending: '待确认',
@@ -164,7 +171,7 @@ const zh = {
   memReflMeta: (userCnt: number, aiCnt: number, reinf: string, disp: string, surfaced: number) =>
     `用户 ${userCnt} · AI ${aiCnt} · 印证 ${reinf} / 反驳 ${disp} · 浮现 ${surfaced} 次`,
   memFactTitle: '近期原子事实',
-  memFactDesc: '从对话中提炼的具体事件与偏好，区分来源以避免自我强化幻觉。',
+  memFactDesc: '从对话中提炼的具体事件与偏好。',
   memFactSearchPlaceholder: '搜索近期原子事实…',
   memSourceAll: '全部来源',
   memSourceUser: '对方说',
@@ -475,6 +482,13 @@ export const en: CompanionStrings = {
 
   memTitle: 'Memory Workshop',
   memDesc: 'Four-layer memory (journal → atomic facts → reflections → long-term impressions), organized in the background without blocking replies.',
+  memTabBrowse: 'Browse',
+  memTabPinned: 'Pinned',
+  memTabSettings: 'Settings',
+  memSubPersona: 'Impressions',
+  memSubRefl: 'Reflections',
+  memSubFacts: 'Facts',
+  memSettingsTitle: 'Memory engine & maintenance',
   statJournal: 'Journal',
   statFacts: 'Active facts',
   statPinned: 'Pinned items',

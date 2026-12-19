@@ -12,11 +12,13 @@ export interface EnvironmentStrings {
   guardrailsQuietOff: string;
   goToHabits: string;
   tabSensing: string;
+  tabVision: string;
   tabRules: string;
   tabLive: string;
-  // Tab 1: Sensing & Vision
+  // Tab 1: Sensing
   sensingTitle: string;
   sensingDesc: string;
+  sensingAdvTitle: string;
   statusLoading: string;
   statusOn: string;
   statusOff: string;
@@ -42,8 +44,12 @@ export interface EnvironmentStrings {
   afkDeferLabel: string;
   afkDeferCheck: string;
   afkMinutesLabel: string;
+  // Tab 2: Vision
   visionTitle: string;
   visionDesc: string;
+  visionAdvTitle: string;
+  visionTestLabel: string;
+  visionSensingOffNote: string;
   screenVisionLabel: string;
   screenVisionCheck: string;
   rollingVideoLabel: string;
@@ -102,6 +108,8 @@ export interface EnvironmentStrings {
   sceneAway: string;
   watchesTitle: string;
   watchesDesc: string;
+  watchesAdvTitle: string;
+  watchesActiveHeading: string;
   watchesEnabledLabel: string;
   watchesEnabledCheck: string;
   selfWatchesLabel: string;
@@ -147,11 +155,13 @@ const zh: EnvironmentStrings = {
   guardrailsQuietHours: (s, e) => `免打扰 ${String(s).padStart(2, '0')}:00–${String(e).padStart(2, '0')}:00`,
   guardrailsQuietOff: '免打扰已关闭',
   goToHabits: '前往「习惯」修改',
-  tabSensing: '感知与视觉',
+  tabSensing: '桌面感知',
+  tabVision: '屏幕视觉',
   tabRules: '规则与屏蔽',
-  tabLive: '实时与订阅',
+  tabLive: '事件与实时',
   sensingTitle: '桌面感知',
-  sensingDesc: '窗口标题、离席判断与上下文附带。',
+  sensingDesc: '窗口轨迹、离席检测与对话上下文。',
+  sensingAdvTitle: '高级参数',
   statusLoading: '加载中…',
   statusOn: '运行中',
   statusOff: '已暂停',
@@ -178,7 +188,10 @@ const zh: EnvironmentStrings = {
   afkDeferCheck: '长时间无键鼠与手柄操作时判定为离席',
   afkMinutesLabel: '离席阈值',
   visionTitle: '屏幕视觉',
-  visionDesc: '只读截屏与内存录屏缓存。',
+  visionDesc: '按需截屏、内存录屏缓存与定时留档。',
+  visionAdvTitle: '采集与存储参数',
+  visionTestLabel: '连接测试',
+  visionSensingOffNote: '感知总开关已关闭，画面采集暂不生效。',
   screenVisionLabel: '按需截屏',
   screenVisionCheck: '允许 Coo 通过 look_screen 读取当前屏幕画面',
   rollingVideoLabel: '环形录屏',
@@ -210,13 +223,13 @@ const zh: EnvironmentStrings = {
   testClipFramesOk: (n, sec) => `关键帧缓存正常：${n} 张（约 ${sec} 秒）`,
   testFail: (err) => `测试失败：${err}`,
   sensitiveTitle: '敏感窗口屏蔽词',
-  sensitiveDesc: '命中时跳过记录、截屏、录屏与订阅。',
+  sensitiveDesc: '命中关键词时跳过记录、截屏、录屏与订阅。',
   sensitivePlaceholder: '输入进程名或窗口标题关键词…',
   addBtn: '添加',
   removeBtn: '移除',
   sensitiveEmpty: '暂无自定义屏蔽词（已内置密码管理器、支付与无痕窗口保护）。',
   rulesTitle: '场景分类规则',
-  rulesDesc: '覆盖自动场景分类。',
+  rulesDesc: '按进程或标题关键词覆盖自动场景分类。',
   rulePatternPlaceholder: '进程名或标题关键词，如 blender.exe',
   ruleEmpty: '暂无自定义场景规则。',
   modeGame: '游戏/娱乐',
@@ -224,7 +237,7 @@ const zh: EnvironmentStrings = {
   modeCasual: '日常',
   modeIgnore: '忽略',
   liveTitle: '当前状态',
-  liveDesc: '展示经隐私与敏感词过滤后的实时环境摘要。',
+  liveDesc: '经隐私与屏蔽词过滤后的实时环境摘要。',
   statScene: '当前场景',
   statApp: '前台应用',
   statWatches: '活跃订阅',
@@ -234,7 +247,9 @@ const zh: EnvironmentStrings = {
   sceneCasual: '日常',
   sceneAway: '离席',
   watchesTitle: '桌面事件订阅',
-  watchesDesc: '独立于主动陪伴；自主订阅遵守免打扰。',
+  watchesDesc: '自主订阅独立于主动陪伴，遵守全局免打扰。',
+  watchesAdvTitle: '订阅限制与冷却',
+  watchesActiveHeading: '当前活跃订阅',
   watchesEnabledLabel: '订阅总开关',
   watchesEnabledCheck: '启用桌面事件订阅工具（desktop_watch_*）',
   selfWatchesLabel: '自主关注',
@@ -281,15 +296,22 @@ const en: EnvironmentStrings = {
   guardrailsQuietHours: (s, e) => `Quiet ${String(s).padStart(2, '0')}:00–${String(e).padStart(2, '0')}:00`,
   guardrailsQuietOff: 'Quiet hours off',
   goToHabits: 'Edit in Habits',
-  tabSensing: 'Sensing & Vision',
-  tabRules: 'Rules & Blocklist',
+  tabSensing: 'Sensing',
+  tabVision: 'Vision',
+  tabRules: 'Rules',
   tabLive: 'Live & Watches',
   sensingTitle: 'Desktop Sensing',
+  sensingAdvTitle: 'Advanced',
   visionTitle: 'Screen Vision',
+  visionAdvTitle: 'Capture & storage parameters',
+  visionTestLabel: 'Capture test',
+  visionSensingOffNote: 'Desktop sensing is off; screen capture is paused.',
   sensitiveTitle: 'Sensitive Window Keywords',
   rulesTitle: 'Scene Classification Rules',
   liveTitle: 'Live Status',
   watchesTitle: 'Desktop Event Watches',
+  watchesAdvTitle: 'Watch limits & cooldown',
+  watchesActiveHeading: 'Active watches',
   timelineTitle: 'Recent Timeline',
 };
 

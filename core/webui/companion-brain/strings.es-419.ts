@@ -45,6 +45,13 @@ export const S: CompanionStrings = {
 
   memTitle: 'Taller de memoria',
   memDesc: 'Memoria de cuatro capas (diario → hechos → reflexiones → impresiones), organizada en segundo plano sin bloquear respuestas.',
+  memTabBrowse: 'Browse',
+  memTabPinned: 'Pinned',
+  memTabSettings: 'Settings',
+  memSubPersona: 'Impressions',
+  memSubRefl: 'Reflections',
+  memSubFacts: 'Facts',
+  memSettingsTitle: 'Memory engine & maintenance',
   statJournal: 'Diario',
   statFacts: 'Hechos activos',
   statPinned: 'Fijados',

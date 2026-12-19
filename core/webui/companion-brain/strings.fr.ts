@@ -45,6 +45,13 @@ export const S: CompanionStrings = {
 
   memTitle: 'Atelier mémoire',
   memDesc: 'Mémoire en quatre couches (journal → faits → réflexions → impressions durables), traitée en arrière-plan.',
+  memTabBrowse: 'Browse',
+  memTabPinned: 'Pinned',
+  memTabSettings: 'Settings',
+  memSubPersona: 'Impressions',
+  memSubRefl: 'Reflections',
+  memSubFacts: 'Facts',
+  memSettingsTitle: 'Memory engine & maintenance',
   statJournal: 'Journal',
   statFacts: 'Faits actifs',
   statPinned: 'Épinglés',

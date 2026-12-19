@@ -110,3 +110,53 @@
 .companion-drawer-body > .home-note {
   margin-top: 0;
 }
+.companion-sheet-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.companion-sheet-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.companion-sheet-title > h3 {
+  margin: 0;
+}
+.companion-overview-sheet .statgrid {
+  margin-bottom: 0;
+}
+.companion-subbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+}
+.companion-list-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin: 12px 0 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.companion-list-head > .companion-label {
+  font-weight: 600;
+  color: var(--ink);
+}
+.companion-alert-sheet {
+  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+}
+.companion-sheet-head[hidden],
+.companion-subbar[hidden],
+.companion-list-head[hidden] {
+  display: none;
+}

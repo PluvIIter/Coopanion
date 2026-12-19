@@ -828,6 +828,117 @@ describe('memory and expression panels', () => {
     expect(banner.hidden).toBe(false);
     expect(root.querySelectorAll('.pill.on').length).toBe(0);
   });
+
+  it('memory panel switches 3 tabs, browse sub-layers, and hides dependent settings and empty contradictions', async () => {
+    let snap = makeMemorySnapshot(true);
+    const { ctx, root, lifecycle } = createPanelContext('memory', async (method, args = []) => {
+      if (method === 'snapshot') return snap;
+      if (method === 'action') {
+        const action = (args[0] ?? {}) as { type?: string; patch?: Record<string, unknown> };
+        if (action.type === 'setConfig' && action.patch) {
+          snap = { ...snap, config: { ...snap.config, ...action.patch } };
+        }
+        return snap;
+      }
+      return {};
+    }, 'zh');
+    activeLifecycles.push(lifecycle);
+
+    const t = companionText('zh');
+    memoryBundle.panels.memory!.mount(ctx);
+
+    const findSheet = (title: string) =>
+      [...root.querySelectorAll<HTMLElement>('.sheet')].find((s) => s.querySelector('h3')?.textContent === title)!;
+    const findRow = (label: string) =>
+      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
+        (r) => r.querySelector('.companion-label')?.textContent === label,
+      )!;
+    const findBtn = (label: string) =>
+      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
+
+    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
+    // Contradiction sheet hidden when empty
+    expect(findSheet(t.memContraLabel).hidden).toBe(true);
+
+    // Tab switching
+    const browsePane = findSheet(t.memTabBrowse).parentElement!;
+    const pinnedPane = findSheet(t.memPinnedLabel).parentElement!;
+    const settingsPane = findSheet(t.memSettingsTitle).parentElement!;
+    expect(browsePane.hidden).toBe(false);
+    expect(pinnedPane.hidden).toBe(true);
+    expect(settingsPane.hidden).toBe(true);
+
+    // Sub-layer switching inside Browse
+    findBtn(t.memSubRefl).click();
+    expect(root.textContent).toContain(t.memReflDesc);
+    const factSearch = root.querySelector<HTMLInputElement>(`input[placeholder="${t.memFactSearchPlaceholder}"]`)!;
+    const factPane = factSearch.closest('.rowbar')!.parentElement!;
+    expect(factPane.hidden).toBe(true);
+    findBtn(t.memSubFacts).click();
+    expect(factPane.hidden).toBe(false);
+
+    // Pinned tab
+    findBtn(t.memTabPinned).click();
+    expect(browsePane.hidden).toBe(true);
+    expect(pinnedPane.hidden).toBe(false);
+
+    // Settings tab & conditional visibility
+    findBtn(t.memTabSettings).click();
+    expect(pinnedPane.hidden).toBe(true);
+    expect(settingsPane.hidden).toBe(false);
+
+    const tuningFold = findSheet(t.memTuningTitle);
+    expect(findRow(t.memPowerfulLabel).hidden).toBe(false);
+    expect(findRow(t.memPassiveLabel).hidden).toBe(false);
+    expect(tuningFold.hidden).toBe(false);
+    expect(findRow(t.memPassiveCoolLabel).hidden).toBe(false);
+
+    // Turning off passiveTurnRecall hides passiveCoolRow
+    const passiveCheck = findRow(t.memPassiveLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    passiveCheck.checked = false;
+    passiveCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(findRow(t.memPassiveCoolLabel).hidden).toBe(true));
+
+    // Turning off enabled hides powerfulRow, passiveRow, and tuningSheet
+    const enabledCheck = findRow(t.memEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    enabledCheck.checked = false;
+    enabledCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => {
+      expect(findRow(t.memPowerfulLabel).hidden).toBe(true);
+      expect(findRow(t.memPassiveLabel).hidden).toBe(true);
+      expect(tuningFold.hidden).toBe(true);
+    });
+  });
+
+  it('memory panel displays contradiction alert card above tabs when open contradictions exist', async () => {
+    const snap = makeMemorySnapshot(true);
+    snap.contradictions = [{
+      id: 'c1',
+      entity: 'partner',
+      existingEntryId: 'p1',
+      existingText: '喜欢早睡',
+      candidateText: '经常熬夜',
+      reason: '作息冲突',
+      createdAt: '2026-12-01T10:00:00Z',
+    }];
+    const { ctx, root, lifecycle } = createPanelContext('memory', async (method) => {
+      if (method === 'snapshot') return snap;
+      return {};
+    }, 'zh');
+    activeLifecycles.push(lifecycle);
+
+    const t = companionText('zh');
+    memoryBundle.panels.memory!.mount(ctx);
+
+    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
+    const contraSheet = [...root.querySelectorAll<HTMLElement>('.sheet')].find(
+      (s) => s.querySelector('h3')?.textContent === t.memContraLabel,
+    )!;
+    expect(contraSheet.hidden).toBe(false);
+    expect(contraSheet.classList.contains('companion-alert-sheet')).toBe(true);
+    expect(contraSheet.textContent).toContain('喜欢早睡');
+    expect(contraSheet.textContent).toContain('经常熬夜');
+  });
 });
 
 describe('11-language i18n sanity', () => {
