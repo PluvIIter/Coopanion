@@ -999,11 +999,14 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       await advanceTo(t);
     }
 
-    // Fast-path: retentionSec-only config update preserves stream, clipHistory, and activeBookmark
+    // Fast-path: retentionSec-only config update preserves stream, clipHistory, activeBookmark, AND keeps timers/rotation alive
     const stopsBeforeRetChange = recStopCount;
-    onConfigCb!({ enabled: true, sourceId: 'screen:0', durationSec: 10, retentionSec: 45, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 75, recordVideo: true, hostSeq: 1 });
+    onConfigCb!({ enabled: true, sourceId: 'screen:0', durationSec: 10, retentionSec: 45, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 75, recordVideo: true, hostSeq: 2 });
     await flush();
     expect(recStopCount).toBe(stopsBeforeRetChange);
+    // Advance one rotation step and verify a new segment still rotates under the preserved streamSeq
+    await advanceTo(1_065_000);
+    expect(recStopCount).toBe(stopsBeforeRetChange + 1);
 
     // Historical capture using bookmarkId=turn_2:
     // - at anchorAt (1_010_000), clip@1_000_000 (10s overlap) survived overlap-based eviction WITHOUT stopping live slot

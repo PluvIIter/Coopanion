@@ -404,16 +404,16 @@ export class EnvironmentWorld implements World {
 
   /** Records the start of a user voice utterance and pins a zero-copy rolling-video bookmark. */
   markUserSpeechStart(atMs = Date.now()): void {
-    if (!this.running || !this.a.engine.policy.getConfig().enabled) return;
+    if (!this.running || !this.a.engine.policy.getConfig().enabled || this.a.guardrails.isPrivacyMode()) return;
     const last = this.pendingSpeechStarts.at(-1);
     if (last !== undefined && atMs - last < 2_000) return;
     this.pendingSpeechStarts = this.pendingSpeechStarts.filter((t) => atMs - t <= 60_000);
     this.pendingSpeechStarts.push(atMs);
     while (this.pendingSpeechStarts.length > 4) this.pendingSpeechStarts.shift();
-    if (this.a.vision.getConfig().rollingVideoEnabled && !this.a.guardrails.isPrivacyMode()) {
+    // Do not overwrite an active turn's frozen bookmark while that turn is still executing
+    if (!this.turnAnchor && this.a.vision.getConfig().rollingVideoEnabled) {
       const id = `speech_${++this.bookmarkSeq}`;
       this.pendingSpeechId = id;
-      // Preserve earliest pending utterance anchor so overlapping speech keeps its earlier window
       this.a.vision.pinBookmark(id, this.pendingSpeechStarts[0]!, 180_000);
     }
   }
@@ -421,10 +421,9 @@ export class EnvironmentWorld implements World {
   private expirePendingSpeech(now: number, maxAgeMs: number, voiceActive = false): void {
     if (voiceActive || this.pendingSpeechStarts.length === 0) return;
     this.pendingSpeechStarts = this.pendingSpeechStarts.filter((t) => now - t <= maxAgeMs);
-    if (this.pendingSpeechStarts.length === 0 && !this.turnAnchor && this.pendingSpeechId) {
-      const staleId = this.pendingSpeechId;
+    if (this.pendingSpeechStarts.length === 0 && !this.turnAnchor) {
       this.pendingSpeechId = null;
-      this.a.vision.clearBookmark(staleId);
+      this.a.vision.clearBookmark();
     }
   }
 
@@ -447,6 +446,10 @@ export class EnvironmentWorld implements World {
       if (this.pendingSpeechStarts.length === 0) {
         this.pendingSpeechId = null;
         this.a.vision.clearBookmark();
+      } else if (this.a.engine.policy.getConfig().enabled && this.a.vision.getConfig().rollingVideoEnabled && !this.a.guardrails.isPrivacyMode()) {
+        const id = `speech_${++this.bookmarkSeq}`;
+        this.pendingSpeechId = id;
+        this.a.vision.pinBookmark(id, this.pendingSpeechStarts[0]!, 180_000);
       }
     }
   }
@@ -1148,7 +1151,7 @@ export class EnvironmentWorld implements World {
 
     let sawTouch = false;
     let sawUserInput = false;
-    let sawVoiceSpeech = false;
+    let voiceSpeechCount = 0;
     let earliestInputTs: number | null = null;
     let wantWatchShot = false;
 
@@ -1161,7 +1164,7 @@ export class EnvironmentWorld implements World {
         || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true)
       ) {
         sawUserInput = true;
-        if (ev.type === 'desktop-pet.speech') sawVoiceSpeech = true;
+        if (ev.type === 'desktop-pet.speech') voiceSpeechCount += 1;
         const parsedTs = typeof ev.ts === 'string' ? Date.parse(ev.ts) : NaN;
         if (Number.isFinite(parsedTs) && (earliestInputTs === null || parsedTs < earliestInputTs)) {
           earliestInputTs = parsedTs;
@@ -1177,10 +1180,12 @@ export class EnvironmentWorld implements World {
     const now = Date.now();
     if (sawUserInput) {
       let anchorAt: number;
-      if (sawVoiceSpeech) {
+      if (voiceSpeechCount > 0) {
         this.pendingSpeechStarts = this.pendingSpeechStarts.filter((t) => now - t <= 60_000);
         const queued = this.pendingSpeechStarts.shift();
-        if (this.pendingSpeechStarts.length === 0) this.pendingSpeechId = null;
+        for (let i = 1; i < voiceSpeechCount && this.pendingSpeechStarts.length > 0; i++) {
+          this.pendingSpeechStarts.shift();
+        }
         if (queued !== undefined) {
           anchorAt = queued;
         } else if (earliestInputTs !== null) {
@@ -1191,13 +1196,13 @@ export class EnvironmentWorld implements World {
       } else {
         // Non-speech user turn supersedes any cancelled/pending voice utterance start
         this.pendingSpeechStarts = [];
-        this.pendingSpeechId = null;
         anchorAt = earliestInputTs !== null
           ? Math.max(now - 60_000, Math.min(now, earliestInputTs))
           : now;
       }
       const bookmarkId = `turn_${++this.bookmarkSeq}`;
       this.turnAnchor = { anchorAt, bookmarkId, recordedAt: now };
+      this.pendingSpeechId = this.pendingSpeechStarts.length > 0 ? bookmarkId : null;
       if (this.a.vision.getConfig().rollingVideoEnabled) {
         this.a.vision.pinBookmark(bookmarkId, anchorAt, 180_000);
       }

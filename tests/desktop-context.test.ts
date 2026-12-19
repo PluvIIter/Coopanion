@@ -1660,7 +1660,28 @@ describe('EnvironmentWorld integration', () => {
       }], () => {});
       expect(bookmarkOps.at(-1)?.anchorAt).toBe(utt2);
 
-      // 7. Sensing disabled blocks markUserSpeechStart
+      // 7. Follow-up markUserSpeechStart during active turn preserves active turn bookmark until idle
+      world.onRunPhase({ state: 'running' } as never);
+      const activeTurnId = bookmarkOps.filter((b) => b.action === 'pin').at(-1)!.id;
+      const followUp = Date.now() - 500;
+      world.markUserSpeechStart(followUp);
+      expect(bookmarkOps.filter((b) => b.action === 'pin').at(-1)!.id).toBe(activeTurnId);
+      world.onRunPhase({ state: 'idle' } as never);
+      expect(bookmarkOps.at(-1)).toMatchObject({ action: 'pin', anchorAt: followUp });
+      expect(bookmarkOps.at(-1)!.id).toMatch(/^speech_/);
+
+      // 8. Batched speech events drain matching FIFO count
+      await world.handleDelivery([
+        { cursor: 6, type: 'desktop-pet.speech', ts: new Date().toISOString(), source: 'desktop-pet.voice', origin: 'internal', text: 'a' },
+        { cursor: 7, type: 'desktop-pet.speech', ts: new Date().toISOString(), source: 'desktop-pet.voice', origin: 'internal', text: 'b' },
+      ], () => {});
+      const postBatchSpeech = Date.now() - 100;
+      await world.handleDelivery([
+        { cursor: 8, type: 'desktop-pet.speech', ts: new Date(postBatchSpeech).toISOString(), source: 'desktop-pet.voice', origin: 'internal', text: 'c' },
+      ], () => {});
+      expect(Math.abs((bookmarkOps.at(-1)?.anchorAt ?? 0) - postBatchSpeech)).toBeLessThan(1_000);
+
+      // 9. Sensing disabled blocks markUserSpeechStart
       const opsBeforeOff = bookmarkOps.length;
       await invoke('environment', 'savePolicy', [{ enabled: false }]);
       world.markUserSpeechStart(Date.now());
@@ -1668,11 +1689,14 @@ describe('EnvironmentWorld integration', () => {
       expect(bookmarkOps.at(-1)?.action).toBe('clear');
       await invoke('environment', 'savePolicy', [{ enabled: true }]);
 
-      // 8. Privacy mode clears pending speech anchor & bookmark
+      // 10. Privacy mode clears pending speech anchor & bookmark and ignores new speech starts
       world.markUserSpeechStart(Date.now());
       gCfg.privacyMode = true;
       world.onGuardrailsChanged();
       expect(bookmarkOps.at(-1)?.action).toBe('clear');
+      const opsInPrivacy = bookmarkOps.length;
+      world.markUserSpeechStart(Date.now() - 5_000);
+      expect(bookmarkOps.length).toBe(opsInPrivacy);
       gCfg.privacyMode = false;
     } finally {
       await world.stop();
