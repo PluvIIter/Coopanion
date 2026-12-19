@@ -12,7 +12,7 @@
 import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import type { ForegroundWindowInfo } from 'companion-proactive';
+import type { ForegroundWindowInfo } from 'companion-context';
 import type { ScreenVisionConfig, ScreenVisionController } from '../screen-vision.ts';
 
 export const SCREEN_VISION_WORLD_ID = 'screen-vision';

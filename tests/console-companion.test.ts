@@ -41,6 +41,7 @@ function makeProactiveStatus(overrides: Partial<ProactiveStatusView> = {}): Proa
       workQuietEnabled: true,
       afkDeferEnabled: true,
       aiSceneClassifierEnabled: false,
+      transitionTriggersEnabled: true,
       afkMinutes: 10,
       intensityWindowSeconds: 30,
       gameCooldownMultiplier: 0.5,

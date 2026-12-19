@@ -113,6 +113,27 @@ export class MemoryEngine {
   }
 
   /**
+   * Ingests a daily desktop habit digest into the memory journal so Stage 1 extraction
+   * captures routine patterns without inflating user chat turn counts or passive recall.
+   */
+  ingestHabitDigest(digestText: string, dateKey: string, ts = new Date().toISOString()): boolean {
+    const clean = digestText.trim();
+    if (!clean || !this.store.getConfig().enabled) return false;
+    const source = `desktop-context.habit:${dateKey}`;
+    if (this.store.getJournal().some((r) => r.source === source)) return false;
+    this.store.appendJournal({
+      id: `j_${randomUUID().slice(0, 8)}`,
+      ts,
+      role: 'user',
+      text: clean,
+      source,
+      engaged: true,
+    });
+    this.scheduleMaintenance();
+    return true;
+  }
+
+  /**
    * Records an assistant utterance and updates surfaced/mention counters on active reflections & persona
    * via fast local BM25 overlap (zero LLM cost, drives prefix 5h mention cooldown rotation).
    * `engaged` MUST be `false` for unsolicited proactive turns that have not received a user reply.

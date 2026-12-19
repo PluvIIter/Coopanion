@@ -10,6 +10,7 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { FileWriteQueue, readFileSafe, type AuxiliaryModelClient } from 'companion-runtime';
+import type { DesktopTransitionEvent } from 'companion-context';
 import type { ExpressionGuard } from 'companion-expression';
 import type { MemoryEngine } from 'companion-memory';
 import { AntiRepeatLedger } from './anti-repeat.ts';
@@ -75,6 +76,8 @@ export interface ProactiveConfig {
   intensityWindowSeconds: number;
   /** Optional lightweight `recognition` AI classification + 6h cache for unknown desktop apps. */
   aiSceneClassifierEnabled: boolean;
+  /** Allow desktop state transitions (focus ended, game ended, return from away, late night) to trigger natural check-ins. */
+  transitionTriggersEnabled: boolean;
   /** User-configured app/window classification rules (highest priority after AFK and plugin focus locks). */
   sceneRules: SceneAppRule[];
 }
@@ -105,6 +108,7 @@ export function defaultProactiveConfig(): ProactiveConfig {
     workQuietEnabled: true,
     intensityWindowSeconds: 30,
     aiSceneClassifierEnabled: false,
+    transitionTriggersEnabled: true,
     sceneRules: [],
   };
 }
@@ -168,7 +172,7 @@ export interface ProactiveOutcome {
 }
 
 export interface ProactiveCandidate {
-  kind: 'startup_greeting' | 'pinned_followup' | 'break_reminder' | 'gentle_checkin' | 'game_companion';
+  kind: 'startup_greeting' | 'pinned_followup' | 'break_reminder' | 'gentle_checkin' | 'game_companion' | 'desktop_transition';
   topicKey: string;
   /** Topic cooldown used consistently by BOTH `selectCandidate` and Hard Gate 2 (`undefined` = ledger 12h default). */
   topicCooldownMs?: number;
@@ -199,6 +203,12 @@ export interface ProactiveEngineDeps {
   getExpression?: () => ExpressionGuard | null;
   /** Optional global privacy mode reader; when supplied, overrides local `config.privacyMode`. */
   isPrivacyMode?: () => boolean;
+  /** Optional SSOT AFK policy reader (overrides local `config.afkDeferEnabled` / `config.afkMinutes`). */
+  getAfkPolicy?: () => { afkDeferEnabled: boolean; afkMinutes: number };
+  /** Optional SSOT scene rules reader (overrides local `config.sceneRules`). */
+  getSceneRules?: () => SceneAppRule[];
+  /** Optional debounced recent activity timeline text (called only when `!isPrivacyActive()`). */
+  readTimelineSummary?: () => string | null;
   client: AuxiliaryModelClient;
   /**
    * Delivers an approved proactive context cue to the host/main model.
@@ -348,6 +358,7 @@ export class ProactiveEngine {
       ...(typeof patch.attachVisual === 'boolean' ? { attachVisual: patch.attachVisual } : {}),
       ...(typeof patch.workQuietEnabled === 'boolean' ? { workQuietEnabled: patch.workQuietEnabled } : {}),
       ...(typeof patch.aiSceneClassifierEnabled === 'boolean' ? { aiSceneClassifierEnabled: patch.aiSceneClassifierEnabled } : {}),
+      ...(typeof patch.transitionTriggersEnabled === 'boolean' ? { transitionTriggersEnabled: patch.transitionTriggersEnabled } : {}),
       intervalMinutes: clampInt(patch.intervalMinutes, 5, 480, base.intervalMinutes),
       naturalRhythmMinMultiplier: rhythmMin,
       naturalRhythmMaxMultiplier: rhythmMax,
@@ -469,6 +480,16 @@ export class ProactiveEngine {
 
   private isPrivacyActive(): boolean {
     return this.deps.isPrivacyMode ? this.deps.isPrivacyMode() : this.config.privacyMode;
+  }
+
+  private effectiveAfkPolicy(): { afkDeferEnabled: boolean; afkMinutes: number } {
+    return this.deps.getAfkPolicy
+      ? this.deps.getAfkPolicy()
+      : { afkDeferEnabled: this.config.afkDeferEnabled, afkMinutes: this.config.afkMinutes };
+  }
+
+  private effectiveSceneRules(): SceneAppRule[] {
+    return this.deps.getSceneRules ? this.deps.getSceneRules() : this.config.sceneRules;
   }
 
   /** Validates final speech text before display on a proactive turn (enforces user directives + 3-layer anti-repeat). */
@@ -598,13 +619,14 @@ export class ProactiveEngine {
 
   /** Computes live 4-state scene assessment (safe to call from status API & admission gate). */
   assessCurrentScene(nowMs = this.now()): SceneAssessment {
+    const afk = this.effectiveAfkPolicy();
     return classifyScene({
       windowInfo: this.readWindowInfo(),
       input: this.readInputSnapshot(),
-      afkDeferEnabled: this.config.afkDeferEnabled,
-      afkMinutes: this.config.afkMinutes,
+      afkDeferEnabled: afk.afkDeferEnabled,
+      afkMinutes: afk.afkMinutes,
       privacyMode: this.isPrivacyActive(),
-      rules: this.config.sceneRules,
+      rules: this.effectiveSceneRules(),
       focusLock: this.focusBus.getActiveLock(nowMs),
       aiCache: this.aiSceneCache,
       nowMs,
@@ -667,7 +689,7 @@ export class ProactiveEngine {
     if (!this.config.enabled) {
       return { ...base, kind: 'disabled', remainingMs: 0 };
     }
-    if (this.config.afkDeferEnabled && scene.scene === 'away') {
+    if (this.effectiveAfkPolicy().afkDeferEnabled && scene.scene === 'away') {
       return { ...base, kind: 'away', remainingMs: 0 };
     }
     if (isWithinQuietHours(new Date(nowMs).getHours(), this.config.quietStartHour, this.config.quietEndHour)) {
@@ -758,13 +780,14 @@ export class ProactiveEngine {
     const nowMs = this.now();
     const windowInfo = this.readWindowInfo();
     const input = this.readInputSnapshot();
+    const afk = this.effectiveAfkPolicy();
     const currentScene = classifyScene({
       windowInfo,
       input,
-      afkDeferEnabled: this.config.afkDeferEnabled,
-      afkMinutes: this.config.afkMinutes,
+      afkDeferEnabled: afk.afkDeferEnabled,
+      afkMinutes: afk.afkMinutes,
       privacyMode: this.isPrivacyActive(),
-      rules: this.config.sceneRules,
+      rules: this.effectiveSceneRules(),
       focusLock: this.focusBus.getActiveLock(nowMs),
       aiCache: this.aiSceneCache,
       nowMs,
@@ -917,16 +940,21 @@ export class ProactiveEngine {
       }
     }
 
-    // 4. Gentle Check-in (reads activity summary ONLY when privacyMode === false; stable key with 2h cooldown unless forced)
+    // 4. Gentle Check-in (reads activity summary & recent timeline ONLY when privacyMode === false; stable key with 2h cooldown unless forced)
     const checkinCooldown = force ? 0 : 2 * 3600_000;
-    const activity = this.isPrivacyActive() ? null : (this.deps.readActivitySummary?.() ?? null);
-    if ((activity || force) && !this.isTopicRejected('checkin:gentle', nowMs, force) && !this.ledger.isTopicOnCooldown('checkin:gentle', checkinCooldown, nowMs)) {
+    const privacy = this.isPrivacyActive();
+    const activity = privacy ? null : (this.deps.readActivitySummary?.() ?? null);
+    const timeline = privacy ? null : (this.deps.readTimelineSummary?.() ?? null);
+    if ((activity || timeline || force) && !this.isTopicRejected('checkin:gentle', nowMs, force) && !this.ledger.isTopicOnCooldown('checkin:gentle', checkinCooldown, nowMs)) {
+      const ctxParts: string[] = [];
+      if (activity) ctxParts.push(`对方此刻桌面活动简述：${activity}`);
+      if (timeline) ctxParts.push(`近期轨迹：\n${timeline}`);
       return {
         kind: 'gentle_checkin',
         topicKey: 'checkin:gentle',
         topicCooldownMs: checkinCooldown,
-        contextHint: activity
-          ? `对方此刻桌面活动简述：${activity}。轻轻搭一句自然的话，不打扰也不要查户口。`
+        contextHint: ctxParts.length > 0
+          ? `${ctxParts.join('\n')}。轻轻搭一句自然的话，不打扰也不要查户口。`
           : '空闲时间轻轻问候一句或找个轻松简短的小话题。',
       };
     }
@@ -944,6 +972,184 @@ export class ProactiveEngine {
     return null;
   }
 
+  private async runCandidateDelivery(
+    candidate: ProactiveCandidate,
+    scene: SceneAssessment,
+    expectedSeq: number,
+    force = false,
+  ): Promise<ProactiveOutcome> {
+    this.inFlight = true;
+    try {
+      // HARD GATE 1 (pre-wake): Drop candidate topics whose own cue already hits a user directive before waking the main model
+      const expr = this.currentExpression();
+      const cueCheck = expr
+        ? expr.checkProactiveDirectives(candidate.contextHint, this.now())
+        : { blocked: false, hitCount: 0 };
+      if (cueCheck.blocked) {
+        if (!force) {
+          const t = this.now();
+          this.pruneRejectedTopics(t);
+          this.rejectedUntilByTopic.set(candidate.topicKey, t + 2 * 3600_000);
+          this.nextAttemptAt = t + 10 * 60_000;
+        }
+        return { ok: false, reasonCode: 'blocked_directive', directiveHitCount: cueCheck.hitCount, topicKey: candidate.topicKey, scene: scene.scene };
+      }
+
+      // HARD GATE 2 (pre-wake): Enforce candidate topic cooldown consistently before waking the main model
+      const topicCooldown = force ? 0 : (candidate.topicCooldownMs ?? 12 * 3600_000);
+      if (this.ledger.isTopicOnCooldown(candidate.topicKey, topicCooldown, this.now())) {
+        if (!force) {
+          const t = this.now();
+          this.pruneRejectedTopics(t);
+          this.rejectedUntilByTopic.set(candidate.topicKey, t + 60 * 60_000);
+          this.nextAttemptAt = t + 15 * 60_000;
+        }
+        return { ok: false, reasonCode: 'blocked_anti_repeat', topicKey: candidate.topicKey, scene: scene.scene };
+      }
+
+      // HARD GATE 3: Atomic Round Preemption check
+      if (this.engagementSeq !== expectedSeq) {
+        return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
+      }
+
+      // Pre-arm `pendingDelivery` BEFORE calling `deliver()` so any synchronous or immediate `render()` sees it reliably.
+      const queuedEntry: { candidate: ProactiveCandidate; contextHint: string; queuedAt: number; confirmed?: boolean } = {
+        candidate,
+        contextHint: candidate.contextHint,
+        queuedAt: this.now(),
+      };
+      this.pendingDelivery = queuedEntry;
+      let delivered: DeliverResult;
+      try {
+        delivered = await this.deps.deliver({
+          kind: candidate.kind,
+          topicKey: candidate.topicKey,
+          contextHint: candidate.contextHint,
+          scene,
+          ...(candidate.angle ? { angle: candidate.angle } : {}),
+        });
+      } catch (err) {
+        if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
+        console.warn('[companion-proactive] deliver() failed:', err instanceof Error ? err.message : String(err));
+        if (!force) this.nextAttemptAt = this.now() + 5 * 60_000;
+        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey, scene: scene.scene };
+      }
+
+      if (this.engagementSeq !== expectedSeq) {
+        if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
+        return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
+      }
+      if (!delivered) {
+        if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
+        if (!force) this.nextAttemptAt = this.now() + 5 * 60_000;
+        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey, scene: scene.scene };
+      }
+
+      if (delivered === 'queued') {
+        return { ok: true, reasonCode: 'queued', text: candidate.contextHint, topicKey: candidate.topicKey, scene: scene.scene };
+      }
+
+      if (queuedEntry.confirmed) {
+        return { ok: true, reasonCode: 'delivered', text: candidate.contextHint, topicKey: candidate.topicKey, scene: scene.scene };
+      }
+      if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
+      queuedEntry.confirmed = true;
+      const deliveredNow = this.now();
+      const deliveredAt = new Date(deliveredNow).toISOString();
+      this.lastProactiveAt = deliveredNow;
+      this.nextAttemptAt = 0;
+      this.unansweredStreak += 1;
+      this.cycleJitterFactor = this.rollJitterFactor();
+      if (candidate.kind === 'startup_greeting') this.greetingSentThisSession = true;
+      this.ledger.recordDelivered({
+        text: candidate.contextHint,
+        topicKey: candidate.topicKey,
+        ...(candidate.angle ? { angle: candidate.angle } : {}),
+        deliveredAt,
+      });
+
+      return { ok: true, reasonCode: 'delivered', text: candidate.contextHint, topicKey: candidate.topicKey, scene: scene.scene };
+    } finally {
+      this.inFlight = false;
+    }
+  }
+
+  /** Evaluates a high-signal desktop state transition (e.g. focus ended, game ended, return from away, late night). */
+  async triggerFromTransition(ev: DesktopTransitionEvent): Promise<ProactiveOutcome> {
+    const nowMs = this.now();
+    if (this.inFlight || this.hasPendingDelivery()) return { ok: false, reasonCode: 'in_flight' };
+    if (!this.config.enabled || !this.config.transitionTriggersEnabled) return { ok: false, reasonCode: 'disabled' };
+
+    const expectedSeq = this.engagementSeq;
+    const windowInfo = this.readWindowInfo();
+    const inputSnap = this.readInputSnapshot();
+    const afk = this.effectiveAfkPolicy();
+    const scene = classifyScene({
+      windowInfo,
+      input: inputSnap,
+      afkDeferEnabled: afk.afkDeferEnabled,
+      afkMinutes: afk.afkMinutes,
+      privacyMode: this.isPrivacyActive(),
+      rules: this.effectiveSceneRules(),
+      focusLock: this.focusBus.getActiveLock(nowMs),
+      aiCache: this.aiSceneCache,
+      nowMs,
+    });
+
+    if (afk.afkDeferEnabled && scene.scene === 'away') {
+      return { ok: false, reasonCode: 'user_away', scene: 'away' };
+    }
+    if (isWithinQuietHours(new Date(nowMs).getHours(), this.config.quietStartHour, this.config.quietEndHour)) {
+      return { ok: false, reasonCode: 'quiet_hours', scene: scene.scene };
+    }
+    if (this.deps.canDeliver && !this.deps.canDeliver()) {
+      return { ok: false, reasonCode: 'delivery_failed', scene: scene.scene };
+    }
+    if (this.config.sceneAwareEnabled) {
+      if (scene.scene === 'deep_work' && this.config.workQuietEnabled) {
+        return { ok: false, reasonCode: 'deep_work_quiet', scene: 'deep_work' };
+      }
+      if (scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) {
+        if (this.deps.isVoiceActive?.()) {
+          return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
+        }
+      } else {
+        if (windowInfo.fullscreen) {
+          return { ok: false, reasonCode: 'fullscreen_active', scene: scene.scene };
+        }
+        if (this.deps.isVoiceActive?.() || this.deps.isUserBusy?.()) {
+          return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
+        }
+      }
+    } else {
+      if (windowInfo.fullscreen) {
+        return { ok: false, reasonCode: 'fullscreen_active', scene: scene.scene };
+      }
+      if (this.deps.isVoiceActive?.() || this.deps.isUserBusy?.()) {
+        return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
+      }
+    }
+
+    const minSpacingMs = Math.min(10, this.config.intervalMinutes) * 60_000;
+    const sinceLast = nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt);
+    if (nowMs < this.nextAttemptAt || sinceLast < minSpacingMs) {
+      return { ok: false, reasonCode: 'cooldown_active', scene: scene.scene };
+    }
+
+    const timeline = this.isPrivacyActive() ? null : (this.deps.readTimelineSummary?.() ?? null);
+    const contextParts = [`状态转折：${ev.summary}`];
+    if (timeline) contextParts.push(`近期轨迹：\n${timeline}`);
+    contextParts.push('顺着这个自然节点轻声搭一句 1~2 句，不查户口不说教；若此刻不适合打扰请直接调用 end_turn。');
+
+    const candidate: ProactiveCandidate = {
+      kind: 'desktop_transition',
+      topicKey: `transition:${ev.kind}`,
+      topicCooldownMs: 2 * 3600_000,
+      contextHint: contextParts.join('\n'),
+    };
+    return this.runCandidateDelivery(candidate, scene, expectedSeq, false);
+  }
+
   /**
    * Evaluates the complete gate chain and delivers at most one proactive message.
    * `force = true` bypasses quiet-hours & cooldown (for manual "test proactive now" button in Settings),
@@ -957,13 +1163,14 @@ export class ProactiveEngine {
     const expectedSeq = this.engagementSeq;
     let windowInfo = this.readWindowInfo();
     let inputSnap = this.readInputSnapshot();
+    const afk = this.effectiveAfkPolicy();
     let scene = classifyScene({
       windowInfo,
       input: inputSnap,
-      afkDeferEnabled: this.config.afkDeferEnabled,
-      afkMinutes: this.config.afkMinutes,
+      afkDeferEnabled: afk.afkDeferEnabled,
+      afkMinutes: afk.afkMinutes,
       privacyMode: this.isPrivacyActive(),
-      rules: this.config.sceneRules,
+      rules: this.effectiveSceneRules(),
       focusLock: this.focusBus.getActiveLock(nowMs),
       aiCache: this.aiSceneCache,
       nowMs,
@@ -977,7 +1184,7 @@ export class ProactiveEngine {
       }
 
       // 0a. Strict AFK infinite deferral (no keyboard, mouse, or gamepad activity >= afkMinutes)
-      if (this.config.afkDeferEnabled && scene.scene === 'away') {
+      if (afk.afkDeferEnabled && scene.scene === 'away') {
         this.suppressedByScene = true;
         return { ok: false, reasonCode: 'user_away', scene: 'away' };
       }
@@ -1046,13 +1253,14 @@ export class ProactiveEngine {
         nowMs = this.now();
         windowInfo = this.readWindowInfo();
         inputSnap = this.readInputSnapshot();
+        const freshAfk = this.effectiveAfkPolicy();
         scene = classifyScene({
           windowInfo,
           input: inputSnap,
-          afkDeferEnabled: this.config.afkDeferEnabled,
-          afkMinutes: this.config.afkMinutes,
+          afkDeferEnabled: freshAfk.afkDeferEnabled,
+          afkMinutes: freshAfk.afkMinutes,
           privacyMode: this.isPrivacyActive(),
-          rules: this.config.sceneRules,
+          rules: this.effectiveSceneRules(),
           focusLock: this.focusBus.getActiveLock(nowMs),
           aiCache: this.aiSceneCache,
           nowMs,
@@ -1060,7 +1268,7 @@ export class ProactiveEngine {
         if (inputSnap.idleMs !== null && inputSnap.idleMs >= 15 * 60_000) {
           this.sessionStartAt = nowMs;
         }
-        if (this.config.afkDeferEnabled && scene.scene === 'away') {
+        if (freshAfk.afkDeferEnabled && scene.scene === 'away') {
           this.suppressedByScene = true;
           return { ok: false, reasonCode: 'user_away', scene: 'away' };
         }
@@ -1157,103 +1365,6 @@ export class ProactiveEngine {
     if (this.inFlight || this.hasPendingDelivery()) {
       return { ok: false, reasonCode: 'in_flight', scene: scene.scene };
     }
-    this.inFlight = true;
-    try {
-      // HARD GATE 1 (pre-wake): Drop candidate topics whose own cue already hits a user directive before waking the main model
-      const expr = this.currentExpression();
-      const cueCheck = expr
-        ? expr.checkProactiveDirectives(candidate.contextHint, this.now())
-        : { blocked: false, hitCount: 0 };
-      if (cueCheck.blocked) {
-        if (!opts.force) {
-          const t = this.now();
-          this.pruneRejectedTopics(t);
-          this.rejectedUntilByTopic.set(candidate.topicKey, t + 2 * 3600_000);
-          this.nextAttemptAt = t + 10 * 60_000;
-        }
-        return { ok: false, reasonCode: 'blocked_directive', directiveHitCount: cueCheck.hitCount, topicKey: candidate.topicKey, scene: scene.scene };
-      }
-
-      // HARD GATE 2 (pre-wake): Enforce candidate topic cooldown consistently before waking the main model
-      const topicCooldown = opts.force ? 0 : (candidate.topicCooldownMs ?? 12 * 3600_000);
-      if (this.ledger.isTopicOnCooldown(candidate.topicKey, topicCooldown, this.now())) {
-        if (!opts.force) {
-          const t = this.now();
-          this.pruneRejectedTopics(t);
-          this.rejectedUntilByTopic.set(candidate.topicKey, t + 60 * 60_000);
-          this.nextAttemptAt = t + 15 * 60_000;
-        }
-        return { ok: false, reasonCode: 'blocked_anti_repeat', topicKey: candidate.topicKey, scene: scene.scene };
-      }
-
-      // HARD GATE 3: Atomic Round Preemption check
-      if (this.engagementSeq !== expectedSeq) {
-        return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
-      }
-
-      // Pre-arm `pendingDelivery` BEFORE calling `deliver()` so any synchronous or immediate `render()` sees it reliably.
-      // The main model composes the actual utterance in its own voice; `validateOutboundSpeech()` enforces directives
-      // and 3-layer anti-repeat on the final speech right before display.
-      const queuedEntry: { candidate: ProactiveCandidate; contextHint: string; queuedAt: number; confirmed?: boolean } = {
-        candidate,
-        contextHint: candidate.contextHint,
-        queuedAt: this.now(),
-      };
-      this.pendingDelivery = queuedEntry;
-      let delivered: DeliverResult;
-      try {
-        delivered = await this.deps.deliver({
-          kind: candidate.kind,
-          topicKey: candidate.topicKey,
-          contextHint: candidate.contextHint,
-          scene,
-          ...(candidate.angle ? { angle: candidate.angle } : {}),
-        });
-      } catch (err) {
-        if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
-        console.warn('[companion-proactive] deliver() failed:', err instanceof Error ? err.message : String(err));
-        if (!opts.force) this.nextAttemptAt = this.now() + 5 * 60_000;
-        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey, scene: scene.scene };
-      }
-
-      if (this.engagementSeq !== expectedSeq) {
-        if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
-        return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
-      }
-      if (!delivered) {
-        if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
-        if (!opts.force) this.nextAttemptAt = this.now() + 5 * 60_000;
-        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey, scene: scene.scene };
-      }
-
-      if (delivered === 'queued') {
-        // Hold accounting until `pet_say` / `pet_ask` actually succeeds (prevents false cooldown burn on silence/failure)
-        return { ok: true, reasonCode: 'queued', text: candidate.contextHint, topicKey: candidate.topicKey, scene: scene.scene };
-      }
-
-      // Direct-delivery hosts: if `deliver()` already called `confirmPendingDelivery()` synchronously, avoid double-commit
-      if (queuedEntry.confirmed) {
-        return { ok: true, reasonCode: 'delivered', text: candidate.contextHint, topicKey: candidate.topicKey, scene: scene.scene };
-      }
-      if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
-      queuedEntry.confirmed = true;
-      const deliveredNow = this.now();
-      const deliveredAt = new Date(deliveredNow).toISOString();
-      this.lastProactiveAt = deliveredNow;
-      this.nextAttemptAt = 0;
-      this.unansweredStreak += 1;
-      this.cycleJitterFactor = this.rollJitterFactor();
-      if (candidate.kind === 'startup_greeting') this.greetingSentThisSession = true;
-      this.ledger.recordDelivered({
-        text: candidate.contextHint,
-        topicKey: candidate.topicKey,
-        ...(candidate.angle ? { angle: candidate.angle } : {}),
-        deliveredAt,
-      });
-
-      return { ok: true, reasonCode: 'delivered', text: candidate.contextHint, topicKey: candidate.topicKey, scene: scene.scene };
-    } finally {
-      this.inFlight = false;
-    }
+    return this.runCandidateDelivery(candidate, scene, expectedSeq, opts.force === true);
   }
 }

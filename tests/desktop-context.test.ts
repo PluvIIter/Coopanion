@@ -1,0 +1,533 @@
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { BlobInput, EventEnvelope, WorldHost } from 'cortico/core/types.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  DesktopContextEngine,
+  type DesktopSensorProvider,
+  type ForegroundWindowInfo,
+  type InputActivitySnapshot,
+} from 'companion-context';
+import { MemoryEngine } from 'companion-memory';
+import { ProactiveEngine } from 'companion-proactive';
+import type { AuxiliaryModelClient } from 'companion-runtime';
+import {
+  DESKTOP_WATCH_EVENT_TYPE,
+  DesktopContextWorld,
+} from '../core/plugins/desktop-context-world.ts';
+import { ScreenVisionController, type ScreenVisionTransport } from '../core/screen-vision.ts';
+
+function makeTempDir(prefix = 'coo-dc-test-'): string {
+  return mkdtempSync(join(tmpdir(), prefix));
+}
+
+function makeFakeSensors(state: {
+  fg: ForegroundWindowInfo;
+  visible?: ForegroundWindowInfo[];
+  input?: Partial<InputActivitySnapshot>;
+}): DesktopSensorProvider {
+  return {
+    start() {},
+    stop() {},
+    readForegroundWindow: (includeTitle) => (includeTitle
+      ? state.fg
+      : { title: null, processName: null, processPath: null, fullscreen: state.fg.fullscreen, fullscreenKind: state.fg.fullscreenKind }),
+    readVisibleWindows: (includeTitle) => (state.visible ?? [state.fg]).map((w) => (includeTitle
+      ? w
+      : { title: null, processName: null, processPath: null, fullscreen: w.fullscreen, fullscreenKind: w.fullscreenKind })),
+    isFullscreenActive: () => state.fg.fullscreen,
+    getSystemIdleMs: () => state.input?.idleMs ?? 1000,
+    readInputActivity: () => ({
+      idleMs: 1000,
+      keyboardMouseIdleMs: 1000,
+      gamepadIdleMs: null,
+      gamepadActive: false,
+      intensity: 'medium',
+      activeTicksInWindow: 5,
+      windowSec: 30,
+      ...state.input,
+    }),
+  };
+}
+
+function makeFakeHost() {
+  const pushed: Array<{ event: Record<string, unknown>; opts: unknown }> = [];
+  const host = {
+    pushDeferred: (event: Record<string, unknown>, opts: unknown) => {
+      pushed.push({ event, opts });
+    },
+  } as unknown as WorldHost;
+  return { host, pushed };
+}
+
+function makeFakeClient(): AuxiliaryModelClient {
+  return {
+    chatJson: vi.fn(async () => ({ facts: [] })),
+    chatText: vi.fn(async () => ''),
+    embed: vi.fn(async () => null),
+    hasEmbedding: vi.fn(() => false),
+  } as unknown as AuxiliaryModelClient;
+}
+
+function localDateKey(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+describe('DesktopContextWorld integration', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length > 0) {
+      rmSync(dirs.pop()!, { recursive: true, force: true });
+    }
+  });
+
+  function setup(opts: {
+    nowMs?: number;
+    fg?: ForegroundWindowInfo;
+    visible?: ForegroundWindowInfo[];
+    isQuietHours?: () => boolean;
+    isVoiceActive?: () => boolean;
+    screenshot?: { text: string; blobs: BlobInput[] } | null;
+    memory?: MemoryEngine | null;
+  } = {}) {
+    const dir = makeTempDir();
+    dirs.push(dir);
+    let nowMs = opts.nowMs ?? Date.parse('2026-12-19T14:00:00');
+    const sensorState = {
+      fg: opts.fg ?? {
+        title: 'TypeScript Docs - Google Chrome',
+        processName: 'chrome.exe',
+        processPath: 'C:\\Chrome\\chrome.exe',
+        fullscreen: false,
+        fullscreenKind: 'none' as const,
+      },
+      visible: opts.visible,
+      input: {} as Partial<InputActivitySnapshot>,
+    };
+    const sensors = makeFakeSensors(sensorState);
+    const engine = new DesktopContextEngine({ dir: join(dir, 'context'), sensors, now: () => nowMs });
+    const captureScreenshot = vi.fn(async () => opts.screenshot ?? null);
+    const world = new DesktopContextWorld({
+      engine,
+      getMemory: () => opts.memory ?? null,
+      isQuietHours: opts.isQuietHours ?? (() => false),
+      isVoiceActive: opts.isVoiceActive ?? (() => false),
+      canDeliverWatch: () => true,
+      isScreenshotAvailable: () => opts.screenshot !== undefined && opts.screenshot !== null,
+      captureScreenshot,
+      reloadPrefix: async () => {},
+    });
+    const { host, pushed } = makeFakeHost();
+    return {
+      dir,
+      engine,
+      world,
+      host,
+      pushed,
+      sensorState,
+      captureScreenshot,
+      setNow: (ms: number) => { nowMs = ms; },
+      advanceMs: (delta: number) => { nowMs += delta; },
+    };
+  }
+
+  it('supports desktop_watch_add, desktop_watch_list, desktop_watch_cancel and enforces policy gates', async () => {
+    const { world, engine } = setup();
+    const tools = Object.fromEntries(world.tools().map((t) => [t.name, t]));
+
+    const call = (name: string, args: Record<string, unknown> = {}) => tools[name]!.handler(args, {} as never);
+
+    const addSelf = await call('desktop_watch_add', {
+      kind: 'app_opened',
+      origin: 'self_initiated',
+      processPattern: 'steam',
+      reason: 'Check in when the user opens Steam',
+    });
+    expect(String(addSelf)).toContain('self_initiated');
+
+    const addUser = await call('desktop_watch_add', {
+      kind: 'window_dwell',
+      origin: 'user_requested',
+      processPattern: 'code',
+      dwellSeconds: 600,
+      reason: 'Remind user after coding for 10 min',
+    });
+    expect(String(addUser)).toContain('user_requested');
+
+    const listed = await call('desktop_watch_list');
+    expect(String(listed)).toContain('steam');
+    expect(String(listed)).toContain('code');
+
+    // Disable self-initiated watches -> self_initiated blocked, user_requested still allowed
+    engine.policy.update({ allowSelfInitiatedWatches: false });
+    const blocked = await call('desktop_watch_add', {
+      kind: 'idle_for',
+      origin: 'self_initiated',
+      dwellSeconds: 300,
+      reason: 'Should be blocked',
+    });
+    expect(blocked).toMatchObject({ failed: true });
+
+    const allowedUser = await call('desktop_watch_add', {
+      kind: 'idle_for',
+      origin: 'user_requested',
+      dwellSeconds: 300,
+      reason: 'User explicitly asked',
+    });
+    expect(String(allowedUser)).toContain('Watch created:');
+
+    // Cancel one, then clear all
+    const firstId = engine.watches.listWatches()[0]!.id;
+    const cancelOne = await call('desktop_watch_cancel', { id: firstId });
+    expect(String(cancelOne)).toContain(firstId);
+    expect(engine.watches.listWatches()).toHaveLength(2);
+
+    const cancelAll = await call('desktop_watch_cancel', { all: true });
+    expect(String(cancelAll)).toContain('Cancelled 2');
+    expect(engine.watches.listWatches()).toHaveLength(0);
+
+    // Master switch off hides watch tools
+    engine.policy.update({ watchesEnabled: false });
+    const toolNames = world.tools().map((t) => t.name);
+    expect(toolNames).toContain('desktop_get_timeline');
+    expect(toolNames).not.toContain('desktop_watch_add');
+    await engine.flush();
+  });
+
+  it('triggers deferred watch wake, attaches screenshot on delivery, and respects origin rules', async () => {
+    let quiet = false;
+    const shotBlob: BlobInput = {
+      bytes: Buffer.from([1, 2, 3]),
+      mime: 'image/jpeg',
+      name: 'watch.jpg',
+      fallbackText: 'watch',
+    };
+    const { world, engine, host, pushed, sensorState, captureScreenshot, advanceMs } = setup({
+      isQuietHours: () => quiet,
+      screenshot: { text: '[订阅触发画面] 已附带事件触发时的当前屏幕截图', blobs: [shotBlob] },
+      visible: [{ title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }],
+    });
+    await world.start(host);
+    try {
+      const wSelf = engine.watches.createWatch({
+        kind: 'app_opened',
+        origin: 'self_initiated',
+        match: { processPattern: 'eldenring' },
+        reason: 'Notice when user launches Elden Ring',
+        attachScreenshot: true,
+      }, engine.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+
+      // Quiet hours suppress self_initiated watch trigger
+      quiet = true;
+      world.handleWatchTrigger({
+        watch: wSelf,
+        at: Date.now(),
+        summary: '检测到打开了：eldenring.exe',
+        attachScreenshot: true,
+        windowInfo: sensorState.fg,
+        scene: 'entertainment_game',
+      });
+      expect(pushed).toHaveLength(0);
+
+      // user_requested watch still delivers during quiet hours
+      const wUser = engine.watches.createWatch({
+        kind: 'app_opened',
+        origin: 'user_requested',
+        match: { processPattern: 'eldenring' },
+        reason: 'User asked to be reminded',
+        attachScreenshot: false,
+      }, engine.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      world.handleWatchTrigger({
+        watch: wUser,
+        at: Date.now(),
+        summary: '检测到打开了：eldenring.exe',
+        attachScreenshot: false,
+        windowInfo: sensorState.fg,
+        scene: 'entertainment_game',
+      });
+      expect(pushed).toHaveLength(1);
+      expect(pushed[0]!.opts).toEqual({ trigger: 'flush' });
+
+      // Outside quiet hours, real sensor app_opened triggers self_initiated watch on visible-diff tick (every 5 ticks)
+      quiet = false;
+      advanceMs(3000);
+      sensorState.visible = [
+        { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+        { title: 'ELDEN RING', processName: 'eldenring.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' },
+      ];
+      for (let i = 0; i < 5; i++) engine.tick();
+      // Both wUser and wSelf match the real app_opened event (+1 prior manual wUser call = 3)
+      expect(pushed).toHaveLength(3);
+      const selfPush = pushed.find((p) => (p.event.meta as { origin?: string })?.origin === 'self_initiated');
+      expect(selfPush).toBeDefined();
+      const rendered = (selfPush!.event.render as () => string | null)();
+      expect(rendered).toContain('你自主订阅');
+      expect(rendered).toContain('Notice when user launches Elden Ring');
+
+      // handleDelivery captures screenshot and marks pure self-watch batch
+      const injected: Array<{ text: string; kind?: string; blobs?: BlobInput[] }> = [];
+      const watchEv = {
+        type: DESKTOP_WATCH_EVENT_TYPE,
+        origin: 'internal',
+        ts: new Date().toISOString(),
+        meta: { watchId: wSelf.id, origin: 'self_initiated', attachScreenshot: true },
+      } as unknown as EventEnvelope;
+      await world.handleDelivery([watchEv], (text, kind, blobs) => injected.push({ text, kind, blobs }));
+      expect(world.isPureSelfWatchBatch()).toBe(true);
+      expect(captureScreenshot).toHaveBeenCalledTimes(1);
+      expect(injected.some((i) => i.kind === 'watch_visual' && i.blobs?.length === 1)).toBe(true);
+
+      world.onBatchOrTurnEnded();
+      expect(world.isPureSelfWatchBatch()).toBe(false);
+
+      // Mixing user input clears pure self-watch flag
+      await world.handleDelivery(
+        [
+          watchEv,
+          { type: 'desktop-pet.message', origin: 'external', ts: new Date().toISOString() } as unknown as EventEnvelope,
+        ],
+        () => {},
+      );
+      expect(world.isPureSelfWatchBatch()).toBe(false);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it('injects piggyback foreground + browser title + timeline, touch screenshot, and respects privacyMode', async () => {
+    const shotBlob: BlobInput = {
+      bytes: Buffer.from([9, 8, 7]),
+      mime: 'image/jpeg',
+      name: 'touch.jpg',
+      fallbackText: 'touch',
+    };
+    const { world, engine, host, advanceMs, captureScreenshot } = setup({
+      screenshot: { text: '[当前屏幕画面] 已附带互动时的当前屏幕截图', blobs: [shotBlob] },
+    });
+    engine.policy.update({ touchAttachVisual: true, minDwellSec: 2 });
+    await world.start(host);
+    try {
+      // Dwell >= minDwellSec so timeline records a session
+      advanceMs(3000);
+      engine.tick();
+      advanceMs(5000);
+      engine.tick();
+
+      const injected: Array<{ text: string; kind?: string; blobs?: BlobInput[] }> = [];
+      await world.handleDelivery(
+        [{ type: 'desktop-pet.message', origin: 'external', ts: new Date().toISOString() } as unknown as EventEnvelope],
+        (text, kind, blobs) => injected.push({ text, kind, blobs }),
+      );
+      expect(injected).toHaveLength(1);
+      expect(injected[0]!.kind).toBe('foreground_context');
+      expect(injected[0]!.text).toContain('TypeScript Docs');
+      expect(injected[0]!.text).toContain('近期桌面轨迹');
+      expect(captureScreenshot).not.toHaveBeenCalled();
+
+      // Pure touch attaches screenshot
+      injected.length = 0;
+      await world.handleDelivery(
+        [{ type: 'desktop-pet.touch', origin: 'external', ts: new Date().toISOString() } as unknown as EventEnvelope],
+        (text, kind, blobs) => injected.push({ text, kind, blobs }),
+      );
+      expect(injected.some((i) => i.kind === 'foreground_context')).toBe(true);
+      expect(injected.some((i) => i.kind === 'touch_visual' && i.blobs?.length === 1)).toBe(true);
+
+      // Privacy mode injects nothing
+      engine.policy.update({ privacyMode: true });
+      injected.length = 0;
+      await world.handleDelivery(
+        [{ type: 'desktop-pet.touch', origin: 'external', ts: new Date().toISOString() } as unknown as EventEnvelope],
+        (text, kind, blobs) => injected.push({ text, kind, blobs }),
+      );
+      expect(injected).toHaveLength(0);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it('ingests yesterday habit digest into MemoryEngine once without inflating pendingUserTurns', async () => {
+    const dir = makeTempDir();
+    dirs.push(dir);
+    const nowMs = Date.parse('2026-12-19T10:00:00');
+    const yesterdayKey = localDateKey(nowMs - 24 * 3600_000);
+    const contextDir = join(dir, 'context');
+    mkdirSync(contextDir, { recursive: true });
+    writeFileSync(join(contextDir, 'daily_stats.json'), JSON.stringify({
+      version: 1,
+      lastDigestDate: null,
+      days: {
+        [yesterdayKey]: {
+          dateKey: yesterdayKey,
+          totalTrackedSec: 3600,
+          sceneSec: { deep_work: 2400, entertainment_game: 600, casual: 600, away: 0 },
+          hourlyActiveMin: new Array<number>(24).fill(0).map((_, h) => (h === 14 ? 40 : 0)),
+          apps: {
+            'code.exe': { appLabel: 'code', processName: 'code.exe', scene: 'deep_work', durationSec: 2400, sessions: 3 },
+          },
+          firstActiveAt: nowMs - 24 * 3600_000 - 3600_000,
+          lastActiveAt: nowMs - 24 * 3600_000,
+        },
+      },
+    }), 'utf8');
+
+    const memory = new MemoryEngine({
+      engineDir: join(dir, 'memory'),
+      workspaceDir: () => null,
+      client: makeFakeClient(),
+      autoStart: false,
+    });
+    const engine = new DesktopContextEngine({
+      dir: contextDir,
+      sensors: makeFakeSensors({ fg: { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' } }),
+      now: () => nowMs,
+    });
+    const world = new DesktopContextWorld({
+      engine,
+      getMemory: () => memory,
+      reloadPrefix: async () => {},
+    });
+    const { host } = makeFakeHost();
+    await world.start(host);
+    try {
+      const beforePending = memory.store.getCursors().pendingUserTurns;
+      expect(world.maybeIngestDailyHabitDigest(nowMs)).toBe(true);
+      expect(memory.store.getCursors().pendingUserTurns).toBe(beforePending);
+      const journal = memory.store.getJournal();
+      const digestRow = journal.find((r) => r.source === `desktop-context.habit:${yesterdayKey}`);
+      expect(digestRow).toBeDefined();
+      expect(digestRow!.engaged).toBe(true);
+      expect(digestRow!.text).toContain('桌面行为摘要');
+      expect(digestRow!.text).toContain('专注 40 分钟');
+
+      // Second call is idempotent
+      expect(world.maybeIngestDailyHabitDigest(nowMs)).toBe(false);
+    } finally {
+      await world.stop();
+      await memory.stop();
+    }
+  });
+
+  it('routes desktop transitions into ProactiveEngine.triggerFromTransition and respects toggle', async () => {
+    const dir = makeTempDir();
+    dirs.push(dir);
+    let nowMs = Date.parse('2026-12-19T14:00:00');
+    const delivered: Array<{ kind: string; topicKey: string; contextHint: string }> = [];
+    const proactive = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client: makeFakeClient(),
+      now: () => nowMs,
+      canDeliver: () => true,
+      readForegroundWindow: () => ({ title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
+      readInputActivity: () => ({
+        idleMs: 10_000,
+        keyboardMouseIdleMs: 10_000,
+        gamepadIdleMs: null,
+        gamepadActive: false,
+        intensity: 'low',
+        activeTicksInWindow: 1,
+        windowSec: 30,
+      }),
+      deliver: (payload) => {
+        delivered.push({ kind: payload.kind, topicKey: payload.topicKey, contextHint: payload.contextHint });
+        return true;
+      },
+    });
+    // Advance past min spacing
+    nowMs += 20 * 60_000;
+
+    const ev = {
+      kind: 'long_focus_ended' as const,
+      at: nowMs,
+      summary: '连续专注约 60 分钟后切换到日常浏览',
+      durationMinutes: 60,
+      fromScene: 'deep_work' as const,
+      toScene: 'casual' as const,
+      processName: 'chrome.exe',
+      title: 'Browser',
+    };
+
+    const res = await proactive.triggerFromTransition(ev);
+    expect(res.ok).toBe(true);
+    expect(res.topicKey).toBe('transition:long_focus_ended');
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.kind).toBe('desktop_transition');
+
+    // Disabling transitionTriggersEnabled blocks subsequent triggers
+    proactive.updateConfig({ transitionTriggersEnabled: false });
+    nowMs += 3 * 3600_000;
+    const disabledRes = await proactive.triggerFromTransition(ev);
+    expect(disabledRes).toEqual({ ok: false, reasonCode: 'disabled' });
+    await proactive.flush();
+  });
+
+  it('propagates SSOT sensitivePatterns to ScreenVisionController and afk/sceneRules to ProactiveEngine', async () => {
+    const dir = makeTempDir();
+    dirs.push(dir);
+    const engine = new DesktopContextEngine({
+      dir: join(dir, 'context'),
+      sensors: makeFakeSensors({ fg: { title: 'MyCustomApp - SecretDoc', processName: 'custom.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' } }),
+    });
+    const transport: ScreenVisionTransport = {
+      captureScreenshot: vi.fn(async () => ({ ok: true, jpegBase64: Buffer.from([1]).toString('base64'), width: 100, height: 100 })),
+      configureRecorder: vi.fn(),
+      captureClip: vi.fn(async () => ({ ok: false })),
+      dispose: vi.fn(),
+    };
+    const vision = new ScreenVisionController(join(dir, 'vision'), transport, {
+      getSensitivePatterns: () => engine.policy.getConfig().sensitivePatterns,
+    });
+    vision.updateConfig({ screenVisionEnabled: true });
+
+    const fg = { title: 'MyCustomApp - SecretDoc', processName: 'custom.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+    expect((await vision.captureScreen(fg, false)).ok).toBe(true);
+    expect(vision.getStatus().policyManagedExternally).toBe(true);
+
+    // Update SSOT sensitivePatterns without touching vision_config.json
+    engine.policy.update({ sensitivePatterns: ['secretdoc'] });
+    const blocked = await vision.captureScreen(fg, false);
+    expect(blocked.ok).toBe(false);
+    expect(blocked.error).toContain('secretdoc');
+    expect(vision.getStatus().sensitivePatternCount).toBe(1);
+
+    // Verify ProactiveEngine reads SSOT afk policy & sceneRules
+    const proactive = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client: makeFakeClient(),
+      getAfkPolicy: () => ({
+        afkDeferEnabled: engine.policy.getConfig().afkDeferEnabled,
+        afkMinutes: engine.policy.getConfig().afkMinutes,
+      }),
+      getSceneRules: () => engine.policy.getConfig().sceneRules,
+      readForegroundWindow: () => fg,
+      readInputActivity: () => ({
+        idleMs: 120_000, // 2 minutes
+        keyboardMouseIdleMs: 120_000,
+        gamepadIdleMs: null,
+        gamepadActive: false,
+        intensity: 'idle',
+        activeTicksInWindow: 0,
+        windowSec: 30,
+      }),
+      deliver: () => false,
+    });
+    expect(proactive.assessCurrentScene().scene).toBe('casual');
+
+    engine.policy.update({ afkDeferEnabled: true, afkMinutes: 1 });
+    expect(proactive.assessCurrentScene().scene).toBe('away');
+
+    engine.policy.update({
+      afkDeferEnabled: false,
+      sceneRules: [{ id: 'r1', pattern: 'custom.exe', mode: 'deep_work' }],
+    });
+    expect(proactive.assessCurrentScene().scene).toBe('deep_work');
+    expect(proactive.assessCurrentScene().source).toBe('user_rule');
+
+    vision.stop();
+    await vision.flush();
+    await proactive.flush();
+    await engine.flush();
+  });
+});

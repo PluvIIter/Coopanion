@@ -97,7 +97,7 @@ export async function runStage1Extraction(
     '你是一个冷静克制的长期记忆提取器。请从下面这段对话中提取值得长期记住的原子事实（facts），严格返回 JSON：',
     '{"facts":[{"text":"简明具体的单条事实","source":"user|ai_disclosure","importance":1-5,"eventTime":"YYYY-MM-DD或null","pin":null或{"category":"explicit|plan|health_safety|identity|promise","lifetimeDays":3|14|90|365}}]}',
     '规则：',
-    '1. 只有对方亲口说出的偏好、经历、计划、边界才标 source="user"；AI 自己随口说的话标 source="ai_disclosure"。',
+    '1. 对方亲口说出的偏好、经历、计划、边界，以及 [YYYY-MM-DD 桌面行为摘要] 中的客观日常作息与常用软件规律标 source="user"；AI 自己随口说的话标 source="ai_disclosure"。',
     '2. 寒暄、无信息量闲聊不要提取；没有值得记住的内容返回 {"facts":[]}。',
     '3. 仅对「对方明确要求记住 / 带日期安排 / 健康安全 / 重要身份变化 / AI 许下的承诺」设置 pin。',
     '4. 不要使用“总是”“永远”“从不”等绝对化措辞。',

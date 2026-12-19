@@ -95,13 +95,15 @@ import {
   type PrimaryLlmInvoker,
   type TierName,
 } from 'companion-runtime';
-import { classifyScene, FocusSignalBus, type InputActivitySnapshot } from 'companion-proactive';
+import { DesktopContextEngine, FocusSignalBus, type DesktopContextConfig, type SceneAppRule } from 'companion-context';
+import { isWithinQuietHours } from 'companion-proactive';
 import { lookupSystemProxy, setManualProxy } from './system-proxy.ts';
 import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
-import { createElectronVisionTransport, isSensitiveWindow, ScreenVisionController } from './screen-vision.ts';
+import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
 import { createElectronTtsTransport, TtsEngine } from './tts-engine.ts';
 import { POMODORO_WORLD_ID, pomodoroWorldDefinition } from 'cortico-world-pomodoro';
+import { DESKTOP_CONTEXT_WORLD_ID, desktopContextWorldDefinition, type DesktopContextWorld } from './plugins/desktop-context-world.ts';
 import { PROACTIVE_WORLD_ID, proactiveWorldDefinition, type ProactiveWorld } from './plugins/proactive-world.ts';
 import { SCREEN_VISION_WORLD_ID, screenVisionWorldDefinition, type ScreenVisionWorld } from './plugins/screen-vision-world.ts';
 import { TTS_WORLD_ID, ttsWorldDefinition } from './plugins/tts-world.ts';
@@ -513,6 +515,7 @@ export async function main(): Promise<void> {
   }) | null = null;
   let notice: NoticeWorld | null = null;
   let brain: CompanionBrainWorld | null = null;
+  let desktopContextWorld: DesktopContextWorld | null = null;
   let proactiveWorld: ProactiveWorld | null = null;
   let visionWorld: ScreenVisionWorld | null = null;
   let webdavWorld: WebdavSyncWorld | null = null;
@@ -577,7 +580,59 @@ export async function main(): Promise<void> {
   };
   const desktopSensors = createDesktopSensors();
   const focusBus = new FocusSignalBus();
-  const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport());
+  const contextDir = join(deployDir, 'context');
+  const readLegacyContextSeed = (): { seed: Partial<DesktopContextConfig>; legacyProactiveAttachVisual?: boolean } => {
+    const seed: Partial<DesktopContextConfig> = {};
+    let legacyProactiveAttachVisual: boolean | undefined;
+    try {
+      const rawCfg = JSON.parse(readFileSync(join(deployDir, 'config.json'), 'utf8')) as { companion?: Record<string, unknown> };
+      const comp = rawCfg.companion;
+      if (comp && typeof comp === 'object') {
+        if (typeof comp.privacyMode === 'boolean') seed.privacyMode = comp.privacyMode;
+        if (typeof comp.foregroundContext === 'boolean') seed.foregroundInjection = comp.foregroundContext;
+        if (typeof comp.touchAttachVisual === 'boolean') seed.touchAttachVisual = comp.touchAttachVisual;
+      }
+    } catch { /* missing or unreadable config.json */ }
+    try {
+      const rawPro = JSON.parse(readFileSync(join(deployDir, 'proactive', 'proactive_config.json'), 'utf8')) as {
+        privacyMode?: unknown;
+        afkDeferEnabled?: unknown;
+        afkMinutes?: unknown;
+        sceneRules?: unknown;
+      };
+      if (seed.privacyMode === undefined && typeof rawPro.privacyMode === 'boolean') seed.privacyMode = rawPro.privacyMode;
+      if (typeof rawPro.afkDeferEnabled === 'boolean') seed.afkDeferEnabled = rawPro.afkDeferEnabled;
+      if (typeof rawPro.afkMinutes === 'number' && Number.isFinite(rawPro.afkMinutes)) seed.afkMinutes = rawPro.afkMinutes;
+      if (Array.isArray(rawPro.sceneRules)) seed.sceneRules = rawPro.sceneRules as SceneAppRule[];
+    } catch { /* no legacy proactive config */ }
+    try {
+      const rawVis = JSON.parse(readFileSync(join(deployDir, 'vision', 'vision_config.json'), 'utf8')) as {
+        foregroundContextEnabled?: unknown;
+        touchAttachVisual?: unknown;
+        proactiveAttachVisual?: unknown;
+        sensitivePatterns?: unknown;
+      };
+      if (seed.foregroundInjection === undefined && typeof rawVis.foregroundContextEnabled === 'boolean') {
+        seed.foregroundInjection = rawVis.foregroundContextEnabled;
+      }
+      if (seed.touchAttachVisual === undefined && typeof rawVis.touchAttachVisual === 'boolean') {
+        seed.touchAttachVisual = rawVis.touchAttachVisual;
+      }
+      if (typeof rawVis.proactiveAttachVisual === 'boolean') legacyProactiveAttachVisual = rawVis.proactiveAttachVisual;
+      if (Array.isArray(rawVis.sensitivePatterns)) seed.sensitivePatterns = rawVis.sensitivePatterns.filter((x): x is string => typeof x === 'string');
+    } catch { /* no legacy vision config */ }
+    return { seed, legacyProactiveAttachVisual };
+  };
+  const legacyContext = readLegacyContextSeed();
+  const desktopContextEngine = new DesktopContextEngine({
+    dir: contextDir,
+    sensors: desktopSensors,
+    focusBus,
+    ...(existsSync(join(contextDir, 'context_config.json')) ? {} : { legacySeed: legacyContext.seed }),
+  });
+  const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport(), {
+    getSensitivePatterns: () => desktopContextEngine.policy.getConfig().sensitivePatterns,
+  });
   const ttsEngine = new TtsEngine({ deployDir, envStore, transport: createElectronTtsTransport() });
   type SayCue = { sayId: string; beatTexts: string[] };
   type SaySlot = { cue: SayCue | null };
@@ -649,24 +704,18 @@ export async function main(): Promise<void> {
     } | undefined;
     return voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true));
   };
-  const legacyVisionFlags = screenVision.getLegacyPolicyFlags();
-  let legacyProactivePrivacy = false;
-  try {
-    const rawPro = readFileSync(join(deployDir, 'proactive', 'proactive_config.json'), 'utf8');
-    legacyProactivePrivacy = (JSON.parse(rawPro) as { privacyMode?: unknown }).privacyMode === true;
-  } catch { /* no legacy proactive config */ }
-  const isGlobalPrivacy = (): boolean => {
-    const v = config?.companion?.privacyMode;
-    return typeof v === 'boolean' ? v : legacyProactivePrivacy;
-  };
-  const isForegroundContextOn = (): boolean => {
-    const v = config?.companion?.foregroundContext;
-    return typeof v === 'boolean' ? v : (legacyVisionFlags.foregroundContextEnabled ?? true);
-  };
-  const isTouchAttachVisualOn = (): boolean => {
-    const v = config?.companion?.touchAttachVisual;
-    return typeof v === 'boolean' ? v : (legacyVisionFlags.touchAttachVisual ?? false);
-  };
+  const isGlobalPrivacy = (): boolean => desktopContextEngine.policy.getConfig().privacyMode;
+  desktopContextEngine.policy.onChange((next) => {
+    if (config?.companion && config.companion.privacyMode !== next.privacyMode) {
+      config.companion.privacyMode = next.privacyMode;
+    }
+    visionWorld?.syncRecorder();
+  });
+  desktopContextEngine.onTransition((ev) => {
+    if (proactiveWorld?.isRunning && (!core || core.isWorldVisible(PROACTIVE_WORLD_ID))) {
+      proactiveWorld.onDesktopTransition(ev);
+    }
+  });
 
   const COMPANION_BRAIN = companionBrainDefinition({
     deployDir,
@@ -680,12 +729,52 @@ export async function main(): Promise<void> {
     language,
     onActiveChange: (world) => { brain = world; },
   });
+  const DESKTOP_CONTEXT = desktopContextWorldDefinition({
+    engine: desktopContextEngine,
+    getMemory: () => (brain && (!core || core.isWorldVisible(COMPANION_BRAIN_ID)) ? brain.memory : null),
+    isQuietHours: () => {
+      const pc = proactiveWorld?.proactive.getConfig();
+      if (!pc) return false;
+      return isWithinQuietHours(new Date().getHours(), pc.quietStartHour, pc.quietEndHour);
+    },
+    isVoiceActive,
+    canDeliverWatch: () => {
+      const petSt = (pet as DesktopPetWorld | null)?.petState();
+      return !(bus?.isPaused() ?? true)
+        && (core ? core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID) : true)
+        && petSt?.connected === true
+        && petSt?.onDesktop === true;
+    },
+    isScreenshotAvailable: () => Boolean(visionWorld && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID)) && visionWorld.isScreenshotAvailable()),
+    captureScreenshot: async (captionPrefix) => (
+      visionWorld && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID))
+        ? visionWorld.captureDirectScreenshot(captionPrefix)
+        : null
+    ),
+    onPolicySaved: () => visionWorld?.syncRecorder(),
+    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    language,
+    onActiveChange: (world) => { desktopContextWorld = world; },
+  });
   const PROACTIVE = proactiveWorldDefinition({
     deployDir,
     client: auxClient,
     getMemory: () => (brain && (!core || core.isWorldVisible(COMPANION_BRAIN_ID)) ? brain.memory : null),
     getExpression: () => (brain && (!core || core.isWorldVisible(COMPANION_BRAIN_ID)) ? brain.expression : null),
     isPrivacyMode: isGlobalPrivacy,
+    getAfkPolicy: () => {
+      const p = desktopContextEngine.policy.getConfig();
+      return { afkDeferEnabled: p.afkDeferEnabled, afkMinutes: p.afkMinutes };
+    },
+    getSceneRules: () => desktopContextEngine.policy.getConfig().sceneRules,
+    readTimelineSummary: () => {
+      const p = desktopContextEngine.policy.getConfig();
+      if (!p.enabled || p.privacyMode || !p.trackWindows) return null;
+      return desktopContextEngine.timeline.formatRecentTimeline({
+        windowMinutes: p.timelineWindowMinutes,
+        maxEntries: Math.min(8, p.maxTimelineEntries),
+      });
+    },
     canDeliverProactive: () => {
       const petSt = (pet as DesktopPetWorld | null)?.petState();
       return !(bus?.isPaused() ?? true)
@@ -711,8 +800,7 @@ export async function main(): Promise<void> {
         ? visionWorld.captureDirectProactiveVisual()
         : null
     ),
-    onConfigChange: () => visionWorld?.syncRecorder(),
-    legacyAttachVisual: legacyVisionFlags.proactiveAttachVisual,
+    legacyAttachVisual: legacyContext.legacyProactiveAttachVisual,
     language,
     onActiveChange: (world) => { proactiveWorld = world; },
   });
@@ -720,9 +808,8 @@ export async function main(): Promise<void> {
     vision: screenVision,
     isPrivacyMode: isGlobalPrivacy,
     getAfkThresholdMs: () => {
-      const pc = proactiveWorld?.proactive.getConfig();
-      if (!pc) return 3 * 60_000;
-      return pc.afkDeferEnabled ? pc.afkMinutes * 60_000 : 0;
+      const p = desktopContextEngine.policy.getConfig();
+      return p.afkDeferEnabled ? p.afkMinutes * 60_000 : 0;
     },
     readForegroundWindow: (includeTitle) => desktopSensors.readForegroundWindow(includeTitle),
     readForegroundWindowFresh: (includeTitle) => desktopSensors.readForegroundWindowFresh?.(includeTitle) ?? Promise.resolve(desktopSensors.readForegroundWindow(includeTitle)),
@@ -741,6 +828,7 @@ export async function main(): Promise<void> {
   });
   const flushRegistry = new FlushRegistry();
   flushRegistry.register('tiers', () => tierStore.flush());
+  flushRegistry.register('desktop-context', () => desktopContextEngine.flush());
   flushRegistry.register('screen-vision', () => screenVision.flush());
   flushRegistry.register('env', () => envStore.flush());
   flushRegistry.register('companion-brain', () => brain?.memory.store.flush());
@@ -784,7 +872,7 @@ export async function main(): Promise<void> {
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig & { companion: CompanionAppConfig }> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_BRAIN.id, PROACTIVE_WORLD_ID, SCREEN_VISION_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_BRAIN.id, DESKTOP_CONTEXT_WORLD_ID, PROACTIVE_WORLD_ID, SCREEN_VISION_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],
@@ -856,64 +944,12 @@ export async function main(): Promise<void> {
           }
         },
       });
-      // Desktop behavior delivery hook: injects pure-text foreground context (independent of screen-vision)
-      // and opt-in touch screenshot (only when `world:screen-vision` is active with screenshot enabled).
       persona.registerHook({
-        id: 'desktop-vision-delivery',
+        id: DESKTOP_CONTEXT_WORLD_ID,
         priority: 20,
-        onDelivery: async (events, inject) => {
-          if (events.length === 0 || isGlobalPrivacy()) return;
-          let sawTouch = false;
-          let sawUserInput = false;
-          for (const ev of events) {
-            if (ev.type === 'desktop-pet.touch') sawTouch = true;
-            else if (ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true)) sawUserInput = true;
-          }
-          if (!sawTouch && !sawUserInput) return;
-
-          if (isForegroundContextOn()) {
-            const winInfo = process.platform !== 'win32' && desktopSensors.readForegroundWindowFresh
-              ? await desktopSensors.readForegroundWindowFresh(true)
-              : desktopSensors.readForegroundWindow(true);
-            if (isGlobalPrivacy()) return;
-            let target = winInfo;
-            if (!target.processName && !target.title) {
-              const visible = desktopSensors.readVisibleWindows?.(true) ?? [];
-              const top = visible.find((w) => w.processName || w.title);
-              if (top) target = top;
-            }
-            const sensitivePatterns = screenVision.getConfig().sensitivePatterns;
-            if (!isSensitiveWindow({ title: target.title, processName: target.processName }, sensitivePatterns)) {
-              const input: InputActivitySnapshot = desktopSensors.readInputActivity(30);
-              const focusLock = focusBus.getActiveLock();
-              const classified = classifyScene({
-                windowInfo: target,
-                input,
-                focusLock,
-                rules: proactiveWorld?.proactive.getConfig().sceneRules ?? [],
-                privacyMode: false,
-                afkDeferEnabled: false,
-                afkMinutes: 0,
-              });
-              const lockSuffix = focusLock?.locked ? (focusLock.label ? ` · ${focusLock.label}` : ' · 专注中') : '';
-              if (target.processName || target.title) {
-                const sceneText = classified.scene === 'entertainment_game' ? '游戏/娱乐' : classified.scene === 'deep_work' ? '工作/专注' : '日常';
-                const appLabel = [target.title, target.processName ? `(${target.processName})` : ''].filter(Boolean).join(' ');
-                inject(`[当前前台] ${appLabel} · 场景：${sceneText}${input.gamepadActive ? ' · 手柄活跃' : ''}${lockSuffix}`, 'foreground_context');
-              } else if (focusLock?.locked || input.gamepadActive) {
-                const parts: string[] = [];
-                if (input.gamepadActive) parts.push('手柄活跃');
-                if (focusLock?.locked) parts.push(focusLock.label || '专注中');
-                inject(`[当前环境] ${parts.join(' · ')}`, 'foreground_context');
-              }
-            }
-          }
-
-          if (sawTouch && !sawUserInput && isTouchAttachVisualOn() && visionWorld && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID))) {
-            const shot = await visionWorld.captureDirectScreenshot('[当前屏幕画面] 已附带互动时的当前屏幕截图');
-            if (shot) inject(shot.text, 'touch_visual', shot.blobs);
-          }
-        },
+        isActive: () => Boolean(desktopContextWorld?.isRunning && (!core || core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID))),
+        onDelivery: (events, inject) => desktopContextWorld?.handleDelivery(events, inject),
+        onBatchOrTurnEnd: () => desktopContextWorld?.onBatchOrTurnEnded(),
       });
       persona.registerHook({
         id: PROACTIVE_WORLD_ID,
@@ -936,7 +972,10 @@ export async function main(): Promise<void> {
           const isPureProactive = proactiveWorld?.isRunning && (!core || core.isWorldVisible(PROACTIVE_WORLD_ID))
             ? proactiveWorld.isPureProactiveBatch()
             : false;
-          brain?.onAssistantSpeechDelivered(ctx.displayText, ctx.tool, { engaged: !isPureProactive });
+          const isPureSelfWatch = desktopContextWorld?.isRunning && (!core || core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID))
+            ? desktopContextWorld.isPureSelfWatchBatch()
+            : false;
+          brain?.onAssistantSpeechDelivered(ctx.displayText, ctx.tool, { engaged: !isPureProactive && !isPureSelfWatch });
         },
         onBatchOrTurnEnd: (complete) => {
           if (brain?.isRunning && (!core || core.isWorldVisible(COMPANION_BRAIN_ID))) {
@@ -981,7 +1020,7 @@ export async function main(): Promise<void> {
     language,
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
   });
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, COMPANION_BRAIN, PROACTIVE, SCREEN_VISION, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, COMPANION_BRAIN, DESKTOP_CONTEXT, PROACTIVE, SCREEN_VISION, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -1004,20 +1043,16 @@ export async function main(): Promise<void> {
   const loaded = loadDeployment(definition, deployDir, repoRoot(), join(repoRoot(), 'bots', 'cormini'), providersRoot());
   resolvedMemoryDir = loaded.memoryDir;
   config = loaded.config;
+  const policySnap = desktopContextEngine.policy.getConfig();
+  loaded.config.companion.privacyMode = policySnap.privacyMode;
   const migratedCompanion: Record<string, boolean> = {};
-  if (typeof loaded.config.companion.privacyMode !== 'boolean') {
-    loaded.config.companion.privacyMode = legacyProactivePrivacy;
-    migratedCompanion.privacyMode = legacyProactivePrivacy;
-  }
   if (typeof loaded.config.companion.foregroundContext !== 'boolean') {
-    const nextFg = legacyVisionFlags.foregroundContextEnabled ?? true;
-    loaded.config.companion.foregroundContext = nextFg;
-    migratedCompanion.foregroundContext = nextFg;
+    loaded.config.companion.foregroundContext = policySnap.foregroundInjection;
+    migratedCompanion.foregroundContext = policySnap.foregroundInjection;
   }
   if (typeof loaded.config.companion.touchAttachVisual !== 'boolean') {
-    const nextTouch = legacyVisionFlags.touchAttachVisual ?? false;
-    loaded.config.companion.touchAttachVisual = nextTouch;
-    migratedCompanion.touchAttachVisual = nextTouch;
+    loaded.config.companion.touchAttachVisual = policySnap.touchAttachVisual;
+    migratedCompanion.touchAttachVisual = policySnap.touchAttachVisual;
   }
   if (Object.keys(migratedCompanion).length > 0) {
     const cfgFile = join(deployDir, 'config.json');
@@ -1044,7 +1079,11 @@ export async function main(): Promise<void> {
     }
   }
   watchManualProxy(loaded.config);
-  watchPrivacyMode(loaded.config, () => visionWorld?.syncRecorder());
+  watchPrivacyMode(loaded.config, (enabled) => {
+    if (desktopContextEngine.policy.getConfig().privacyMode !== enabled) {
+      desktopContextEngine.policy.update({ privacyMode: enabled });
+    }
+  });
   Object.assign(settingsGroup, companionGroup(language()));
   watchLanguage(loaded.config, (next) => {
     Object.assign(settingsGroup, companionGroup(next));
@@ -1123,10 +1162,11 @@ export async function main(): Promise<void> {
       }
       // Stop all Worlds & their timers FIRST so 1 Hz vision sync can never respawn the hidden recorder mid-shutdown
       const report = await bot.shutdown(reason);
+      desktopContextEngine.stop();
       desktopSensors.stop();
       screenVision.stop();
       await ttsEngine.stop();
-      await Promise.all([tierStore.flush(), screenVision.flush(), envStore.flush(), webdavEngine.flush()]);
+      await Promise.all([tierStore.flush(), desktopContextEngine.flush(), screenVision.flush(), envStore.flush(), webdavEngine.flush()]);
       await coo?.flushCommits(5_000);
       process.exit(report.complete ? 0 : 1);
     } catch (error) {

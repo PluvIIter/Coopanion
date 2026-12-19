@@ -14,6 +14,7 @@ import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { WorldDefinition, WorldDescribe, WorldSection } from 'cortico/world.ts';
 import type { ExpressionGuard } from 'companion-expression';
+import type { DesktopTransitionEvent, SceneAppRule } from 'companion-context';
 import type { MemoryEngine } from 'companion-memory';
 import {
   ProactiveEngine,
@@ -41,6 +42,12 @@ export interface ProactiveWorldAssembly {
   getExpression?: () => ExpressionGuard | null;
   /** Global privacy boundary reader (when true, blocks foreground titles and visual capture). */
   isPrivacyMode?: () => boolean;
+  /** Optional SSOT AFK policy reader from `DesktopContextEngine`. */
+  getAfkPolicy?: () => { afkDeferEnabled: boolean; afkMinutes: number };
+  /** Optional SSOT scene rules reader from `DesktopContextEngine`. */
+  getSceneRules?: () => SceneAppRule[];
+  /** Optional debounced recent activity timeline reader from `DesktopContextEngine`. */
+  readTimelineSummary?: () => string | null;
   /** Returns true when desktop-pet is connected and Core event bus is not paused. */
   canDeliverProactive?: () => boolean;
   readActivitySummary?: () => string | null;
@@ -89,6 +96,9 @@ export class ProactiveWorld implements World {
       getMemory: a.getMemory,
       getExpression: a.getExpression,
       isPrivacyMode: a.isPrivacyMode,
+      getAfkPolicy: a.getAfkPolicy,
+      getSceneRules: a.getSceneRules,
+      readTimelineSummary: a.readTimelineSummary,
       client: a.client,
       readActivitySummary: a.readActivitySummary,
       readForegroundWindow: a.readForegroundWindow,
@@ -145,6 +155,11 @@ export class ProactiveWorld implements World {
           worldRunning: this.running,
           visionAvailable: this.a.isVisionAvailable?.() === true,
           privacyMode: this.a.isPrivacyMode ? this.a.isPrivacyMode() : this.proactive.getConfig().privacyMode,
+          policyManagedExternally: Boolean(this.a.getAfkPolicy || this.a.getSceneRules),
+          effectiveAfk: this.a.getAfkPolicy
+            ? this.a.getAfkPolicy()
+            : { afkDeferEnabled: this.proactive.getConfig().afkDeferEnabled, afkMinutes: this.proactive.getConfig().afkMinutes },
+          effectiveSceneRuleCount: (this.a.getSceneRules ? this.a.getSceneRules() : this.proactive.getConfig().sceneRules).length,
           nextTickInMs: this.running && this.nextTickAt !== null ? Math.max(0, this.nextTickAt - Date.now()) : null,
           lastTick: this.lastTick ? { ...this.lastTick } : null,
         });
@@ -259,6 +274,19 @@ export class ProactiveWorld implements World {
       this.proactive.abortPendingDelivery();
     }
     this.activeProactiveBatch = null;
+  }
+
+  /** Receives high-signal desktop state transitions from `DesktopContextEngine`. */
+  onDesktopTransition(ev: DesktopTransitionEvent): void {
+    if (!this.running || !this.loopIdle) return;
+    const gen = this.runGen;
+    const seq = ++this.tickSeq;
+    void this.proactive.triggerFromTransition(ev).then((out) => {
+      if (!this.running || gen !== this.runGen || seq !== this.tickSeq) return;
+      this.lastTick = { at: new Date().toISOString(), ok: out.ok, reasonCode: out.reasonCode };
+    }).catch((err) => {
+      console.warn('[proactive] transition trigger failed:', err instanceof Error ? err.message : String(err));
+    });
   }
 
   async start(host: WorldHost): Promise<void> {

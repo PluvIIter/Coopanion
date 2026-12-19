@@ -245,11 +245,15 @@ export class ScreenVisionController {
   private worldEnabled = true;
   private unsubState: (() => void) | null = null;
 
+  private readonly getExternalSensitivePatterns?: () => string[];
+
   constructor(
     dir: string,
     private readonly transport: ScreenVisionTransport,
+    opts?: { getSensitivePatterns?: () => string[] },
   ) {
     mkdirSync(dir, { recursive: true });
+    this.getExternalSensitivePatterns = opts?.getSensitivePatterns;
     this.cfgFile = join(dir, 'vision_config.json');
     this.config = this.loadConfig();
     this.unsubState = transport.onStateChange?.((st) => {
@@ -342,12 +346,20 @@ export class ScreenVisionController {
     return this.config.rollingVideoEnabled || this.recorderRunning || this.lastRecorderKey !== '';
   }
 
+  private resolveSensitivePatterns(): string[] {
+    return this.getExternalSensitivePatterns
+      ? this.getExternalSensitivePatterns()
+      : this.config.sensitivePatterns;
+  }
+
   getStatus(): {
     config: ScreenVisionConfig;
     recorderActive: boolean;
     recorderRunning: boolean;
     recorderError: string | null;
     pausedReason: string | null;
+    sensitivePatternCount: number;
+    policyManagedExternally: boolean;
   } {
     return {
       config: this.getConfig(),
@@ -355,6 +367,8 @@ export class ScreenVisionController {
       recorderRunning: this.recorderRunning,
       recorderError: this.recorderError,
       pausedReason: this.pausedReason,
+      sensitivePatternCount: this.resolveSensitivePatterns().length,
+      policyManagedExternally: Boolean(this.getExternalSensitivePatterns),
     };
   }
 
@@ -421,7 +435,7 @@ export class ScreenVisionController {
     } else if (opts.isAway) {
       reason = '检测到已离席，已自动暂停后台录屏省电';
     } else {
-      const sensitive = findSensitiveWindow(opts.windowInfo, this.config.sensitivePatterns, opts.visibleWindows);
+      const sensitive = findSensitiveWindow(opts.windowInfo, this.resolveSensitivePatterns(), opts.visibleWindows);
       if (sensitive) reason = `检测到敏感窗口（${sensitive}），已自动暂停后台录屏`;
     }
     this.pausedReason = reason;
@@ -486,7 +500,7 @@ export class ScreenVisionController {
     if (privacyMode) {
       return { ok: false, error: '隐私模式已开启，已拒绝截屏' };
     }
-    const sensitive = findSensitiveWindow(windowInfo, this.config.sensitivePatterns, visibleWindows);
+    const sensitive = findSensitiveWindow(windowInfo, this.resolveSensitivePatterns(), visibleWindows);
     if (sensitive) {
       return { ok: false, error: `当前检测到敏感窗口（命中「${sensitive}」），已自动跳过截屏保护隐私` };
     }
@@ -530,7 +544,7 @@ export class ScreenVisionController {
     if (opts.privacyMode) {
       return { ok: false, error: '隐私模式已开启，已拒绝读取录屏回放' };
     }
-    const sensitive = findSensitiveWindow(opts.windowInfo, this.config.sensitivePatterns, opts.visibleWindows);
+    const sensitive = findSensitiveWindow(opts.windowInfo, this.resolveSensitivePatterns(), opts.visibleWindows);
     if (sensitive) {
       return { ok: false, error: `当前检测到敏感窗口（命中「${sensitive}」），已自动保护隐私跳过回放` };
     }
