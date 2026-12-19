@@ -15,7 +15,7 @@ import { icon, type ConsoleIconName } from '../../../base/ui/icons.ts';
 import { createPrefixEditor, references, VARIABLE_DRAG_TYPE } from './editor.ts';
 import { S } from './strings.ts';
 import { S as sessionText } from '../../../features/strings.ts';
-import { fitVariableChips, variablePopup } from './variables.ts';
+import { fitVariableChips, unknownTemplateVars, variablePopup } from './variables.ts';
 import type { PromptDoc, PromptVar, PromptsView } from './view.ts';
 
 export interface TemplateViewDeps {
@@ -199,12 +199,7 @@ export function createTemplateView(deps: TemplateViewDeps): PromptsView {
     const updateVariables = (): void => {
       const used = new Set(references(text).map((r) => r.name));
       for (const [name, chip] of chips) chip.classList.toggle('varchip-unused', !used.has(name));
-      const list = declared();
-      const anyValue = list.some((v) => v.value !== undefined);
-      const unknown = [...used].filter((name) => {
-        const decl = list.find((v) => v.name === name);
-        return !decl || (anyValue && decl.value === undefined);
-      });
+      const unknown = unknownTemplateVars(used, declared());
       warning.textContent = unknown.length ? S.warnUnknownVars(unknown.join(S.listSep)) : '';
     };
 

@@ -3,6 +3,15 @@ import type { WebUi } from 'cortico/web/shared/client-panel.ts';
 import { S } from './strings.ts';
 import type { PromptVar } from './view.ts';
 
+/** Names used in a template that cannot be resolved against its reported variables. */
+export function unknownTemplateVars(used: Iterable<string>, declared: readonly PromptVar[]): string[] {
+  const anyValue = declared.some((v) => v.value !== undefined);
+  return [...used].filter((name) => {
+    const decl = declared.find((v) => v.name === name);
+    return !decl || (anyValue && decl.value === undefined);
+  });
+}
+
 /** What a variable box opens: the name, what it is, and what it fills in right now. */
 export function variablePopup(ui: WebUi, v: PromptVar): HTMLElement {
   const pop = ui.h('div', 'varpop');

@@ -15,7 +15,7 @@ import type { FeatureContext, FrameworkFeature } from '../feature.ts';
 import { createPrefixEditor, references, VARIABLE_DRAG_TYPE, type PrefixBlock } from './editor.ts';
 import { S } from './strings.ts';
 import { sharedTemplate } from './titles.ts';
-import { fitVariableChips, variablePopup } from './variables.ts';
+import { fitVariableChips, unknownTemplateVars, variablePopup } from './variables.ts';
 import type { PromptDoc } from './view.ts';
 import { motionLevel } from '../../../base/motion.ts';
 
@@ -455,7 +455,7 @@ export async function mountPrompts(ctx: FeatureContext): Promise<void> {
     section.updateVariables = () => {
       const used = new Set(references(editor.text(doc.key)).map((r) => r.name));
       for (const [name, chip] of chips) chip.classList.toggle('varchip-unused', !used.has(name));
-      const unknown = [...used].filter((name) => doc.vars?.find((v) => v.name === name)?.value === undefined);
+      const unknown = unknownTemplateVars(used, doc.vars ?? []);
       warning.textContent = unknown.length ? S.warnUnknownVars(unknown.join(S.listSep)) : '';
     };
     return section;

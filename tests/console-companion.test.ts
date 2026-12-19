@@ -6,6 +6,7 @@ import type { MemoryWorkshopSnapshot } from 'companion-memory';
 import type { ExpressionSnapshot } from 'companion-expression';
 import type { TierPublicView } from 'companion-runtime';
 import { Lifecycle } from '../console/base/lifecycle.ts';
+import { unknownTemplateVars } from '../console/advanced/features/prompts/variables.ts';
 import { createConsoleUi } from '../console/base/ui/index.ts';
 import memoryBundle from '../core/webui/memory-client.ts';
 import expressionBundle from '../core/webui/expression-client.ts';
@@ -994,5 +995,20 @@ describe('11-language i18n sanity', () => {
       expect(tiers.recognitionTitle.trim().length, `tiers recognitionTitle missing for ${lang}`).toBeGreaterThan(0);
       expect(tiers.embTitle.trim().length, `tiers embTitle missing for ${lang}`).toBeGreaterThan(0);
     }
+  });
+});
+
+describe('unknownTemplateVars', () => {
+  it('avoids false warnings when all declared vars are unreported (envPromptVars returned null)', () => {
+    expect(unknownTemplateVars(['memory.entries'], [
+      { name: 'memory.entries', description: '', multiline: true },
+    ])).toEqual([]);
+    expect(unknownTemplateVars(['memory.typo'], [
+      { name: 'memory.entries', description: '', multiline: true },
+    ])).toEqual(['memory.typo']);
+    expect(unknownTemplateVars(['a', 'b'], [
+      { name: 'a', description: '', multiline: false, value: 'ok' },
+      { name: 'b', description: '', multiline: false },
+    ])).toEqual(['b']);
   });
 });
