@@ -485,8 +485,8 @@ describe('companion-context', () => {
     expect(fired[0]!.attachScreenshot).toBe(true);
     expect(wm.listWatches(t0 + 31_000)).toHaveLength(0);
 
-    // Sensitivity re-check at fire time suppresses screenshot & scrubs foreground window
-    wm.createWatch({
+    // Sensitivity re-check at fire time defers firing while sensitive window is active, then fires safely once exited
+    const wSens = wm.createWatch({
       kind: 'app_opened',
       origin: 'user_requested',
       match: { processPattern: 'launcher' },
@@ -504,7 +504,7 @@ describe('companion-context', () => {
       sensorEvents: [{ kind: 'app_opened', ts: t0 + 41_000, processName: 'launcher.exe', title: 'Launcher' }],
       policy,
     })).toEqual([]);
-    const sensFired = wm.evaluate({
+    expect(wm.evaluate({
       nowMs: t0 + 51_000,
       windowInfo: makeWin({ processName: 'bitwarden.exe', title: 'Bitwarden Vault' }),
       scene: 'casual',
@@ -513,10 +513,91 @@ describe('companion-context', () => {
       prevIdleMs: 500,
       sensorEvents: [],
       policy,
+    })).toEqual([]);
+    expect(wm.listWatches(t0 + 52_000).some((x) => x.id === wSens.id)).toBe(true);
+    const afterSensExit = wm.evaluate({
+      nowMs: t0 + 55_000,
+      windowInfo: makeWin({ processName: 'launcher.exe', title: 'Launcher Ready' }),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [],
+      policy,
     });
-    expect(sensFired).toHaveLength(1);
-    expect(sensFired[0]!.attachScreenshot).toBe(false);
-    expect(sensFired[0]!.windowInfo.title).toBeNull();
+    expect(afterSensExit).toHaveLength(1);
+    expect(afterSensExit[0]!.watch.id).toBe(wSens.id);
+    expect(afterSensExit[0]!.attachScreenshot).toBe(true);
+
+    // window_dwell + delaySeconds attaches eventWindowInfo for retroactive privacy checks
+    wm.createWatch({
+      kind: 'window_dwell',
+      origin: 'user_requested',
+      match: { processPattern: 'chrome', dwellSeconds: 5 },
+      reason: 'Check tab dwell',
+      delaySeconds: 10,
+    }, policy, t0 + 56_000);
+    wm.evaluate({
+      nowMs: t0 + 56_000,
+      windowInfo: makeWin({ processName: 'chrome.exe', title: 'PrivateTab - Google Chrome' }),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [],
+      policy,
+    });
+    wm.evaluate({
+      nowMs: t0 + 62_000,
+      windowInfo: makeWin({ processName: 'chrome.exe', title: 'PrivateTab - Google Chrome' }),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [],
+      policy,
+    });
+    const dwellFired = wm.evaluate({
+      nowMs: t0 + 73_000,
+      windowInfo: makeWin({ processName: 'notepad.exe', title: 'Notes' }),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [],
+      policy,
+    });
+    expect(dwellFired).toHaveLength(1);
+    expect(dwellFired[0]!.eventWindowInfo).toEqual({ processName: 'chrome.exe', title: 'PrivateTab - Google Chrome' });
+
+    // idle_for + delaySeconds cancels cleanly if user returns during delay
+    wm.createWatch({
+      kind: 'idle_for',
+      origin: 'user_requested',
+      match: { dwellSeconds: 60 },
+      reason: 'Check idle after delay',
+      delaySeconds: 30,
+    }, policy, t0 + 80_000);
+    wm.evaluate({
+      nowMs: t0 + 80_000,
+      windowInfo: makeWin(),
+      scene: 'away',
+      prevScene: 'casual',
+      idleMs: 120_000,
+      prevIdleMs: 120_000,
+      sensorEvents: [],
+      policy,
+    });
+    expect(wm.evaluate({
+      nowMs: t0 + 120_000,
+      windowInfo: makeWin(),
+      scene: 'casual',
+      prevScene: 'away',
+      idleMs: 1_000,
+      prevIdleMs: 120_000,
+      sensorEvents: [],
+      policy,
+    })).toEqual([]);
 
     // Cancel clears pending delay before it fires; stale (>5m past fireAt) delay is discarded
     const wCancel = wm.createWatch({

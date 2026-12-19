@@ -196,6 +196,7 @@ export class WatchManager {
       const snapshot = existing ? { ...existing, match: { ...existing.match } } : null;
       const prevDwell = this.dwellStartMs.get(id);
       const hadIdle = this.idleFired.has(id);
+      const prevDelay = this.pendingDelays.get(id);
       const ok = this.cancelWatch(id, false);
       return {
         result: ok,
@@ -206,6 +207,7 @@ export class WatchManager {
             state.watches.push(snapshot);
             if (prevDwell !== undefined) this.dwellStartMs.set(snapshot.id, prevDwell);
             if (hadIdle) this.idleFired.add(snapshot.id);
+            if (prevDelay) this.pendingDelays.set(snapshot.id, prevDelay);
           }
         },
       };
@@ -217,6 +219,7 @@ export class WatchManager {
       const cleared = state.watches.map((w) => ({ ...w, match: { ...w.match } }));
       const prevDwell = new Map(this.dwellStartMs);
       const prevIdle = new Set(this.idleFired);
+      const prevDelays = new Map(this.pendingDelays);
       const count = this.clearAll(false);
       return {
         result: count,
@@ -228,6 +231,8 @@ export class WatchManager {
               const d = prevDwell.get(w.id);
               if (d !== undefined) this.dwellStartMs.set(w.id, d);
               if (prevIdle.has(w.id)) this.idleFired.add(w.id);
+              const pd = prevDelays.get(w.id);
+              if (pd) this.pendingDelays.set(w.id, pd);
             }
           }
         },
@@ -387,12 +392,25 @@ export class WatchManager {
 
       const pending = this.pendingDelays.get(watch.id);
       if (pending) {
+        if (watch.kind === 'idle_for' && idleMs !== null && idleMs < 15_000) {
+          this.pendingDelays.delete(watch.id);
+          this.idleFired.delete(watch.id);
+          continue;
+        }
+        if (watch.origin === 'self_initiated' && !policy.allowSelfInitiatedWatches) {
+          this.pendingDelays.delete(watch.id);
+          continue;
+        }
         if (nowMs < pending.fireAt) continue;
         if (nowMs - pending.fireAt > STALE_PENDING_DELAY_MS) {
           this.pendingDelays.delete(watch.id);
           continue;
         }
-        if (onCooldown) continue;
+        if (pending.eventWindowInfo && isSensitiveWindow(pending.eventWindowInfo, policy.sensitivePatterns) !== null) {
+          this.pendingDelays.delete(watch.id);
+          continue;
+        }
+        if (fgSensitive || onCooldown) continue;
         if (canTrigger && !canTrigger(watch, scene)) continue;
         this.pendingDelays.delete(watch.id);
         watch.triggeredCount += 1;
@@ -404,10 +422,8 @@ export class WatchManager {
           watch: { ...watch, match: { ...watch.match } },
           at: nowMs,
           summary: pending.summary,
-          attachScreenshot: Boolean(watch.attachScreenshot && policy.watchAttachScreenshot && !fgSensitive),
-          windowInfo: fgSensitive
-            ? { title: null, processName: null, processPath: null, fullscreen: windowInfo.fullscreen, fullscreenKind: windowInfo.fullscreenKind }
-            : { ...windowInfo },
+          attachScreenshot: Boolean(watch.attachScreenshot && policy.watchAttachScreenshot),
+          windowInfo: { ...windowInfo },
           ...(pending.eventWindowInfo ? { eventWindowInfo: pending.eventWindowInfo } : {}),
           scene,
         });
@@ -457,6 +473,7 @@ export class WatchManager {
               : `${Math.round((nowMs - started) / 1000)} 秒`;
             const label = [windowInfo.processName, windowInfo.title].filter(Boolean).join(' · ') || '目标窗口';
             summary = `在「${label}」持续停留了约 ${durLabel}`;
+            eventWindowInfo = { processName: windowInfo.processName ?? null, title: windowInfo.title ?? null };
           }
         } else {
           this.dwellStartMs.delete(watch.id);
@@ -490,6 +507,7 @@ export class WatchManager {
       }
 
       if (!summary || onCooldown) continue;
+      if (fgSensitive) continue;
       const delaySec = clampInt(watch.delaySeconds, 0, MAX_DELAY_SECONDS, 0);
       if (delaySec > 0) {
         if (watch.kind === 'window_dwell') this.dwellStartMs.delete(watch.id);

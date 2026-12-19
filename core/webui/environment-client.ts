@@ -445,7 +445,6 @@ export const environmentPanel: WebUiPanel = {
       const tags = [
         w.origin === 'user_requested' ? t.watchOriginUser : t.watchOriginSelf,
         w.once ? t.watchOnce : t.watchRepeat,
-        ...(w.permanent || w.expiresAt === null ? [t.watchPermanent] : []),
         ...((w.delaySeconds ?? 0) > 0 ? [t.watchDelayBadge(w.delaySeconds!)] : []),
         ...(w.attachScreenshot ? [t.watchShotBadge] : []),
       ];

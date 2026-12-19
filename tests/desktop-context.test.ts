@@ -1351,6 +1351,16 @@ describe('EnvironmentWorld integration', () => {
       const chromeList = await archiveTool.handler({ mode: 'list', processPattern: 'chrome' }, {} as never) as string;
       expect(chromeList).not.toContain('Docs');
 
+      // Invalid startTime returns explicit error instead of widening filter
+      const badTime = await archiveTool.handler({ mode: 'list', startTime: '25:00' }, {} as never) as { failed?: boolean; text?: string };
+      expect(badTime.failed).toBe(true);
+
+      // null/empty snapshotMaxCount preserves existing value instead of clamping to 10
+      const savedNull = await vision.saveConfig({ snapshotMaxCount: null as unknown as number });
+      expect(savedNull.config.snapshotMaxCount).toBe(10);
+      await vision.saveConfig({ snapshotMaxCount: 50 });
+      expect((await vision.saveConfig({ snapshotMaxCount: '' as unknown as number })).config.snapshotMaxCount).toBe(50);
+
       // desktop_watch_add accepts permanent + delaySeconds
       const addTool = world.tools().find((t) => t.name === 'desktop_watch_add')!;
       const addRes = await addTool.handler({

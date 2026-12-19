@@ -14,6 +14,7 @@ import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, Wor
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
 import type { CompanionGuardrailsReader, DailyHabitDigest } from 'companion-runtime';
 import {
+  findSensitiveWindow,
   isSensitiveWindow,
   parseBrowserTitle,
   type ActivityScene,
@@ -328,6 +329,7 @@ export class EnvironmentWorld implements World {
   private lastPrefixPolicyKey: string | null = null;
   private lastSnapshotAt = 0;
   private snapshotInFlight = false;
+  private snapshotClearEpoch = 0;
 
   constructor(private readonly a: EnvironmentWorldAssembly) {
     this.service = {
@@ -430,21 +432,28 @@ export class EnvironmentWorld implements World {
     const cfg = this.a.engine.policy.getConfig();
     const visCfg = this.a.vision.getConfig();
     if (!cfg.enabled || !visCfg.snapshotArchiveEnabled || this.a.guardrails.isPrivacyMode()) return false;
-    if (this.lastSnapshotAt > 0 && nowMs - this.lastSnapshotAt < visCfg.snapshotIntervalSec * 1000) return false;
+    if (this.lastSnapshotAt > 0 && nowMs >= this.lastSnapshotAt && nowMs - this.lastSnapshotAt < visCfg.snapshotIntervalSec * 1000) return false;
     if (cfg.afkDeferEnabled) {
       const idleMs = this.a.sensors.getSystemIdleMs();
       if (idleMs !== null && idleMs >= cfg.afkMinutes * 60_000) return false;
     }
+    const startEpoch = this.snapshotClearEpoch;
     this.lastSnapshotAt = nowMs;
     this.snapshotInFlight = true;
     try {
       const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
-      if (!this.running || this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
-      const res = await this.a.vision.captureScreen(winInfo, false, visibleWindows, { allowWhenOnDemandOff: true });
-      if (!this.running || this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
+      if (!this.running || this.snapshotClearEpoch !== startEpoch || this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
+      const preCfg = this.a.engine.policy.getConfig();
+      if (findSensitiveWindow(winInfo, preCfg.sensitivePatterns, visibleWindows) !== null) return false;
+      const res = await this.a.vision.captureScreen(winInfo, this.a.guardrails.isPrivacyMode(), visibleWindows, { allowWhenOnDemandOff: true });
+      if (!this.running || this.snapshotClearEpoch !== startEpoch || this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
       if (!res.ok || !res.bytes) return false;
 
       const freshCfg = this.a.engine.policy.getConfig();
+      if (findSensitiveWindow(winInfo, freshCfg.sensitivePatterns, visibleWindows) !== null) return false;
+      const afterWin = this.a.sensors.readForegroundWindow(true);
+      const afterVisible = this.a.sensors.readVisibleWindows?.(true);
+      if (findSensitiveWindow(afterWin, freshCfg.sensitivePatterns, afterVisible) !== null) return false;
       const browser = parseBrowserTitle(winInfo.processName, winInfo.title);
       const safeTitle = browser.isBrowser && !freshCfg.trackBrowserTitles ? null : (winInfo.title ?? null);
       const safePageTitle = browser.isBrowser && freshCfg.trackBrowserTitles ? (browser.pageTitle ?? null) : null;
@@ -786,8 +795,16 @@ export class EnvironmentWorld implements World {
           const minutesAgo = typeof args.minutesAgo === 'number' && Number.isFinite(args.minutesAgo)
             ? Math.max(1, Math.min(1440, Math.round(args.minutesAgo)))
             : undefined;
-          const startTimeMs = parseTimeFilter(args.startTime, nowMs);
-          const endTimeMs = parseTimeFilter(args.endTime, nowMs);
+          const rawStart = typeof args.startTime === 'string' ? args.startTime.trim() : '';
+          const rawEnd = typeof args.endTime === 'string' ? args.endTime.trim() : '';
+          const startTimeMs = rawStart ? parseTimeFilter(rawStart, nowMs) : undefined;
+          const endTimeMs = rawEnd ? parseTimeFilter(rawEnd, nowMs) : undefined;
+          if (rawStart && startTimeMs === undefined) {
+            return { text: `Invalid startTime "${rawStart}". Use ISO timestamp or HH:mm.`, failed: true };
+          }
+          if (rawEnd && endTimeMs === undefined) {
+            return { text: `Invalid endTime "${rawEnd}". Use ISO timestamp or HH:mm.`, failed: true };
+          }
           const matched = this.a.snapshots!.query({
             minutesAgo,
             startTimeMs,
@@ -932,6 +949,7 @@ export class EnvironmentWorld implements World {
 
     const origin = watch.origin;
     if (origin === 'self_initiated') {
+      if (!cfg.allowSelfInitiatedWatches) return false;
       if (!this.loopIdle) return false;
       if (this.a.guardrails.isQuietHours()) return false;
       if (this.a.isVoiceActive?.() === true) return false;
@@ -1139,6 +1157,7 @@ export class EnvironmentWorld implements World {
           return this.buildStatus();
         }
         if (method === 'clearSnapshots') {
+          this.snapshotClearEpoch += 1;
           if (this.a.snapshots) await this.a.snapshots.clearAll();
           return this.buildStatus();
         }
