@@ -142,7 +142,7 @@ describe('Release pack & stage manifest AST guardrails', () => {
         }
       }
     }
-    for (const expected of ['coopanion', 'companion-brain', 'proactive', 'screen-vision', 'tts', 'webdav-sync']) {
+    for (const expected of ['coopanion', 'companion-brain', 'desktop-context', 'proactive', 'screen-vision', 'tts', 'webdav-sync']) {
       expect(ids.has(expected), `scripts/stage.ts PANEL_BUNDLES is missing "${expected}"`).toBe(true);
     }
   });

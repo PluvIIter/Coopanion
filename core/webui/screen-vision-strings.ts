@@ -55,6 +55,8 @@ export interface ScreenVisionText {
   sensAddBtn: string;
   sensRowLabel: string;
   sensRowHint: string;
+  sensUnifiedSummary: (count: number) => string;
+  openContextSettings: string;
   sensEmpty: string;
   sensDeleteTitle: (pat: string) => string;
 }
@@ -110,8 +112,12 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     rangeError: (label, min, max) => `${label}须在 ${min}–${max} 之间`,
     sensPlaceholder: '输入要避让的窗口关键词（例如：工资表 / 机密）',
     sensAddBtn: '添加',
-    sensRowLabel: '自定义避让词',
-    sensRowHint: '除内置密码、支付与无痕规则外，命中这些关键词时也会自动暂停截屏与录屏。',
+    sensRowLabel: '敏感窗口避让',
+    sensRowHint: '敏感词与全局隐私模式统一在「桌面感知」中配置，并同步生效于屏幕视觉与后台环形录屏。',
+    sensUnifiedSummary: (count) => count > 0
+      ? `已启用内置密码、网银、支付与无痕过滤，并生效 ${count} 条自定义敏感词。`
+      : '已启用内置密码、网银、支付与无痕过滤（暂未添加自定义敏感词）。',
+    openContextSettings: '前往「桌面感知」修改',
     sensEmpty: '暂未添加自定义避让词（内置密码、网银与无痕规则已默认生效）',
     sensDeleteTitle: (pat) => `删除「${pat}」`,
   },
@@ -167,6 +173,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: '新增',
     sensRowLabel: '自訂避讓詞',
     sensRowHint: '除內建密碼、支付與無痕規則外，命中這些關鍵詞時也會自動暫停截圖與錄影。',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: '尚未新增自訂避讓詞（內建密碼、網銀與無痕規則已預設生效）',
     sensDeleteTitle: (pat) => `刪除「${pat}」`,
   },
@@ -222,6 +230,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: 'Add',
     sensRowLabel: 'Custom exclusions',
     sensRowHint: 'In addition to built-in password, payment, and private-window rules, matching windows pause capture automatically.',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: 'No custom exclusions yet (built-in password, banking, and private-window rules are active).',
     sensDeleteTitle: (pat) => `Remove "${pat}"`,
   },
@@ -277,6 +287,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: '追加',
     sensRowLabel: 'カスタム除外語',
     sensRowHint: '内蔵のパスワード・決済・シークレットルールに加え、これらの語に一致するウィンドウでも自動停止します。',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: 'カスタム除外語はまだありません（内蔵ルールは自動で有効です）',
     sensDeleteTitle: (pat) => `「${pat}」を削除`,
   },
@@ -332,6 +344,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: '추가',
     sensRowLabel: '사용자 제외어',
     sensRowHint: '기본 비밀번호·결제·시크릿 규칙 외에도 이 키워드가 포함된 창에서는 캡처와 녹화가 자동 중지됩니다.',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: '등록된 사용자 제외어가 없습니다(기본 비밀번호·은행·시크릿 규칙 적용 중)',
     sensDeleteTitle: (pat) => `「${pat}」 삭제`,
   },
@@ -387,6 +401,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: 'Ajouter',
     sensRowLabel: 'Exclusions personnalisées',
     sensRowHint: 'En plus des règles intégrées (mots de passe, paiements, navigation privée), ces mots-clés mettent la capture en pause.',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: 'Aucune exclusion personnalisée (les règles intégrées sont actives).',
     sensDeleteTitle: (pat) => `Supprimer « ${pat} »`,
   },
@@ -442,6 +458,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: 'Hinzufügen',
     sensRowLabel: 'Eigene Ausschlüsse',
     sensRowHint: 'Zusätzlich zu integrierten Regeln für Passwörter, Zahlungen und private Fenster pausieren Treffer die Aufnahme.',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: 'Noch keine eigenen Ausschlüsse (integrierte Regeln sind aktiv).',
     sensDeleteTitle: (pat) => `„${pat}“ entfernen`,
   },
@@ -497,6 +515,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: 'Agregar',
     sensRowLabel: 'Exclusiones personalizadas',
     sensRowHint: 'Además de las reglas integradas de contraseñas, pagos y ventanas privadas, estas palabras pausan la captura.',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: 'Sin exclusiones personalizadas (las reglas integradas están activas).',
     sensDeleteTitle: (pat) => `Eliminar «${pat}»`,
   },
@@ -552,6 +572,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: 'Adicionar',
     sensRowLabel: 'Exclusões personalizadas',
     sensRowHint: 'Além das regras integradas de senhas, pagamentos e janelas privadas, estas palavras pausam a captura.',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: 'Nenhuma exclusão personalizada (regras integradas ativas).',
     sensDeleteTitle: (pat) => `Remover «${pat}»`,
   },
@@ -607,6 +629,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: 'Aggiungi',
     sensRowLabel: 'Esclusioni personalizzate',
     sensRowHint: 'Oltre alle regole integrate per password, pagamenti e finestre private, queste parole mettono in pausa l’acquisizione.',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: 'Nessuna esclusione personalizzata (regole integrate attive).',
     sensDeleteTitle: (pat) => `Rimuovi «${pat}»`,
   },
@@ -662,6 +686,8 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
     sensAddBtn: 'Добавить',
     sensRowLabel: 'Свои исключения',
     sensRowHint: 'Помимо встроенных правил для паролей, оплаты и приватных окон, совпадения ставят захват на паузу.',
+    sensUnifiedSummary: (count) => `Built-in filters active + ${count} custom keyword(s).`,
+    openContextSettings: 'Manage in Desktop Context',
     sensEmpty: 'Свои исключения не добавлены (встроенные правила уже активны).',
     sensDeleteTitle: (pat) => `Удалить «${pat}»`,
   },

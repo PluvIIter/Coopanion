@@ -16,6 +16,8 @@ interface VisionStatusView {
   pausedReason: string | null;
   modelAcceptsVideo: boolean;
   privacyMode: boolean;
+  sensitivePatternCount?: number;
+  policyManagedExternally?: boolean;
 }
 
 const visionPanel: WebUiPanel = {
@@ -37,12 +39,22 @@ const visionPanel: WebUiPanel = {
     let lastDigest = '';
     let inFlight = 0;
     let opSeq = 0;
-    let patternBusy = false;
+
+    const openContextSettings = () => {
+      const win = doc.defaultView;
+      if (win) win.location.hash = '#/provider/world%3Adesktop-context';
+    };
 
     const syncErrNote = ui.h('p', 'home-note bad');
     syncErrNote.hidden = true;
-    const privacyNote = ui.h('p', 'home-note bad');
-    privacyNote.hidden = true;
+    const privacyText = ui.h('span', 'home-note bad', t.privacyNote);
+    const privacyBar = ui.rowbar();
+    privacyBar.style.marginBottom = '0';
+    privacyBar.append(
+      privacyText,
+      ui.button(t.openContextSettings, { size: 'sm', onClick: openContextSettings }),
+    );
+    privacyBar.hidden = true;
 
     const callSave = async (
       patch: Partial<ScreenVisionConfig>,
@@ -158,7 +170,7 @@ const visionPanel: WebUiPanel = {
     verifyRow.hidden = true;
     sheet.body.append(
       syncErrNote,
-      privacyNote,
+      privacyBar,
       row(t.rowOnDemand, visionSw.el, t.rowOnDemandHint),
       row(t.rowRollingVideo, videoSw.el, videoHint),
       verifyRow,
@@ -206,42 +218,15 @@ const visionPanel: WebUiPanel = {
     const heightRow = makeIntRow(t.labelMaxHeight, 'maxHeight', 360, 1080, 'px');
     const qualRow = makeIntRow(t.labelJpegQuality, 'jpegQuality', 40, 95, '%');
 
-    const sensIn = ui.input({ placeholder: t.sensPlaceholder });
-    const sensChips = ui.h('div', 'companion-chip-list');
-
-    const mutatePatterns = async (next: string[], clearInput = false) => {
-      if (patternBusy || !lastStatus) return;
-      patternBusy = true;
-      const allTagButtons = [...sensChips.querySelectorAll('button')];
-      try {
-        const ok = await callSave({ sensitivePatterns: next }, [sensAddBtn, sensIn, ...allTagButtons]);
-        if (ok && clearInput && !signal.aborted) sensIn.value = '';
-      } finally {
-        patternBusy = false;
-        if (!signal.aborted) sensAddBtn.disabled = !lastStatus;
-      }
-    };
-
-    const sensAddBtn = ui.button(t.sensAddBtn, {
+    const sensSummary = ui.h('span', 'home-note');
+    const sensJumpBtn = ui.button(t.openContextSettings, {
       size: 'sm',
-      variant: 'primary',
-      onClick: () => {
-        if (!lastStatus) return;
-        const kw = sensIn.value.trim();
-        if (!kw) return;
-        const prev = lastStatus.config.sensitivePatterns ?? [];
-        if (prev.includes(kw)) { sensIn.value = ''; return; }
-        void mutatePatterns([...prev, kw], true);
-      },
+      onClick: openContextSettings,
     });
-    // Guard against saving an empty baseline before initial status arrives
-    sensAddBtn.disabled = true;
-    sensIn.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !sensAddBtn.disabled) sensAddBtn.click(); }, { signal });
+    sensJumpBtn.classList.add('companion-btn-outline');
     const sensBar = ui.rowbar();
-    sensIn.style.flex = '1 1 200px';
-    sensBar.append(sensIn, sensAddBtn);
-    const sensBox = ui.h('div');
-    sensBox.append(sensBar, sensChips);
+    sensBar.style.marginBottom = '0';
+    sensBar.append(sensSummary, sensJumpBtn);
 
     advSheet.body.append(
       durRow.el,
@@ -249,41 +234,18 @@ const visionPanel: WebUiPanel = {
       widthRow.el,
       heightRow.el,
       qualRow.el,
-      row(t.sensRowLabel, sensBox, t.sensRowHint),
+      row(t.sensRowLabel, sensBar, t.sensRowHint),
     );
 
     wrap.append(sheet.el, advSheet.el);
     advSheet.el.hidden = true;
     ctx.root.appendChild(wrap);
 
-    function renderSensitive(list: string[]): void {
-      sensChips.replaceChildren();
-      if (!list.length) {
-        sensChips.append(ui.h('span', 'companion-empty-inline', t.sensEmpty));
-        return;
-      }
-      for (const pat of list) {
-        const tag = ui.h('span', 'companion-tag');
-        tag.append(ui.h('span', null, pat));
-        const x = ui.h('button', 'companion-tag-x', '×');
-        x.type = 'button';
-        x.title = t.sensDeleteTitle(pat);
-        x.addEventListener('click', () => {
-          if (!lastStatus) return;
-          const next = (lastStatus.config.sensitivePatterns ?? []).filter((p) => p !== pat);
-          void mutatePatterns(next);
-        }, { signal });
-        tag.append(x);
-        sensChips.append(tag);
-      }
-    }
-
     function applyStatus(st: VisionStatusView, force = false): void {
       const digest = JSON.stringify(st);
       if (!force && digest === lastDigest) return;
       lastDigest = digest;
       lastStatus = st;
-      if (!patternBusy) sensAddBtn.disabled = false;
 
       visionSw.setChecked(st.config.screenVisionEnabled);
       videoSw.setChecked(st.config.rollingVideoEnabled);
@@ -294,7 +256,6 @@ const visionPanel: WebUiPanel = {
       durRow.el.hidden = !st.config.rollingVideoEnabled;
       fpsRow.el.hidden = !st.config.rollingVideoEnabled;
       advSheet.el.hidden = !anyCap;
-      doc.dispatchEvent(new CustomEvent('coopanion:vision-status', { detail: st }));
 
       const active = doc.activeElement;
       const setNum = (inp: HTMLInputElement, val: number) => {
@@ -307,9 +268,9 @@ const visionPanel: WebUiPanel = {
       setNum(heightRow.inp, st.config.maxHeight);
       setNum(qualRow.inp, st.config.jpegQuality);
 
-      privacyNote.hidden = !st.privacyMode;
+      privacyBar.hidden = !st.privacyMode;
       if (st.privacyMode) {
-        privacyNote.textContent = t.privacyNote;
+        privacyText.textContent = t.privacyNote;
       }
 
       if (st.privacyMode) {
@@ -343,7 +304,10 @@ const visionPanel: WebUiPanel = {
         videoHint.textContent = t.videoMemoryOnly(modeDesc);
       }
 
-      renderSensitive(st.config.sensitivePatterns ?? []);
+      const count = typeof st.sensitivePatternCount === 'number'
+        ? st.sensitivePatternCount
+        : (st.config.sensitivePatterns ?? []).length;
+      sensSummary.textContent = t.sensUnifiedSummary(count);
     }
 
     const refresh = async () => {
@@ -366,7 +330,6 @@ const visionPanel: WebUiPanel = {
       }
     };
 
-    doc.addEventListener('coopanion:privacy-change', () => { void refresh(); }, { signal });
     void refresh();
     ctx.interval(() => { if (!doc.hidden) void refresh(); }, 4_000);
   },

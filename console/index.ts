@@ -138,8 +138,8 @@ export function boot(doc: Document = document): Disposable {
 
   const available = (e: Entry) => !e.needsAny?.length || e.needsAny.some((k) => capabilities[k] === true);
   const item = (e: Entry): NavItem => ({ label: e.label, ...(e.icon ? { icon: e.icon } : {}), segments: [e.route], basic: e.basic });
-  /** World extensions whose primary settings are already embedded inside built-in normal-mode pages (Voice / Habits). */
-  const EMBEDDED_NORMAL_WORLDS = new Set(['world:tts', 'world:screen-vision']);
+  /** World extensions whose primary settings are already embedded inside built-in normal-mode pages (Voice). */
+  const EMBEDDED_NORMAL_WORLDS = new Set(['world:tts']);
   /** The rail's groups: the pages, the World tree, 接入, 人格与记忆, 诊断. Only active pages of the manifest are listed. */
   const renderNav = (): void => {
     const entries = ENTRIES.filter(available);

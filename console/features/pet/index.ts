@@ -56,10 +56,6 @@ const GROUP = 'world:desktop-pet';
 const SOUND_GROUP = 'world:desktop-pet:sound';
 const STATS_GROUP = 'companion';
 const PROXY_URL_KEY = 'companion.proxyUrl';
-const PRIVACY_MODE_KEY = 'companion.privacyMode';
-const FOREGROUND_CONTEXT_KEY = 'companion.foregroundContext';
-const TOUCH_ATTACH_VISUAL_KEY = 'companion.touchAttachVisual';
-const VISION_PAGE = 'world:screen-vision';
 const TTS_PAGE = 'world:tts';
 /** Whether the Chat page shows its context ring (features/chat/context.ts), in the `companion` group; off by default. */
 const RING_KEY = 'companion.contextRing';
@@ -617,37 +613,6 @@ async function mount(ctx: PageContext): Promise<void> {
   const launchAtLoginRow = row(S.launchAtLoginLabel, launchAtLogin.el);
   launchAtLoginRow.hidden = !loginItem;
 
-  let visionScreenshotAvailable = false;
-  const privacyMode = ui.checkbox(S.privacyMode, {
-    onChange: (on) => {
-      renderContextRows();
-      void save(PRIVACY_MODE_KEY, on, STATS_GROUP, privacyMode.el).then((saved) => {
-        if (saved && !signal.aborted) {
-          root.ownerDocument.dispatchEvent(new CustomEvent('coopanion:privacy-change', { detail: { privacyMode: on } }));
-        }
-      });
-    },
-  });
-  const foregroundContext = ui.checkbox(S.foregroundContext, {
-    onChange: (on) => void save(FOREGROUND_CONTEXT_KEY, on, STATS_GROUP, foregroundContext.el),
-  });
-  const touchAttachVisual = ui.checkbox(S.touchAttachVisual, {
-    onChange: (on) => void save(TOUCH_ATTACH_VISUAL_KEY, on, STATS_GROUP, touchAttachVisual.el),
-  });
-  const foregroundContextRow = row(S.foregroundContextLabel, foregroundContext.el, S.foregroundContextHint);
-  const touchAttachVisualRow = row(S.touchAttachVisualLabel, touchAttachVisual.el, S.touchAttachVisualHint);
-  touchAttachVisualRow.hidden = true;
-  const renderContextRows = () => {
-    const priv = privacyMode.checked;
-    foregroundContextRow.hidden = priv;
-    touchAttachVisualRow.hidden = priv || !visionScreenshotAvailable;
-  };
-  root.ownerDocument.addEventListener('coopanion:vision-status', (ev) => {
-    const detail = (ev as CustomEvent<{ worldRunning?: boolean; config?: { screenVisionEnabled?: boolean } }>).detail;
-    visionScreenshotAvailable = detail?.worldRunning === true && detail?.config?.screenVisionEnabled === true;
-    renderContextRows();
-  }, { signal });
-
   // sections: general, how Coo behaves and is reached, how it shows on the screen, sounds, computer use;
   // every row names its setting on the left, except one that only refines the row above it
   habits.body.append(
@@ -655,7 +620,6 @@ async function mount(ctx: PageContext): Promise<void> {
     row(S.user, user, S.userHint),
     row(S.botName, botName, S.botNameHint),
     launchAtLoginRow,
-    row(S.privacyModeLabel, privacyMode.el, S.privacyModeHint),
     row(S.proxyLabel, proxyUrl, S.proxyHint),
   );
   const behavior = ui.sheet({ title: S.groupBehavior });
@@ -692,8 +656,6 @@ async function mount(ctx: PageContext): Promise<void> {
     idleCooldownRow,
     idleMinSecRow,
     row(S.wake, wake.el, wakeHint),
-    foregroundContextRow,
-    touchAttachVisualRow,
     row(S.self, selfMode.el, selfHint),
     row(S.hover, hoverBox, S.hoverHint(MAX_HOVER)),
     row(S.dblclickLabel, dblclick.el),
@@ -862,9 +824,8 @@ async function mount(ctx: PageContext): Promise<void> {
     pitchRow,
     speedRow,
   );
-  const visionBox = ui.h('div');
   const cua = cuaSection(ctx, row);
-  root.append(sounds.el, bubbles.el, speechSheet.el, visionBox, cua.el);
+  root.append(sounds.el, bubbles.el, speechSheet.el, cua.el);
 
   /* ---------- other: the OBS overlay, the context ring ---------- */
   const other = ui.sheet({ title: S.groupOther });
@@ -889,7 +850,6 @@ async function mount(ctx: PageContext): Promise<void> {
     { value: 'sounds', label: S.soundTitle, el: sounds.el },
     { value: 'bubbles', label: S.groupBubbles, el: bubbles.el },
     { value: 'speech', label: S.speechTitle, el: speechSheet.el },
-    { value: 'vision', label: S.visionTitle, el: visionBox },
     { value: 'cua', label: CUA.title, el: cua.el },
     { value: 'other', label: S.groupOther, el: other.el },
   ]).el);
@@ -986,7 +946,6 @@ async function mount(ctx: PageContext): Promise<void> {
   const refreshValues = async () => {
     // with the OBS overlay page while it is exported
     const habitState = invokePanel<HabitState & { overlayUrl?: string | null }>(PET_PAGE, 'pet', 'state', [], opts).catch(() => null);
-    const visionState = invokePanel<{ worldRunning?: boolean; config?: { screenVisionEnabled?: boolean } }>(VISION_PAGE, 'vision', 'status', [], opts).catch(() => null);
     const ttsState = invokePanel<{ worldEnabled?: boolean; config?: { mode?: string } }>(TTS_PAGE, 'tts', 'status', [], opts).catch(() => null);
     let values: Record<string, unknown> = {};
     let soundValues: Record<string, unknown> = {};
@@ -1005,9 +964,6 @@ async function mount(ctx: PageContext): Promise<void> {
       proxyUrl.value = statsValues[PROXY_URL_KEY] as string;
       proxyUrl.dataset.saved = proxyUrl.value;
     }
-    if (typeof statsValues[PRIVACY_MODE_KEY] === 'boolean') privacyMode.setChecked(statsValues[PRIVACY_MODE_KEY] as boolean);
-    if (typeof statsValues[FOREGROUND_CONTEXT_KEY] === 'boolean') foregroundContext.setChecked(statsValues[FOREGROUND_CONTEXT_KEY] as boolean);
-    if (typeof statsValues[TOUCH_ATTACH_VISUAL_KEY] === 'boolean') touchAttachVisual.setChecked(statsValues[TOUCH_ATTACH_VISUAL_KEY] as boolean);
     ring.setChecked(statsValues[RING_KEY] === true);
     if (typeof statsValues[LANGUAGE_KEY] === 'string' && document.activeElement !== language) {
       // before the choices arrive the select keeps the value as a lone option
@@ -1089,10 +1045,8 @@ async function mount(ctx: PageContext): Promise<void> {
     saidHold.sync(values[KEYS.saidBubbleHoldSec]);
     if (typeof values[KEYS.overlay] === 'boolean') overlay.setChecked(values[KEYS.overlay] as boolean);
     // a popup open over the page keeps the rows as they are until it is saved or closed
-    const [state, vision, tts] = await Promise.all([habitState, visionState, ttsState]);
+    const [state, tts] = await Promise.all([habitState, ttsState]);
     if (signal.aborted) return;
-    visionScreenshotAvailable = vision?.worldRunning === true && vision?.config?.screenVisionEnabled === true;
-    renderContextRows();
     const ttsMode = tts?.worldEnabled === true ? tts.config?.mode : undefined;
     ttsOverrideKind = ttsMode === 'muted'
       ? 'muted'
@@ -1110,25 +1064,7 @@ async function mount(ctx: PageContext): Promise<void> {
     }
   };
 
-  const mountVision = typeof ctx.mountPanel === 'function'
-    ? ctx.mountPanel(VISION_PAGE, 'vision', visionBox).then((d) => ctx.lifecycle.own(d)).catch(() => {
-      if (signal.aborted) return;
-      const card = ui.sheet({
-        title: S.visionTitle,
-        desc: S.visionDisabledDesc,
-      });
-      const bar = ui.rowbar();
-      bar.append(ui.button(S.openWorldsEnable, {
-        size: 'sm',
-        variant: 'primary',
-        onClick: () => ctx.router.navigate(['world']),
-      }));
-      card.body.append(bar);
-      visionBox.replaceChildren(card.el);
-    })
-    : Promise.resolve();
-
-  await Promise.all([refreshValues(), mountVision]);
+  await refreshValues();
   ctx.lifecycle.interval(() => {
     if (!root.ownerDocument.hidden) void refreshValues();
   }, 3000);

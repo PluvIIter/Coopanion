@@ -88,6 +88,7 @@ const esbuild = await import('esbuild');
 const PANEL_BUNDLES = [
   { entry: join(ROOT, 'core', 'webui', 'client.ts'), outDir: join(ROOT, 'build', 'panels', 'coopanion') },
   { entry: join(ROOT, 'core', 'webui', 'companion-brain-client.ts'), outDir: join(ROOT, 'build', 'panels', 'companion-brain') },
+  { entry: join(ROOT, 'core', 'webui', 'desktop-context-client.ts'), outDir: join(ROOT, 'build', 'panels', 'desktop-context') },
   { entry: join(ROOT, 'core', 'webui', 'proactive-client.ts'), outDir: join(ROOT, 'build', 'panels', 'proactive') },
   { entry: join(ROOT, 'core', 'webui', 'screen-vision-client.ts'), outDir: join(ROOT, 'build', 'panels', 'screen-vision') },
   { entry: join(ROOT, 'core', 'webui', 'tts-client.ts'), outDir: join(ROOT, 'build', 'panels', 'tts') },

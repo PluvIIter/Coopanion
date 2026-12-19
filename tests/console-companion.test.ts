@@ -213,16 +213,21 @@ describe('companion-brain, proactive, and coopanion panel bundles', () => {
 });
 
 describe('proactive panel', () => {
-  it('blocks adding a rule before initial status loads so saved sceneRules are never wiped', async () => {
-    let saveCalls = 0;
-    let resolveInitial!: (v: ProactiveStatusView) => void;
-    const initialStatus = new Promise<ProactiveStatusView>((resolve) => { resolveInitial = resolve; });
+  it('shows unified AFK/scene policy summary, toggles transitionTriggersEnabled, and links to desktop-context', async () => {
+    const savePatches: Array<Record<string, unknown>> = [];
+    let state = makeProactiveStatus({
+      policyManagedExternally: true,
+      effectiveAfk: { afkDeferEnabled: true, afkMinutes: 12 },
+      effectiveSceneRuleCount: 2,
+    });
 
-    const { ctx, root, lifecycle } = createPanelContext('proactive', async (method) => {
-      if (method === 'status') return initialStatus;
+    const { ctx, root, lifecycle } = createPanelContext('proactive', async (method, args) => {
+      if (method === 'status') return structuredClone(state);
       if (method === 'save') {
-        saveCalls += 1;
-        return makeProactiveStatus();
+        const patch = (args?.[0] ?? {}) as Record<string, unknown>;
+        savePatches.push(patch);
+        state = { ...state, config: { ...state.config, ...patch } };
+        return structuredClone(state);
       }
       return {};
     }, 'zh');
@@ -231,21 +236,20 @@ describe('proactive panel', () => {
     const t = companionText('zh');
     proactiveBundle.panels.proactive!.mount(ctx);
 
-    const ruleInput = root.querySelector<HTMLInputElement>(`input[placeholder="${t.proRulePlaceholder}"]`)!;
-    const addBtn = [...root.querySelectorAll('button')].find((b) => b.textContent === t.proRuleAddBtn)!;
-
-    expect(addBtn.disabled).toBe(true);
-    ruleInput.value = 'newgame.exe';
-    addBtn.click();
-    ruleInput.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter' }));
-    await Promise.resolve();
-    expect(saveCalls).toBe(0);
-
-    resolveInitial(makeProactiveStatus());
     await vi.waitFor(() => {
-      expect(addBtn.disabled).toBe(false);
+      expect(root.textContent).toContain(t.proUnifiedPolicySummary(true, 12, 2));
     });
-    expect(root.textContent).toContain('existing.exe');
+    const jumpBtn = [...root.querySelectorAll<HTMLButtonElement>('button')]
+      .find((b) => b.textContent === t.openDesktopContextBtn)!;
+    jumpBtn.click();
+    expect(window.location.hash).toBe('#/provider/world%3Adesktop-context');
+
+    const transRow = [...root.querySelectorAll<HTMLElement>('.companion-row')]
+      .find((r) => r.textContent?.includes(t.proTransitionLabel))!;
+    const transInput = transRow.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    expect(transInput.checked).toBe(true);
+    transInput.click();
+    await vi.waitFor(() => expect(savePatches).toContainEqual({ transitionTriggersEnabled: false }));
   });
 
   it('shows deactivated notice and off pill instead of running pill when worldRunning is false', async () => {

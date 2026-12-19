@@ -84,7 +84,6 @@ import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts'
 import type { contextStageConfigGroup } from '../vendor/cortico/bots/cormini/persona/config.ts';
 import type { CorminiConfig } from '../vendor/cortico/bots/cormini/index.ts';
 import {
-  atomicWriteFile,
   AuxiliaryModelClient,
   CompanionEnvStore,
   FlushRegistry,
@@ -281,12 +280,6 @@ function watchTalk(bus: WakeBus): () => boolean {
 
 /** Manual outbound proxy override (http://, https://, socks5://, socks5h://); empty follows system proxy. */
 const PROXY_URL_KEY = 'companion.proxyUrl';
-/** Global privacy boundary: pauses foreground window title reads, screenshots, and rolling video across all plugins. */
-const PRIVACY_MODE_KEY = 'companion.privacyMode';
-/** Attach compact 1-line foreground app/window text on user turns and pet touches (ignored under privacyMode). */
-const FOREGROUND_CONTEXT_KEY = 'companion.foregroundContext';
-/** Attach a current screenshot directly when pure pet touch/drag wakes the bot (requires screen-vision screenshot enabled). */
-const TOUCH_ATTACH_VISUAL_KEY = 'companion.touchAttachVisual';
 /** Whether the Chat page shows the context ring; set on the 「习惯」 page. */
 const CONTEXT_RING_KEY = 'companion.contextRing';
 /** The `x-options` kind of the app language setting: the eleven languages, each named in itself. */
@@ -294,15 +287,11 @@ const LANGUAGE_OPTIONS = 'coopanion.language';
 
 interface CompanionAppConfig {
   proxyUrl?: string;
-  privacyMode?: boolean;
-  foregroundContext?: boolean;
-  touchAttachVisual?: boolean;
   contextRing?: boolean;
 }
 
 /**
- * Coopanion's own settings: the app language, manual proxy override, global privacy boundary,
- * desktop interaction context switches, the context ring and the round caps.
+ * Coopanion's own settings: the app language, manual proxy override, the context ring and the round caps.
  */
 function companionGroup(language: Language): ConfigGroup {
   const s = coreText(language).settings;
@@ -320,9 +309,6 @@ function companionGroup(language: Language): ConfigGroup {
           description: s.proxyUrl.description,
           'x-hot': true,
         },
-        [PRIVACY_MODE_KEY]: { type: 'boolean', title: s.privacyMode.title, description: s.privacyMode.description, 'x-hot': true },
-        [FOREGROUND_CONTEXT_KEY]: { type: 'boolean', title: s.foregroundContext.title, description: s.foregroundContext.description, 'x-hot': true },
-        [TOUCH_ATTACH_VISUAL_KEY]: { type: 'boolean', title: s.touchAttachVisual.title, description: s.touchAttachVisual.description, 'x-hot': true },
         [CONTEXT_RING_KEY]: { type: 'boolean', title: s.contextRing.title, description: s.contextRing.description, 'x-hot': true },
         // Cormini copies `rounds` when the bot is built, so a change applies from the next start
         'rounds.soft': { type: 'integer', title: s.roundsSoft.title, minimum: 1, 'x-suffix': s.roundsSoft.suffix, 'x-hot': false, description: s.roundsSoft.description },
@@ -330,22 +316,6 @@ function companionGroup(language: Language): ConfigGroup {
       },
     },
   };
-}
-
-/** Watches `config.companion.privacyMode` so toggling global privacy pauses/resumes background vision immediately. */
-function watchPrivacyMode(config: { companion: CompanionAppConfig }, onChange: (enabled: boolean) => void): void {
-  let value = config.companion.privacyMode === true;
-  Object.defineProperty(config.companion, 'privacyMode', {
-    enumerable: true,
-    configurable: true,
-    get: () => value,
-    set: (next: unknown) => {
-      const bool = next === true;
-      const changed = bool !== value;
-      value = bool;
-      if (changed) onChange(bool);
-    },
-  });
 }
 
 /** Watches `config.companion.proxyUrl` so changes apply immediately without restarting Core. */
@@ -506,13 +476,7 @@ export async function main(): Promise<void> {
   let core: Core<CoreConfig> | null = null;
   /** Set once the console listens. */
   let guide: GuideDeps | null = null;
-  let config: (CoreConfig & {
-    companion?: {
-      privacyMode?: boolean;
-      foregroundContext?: boolean;
-      touchAttachVisual?: boolean;
-    };
-  }) | null = null;
+  let config: CoreConfig | null = null;
   let notice: NoticeWorld | null = null;
   let brain: CompanionBrainWorld | null = null;
   let desktopContextWorld: DesktopContextWorld | null = null;
@@ -705,10 +669,7 @@ export async function main(): Promise<void> {
     return voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true));
   };
   const isGlobalPrivacy = (): boolean => desktopContextEngine.policy.getConfig().privacyMode;
-  desktopContextEngine.policy.onChange((next) => {
-    if (config?.companion && config.companion.privacyMode !== next.privacyMode) {
-      config.companion.privacyMode = next.privacyMode;
-    }
+  desktopContextEngine.policy.onChange(() => {
     visionWorld?.syncRecorder();
   });
   desktopContextEngine.onTransition((ev) => {
@@ -1034,6 +995,7 @@ export async function main(): Promise<void> {
     { id: POMODORO_WORLD_ID, packageName: 'cortico-world-pomodoro' },
   ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION),
   ...appWebUiAsset(COMPANION_BRAIN_ID, join(APP_ROOT, 'build', 'panels', 'companion-brain'), APP_VERSION),
+  ...appWebUiAsset(DESKTOP_CONTEXT_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'desktop-context'), APP_VERSION),
   ...appWebUiAsset(PROACTIVE_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'proactive'), APP_VERSION),
   ...appWebUiAsset(SCREEN_VISION_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'screen-vision'), APP_VERSION),
   ...appWebUiAsset(TTS_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'tts'), APP_VERSION),
@@ -1043,47 +1005,7 @@ export async function main(): Promise<void> {
   const loaded = loadDeployment(definition, deployDir, repoRoot(), join(repoRoot(), 'bots', 'cormini'), providersRoot());
   resolvedMemoryDir = loaded.memoryDir;
   config = loaded.config;
-  const policySnap = desktopContextEngine.policy.getConfig();
-  loaded.config.companion.privacyMode = policySnap.privacyMode;
-  const migratedCompanion: Record<string, boolean> = {};
-  if (typeof loaded.config.companion.foregroundContext !== 'boolean') {
-    loaded.config.companion.foregroundContext = policySnap.foregroundInjection;
-    migratedCompanion.foregroundContext = policySnap.foregroundInjection;
-  }
-  if (typeof loaded.config.companion.touchAttachVisual !== 'boolean') {
-    loaded.config.companion.touchAttachVisual = policySnap.touchAttachVisual;
-    migratedCompanion.touchAttachVisual = policySnap.touchAttachVisual;
-  }
-  if (Object.keys(migratedCompanion).length > 0) {
-    const cfgFile = join(deployDir, 'config.json');
-    if (existsSync(cfgFile)) {
-      try {
-        const raw = JSON.parse(readFileSync(cfgFile, 'utf8')) as Record<string, unknown>;
-        const existingComp = (raw.companion && typeof raw.companion === 'object' && !Array.isArray(raw.companion))
-          ? { ...(raw.companion as Record<string, unknown>) }
-          : {};
-        let dirty = false;
-        for (const [k, v] of Object.entries(migratedCompanion)) {
-          if (typeof existingComp[k] !== 'boolean') {
-            existingComp[k] = v;
-            dirty = true;
-          }
-        }
-        if (dirty) {
-          raw.companion = existingComp;
-          atomicWriteFile(cfgFile, JSON.stringify(raw, null, 2) + '\n');
-        }
-      } catch (err) {
-        console.warn('[companion] failed to persist migrated companion flags:', err instanceof Error ? err.message : String(err));
-      }
-    }
-  }
   watchManualProxy(loaded.config);
-  watchPrivacyMode(loaded.config, (enabled) => {
-    if (desktopContextEngine.policy.getConfig().privacyMode !== enabled) {
-      desktopContextEngine.policy.update({ privacyMode: enabled });
-    }
-  });
   Object.assign(settingsGroup, companionGroup(language()));
   watchLanguage(loaded.config, (next) => {
     Object.assign(settingsGroup, companionGroup(next));

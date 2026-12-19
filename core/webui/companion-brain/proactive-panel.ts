@@ -9,9 +9,7 @@ import type {
   ProactiveCountdownSnapshot,
   ProactiveOutcome,
   ProactiveReasonCode,
-  SceneAppRule,
   SceneAssessment,
-  SceneRuleMode,
 } from 'companion-proactive';
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import { actionProblem } from '../../../shared/ui/problem.ts';
@@ -41,6 +39,9 @@ export interface ProactiveStatusView {
   visionAvailable?: boolean;
   /** Effective global privacy mode state. */
   privacyMode?: boolean;
+  policyManagedExternally?: boolean;
+  effectiveAfk?: { afkDeferEnabled: boolean; afkMinutes: number };
+  effectiveSceneRuleCount?: number;
 }
 
 function formatClock(ms: number): string {
@@ -63,12 +64,10 @@ export const proactivePanel: WebUiPanel = {
     const row = makeRowBuilder(ui);
     const problem = actionProblem(ui, doc, signal, language);
 
-    const ruleModeOptions: Array<{ value: SceneRuleMode; label: string }> = [
-      { value: 'entertainment_game', label: t.proRuleModes.entertainment_game },
-      { value: 'deep_work', label: t.proRuleModes.deep_work },
-      { value: 'casual', label: t.proRuleModes.casual },
-      { value: 'ignore', label: t.proRuleModes.ignore },
-    ];
+    const openDesktopContext = () => {
+      const win = doc.defaultView;
+      if (win) win.location.hash = '#/provider/world%3Adesktop-context';
+    };
 
     const wrap = ui.h('div', 'companion-section-group companion-wide-inputs');
     const deactivatedNotice = createDeactivatedNotice(ui, t, () => openWorldsPage(doc), t.proWorldDeactivatedDesc);
@@ -93,7 +92,6 @@ export const proactivePanel: WebUiPanel = {
     let syncInFlight = false;
     let syncSeq = 0;
     let syncErrored = false;
-    let ruleBusy = false;
 
     /* ---------- Live Telemetry StatGrid ---------- */
     const sceneVal = ui.h('span', null, '—');
@@ -151,8 +149,8 @@ export const proactivePanel: WebUiPanel = {
     const workQuietSw = ui.checkbox(t.proWorkQuietCheck, {
       onChange: (on) => void callSave({ workQuietEnabled: on }, workQuietSw.el, [workQuietSw.input]),
     });
-    const afkDeferSw = ui.checkbox(t.proAfkDeferCheck, {
-      onChange: (on) => void callSave({ afkDeferEnabled: on }, afkDeferSw.el, [afkDeferSw.input]),
+    const transitionTriggersSw = ui.checkbox(t.proTransitionCheck, {
+      onChange: (on) => void callSave({ transitionTriggersEnabled: on }, transitionTriggersSw.el, [transitionTriggersSw.input]),
     });
     const naturalRhythmSw = ui.checkbox(t.proNaturalRhythmCheck, {
       onChange: (on) => void callSave({ naturalRhythm: on }, naturalRhythmSw.el, [naturalRhythmSw.input]),
@@ -224,7 +222,7 @@ export const proactivePanel: WebUiPanel = {
     const attachVisualRow = row(t.proAttachVisualLabel, attachVisualSw.el);
     attachVisualRow.hidden = true;
     const workQuietRow = row(t.proWorkQuietLabel, workQuietSw.el);
-    const afkDeferRow = row(t.proAfkDeferLabel, afkDeferSw.el);
+    const transitionTriggersRow = row(t.proTransitionLabel, transitionTriggersSw.el);
     const naturalRhythmRow = row(t.proNaturalRhythmLabel, naturalRhythmSw.el);
     const recoveryBufferRow = row(t.proRecoveryBufferLabel, recoveryBufferSw.el);
     const quietRow = row(t.proQuietLabel, quietBox, t.proQuietHint);
@@ -239,7 +237,7 @@ export const proactivePanel: WebUiPanel = {
       gameCompRow,
       attachVisualRow,
       workQuietRow,
-      afkDeferRow,
+      transitionTriggersRow,
       intervalRow.el,
       naturalRhythmRow,
       recoveryBufferRow,
@@ -285,51 +283,16 @@ export const proactivePanel: WebUiPanel = {
     const recoveryRangeRow = row(t.proRecoveryBufferRangeLabel, recBox, t.proRecoveryBufferRangeHint);
 
     const breakRow = makeUnitRow(t.proBreakMinLabel, 'breakMinutes', 20, 360, t.proIntervalUnit);
-    const afkRow = makeUnitRow(t.proAfkMinLabel, 'afkMinutes', 1, 60, t.proIntervalUnit);
     const intensityWinRow = makeUnitRow(t.proIntensityWinLabel, 'intensityWindowSeconds', 10, 120, t.proSecUnit);
     const gameMultRow = makeUnitRow(t.proGameMultLabel, 'gameCooldownMultiplier', 0.15, 1, t.proGameMultUnit, t.proGameMultHint, true);
     const gameMinRow = makeUnitRow(t.proGameMinLabel, 'gameMinIntervalMinutes', 2, 60, t.proIntervalUnit);
 
-    /* Custom App Rules */
-    const rulePatternIn = ui.input({ placeholder: t.proRulePlaceholder });
-    const ruleModeSel = ui.select({ value: 'entertainment_game', options: ruleModeOptions });
-    const ruleDelBtns: HTMLButtonElement[] = [];
-    const mutateRules = (nextRules: SceneAppRule[], anchor: HTMLElement, onSuccess?: () => void) => {
-      if (ruleBusy || !lastStatus) return;
-      ruleBusy = true;
-      void callSave({ sceneRules: nextRules }, anchor, [ruleAddBtn, rulePatternIn, ruleModeSel, ...ruleDelBtns]).then((ok) => {
-        if (ok && !signal.aborted) onSuccess?.();
-      }).finally(() => {
-        ruleBusy = false;
-        ruleAddBtn.disabled = !lastStatus;
-      });
-    };
-    const ruleAddBtn = ui.button(t.proRuleAddBtn, {
-      size: 'sm',
-      variant: 'primary',
-      onClick: () => {
-        if (!lastStatus) return;
-        const pattern = rulePatternIn.value.trim();
-        if (!pattern) { rulePatternIn.focus(); return; }
-        const mode = ruleModeSel.value as SceneRuleMode;
-        const existing = lastStatus.config.sceneRules ?? [];
-        const deduped = existing.filter((r) => r.pattern.toLowerCase() !== pattern.toLowerCase());
-        const nextRules: SceneAppRule[] = [...deduped, { id: `rule-${Date.now()}`, pattern, mode }];
-        mutateRules(nextRules, ruleAddBtn, () => {
-          rulePatternIn.value = '';
-          ui.toast(t.proRuleAdded(pattern), 'ok');
-        });
-      },
-    });
-    // Disabled until initial status loads so early clicks never wipe existing rules.
-    ruleAddBtn.disabled = true;
-    rulePatternIn.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !ruleAddBtn.disabled) ruleAddBtn.click(); }, { signal });
-    const ruleBar = ui.rowbar();
-    rulePatternIn.style.flex = '1 1 200px';
-    ruleBar.append(rulePatternIn, ruleModeSel, ruleAddBtn);
-    const rulesList = ui.h('div', 'companion-card-list');
-    const rulesBox = ui.h('div');
-    rulesBox.append(ruleBar, rulesList);
+    /* Unified policy summary (SSOT lives in world:desktop-context) */
+    const unifiedPolicyText = ui.h('span', 'home-note');
+    const unifiedPolicyBtn = outlineButton(ui, t.openDesktopContextBtn, openDesktopContext);
+    const unifiedPolicyBar = ui.rowbar();
+    unifiedPolicyBar.style.marginBottom = '0';
+    unifiedPolicyBar.append(unifiedPolicyText, unifiedPolicyBtn);
 
     /* Live Gate Test */
     const testResultLine = ui.msgline('');
@@ -369,7 +332,7 @@ export const proactivePanel: WebUiPanel = {
     const ledgerList = ui.h('div', 'companion-card-list');
 
     const aiSceneRow = row(t.proAiSceneLabel, aiSceneSw.el);
-    const rulesRow = row(t.proRulesLabel, rulesBox, t.proRulesHint);
+    const unifiedPolicyRow = row(t.proUnifiedPolicyLabel, unifiedPolicyBar, t.proUnifiedPolicyHint);
 
     advSheet.body.append(
       rhythmRangeRow,
@@ -378,11 +341,10 @@ export const proactivePanel: WebUiPanel = {
       row(t.proGreetLabel, greetSw.el),
       row(t.proBreakLabel, breakSw.el),
       breakRow.el,
-      afkRow.el,
       intensityWinRow.el,
       gameMultRow.el,
       gameMinRow.el,
-      rulesRow,
+      unifiedPolicyRow,
       row(t.proTestLabel, testBar, t.proTestHint),
       row(t.proLedgerLabel, ledgerList, t.proLedgerHint),
     );
@@ -391,38 +353,6 @@ export const proactivePanel: WebUiPanel = {
     ctx.root.appendChild(wrap);
 
     /* ---------- Renderers ---------- */
-    function renderRules(rules: SceneAppRule[]): void {
-      rulesList.replaceChildren();
-      ruleDelBtns.length = 0;
-      if (!rules.length) {
-        rulesList.append(emptyInline(ui, t.proNoRules));
-        return;
-      }
-      for (const r of rules) {
-        const item = ui.h('div', 'companion-item-row');
-        const head = ui.h('div', 'companion-item-head');
-        const left = ui.h('div', 'companion-item-inline');
-        left.append(
-          ui.h('span', 'companion-item-title', r.pattern),
-          ui.chip(t.proRuleModes[r.mode] ?? r.mode, r.mode === 'entertainment_game' ? 'accent' : r.mode === 'deep_work' ? 'warn' : undefined),
-        );
-        const delBtn = ui.button(t.deleteBtn, {
-          size: 'sm',
-          variant: 'danger',
-          onClick: () => {
-            if (!lastStatus) return;
-            const nextRules = (lastStatus.config.sceneRules ?? []).filter(
-              (x) => x.pattern.toLowerCase() !== r.pattern.toLowerCase(),
-            );
-            mutateRules(nextRules, delBtn);
-          },
-        });
-        ruleDelBtns.push(delBtn);
-        head.append(left, delBtn);
-        item.append(head);
-        rulesList.append(item);
-      }
-    }
 
     function renderLedger(records: OutreachRecord[]): void {
       ledgerList.replaceChildren();
@@ -557,7 +487,6 @@ export const proactivePanel: WebUiPanel = {
       const digest = JSON.stringify(stable);
       if (!force && digest === lastDigest) return;
       if (!syncErrored) lastDigest = digest;
-      if (!ruleBusy) ruleAddBtn.disabled = false;
 
       const worldStopped = st.worldRunning === false;
       deactivatedNotice.hidden = !worldStopped;
@@ -569,7 +498,7 @@ export const proactivePanel: WebUiPanel = {
       gameCompSw.setChecked(c.gameCompanionEnabled);
       attachVisualSw.setChecked(c.attachVisual !== false);
       workQuietSw.setChecked(c.workQuietEnabled);
-      afkDeferSw.setChecked(c.afkDeferEnabled);
+      transitionTriggersSw.setChecked(c.transitionTriggersEnabled !== false);
       naturalRhythmSw.setChecked(c.naturalRhythm);
       recoveryBufferSw.setChecked(c.recoveryBufferEnabled);
       aiSceneSw.setChecked(c.aiSceneClassifierEnabled);
@@ -585,7 +514,7 @@ export const proactivePanel: WebUiPanel = {
       gameCompRow.hidden = !sceneOn;
       attachVisualRow.hidden = !(gameOn && st.visionAvailable === true && !effectivePrivacy);
       workQuietRow.hidden = !sceneOn;
-      afkDeferRow.hidden = !on;
+      transitionTriggersRow.hidden = !on;
       intervalRow.el.hidden = !on;
       naturalRhythmRow.hidden = !on;
       recoveryBufferRow.hidden = !on;
@@ -595,11 +524,15 @@ export const proactivePanel: WebUiPanel = {
       recoveryRangeRow.hidden = !c.recoveryBufferEnabled;
       aiSceneRow.hidden = !sceneOn;
       breakRow.el.hidden = !c.breakReminder;
-      afkRow.el.hidden = !c.afkDeferEnabled;
       intensityWinRow.el.hidden = !sceneOn;
       gameMultRow.el.hidden = !gameOn;
       gameMinRow.el.hidden = !gameOn;
-      rulesRow.hidden = !sceneOn;
+
+      const effAfk = st.effectiveAfk ?? { afkDeferEnabled: c.afkDeferEnabled, afkMinutes: c.afkMinutes };
+      const effRuleCount = typeof st.effectiveSceneRuleCount === 'number'
+        ? st.effectiveSceneRuleCount
+        : (c.sceneRules ?? []).length;
+      unifiedPolicyText.textContent = t.proUnifiedPolicySummary(effAfk.afkDeferEnabled, effAfk.afkMinutes, effRuleCount);
 
       const active = doc.activeElement;
       const setNum = (inp: HTMLInputElement, val: number) => {
@@ -614,7 +547,6 @@ export const proactivePanel: WebUiPanel = {
       setNum(quietStartIn, c.quietStartHour);
       setNum(quietEndIn, c.quietEndHour);
       setNum(breakRow.inp, c.breakMinutes);
-      setNum(afkRow.inp, c.afkMinutes);
       setNum(intensityWinRow.inp, c.intensityWindowSeconds);
       setNum(gameMultRow.inp, c.gameCooldownMultiplier);
       setNum(gameMinRow.inp, c.gameMinIntervalMinutes);
@@ -656,7 +588,6 @@ export const proactivePanel: WebUiPanel = {
         sceneDetailNote.hidden = !sceneDetailNote.textContent;
       }
 
-      renderRules(c.sceneRules ?? []);
       renderLedger(st.recentOutreach ?? []);
     }
 
