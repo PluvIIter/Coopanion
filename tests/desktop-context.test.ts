@@ -829,4 +829,164 @@ describe('DesktopContextWorld integration', () => {
       await wD.stop();
     }
   });
+
+  it('counts DailyAppStat.sessions, resets dwell/idle during cooldown, keeps watches alive when trackWindows is off, clears privacy baselines, and handles loadBlocked cancel (Round 3)', async () => {
+    // A. Round-3 P1-1: DailyAppStat.sessions increments to 1 then 2
+    const { world: wA, engine: engA, host: hA, sensorState: stA, advanceMs: advA } = setup({
+      fg: { title: 'a.ts - VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    engA.policy.update({ minDwellSec: 2 });
+    await wA.start(hA);
+    try {
+      advA(3000); engA.tick();
+      advA(3000); engA.tick();
+      expect(engA.getSnapshot().todayStats?.apps['code.exe']?.sessions).toBe(1);
+      stA.fg = { title: 'b.ts - VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      advA(3000); engA.tick();
+      advA(3000); engA.tick();
+      expect(engA.getSnapshot().todayStats?.apps['code.exe']?.sessions).toBe(2);
+    } finally {
+      await wA.stop();
+    }
+
+    // B. Round-3 P1-2: cooldown must NOT skip resetting dwellStartMs or idleFired
+    const { world: wB, engine: engB, host: hB, pushed: pB, sensorState: stB, advanceMs: advB } = setup({
+      fg: { title: 'Docs', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    engB.policy.update({ watchCooldownSec: 60 });
+    await wB.start(hB);
+    try {
+      // Trigger one self_initiated watch to activate global cooldown
+      engB.watches.createWatch({
+        kind: 'window_focus',
+        origin: 'self_initiated',
+        match: { processPattern: 'notepad' },
+        reason: 'Trigger cooldown',
+      }, engB.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      engB.watches.createWatch({
+        kind: 'window_dwell',
+        origin: 'self_initiated',
+        match: { processPattern: 'chrome', dwellSeconds: 30 },
+        reason: 'Dwell watch',
+      }, engB.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      engB.tick(); // starts dwellStartMs for chrome
+      stB.fg = { title: 'Note', processName: 'notepad.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      advB(10_000);
+      engB.tick(); // fires notepad watch (global cooldown starts) AND must reset chrome dwellStartMs
+      expect(pB).toHaveLength(1);
+      advB(70_000); // cooldown expired
+      stB.fg = { title: 'Docs', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      engB.tick(); // only 0s on chrome -> must NOT false-fire
+      expect(pB).toHaveLength(1);
+      advB(31_000);
+      engB.tick(); // now genuinely 31s on chrome -> fires!
+      expect(pB).toHaveLength(2);
+    } finally {
+      await wB.stop();
+    }
+
+    // Repeating idle_for resets idleFired when user returns during cooldown
+    const { world: wI, engine: engI, host: hI, pushed: pI, sensorState: stI, advanceMs: advI } = setup({
+      fg: { title: 'Desktop', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    engI.policy.update({ watchCooldownSec: 60 });
+    await wI.start(hI);
+    try {
+      engI.watches.createWatch({
+        kind: 'idle_for',
+        origin: 'user_requested',
+        match: { dwellSeconds: 30 },
+        reason: 'Repeat idle',
+        once: false,
+        cooldownSec: 120,
+      }, engI.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      stI.input = { idleMs: 35_000, keyboardMouseIdleMs: 35_000 };
+      advI(5_000);
+      engI.tick(); // fires #1
+      expect(pI).toHaveLength(1);
+      // User returns during cooldown
+      stI.input = { idleMs: 1_000, keyboardMouseIdleMs: 1_000 };
+      advI(10_000);
+      engI.tick();
+      // User goes idle again past cooldown
+      stI.input = { idleMs: 40_000, keyboardMouseIdleMs: 40_000 };
+      advI(130_000);
+      engI.tick(); // fires #2
+      expect(pI).toHaveLength(2);
+    } finally {
+      await wI.stop();
+    }
+
+    // C. Round-3 P2-1: trackWindows: false still delivers app_opened watch while keeping timeline empty
+    const { world: wT, engine: engT, host: hT, pushed: pT, sensorState: stT, advanceMs: advT } = setup({
+      fg: { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      visible: [{ title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }],
+    });
+    engT.policy.update({ trackWindows: false, watchesEnabled: true, minDwellSec: 2 });
+    await wT.start(hT);
+    try {
+      engT.watches.createWatch({
+        kind: 'app_opened',
+        origin: 'user_requested',
+        match: { processPattern: 'steam' },
+        reason: 'Notify on Steam',
+      }, engT.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      stT.visible = [
+        { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+        { title: 'Steam', processName: 'steam.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      ];
+      for (let i = 0; i < 5; i++) { advT(1000); engT.tick(); }
+      expect(pT).toHaveLength(1);
+      expect(engT.getSnapshot().recentSessions).toEqual([]);
+    } finally {
+      await wT.stop();
+    }
+
+    // D. Round-3 P2-2: privacyMode clears prevScene & prevIdleMs so exiting does NOT false-fire scene_change / user_return
+    const { world: wP, engine: engP, host: hP, pushed: pP, sensorState: stP, advanceMs: advP } = setup({
+      fg: { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    await wP.start(hP);
+    try {
+      engP.watches.createWatch({
+        kind: 'scene_change',
+        origin: 'user_requested',
+        match: { fromScene: 'deep_work', scene: 'casual' },
+        reason: 'No privacy leak',
+      }, engP.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      engP.watches.createWatch({
+        kind: 'user_return',
+        origin: 'user_requested',
+        match: { dwellSeconds: 60 },
+        reason: 'No privacy return leak',
+      }, engP.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      engP.policy.update({ privacyMode: true });
+      stP.fg = { title: 'Explorer', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      stP.input = { idleMs: 120_000, keyboardMouseIdleMs: 120_000 };
+      advP(10_000);
+      engP.tick();
+      stP.input = { idleMs: 500, keyboardMouseIdleMs: 500 };
+      engP.policy.update({ privacyMode: false });
+      advP(1000);
+      engP.tick();
+      expect(pP).toHaveLength(0);
+    } finally {
+      await wP.stop();
+    }
+
+    // E. Round-3 P2-3: desktop_watch_cancel returns { failed: true } on loadBlocked instead of throwing uncaught
+    const dirE = makeTempDir();
+    dirs.push(dirE);
+    const ctxDirE = join(dirE, 'context');
+    mkdirSync(ctxDirE, { recursive: true });
+    writeFileSync(join(ctxDirE, 'watches.json'), '{broken json', 'utf8');
+    const engE = new DesktopContextEngine({
+      dir: ctxDirE,
+      sensors: makeFakeSensors({ fg: { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' } }),
+    });
+    const wE = new DesktopContextWorld({ engine: engE, reloadPrefix: async () => {} });
+    const cancelTool = wE.tools().find((t) => t.name === 'desktop_watch_cancel')!;
+    const resE = await cancelTool.handler({ all: true }, {} as never);
+    expect(resE).toMatchObject({ failed: true });
+  });
 });

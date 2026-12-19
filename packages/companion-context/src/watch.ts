@@ -114,7 +114,8 @@ export class WatchManager {
           if (Array.isArray(parsed?.watches)) {
             const now = Date.now();
             this.watches = parsed.watches.filter((w) =>
-              w && typeof w.id === 'string' && VALID_KINDS.has(w.kind) && typeof w.expiresAt === 'number' && w.expiresAt > now,
+              w && typeof w.id === 'string' && VALID_KINDS.has(w.kind) && typeof w.expiresAt === 'number' && w.expiresAt > now
+              && Boolean(w.match) && typeof w.match === 'object' && !Array.isArray(w.match),
             );
           } else {
             this.loadBlocked = true;
@@ -308,15 +309,14 @@ export class WatchManager {
 
     for (const watch of this.watches) {
       const ownCooldownMs = Math.max(5, watch.cooldownSec) * 1000;
-      if (watch.lastTriggeredAt !== null && nowMs - watch.lastTriggeredAt < ownCooldownMs) {
-        continue;
-      }
-      if (watch.origin === 'self_initiated' && this.lastGlobalSelfTriggerAt > 0 && nowMs - this.lastGlobalSelfTriggerAt < policy.watchCooldownSec * 1000) {
-        continue;
-      }
+      const onCooldown = (watch.lastTriggeredAt !== null && nowMs - watch.lastTriggeredAt < ownCooldownMs)
+        || (watch.origin === 'self_initiated' && this.lastGlobalSelfTriggerAt > 0 && nowMs - this.lastGlobalSelfTriggerAt < policy.watchCooldownSec * 1000);
 
+      // Stateful kinds (`window_dwell`, `idle_for`) must still update/reset their tracking during cooldown;
+      // stateless kinds can skip matching when onCooldown.
       let summary: string | null = null;
       if (watch.kind === 'app_opened' || watch.kind === 'app_closed') {
+        if (onCooldown) continue;
         for (const ev of sensorEvents) {
           if (ev.kind !== watch.kind) continue;
           if (isSensitiveWindow({ processName: ev.processName, title: ev.title }, policy.sensitivePatterns)) continue;
@@ -327,6 +327,7 @@ export class WatchManager {
           }
         }
       } else if (watch.kind === 'window_focus') {
+        if (onCooldown) continue;
         if (!fgSensitive) {
           for (const ev of sensorEvents) {
             if (ev.kind !== 'window_switched' && ev.kind !== 'title_changed') continue;
@@ -354,6 +355,7 @@ export class WatchManager {
           this.dwellStartMs.delete(watch.id);
         }
       } else if (watch.kind === 'scene_change') {
+        if (onCooldown) continue;
         if (
           !fgSensitive
           && prevScene !== null
@@ -373,13 +375,14 @@ export class WatchManager {
           this.idleFired.delete(watch.id);
         }
       } else if (watch.kind === 'user_return') {
+        if (onCooldown) continue;
         const requiredAwayMs = Math.max(60, watch.match.dwellSeconds ?? policy.afkMinutes * 60) * 1000;
         if (prevIdleMs !== null && prevIdleMs >= requiredAwayMs && idleMs !== null && idleMs < 15_000) {
           summary = `用户离开约 ${Math.round(prevIdleMs / 60_000)} 分钟后回到了电脑前`;
         }
       }
 
-      if (!summary) continue;
+      if (!summary || onCooldown) continue;
       if (canTrigger && !canTrigger(watch, scene)) continue;
       if (watch.kind === 'window_dwell') this.dwellStartMs.delete(watch.id);
       if (watch.kind === 'idle_for') this.idleFired.add(watch.id);

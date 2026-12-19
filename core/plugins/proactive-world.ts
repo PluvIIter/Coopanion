@@ -317,6 +317,7 @@ export class ProactiveWorld implements World {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.loopIdle = true;
     this.runGen += 1;
     this.activeProactiveBatch = null;
     this.nextTickAt = null;

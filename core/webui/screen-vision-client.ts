@@ -220,8 +220,11 @@ const visionPanel: WebUiPanel = {
         }
         inp.value = String(n);
         if (inp.value === inp.dataset.saved) return;
-        void callSave({ [key]: n }).then((ok) => {
-          if (ok && !signal.aborted) inp.dataset.saved = String(n);
+        void callSave({ [key]: n }, [inp]).then((ok) => {
+          if (!signal.aborted) {
+            if (ok) inp.dataset.saved = String(n);
+            else inp.value = inp.dataset.saved ?? '';
+          }
         });
       }, { signal });
       inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); }, { signal });

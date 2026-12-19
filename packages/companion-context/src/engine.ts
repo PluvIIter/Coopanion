@@ -101,7 +101,7 @@ export class DesktopContextEngine {
     windowInfo: ForegroundWindowInfo;
     sensitive: boolean;
   } {
-    const includeTitle = !cfg.privacyMode;
+    const includeTitle = cfg.enabled && !cfg.privacyMode;
     const sensitive = !includeTitle || isSensitiveWindow(raw, cfg.sensitivePatterns) !== null;
     if (sensitive) {
       return {
@@ -210,7 +210,7 @@ export class DesktopContextEngine {
     });
 
     const events: DesktopSensorEvent[] = [];
-    if (includeTitle && !sensitive && cfg.trackWindows) {
+    if (includeTitle && !sensitive && (cfg.trackWindows || cfg.watchesEnabled || this.sensorListeners.size > 0)) {
       const fgKey = `${(windowInfo.processName ?? '').toLowerCase()}||${windowInfo.title ?? ''}`;
       if (this.prevFgKey && fgKey !== this.prevFgKey) {
         if ((windowInfo.processName ?? '').toLowerCase() !== (this.prevProc ?? '').toLowerCase()) {
@@ -332,10 +332,13 @@ export class DesktopContextEngine {
       }
     }
 
-    if (!sensitive) {
-      this.prevScene = sceneInfo.scene;
+    if (cfg.privacyMode) {
+      this.prevScene = null;
+      this.prevIdleMs = null;
+    } else {
+      if (!sensitive) this.prevScene = sceneInfo.scene;
+      this.prevIdleMs = input.idleMs;
     }
-    this.prevIdleMs = input.idleMs;
   }
 
   /** Builds a concise factual foreground + recent-timeline hint for piggyback delivery injection. */

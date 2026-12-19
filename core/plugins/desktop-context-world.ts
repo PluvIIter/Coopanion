@@ -313,7 +313,7 @@ export class DesktopContextWorld implements World {
                 ...(typeof args.ttlHours === 'number' && Number.isFinite(args.ttlHours) ? { ttlHours: args.ttlHours } : {}),
                 ...(typeof args.cooldownSec === 'number' && Number.isFinite(args.cooldownSec) ? { cooldownSec: args.cooldownSec } : {}),
               };
-              const watch = this.a.engine.watches.createWatch(input, this.a.engine.policy.getConfig());
+              const watch = await this.a.engine.watches.saveCreateWatch(input, this.a.engine.policy.getConfig());
               const remainMin = Math.max(1, Math.round((watch.expiresAt - Date.now()) / 60_000));
               const shotNote = watch.attachScreenshot ? ', screenshot=on' : '';
               return `Watch created: [${watch.id}] (${watch.origin}) ${formatWatchCondition(watch)}, expires in ${remainMin}m${watch.once ? ', once' : ', repeat'}${shotNote}. Reason: ${watch.reason}`;
@@ -338,15 +338,19 @@ export class DesktopContextWorld implements World {
         {
           ...DESKTOP_WATCH_CANCEL_TOOL_DECL,
           handler: async (args) => {
-            if (args.all === true) {
-              const count = this.a.engine.watches.clearAll();
-              return `Cancelled ${count} active watch(es).`;
+            try {
+              if (args.all === true) {
+                const count = await this.a.engine.watches.saveClearAll();
+                return `Cancelled ${count} active watch(es).`;
+              }
+              const id = typeof args.id === 'string' ? args.id.trim() : '';
+              if (!id) return { text: 'Provide watch id or set all: true.', failed: true };
+              const ok = await this.a.engine.watches.saveCancelWatch(id);
+              if (!ok) return { text: `Watch ${id} not found.`, failed: true };
+              return `Cancelled watch ${id}.`;
+            } catch (err) {
+              return { text: err instanceof Error ? err.message : String(err), failed: true };
             }
-            const id = typeof args.id === 'string' ? args.id.trim() : '';
-            if (!id) return { text: 'Provide watch id or set all: true.', failed: true };
-            const ok = this.a.engine.watches.cancelWatch(id);
-            if (!ok) return { text: `Watch ${id} not found.`, failed: true };
-            return `Cancelled watch ${id}.`;
           },
         },
       );
@@ -545,13 +549,15 @@ export class DesktopContextWorld implements World {
           const patch = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Partial<DesktopContextConfig>;
           const next = await this.a.engine.policy.save(patch);
           const nextKey = prefixPolicyKey(next);
-          if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
-            this.lastPrefixPolicyKey = nextKey;
-            void this.a.reloadPrefix().catch((err) => {
-              console.warn('[desktop-context] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
-            });
-          } else {
-            this.lastPrefixPolicyKey = nextKey;
+          if (this.running) {
+            if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
+              this.lastPrefixPolicyKey = nextKey;
+              void this.a.reloadPrefix().catch((err) => {
+                console.warn('[desktop-context] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
+              });
+            } else {
+              this.lastPrefixPolicyKey = nextKey;
+            }
           }
           return this.buildStatus();
         }

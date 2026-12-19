@@ -564,7 +564,7 @@ export const desktopContextPanel: WebUiPanel = {
         sceneStat.textContent = t.scenes[st.scene.scene] ?? st.scene.scene;
       }
 
-      if (p.privacyMode || (!st.scene.processName && !st.scene.title)) {
+      if (p.privacyMode || !p.enabled || st.worldRunning === false || (!st.scene.processName && !st.scene.title)) {
         fgStat.textContent = t.statNone;
       } else if (st.browser.isBrowser) {
         fgStat.textContent = p.trackBrowserTitles && st.browser.pageTitle

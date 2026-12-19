@@ -96,6 +96,7 @@ export class ActivityTimeline {
     browserPageTitle: string | null;
     scene: ActivityScene;
     intensity: InputIntensityLevel;
+    sessionCountedDateKey: string | null;
   } | null = null;
 
   private pending: {
@@ -222,6 +223,7 @@ export class ActivityTimeline {
       browserPageTitle: next.browserPageTitle,
       scene: next.scene,
       intensity: next.intensity,
+      sessionCountedDateKey: null,
     };
     this.accumulateStats(this.active, nowMs);
     this.pruneSessions(nowMs);
@@ -307,7 +309,8 @@ export class ActivityTimeline {
         };
         day.apps[appKey] = appStat;
       }
-      if (cur.lastStatsAt === cur.startedAt) {
+      if (cur.sessionCountedDateKey !== dateKey) {
+        cur.sessionCountedDateKey = dateKey;
         appStat.sessions += 1;
       }
       appStat.durationSec += clampedSec;
