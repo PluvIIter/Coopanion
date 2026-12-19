@@ -448,18 +448,18 @@ export class ProactiveWorld implements World {
   }
 }
 
-const PROACTIVE_UI_TEXT: Readonly<Record<Language, { label: string; title: string; envTitle: string; envDesc: string; varDesc: string }>> = {
-  zh: { label: '主动陪伴', title: '主动陪伴', envTitle: '主动陪伴提示词', envDesc: '注入系统前缀的主动陪伴行为准则，可按需修改。', varDesc: '随启用状态与隐私模式生成的主动陪伴规则段。' },
-  'zh-Hant': { label: '主動陪伴', title: '主動陪伴', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
-  en: { label: 'Proactive Companion', title: 'Proactive Companion', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
-  ja: { label: '能動的な声かけ', title: '能動的な声かけ', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
-  ko: { label: '능동적 대화', title: '능동적 대화', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
-  fr: { label: 'Présence proactive', title: 'Présence proactive', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
-  de: { label: 'Proaktive Begleitung', title: 'Proaktive Begleitung', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
-  'es-419': { label: 'Acompañamiento proactivo', title: 'Acompañamiento proactivo', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
-  'pt-BR': { label: 'Companhia proativa', title: 'Companhia proativa', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
-  it: { label: 'Compagnia proattiva', title: 'Compagnia proattiva', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
-  ru: { label: 'Инициативное общение', title: 'Инициативное общение', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+const PROACTIVE_UI_TEXT: Readonly<Record<Language, { label: string; title: string; envTitle: string; envDesc: string }>> = {
+  zh: { label: '主动陪伴', title: '主动陪伴', envTitle: '主动陪伴提示词', envDesc: '注入系统前缀的主动陪伴行为准则，可按需修改。' },
+  'zh-Hant': { label: '主動陪伴', title: '主動陪伴', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
+  en: { label: 'Proactive Companion', title: 'Proactive Companion', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
+  ja: { label: '能動的な声かけ', title: '能動的な声かけ', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
+  ko: { label: '능동적 대화', title: '능동적 대화', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
+  fr: { label: 'Présence proactive', title: 'Présence proactive', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
+  de: { label: 'Proaktive Begleitung', title: 'Proaktive Begleitung', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
+  'es-419': { label: 'Acompañamiento proactivo', title: 'Acompañamiento proactivo', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
+  'pt-BR': { label: 'Companhia proativa', title: 'Companhia proativa', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
+  it: { label: 'Compagnia proattiva', title: 'Compagnia proattiva', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
+  ru: { label: 'Инициативное общение', title: 'Инициативное общение', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.' },
 };
 
 const DESCRIBE: WorldDescribe = {

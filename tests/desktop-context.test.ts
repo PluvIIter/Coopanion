@@ -1329,18 +1329,29 @@ describe('EnvironmentWorld integration', () => {
       const videoOnly = world.envPromptVars()!;
       expect(videoOnly['environment.vision']).toContain('look_recent_video');
       expect(videoOnly['environment.vision']).not.toContain('look_screen');
-      await invoke('environment', 'saveVision', [{ screenVisionEnabled: false, rollingVideoEnabled: false, snapshotArchiveEnabled: false }]);
-      const contextAndWatchesOnly = (await renderWorldEnvPrompt(world)).text;
-      expect(contextAndWatchesOnly).not.toContain('\n\n\n');
-      expect(contextAndWatchesOnly).toContain('\n\n### Desktop Event Watches');
-      expect(contextAndWatchesOnly).not.toContain('look_screen');
-      expect(contextAndWatchesOnly).not.toContain('look_screen_archive');
-
-      await invoke('environment', 'saveVision', [{ screenVisionEnabled: true, rollingVideoEnabled: false, snapshotArchiveEnabled: true }]);
-      const allSections = (await renderWorldEnvPrompt(world)).text;
-      expect(allSections).not.toContain('\n\n\n');
-      expect(allSections).toMatch(/look_screen[\s\S]*\n- Call `look_screen_archive`[\s\S]*\n\n### Desktop Event Watches/);
+      for (const vOn of [false, true]) {
+        for (const aOn of [false, true]) {
+          for (const wOn of [false, true]) {
+            await invoke('environment', 'saveVision', [{ screenVisionEnabled: vOn, rollingVideoEnabled: false, snapshotArchiveEnabled: aOn }]);
+            await invoke('environment', 'savePolicy', [{ watchesEnabled: wOn }]);
+            const rendered = (await renderWorldEnvPrompt(world)).text;
+            expect(rendered).not.toContain('\n\n\n');
+            expect(rendered.endsWith('\n')).toBe(false);
+            expect(rendered.includes('look_screen`')).toBe(vOn);
+            expect(rendered.includes('look_screen_archive')).toBe(aOn);
+            if (wOn) {
+              expect(rendered).toContain('\n\n### Desktop Event Watches');
+            } else {
+              expect(rendered).not.toContain('### Desktop Event Watches');
+            }
+            if (vOn && aOn) {
+              expect(rendered).toMatch(/look_screen`[^\n]*\n- Call `look_screen_archive`/);
+            }
+          }
+        }
+      }
       await invoke('environment', 'saveVision', [{ screenVisionEnabled: false, rollingVideoEnabled: false, snapshotArchiveEnabled: true }]);
+      await invoke('environment', 'savePolicy', [{ watchesEnabled: true }]);
 
       const reloadsBeforePolicy = prefixReloads;
       await invoke('environment', 'savePolicy', [{

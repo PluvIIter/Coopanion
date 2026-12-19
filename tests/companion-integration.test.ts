@@ -267,13 +267,27 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     ]);
     expect(expressionWorld.envPromptVars()).toBeNull();
 
-    // Multi-part expression-env.md rendering keeps exact blank lines between ### sections
+    // Single-part & 3-part expression-env.md rendering keep exact \n\n separation with no \n\n\n
     mkdirSync(join(dir, 'expression-guard'), { recursive: true });
-    expressionWorld.expression.directives.addManual('不要提加班', ['加班']);
     await expressionWorld.expression.habitual.saveOverride('嗯呐', 'ban');
-    const expMulti = (await renderWorldEnvPrompt(expressionWorld)).text;
-    expect(expMulti).not.toContain('\n\n\n');
-    expect(expMulti).toMatch(/## 表达守则\n\n###[\s\S]*\n\n### 近期高频口头禅规避/);
+    const expHabitualOnly = (await renderWorldEnvPrompt(expressionWorld)).text;
+    expect(expHabitualOnly).not.toContain('\n\n\n');
+    expect(expHabitualOnly).toMatch(/^## 表达守则\n\n### 近期高频口头禅规避/);
+    expect(expHabitualOnly.endsWith('\n')).toBe(false);
+
+    const behaviorDir = join(dir, 'expression-3part');
+    mkdirSync(join(behaviorDir, 'expression-guard'), { recursive: true });
+    const futureIso = new Date(Date.now() + 86_400_000).toISOString();
+    writeFileSync(join(behaviorDir, 'expression-guard', 'behavior_notes.json'), JSON.stringify({
+      lastReviewedAt: new Date().toISOString(),
+      notes: [{ id: 'bn_1', text: '少用连续感叹号', evidenceCount: 3, createdAt: new Date().toISOString(), expiresAt: futureIso }],
+    }), 'utf8');
+    const expWorld3 = new ExpressionWorld({ deployDir: behaviorDir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
+    expWorld3.expression.directives.addManual('不要提加班', ['加班']);
+    await expWorld3.expression.habitual.saveOverride('嗯呐', 'ban');
+    const exp3 = (await renderWorldEnvPrompt(expWorld3)).text;
+    expect(exp3).not.toContain('\n\n\n');
+    expect(exp3).toMatch(/^## 表达守则\n\n### [^\n]+\n[^\n]+\n\n### 近期高频口头禅规避[^\n]*\n[^\n]+\n\n### 近期说话习惯提醒[^\n]*\n- 少用连续感叹号$/);
 
     const proDocs = proactiveWorld.webUi().promptDocs ?? [];
     const proDoc = proDocs.find((d) => d.role === 'envPrompt');

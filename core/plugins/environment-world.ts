@@ -660,7 +660,7 @@ export class EnvironmentWorld implements World {
       vision = '\n- Use `look_recent_video` when you want to see what happened on screen over the last few seconds (e.g. during casual chat or when the user talks about a game/video/task).';
     }
 
-    const archive = visCfg.snapshotArchiveEnabled
+    const archive = visCfg.snapshotArchiveEnabled && this.a.snapshots
       ? '\n- Call `look_screen_archive` to review past archived screenshots by time range (`minutesAgo`, `startTime`, `endTime`), app/process, or window title. Use `mode: "list"` first to browse cheaply, then `mode: "frames"` with a `frameId` or narrow filter to inspect 1–6 frames.'
       : '';
 
@@ -1349,37 +1349,33 @@ const ENVIRONMENT_UI_TEXT: Readonly<Record<Language, {
   title: string;
   envTitle: string;
   envDesc: string;
-  varDesc: string;
 }>> = {
   zh: {
     label: '环境感知',
     title: '环境感知',
     envTitle: '环境感知与事件订阅说明',
     envDesc: '说明近期桌面轨迹、屏幕视觉与自主事件订阅工具的使用原则。',
-    varDesc: '当前环境感知与订阅工具的使用指导；关闭或全局隐私模式下为空。',
   },
   'zh-Hant': {
     label: '環境感知',
     title: '環境感知',
     envTitle: 'Environment prompt',
     envDesc: 'Guidance for desktop timeline, vision, and event watches.',
-    varDesc: 'Environment guidance; empty when disabled or in global privacy mode.',
   },
   en: {
     label: 'Environment',
     title: 'Environment',
     envTitle: 'Environment prompt',
     envDesc: 'Guidance for desktop timeline, vision, and event watches.',
-    varDesc: 'Environment guidance; empty when disabled or in global privacy mode.',
   },
-  ja: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.', varDesc: 'Environment guidance.' },
-  ko: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.', varDesc: 'Environment guidance.' },
-  fr: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.', varDesc: 'Environment guidance.' },
-  de: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.', varDesc: 'Environment guidance.' },
-  'es-419': { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.', varDesc: 'Environment guidance.' },
-  'pt-BR': { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.', varDesc: 'Environment guidance.' },
-  it: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.', varDesc: 'Environment guidance.' },
-  ru: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.', varDesc: 'Environment guidance.' },
+  ja: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.' },
+  ko: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.' },
+  fr: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.' },
+  de: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.' },
+  'es-419': { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.' },
+  'pt-BR': { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.' },
+  it: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.' },
+  ru: { label: 'Environment', title: 'Environment', envTitle: 'Environment prompt', envDesc: 'Guidance for desktop timeline, vision, and event watches.' },
 };
 
 const DESCRIBE: WorldDescribe = {
