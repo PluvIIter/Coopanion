@@ -30,8 +30,12 @@ export {
   type ProactiveConfig,
   type ProactiveCountdownKind,
   type ProactiveCountdownSnapshot,
+  type ProactiveDecisionBudgetSnapshot,
   type ProactiveDeliveryPayload,
   type ProactiveEngineDeps,
   type ProactiveOutcome,
   type ProactiveReasonCode,
+  type VisualWatchBlob,
+  type VisualWatchEvalSnapshot,
+  type VisualWatchFrame,
 } from './engine.ts';

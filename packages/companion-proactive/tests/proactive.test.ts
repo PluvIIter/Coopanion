@@ -1190,4 +1190,133 @@ describe('companion-proactive gate chain', () => {
     await engine.flush();
     await tierStore.flush();
   });
+
+  it('enforces visual watch minSilence, static delta + sparse fallback, sliding hourly budget, dynamic threshold, and preserves startup/break', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-vw-'));
+    const store = new ModelPoolStore(dir);
+    let now = Date.parse('2026-12-19T14:00:00');
+    store.upsertProfile({ id: 'dec-w', capability: 'decision', baseUrl: 'https://dec.test/v1', model: 'gemini-decision-2', apiKey: 'k' });
+    store.bindSlot('proactive.watch', 'dec-w');
+
+    let decisionResp = { moment: 3.0, interrupt: 2.0, prob: 0.65, conf: 0.85 };
+    let decideCalls = 0;
+    const client = new AuxiliaryModelClient({
+      store,
+      fetchImpl: async () => {
+        decideCalls += 1;
+        return new Response(JSON.stringify({
+          answers: {
+            moment_value: { type: 'score', score: decisionResp.moment, probabilities: {}, confidence: 0.9 },
+            interrupt_cost: { type: 'score', score: decisionResp.interrupt, probabilities: {}, confidence: 0.9 },
+            speak_now: { type: 'noul', noul: decisionResp.prob, confidence: decisionResp.conf },
+          },
+          usage: { inputTokens: 800, outputTokens: 0 },
+        }), { status: 200 });
+      },
+    });
+
+    let delta = 0.01;
+    const delivered: Array<{ kind: string; blobCount: number }> = [];
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'pro'),
+      client,
+      now: () => now,
+      isVisionAvailable: () => true,
+      sampleVisualPulse: async () => ({
+        visualDelta: delta,
+        frames: [
+          { at: now - 10_000, jpegBase64: Buffer.from([1, 2]).toString('base64'), width: 640, height: 360 },
+          { at: now, jpegBase64: Buffer.from([3, 4]).toString('base64'), width: 640, height: 360 },
+        ],
+      }),
+      readRecentDialogue: () => ['User: 开打了'],
+      readForegroundWindow: () => ({ title: 'Boss', processName: 'game.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' }),
+      deliver: (p) => {
+        delivered.push({ kind: p.kind, blobCount: p.preCapturedVisual?.blobs.length ?? 0 });
+        return 'queued';
+      },
+    });
+    engine.updateConfig({
+      enabled: true,
+      decisionWatchEnabled: true,
+      decisionMinSilenceSeconds: 30,
+      decisionHourlyBudget: 3,
+      decisionVisualDeltaThreshold: 0.06,
+      decisionSensitivity: 'balanced',
+      startupGreeting: true,
+      breakReminder: true,
+    });
+
+    // Startup greeting stays intact; blind game_companion is suppressed when visual watch is ready
+    expect(engine.selectCandidate(now, false, {
+      scene: 'entertainment_game',
+      reason: 'game',
+      source: 'user_rule',
+      processName: 'game.exe',
+      title: 'Boss',
+      fullscreen: true,
+      gamepadActive: false,
+      intensity: 'medium',
+      idleMs: 1_000,
+    })?.kind).toBe('startup_greeting');
+    engine.noteUserEngagement(); // mark engaged
+    // Disable startup greeting so we verify blind game_companion is suppressed while visual watch is ready
+    engine.updateConfig({ startupGreeting: false });
+    expect(engine.selectCandidate(now, false, {
+      scene: 'entertainment_game',
+      reason: 'game',
+      source: 'user_rule',
+      processName: 'game.exe',
+      title: 'Boss',
+      fullscreen: true,
+      gamepadActive: false,
+      intensity: 'medium',
+      idleMs: 1_000,
+    })).toBeNull();
+
+    // 1. Inside 30s min silence -> skipped without calling Decisions
+    now += 10_000;
+    const s1 = await engine.evaluateVisualWatchPulse();
+    expect(s1.reason).toBe('min_silence');
+    expect(decideCalls).toBe(0);
+
+    // 2. Past 30s silence with static delta -> skipped twice, then sparse fallback on 3rd
+    now += 30_000;
+    expect((await engine.evaluateVisualWatchPulse()).reason).toBe('static_screen');
+    expect((await engine.evaluateVisualWatchPulse()).reason).toBe('static_screen');
+    expect(decideCalls).toBe(0);
+    const s3 = await engine.evaluateVisualWatchPulse(); // 3rd poll triggers sparse fallback
+    expect(decideCalls).toBe(1);
+    // Early threshold (~0.93) blocks ordinary moment (3.0 / 2.0 / 0.65 -> net ~0.65)
+    expect(s3.triggered).toBe(false);
+    expect(s3.reason).toBe('below_threshold');
+
+    // 3. Highlight breaks through early threshold with exact 2 pre-captured frames
+    delta = 0.2;
+    decisionResp = { moment: 5.0, interrupt: 1.0, prob: 0.92, conf: 0.95 };
+    const s4 = await engine.evaluateVisualWatchPulse();
+    expect(s4.triggered).toBe(true);
+    expect(delivered.at(-1)).toEqual({ kind: 'visual_watch', blobCount: 2 });
+    engine.abortPendingDelivery(0);
+
+    // 4. Peak interrupt cost blocks even high prob unless extreme highlight
+    decisionResp = { moment: 3.5, interrupt: 4.6, prob: 0.9, conf: 0.9 };
+    const s5 = await engine.evaluateVisualWatchPulse();
+    expect(s5.triggered).toBe(false);
+    expect(s5.reason).toBe('high_interrupt_cost');
+
+    // 5. Hourly budget exhausted after 3 calls
+    const s6 = await engine.evaluateVisualWatchPulse();
+    expect(s6.reason).toBe('budget_exhausted');
+    expect(engine.getDecisionBudgetStatus(now).usedLastHour).toBe(3);
+
+    // 6. After 61 minutes, sliding window clears budget
+    now += 61 * 60_000;
+    expect(engine.getDecisionBudgetStatus(now).usedLastHour).toBe(0);
+
+    engine.dispose();
+    await engine.flush();
+    await store.flush();
+    rmSync(dir, { recursive: true, force: true });
+  });
 });

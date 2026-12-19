@@ -299,6 +299,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
       'proactive.prompt.break',
       'proactive.prompt.game',
       'proactive.prompt.transition',
+      'proactive.prompt.visualWatch',
       'proactive.prompt.checkin',
     ]);
     for (const d of scenarioDocs) {
@@ -671,5 +672,71 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     const phrases = expr.habitual.getOverrides().map((o) => o.phrase);
     expect(phrases).not.toContain('词A');
     expect(phrases).toContain('词B');
+  });
+
+  it('forwards visual_watch preCapturedVisual blobs verbatim with [实时注视] prompt and zero re-capture', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-vw-handoff-'));
+    dirs.push(dir);
+    const pool = new ModelPoolStore(dir);
+    pool.upsertProfile({ id: 'dec', capability: 'decision', baseUrl: 'https://dec.test/v1', model: 'gemini-decision-2', apiKey: 'k' });
+    pool.bindSlot('proactive.watch', 'dec');
+
+    const client = new AuxiliaryModelClient({
+      store: pool,
+      fetchImpl: async () => new Response(JSON.stringify({
+        answers: {
+          moment_value: { type: 'score', score: 5, probabilities: {}, confidence: 0.95 },
+          interrupt_cost: { type: 'score', score: 1, probabilities: {}, confidence: 0.95 },
+          speak_now: { type: 'noul', noul: 0.95, confidence: 0.95 },
+        },
+        usage: { inputTokens: 600, outputTokens: 0 },
+      }), { status: 200 }),
+    });
+
+    let reCaptureCalls = 0;
+    const pushed: Array<{ type: string; meta?: Record<string, unknown>; render: () => string | null }> = [];
+    const proWorld = new ProactiveWorld({
+      deployDir: dir,
+      client,
+      guardrails: new CompanionGuardrails({ privacyMode: false, quietStartHour: 0, quietEndHour: 0 }),
+      isVisionAvailable: () => true,
+      sampleVisualPulse: async () => ({
+        visualDelta: 0.3,
+        frames: [{ at: Date.now(), jpegBase64: Buffer.from([9, 8, 7]).toString('base64'), width: 640, height: 360 }],
+      }),
+      captureProactiveVisual: async () => {
+        reCaptureCalls += 1;
+        return null;
+      },
+      canDeliverProactive: () => true,
+    });
+    proWorld.proactive.updateConfig({ enabled: true, decisionWatchEnabled: true, decisionMinSilenceSeconds: 5 });
+    await proWorld.start({ pushDeferred: (ev: { type: string; meta?: Record<string, unknown>; render: () => string | null }) => pushed.push(ev) } as never);
+    try {
+      const snap = await proWorld.proactive.evaluateVisualWatchPulse({ force: true });
+      expect(snap.triggered).toBe(true);
+      expect(pushed).toHaveLength(1);
+      const rendered = pushed[0]!.render();
+      expect(rendered).toMatch(/^\[实时注视\]/);
+
+      const injected: Array<{ kind?: string; blobs?: Array<{ bytes: Uint8Array }> }> = [];
+      await proWorld.handleDelivery([{
+        cursor: 1,
+        type: PROACTIVE_EVENT_TYPE,
+        ts: new Date().toISOString(),
+        source: 'proactive',
+        origin: 'internal',
+        text: rendered ?? '',
+        meta: pushed[0]!.meta,
+      }], (_t, k, b) => injected.push({ kind: k, blobs: b as Array<{ bytes: Uint8Array }> }));
+
+      expect(reCaptureCalls).toBe(0);
+      expect(injected).toHaveLength(1);
+      expect(injected[0]!.kind).toBe('proactive_visual');
+      expect(Array.from(injected[0]!.blobs![0]!.bytes)).toEqual([9, 8, 7]);
+    } finally {
+      await proWorld.stop();
+      await pool.flush();
+    }
   });
 });

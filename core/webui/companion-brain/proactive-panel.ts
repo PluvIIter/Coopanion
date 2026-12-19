@@ -8,9 +8,11 @@ import type {
   ProactiveConfig,
   ProactiveCountdownKind,
   ProactiveCountdownSnapshot,
+  ProactiveDecisionBudgetSnapshot,
   ProactiveOutcome,
   ProactiveReasonCode,
   SceneAssessment,
+  VisualWatchEvalSnapshot,
 } from 'companion-proactive';
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import { actionProblem } from '../../../shared/ui/problem.ts';
@@ -43,6 +45,8 @@ export interface ProactiveStatusView {
   visionAvailable?: boolean;
   effectiveAfk?: { afkDeferEnabled: boolean; afkMinutes: number };
   effectiveSceneRuleCount?: number;
+  decisionBudget?: ProactiveDecisionBudgetSnapshot;
+  lastDecisionEval?: VisualWatchEvalSnapshot | null;
 }
 
 function formatClock(ms: number): string {
@@ -311,30 +315,58 @@ export const proactivePanel: WebUiPanel = {
     );
 
     const isZh = language === 'zh' || language === 'zh-Hant';
+    const decisionWatchSw = ui.checkbox(
+      isZh ? '启用实时注视（Decisions 动态判断是否开口）' : 'Enable real-time visual watch (Decisions)',
+      { onChange: (on) => void callSave({ decisionWatchEnabled: on }, decisionWatchSw.el, [decisionWatchSw.input]) },
+    );
+    const decisionBudgetPill = ui.pill('—', 'off');
+    const decisionEvalNote = ui.h('p', 'home-note');
+    decisionEvalNote.hidden = true;
+    const decisionWatchBar = ui.rowbar();
+    decisionWatchBar.style.marginBottom = '0';
+    decisionWatchBar.append(decisionWatchSw.el, decisionBudgetPill);
+    const decisionWatchRow = row(isZh ? '实时注视' : 'Visual watch', decisionWatchBar, decisionEvalNote);
+    decisionWatchRow.hidden = true;
+
     const watchSlotRow = createModelSlotRow(ctx, {
       slot: 'proactive.watch',
       capability: 'decision',
       label: isZh ? '实时注视模型' : 'Visual watch model',
+      onBound: () => void sync(true),
     });
     const sceneSlotRow = createModelSlotRow(ctx, {
       slot: 'proactive.scene',
       capability: 'chat',
       label: isZh ? '场景分类模型' : 'Scene classifier model',
     });
+    let lastSlotsView: PluginModelSlotsView | null = null;
+    const syncWatchSlotVisibility = () => {
+      watchSlotRow.refresh(lastSlotsView);
+      const st = lastStatus;
+      if (!st || !st.config.enabled || !st.config.decisionWatchEnabled) {
+        watchSlotRow.el.hidden = true;
+      }
+      sceneSlotRow.refresh(lastSlotsView);
+      if (!st || !st.config.enabled || !st.config.sceneAwareEnabled) {
+        sceneSlotRow.el.hidden = true;
+      }
+    };
     const syncModelSlots = () => {
       void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
         if (signal.aborted) return;
-        watchSlotRow.refresh(view);
-        sceneSlotRow.refresh(view);
+        lastSlotsView = view;
+        syncWatchSlotVisibility();
       }).catch(() => {
-        watchSlotRow.refresh(null);
-        sceneSlotRow.refresh(null);
+        lastSlotsView = null;
+        syncWatchSlotVisibility();
       });
     };
 
     const strategySheet = ui.sheet({ title: t.proStrategyTitle });
     strategySheet.body.append(
       enabledRow,
+      decisionWatchRow,
+      watchSlotRow.el,
       sceneAwareRow,
       gameCompRow,
       attachVisualRow,
@@ -342,7 +374,6 @@ export const proactivePanel: WebUiPanel = {
       transitionTriggersRow,
       greetRow,
       breakToggleRow,
-      watchSlotRow.el,
       sceneSlotRow.el,
       unifiedPolicyRow,
     );
@@ -416,7 +447,33 @@ export const proactivePanel: WebUiPanel = {
       breakRow.el,
       breakResetAwayRow.el,
     );
-    tabPacingWrap.append(pacingDisabledNote, pacingSheet.el, thresholdsSheet.el);
+    const watchSheet = ui.sheet({ title: isZh ? '实时注视参数（Decisions）' : 'Visual Watch Parameters' });
+    watchSheet.el.hidden = true;
+    const minSilenceRow = makeUnitRow(isZh ? '绝对静音底线' : 'Min silence', 'decisionMinSilenceSeconds', 5, 600, t.proSecUnit, isZh ? '刚聊完或说完这段时间内不调用决策模型。' : undefined);
+    const pollSecRow = makeUnitRow(isZh ? '本地探测周期' : 'Poll interval', 'decisionPollSeconds', 5, 60, t.proSecUnit, isZh ? '画面静止时不会发起云端请求。' : undefined);
+    const budgetRow = makeUnitRow(isZh ? '每小时预算上限' : 'Hourly budget', 'decisionHourlyBudget', 0, 1000, isZh ? '次' : 'calls', isZh ? '0 表示不限制。' : '0 = unlimited.');
+    const sensSelect = ui.select({
+      value: 'balanced',
+      options: [
+        { value: 'quiet', label: isZh ? '安静（只在高光/明显空档开口）' : 'Quiet' },
+        { value: 'balanced', label: isZh ? '均衡（推荐）' : 'Balanced' },
+        { value: 'lively', label: isZh ? '积极（更像爱聊天的真人）' : 'Lively' },
+      ],
+      onChange: (val) => {
+        const v = val === 'quiet' || val === 'lively' ? val : 'balanced';
+        void callSave({ decisionSensitivity: v }, sensSelect, [sensSelect]);
+      },
+    });
+    const deltaRow = makeUnitRow(isZh ? '画面变化阈值' : 'Visual delta threshold', 'decisionVisualDeltaThreshold', 0.01, 0.3, '', isZh ? '值越小越灵敏（默认 0.06）。' : 'Lower = more sensitive (default 0.06).', true);
+    watchSheet.body.append(
+      minSilenceRow.el,
+      pollSecRow.el,
+      budgetRow.el,
+      row(isZh ? '开口积极度' : 'Sensitivity', sensSelect),
+      deltaRow.el,
+    );
+
+    tabPacingWrap.append(pacingDisabledNote, watchSheet.el, pacingSheet.el, thresholdsSheet.el);
 
     /* ==================== TAB 3: Diagnostics & Ledger ==================== */
     const testSheet = ui.sheet({
@@ -453,10 +510,41 @@ export const proactivePanel: WebUiPanel = {
         if (okToSync && !signal.aborted) await sync(true);
       })();
     });
+    const formatWatchEval = (ev: VisualWatchEvalSnapshot): string => {
+      const parts: string[] = [];
+      if (typeof ev.momentValue === 'number') parts.push(isZh ? `看点 ${ev.momentValue.toFixed(2)}/5` : `moment ${ev.momentValue.toFixed(2)}/5`);
+      if (typeof ev.interruptCost === 'number') parts.push(isZh ? `打扰 ${ev.interruptCost.toFixed(2)}/5` : `interrupt ${ev.interruptCost.toFixed(2)}/5`);
+      if (typeof ev.speakProb === 'number') parts.push(isZh ? `开口概率 ${ev.speakProb.toFixed(2)}` : `speak ${ev.speakProb.toFixed(2)}`);
+      if (typeof ev.netScore === 'number' && typeof ev.threshold === 'number') {
+        parts.push(isZh ? `综合 ${ev.netScore.toFixed(2)} / 阈值 ${ev.threshold.toFixed(2)}` : `score ${ev.netScore.toFixed(2)} / th ${ev.threshold.toFixed(2)}`);
+      }
+      parts.push(isZh ? `变化 ${ev.visualDelta.toFixed(3)}` : `delta ${ev.visualDelta.toFixed(3)}`);
+      parts.push(`${ev.triggered ? (isZh ? '放行' : 'PASS') : (isZh ? '拦截' : 'SKIP')} (${ev.reason})`);
+      return parts.join(' · ');
+    };
+
+    const watchTestLine = ui.msgline('');
+    const watchTestBtn = outlineButton(ui, isZh ? '试跑实时注视' : 'Test visual watch', () => {
+      watchTestLine.classList.remove('bad');
+      watchTestLine.textContent = isZh ? '正在采样并评估…' : 'Sampling and evaluating…';
+      void runLocked(ui, [watchTestBtn], () =>
+        ctx.invoke<VisualWatchEvalSnapshot>('testVisualWatch'),
+      ).then((ev) => {
+        if (signal.aborted) return;
+        watchTestLine.classList.toggle('bad', !ev.triggered);
+        watchTestLine.textContent = formatWatchEval(ev);
+      }).catch((err) => {
+        if (!signal.aborted) {
+          watchTestLine.classList.add('bad');
+          watchTestLine.textContent = errText(err);
+        }
+      });
+    });
+
     const testBar = ui.rowbar();
     testBar.style.marginBottom = '0';
-    testBar.append(testBtn, testResultLine);
-    testSheet.body.append(testBar);
+    testBar.append(testBtn, watchTestBtn, testResultLine);
+    testSheet.body.append(testBar, watchTestLine);
 
     const ledgerSheet = ui.sheet({
       title: t.proLedgerLabel,
@@ -491,7 +579,14 @@ export const proactivePanel: WebUiPanel = {
       intenseThresholdRow.inp,
       gameMultRow.inp,
       gameMinRow.inp,
+      decisionWatchSw.input,
+      minSilenceRow.inp,
+      pollSecRow.inp,
+      budgetRow.inp,
+      sensSelect,
+      deltaRow.inp,
       testBtn,
+      watchTestBtn,
     ];
     const setHydratedControlsEnabled = (enabled: boolean) => {
       for (const el of hydratedControls) el.disabled = !enabled;
@@ -668,12 +763,32 @@ export const proactivePanel: WebUiPanel = {
       aiSceneSw.setChecked(c.aiSceneClassifierEnabled);
       greetSw.setChecked(c.startupGreeting);
       breakSw.setChecked(c.breakReminder);
+      decisionWatchSw.setChecked(Boolean(c.decisionWatchEnabled));
+      sensSelect.value = c.decisionSensitivity ?? 'balanced';
+
+      const bud = st.decisionBudget;
+      if (bud) {
+        const limitLabel = bud.limit > 0 ? String(bud.limit) : (isZh ? '不限' : '∞');
+        decisionBudgetPill.textContent = `${bud.usedLastHour} / ${limitLabel}${isZh ? ' 次' : ''}`;
+        decisionBudgetPill.className = `pill ${bud.ready ? 'on' : 'off'}`;
+      }
+      if (st.lastDecisionEval) {
+        decisionEvalNote.hidden = false;
+        decisionEvalNote.textContent = formatWatchEval(st.lastDecisionEval);
+      } else {
+        decisionEvalNote.hidden = true;
+        decisionEvalNote.textContent = '';
+      }
 
       // Conditional visibility: hide dependent rows whenever their prerequisite capability or toggle is off
       const on = c.enabled;
       const sceneOn = on && c.sceneAwareEnabled;
       const gameOn = sceneOn && c.gameCompanionEnabled;
+      const watchOn = on && Boolean(c.decisionWatchEnabled);
       privacyNote.hidden = !effectivePrivacy;
+      decisionWatchRow.hidden = !on;
+      watchSheet.el.hidden = !watchOn;
+      syncWatchSlotVisibility();
       sceneAwareRow.hidden = !on;
       gameCompRow.hidden = !sceneOn;
       attachVisualRow.hidden = !(gameOn && st.visionAvailable === true && !effectivePrivacy);
@@ -716,6 +831,10 @@ export const proactivePanel: WebUiPanel = {
       setNum(intenseThresholdRow.inp, c.intenseThresholdPct);
       setNum(gameMultRow.inp, c.gameCooldownMultiplier);
       setNum(gameMinRow.inp, c.gameMinIntervalMinutes);
+      setNum(minSilenceRow.inp, c.decisionMinSilenceSeconds ?? 30);
+      setNum(pollSecRow.inp, c.decisionPollSeconds ?? 10);
+      setNum(budgetRow.inp, c.decisionHourlyBudget ?? 240);
+      setNum(deltaRow.inp, c.decisionVisualDeltaThreshold ?? 0.06);
 
       const sc = st.currentScene;
       if (!syncErrored) {

@@ -833,6 +833,8 @@ export async function main(): Promise<void> {
     },
     focusBus,
     isVisionAvailable: () => isEnvVisible() && environmentWorld!.service.isVisionAvailable(),
+    sampleVisualPulse: (nowMs) => (isEnvVisible() ? environmentWorld!.sampleProactivePulseFrames(nowMs) : Promise.resolve(null)),
+    readRecentDialogue,
     captureProactiveVisual: async () => (
       isEnvVisible() ? environmentWorld!.captureDirectProactiveVisual() : null
     ),

@@ -74,6 +74,14 @@ const SCENARIO_SPECS: Readonly<Record<ProactiveCandidate['kind'], ProactiveScena
     title: { zh: '场景：状态转折', en: 'Scenario: State transition' },
     description: { zh: '触发状态转折搭话时随事件附带的行为提示。', en: 'Guidance appended to state transition events.' },
   },
+  visual_watch: {
+    tag: '实时注视',
+    key: 'proactive.prompt.visualWatch',
+    filename: 'visual-watch.md',
+    defaultPath: fileURLToPath(new URL('./prompts/proactive/visual-watch.md', import.meta.url)),
+    title: { zh: '场景：实时注视', en: 'Scenario: Visual watch' },
+    description: { zh: '实时注视检测到值得开口的画面瞬间时随事件附带的行为提示。', en: 'Guidance appended to real-time visual watch events.' },
+  },
   gentle_checkin: {
     tag: '日常陪伴',
     key: 'proactive.prompt.checkin',
@@ -89,6 +97,7 @@ const SCENARIO_KINDS: readonly ProactiveCandidate['kind'][] = [
   'break_reminder',
   'game_companion',
   'desktop_transition',
+  'visual_watch',
   'gentle_checkin',
 ];
 
@@ -116,6 +125,8 @@ export interface ProactiveWorldAssembly {
   canDeliverProactive?: () => boolean;
   focusBus?: FocusSignalBus;
   isVisionAvailable?: () => boolean;
+  sampleVisualPulse?: (nowMs: number) => Promise<{ frames: Array<{ at: number; jpegBase64: string; width: number; height: number }>; visualDelta: number } | null>;
+  readRecentDialogue?: (limit: number) => string[];
   captureProactiveVisual?: () => Promise<{ text: string; blobs: BlobInput[] } | null>;
   legacyAttachVisual?: boolean;
   reloadPrefix?: () => Promise<void>;
@@ -132,6 +143,9 @@ export class ProactiveWorld implements World {
   private running = false;
   private loopIdle = true;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private visualWatchTimer: ReturnType<typeof setInterval> | null = null;
+  private visualWatchIntervalMs = 0;
+  private pendingVisualAttachment: { text: string; blobs: BlobInput[] } | null = null;
   private runGen = 0;
   private tickSeq = 0;
   private nextTickAt: number | null = null;
@@ -160,6 +174,9 @@ export class ProactiveWorld implements World {
       getSystemIdleMs: a.getSystemIdleMs,
       isVoiceActive: a.isVoiceActive,
       isUserBusy: a.isUserBusy,
+      isVisionAvailable: a.isVisionAvailable,
+      sampleVisualPulse: a.sampleVisualPulse,
+      readRecentDialogue: a.readRecentDialogue,
       focusBus: a.focusBus,
       autoAttachFocusBus: false,
       canDeliver: () => this.loopIdle && (a.canDeliverProactive?.() ?? true),
@@ -169,6 +186,15 @@ export class ProactiveWorld implements World {
         if (this.a.guardrails.isPrivacyMode()) return false;
         if (!isForce && (!this.proactive.getConfig().enabled || this.a.guardrails.isQuietHours())) return false;
         if (this.a.canDeliverProactive && !this.a.canDeliverProactive()) return false;
+        this.pendingVisualAttachment = payload.preCapturedVisual ? {
+          text: payload.preCapturedVisual.text,
+          blobs: payload.preCapturedVisual.blobs.map((b) => ({
+            bytes: b.bytes,
+            mime: b.mime,
+            name: b.name,
+            fallbackText: b.fallbackText,
+          })),
+        } : null;
         this.host.pushDeferred({
           type: PROACTIVE_EVENT_TYPE,
           origin: 'internal',
@@ -182,6 +208,7 @@ export class ProactiveWorld implements World {
               || (this.a.canDeliverProactive && !this.a.canDeliverProactive());
             if (blocked) {
               // Release pendingDelivery immediately so suppressed events never stall proactive for 5m + 10m backoff.
+              this.pendingVisualAttachment = null;
               this.proactive.abortPendingDelivery(0);
               return null;
             }
@@ -282,6 +309,7 @@ export class ProactiveWorld implements World {
         if (method === 'save') {
           const prevKey = this.prefixPolicyKey();
           await this.proactive.saveConfig((args[0] ?? {}) as Partial<ProactiveConfig>);
+          this.syncVisualWatchTimer();
           const nextKey = this.prefixPolicyKey();
           if (nextKey !== prevKey) {
             this.lastPrefixPolicyKey = nextKey;
@@ -290,11 +318,14 @@ export class ProactiveWorld implements World {
           return statusView();
         }
         if (method === 'triggerNow') return this.proactive.maybeTrigger({ force: true });
+        if (method === 'testVisualWatch') return this.proactive.evaluateVisualWatchPulse({ dryRun: true });
         if (method === 'modelSlots') return this.a.modelSlots?.get() ?? null;
         if (method === 'bindModelSlot') {
           if (!this.a.modelSlots) throw new Error('模型槽位未就绪');
           const arg = (args[0] ?? {}) as { slot?: string; profileId?: string | null };
-          return this.a.modelSlots.bind(String(arg.slot ?? '') as ModelSlotId, typeof arg.profileId === 'string' ? arg.profileId : null);
+          const out = await this.a.modelSlots.bind(String(arg.slot ?? '') as ModelSlotId, typeof arg.profileId === 'string' ? arg.profileId : null);
+          this.syncVisualWatchTimer();
+          return out;
         }
         throw new Error(`no method ${method}`);
       },
@@ -331,6 +362,7 @@ export class ProactiveWorld implements World {
 
     if (sawUserInteraction) {
       this.proactive.noteUserEngagement();
+      this.pendingVisualAttachment = null;
       if (sawProactive || this.activeProactiveBatch) {
         this.activeProactiveBatch = sawProactive ? { spoken: false, mixedWithUser: true, kind: proactiveKind, force: proactiveForced } : null;
         this.proactive.abortPendingDelivery();
@@ -343,7 +375,13 @@ export class ProactiveWorld implements World {
       this.activeProactiveBatch = { spoken: false, mixedWithUser: false, kind, force: proactiveForced };
       const cfg = this.proactive.getConfig();
       const privacy = this.a.guardrails.isPrivacyMode();
-      if (kind === 'game_companion' && cfg.attachVisual && !privacy && this.a.captureProactiveVisual) {
+      if (kind === 'visual_watch' && this.pendingVisualAttachment) {
+        const handoff = this.pendingVisualAttachment;
+        this.pendingVisualAttachment = null;
+        if (!privacy && handoff.blobs.length > 0 && (!this.a.canDeliverProactive || this.a.canDeliverProactive())) {
+          injectInternal(handoff.text, 'proactive_visual', handoff.blobs);
+        }
+      } else if (kind === 'game_companion' && cfg.attachVisual && !privacy && this.a.captureProactiveVisual) {
         try {
           const captured = await this.a.captureProactiveVisual();
           const afterCfg = this.proactive.getConfig();
@@ -394,10 +432,34 @@ export class ProactiveWorld implements World {
   }
 
   onBatchOrTurnEnded(): void {
+    this.pendingVisualAttachment = null;
     if (this.activeProactiveBatch && !this.activeProactiveBatch.spoken) {
       this.proactive.abortPendingDelivery();
     }
     this.activeProactiveBatch = null;
+  }
+
+  private syncVisualWatchTimer(): void {
+    const cfg = this.proactive.getConfig();
+    const shouldRun = this.running && cfg.enabled && cfg.decisionWatchEnabled;
+    const intervalMs = Math.max(5_000, cfg.decisionPollSeconds * 1000);
+    if (!shouldRun) {
+      if (this.visualWatchTimer) clearInterval(this.visualWatchTimer);
+      this.visualWatchTimer = null;
+      this.visualWatchIntervalMs = 0;
+      return;
+    }
+    if (this.visualWatchTimer && this.visualWatchIntervalMs === intervalMs) return;
+    if (this.visualWatchTimer) clearInterval(this.visualWatchTimer);
+    this.visualWatchIntervalMs = intervalMs;
+    const gen = this.runGen;
+    this.visualWatchTimer = setInterval(() => {
+      if (!this.running || gen !== this.runGen) return;
+      void this.proactive.evaluateVisualWatchPulse().catch((err) => {
+        console.warn('[proactive] visual watch pulse failed:', err instanceof Error ? err.message : String(err));
+      });
+    }, intervalMs);
+    this.visualWatchTimer.unref?.();
   }
 
   /** Receives high-signal desktop state transitions from optional `world:environment`. */
@@ -438,6 +500,7 @@ export class ProactiveWorld implements World {
       });
     }, PROACTIVE_TICK_MS);
     this.timer.unref();
+    this.syncVisualWatchTimer();
   }
 
   async stop(): Promise<void> {
@@ -445,11 +508,15 @@ export class ProactiveWorld implements World {
     this.loopIdle = true;
     this.runGen += 1;
     this.activeProactiveBatch = null;
+    this.pendingVisualAttachment = null;
     this.nextTickAt = null;
     this.lastTick = null;
     this.a.onActiveChange?.(null);
     if (this.timer) clearInterval(this.timer);
     this.timer = null;
+    if (this.visualWatchTimer) clearInterval(this.visualWatchTimer);
+    this.visualWatchTimer = null;
+    this.visualWatchIntervalMs = 0;
     this.host = null;
     this.proactive.dispose();
     await this.proactive.flush();

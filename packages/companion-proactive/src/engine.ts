@@ -77,6 +77,18 @@ export interface ProactiveConfig {
   aiSceneClassifierEnabled: boolean;
   /** Allow desktop state transitions (focus ended, game ended, return from away, late night) to trigger natural check-ins. */
   transitionTriggersEnabled: boolean;
+  /** Enable Decision-driven continuous visual watch mode (replaces blind casual/game timer polling while active). */
+  decisionWatchEnabled: boolean;
+  /** Minimum silent window (seconds) after last chat/outreach before calling Decisions (5–600). */
+  decisionMinSilenceSeconds: number;
+  /** Local low-res frame polling interval in seconds (5–60). */
+  decisionPollSeconds: number;
+  /** Sliding 60-minute cap on Decisions API calls (0–1000; 0 = unlimited). */
+  decisionHourlyBudget: number;
+  /** Overall dynamic threshold sensitivity for visual watch outreach. */
+  decisionSensitivity: 'quiet' | 'balanced' | 'lively';
+  /** Minimum normalized 16x9 luma delta (0.01–0.30) treated as a significant visual change. */
+  decisionVisualDeltaThreshold: number;
 }
 
 export function defaultProactiveConfig(): ProactiveConfig {
@@ -103,6 +115,12 @@ export function defaultProactiveConfig(): ProactiveConfig {
     intenseThresholdPct: 75,
     aiSceneClassifierEnabled: false,
     transitionTriggersEnabled: true,
+    decisionWatchEnabled: false,
+    decisionMinSilenceSeconds: 30,
+    decisionPollSeconds: 10,
+    decisionHourlyBudget: 240,
+    decisionSensitivity: 'balanced',
+    decisionVisualDeltaThreshold: 0.06,
   };
 }
 
@@ -162,13 +180,51 @@ export interface ProactiveOutcome {
   scene?: ActivityScene;
 }
 
+export interface VisualWatchFrame {
+  at: number;
+  jpegBase64: string;
+  width: number;
+  height: number;
+}
+
+export interface VisualWatchBlob {
+  bytes: Uint8Array;
+  mime: string;
+  name: string;
+  fallbackText: string;
+}
+
+export interface VisualWatchEvalSnapshot {
+  at: string;
+  triggered: boolean;
+  reason: string;
+  visualDelta: number;
+  momentValue?: number;
+  interruptCost?: number;
+  speakProb?: number;
+  speakConfidence?: number;
+  netScore?: number;
+  threshold?: number;
+  dryRun?: boolean;
+}
+
+export interface ProactiveDecisionBudgetSnapshot {
+  usedLastHour: number;
+  limit: number;
+  ready: boolean;
+  slotBound: boolean;
+  visionAvailable: boolean;
+}
+
 export interface ProactiveCandidate {
-  kind: 'startup_greeting' | 'break_reminder' | 'gentle_checkin' | 'game_companion' | 'desktop_transition';
+  kind: 'startup_greeting' | 'break_reminder' | 'gentle_checkin' | 'game_companion' | 'desktop_transition' | 'visual_watch';
   topicKey: string;
   /** Topic cooldown used consistently by BOTH `selectCandidate` and Hard Gate 2 (`undefined` = ledger 12h default). */
   topicCooldownMs?: number;
   angle?: string;
   contextHint: string;
+  /** Exact triggering frames captured when `visual_watch` fired (avoids re-capture mismatch). */
+  preCapturedVisual?: { text: string; blobs: VisualWatchBlob[] };
 }
 
 export type DeliverResult = boolean | 'queued';
@@ -182,6 +238,8 @@ export interface ProactiveDeliveryPayload {
   angle?: string;
   /** True for manual `maybeTrigger({ force: true })` test triggers (bypasses `enabled` & quiet hours). */
   force?: boolean;
+  /** Pre-captured visual attachment handed verbatim by `visual_watch`. */
+  preCapturedVisual?: { text: string; blobs: VisualWatchBlob[] };
 }
 
 export interface ProactiveEngineDeps {
@@ -224,6 +282,12 @@ export interface ProactiveEngineDeps {
   now?: () => number;
   /** Optional PRNG returning [0, 1) for deterministic tests (defaults to `Math.random`). */
   random?: () => number;
+  /** Optional check returning true when screen vision is available for visual watch sampling. */
+  isVisionAvailable?: () => boolean;
+  /** Optional RAM-only pulse frame sampler wired from `world:environment`. */
+  sampleVisualPulse?: (nowMs: number) => Promise<{ frames: VisualWatchFrame[]; visualDelta: number } | null>;
+  /** Optional rolling recent dialogue lines (e.g. last 3–5 turns). */
+  readRecentDialogue?: (limit: number) => string[];
 }
 
 const GREETING_ANGLES = ['warm_hello', 'day_curiosity', 'gentle_checkin', 'light_mood'] as const;
@@ -278,6 +342,12 @@ export class ProactiveEngine {
   /** Per-topic cooldown after anti-repeat rejection so a rejected topic doesn't starve or burn tokens. */
   private readonly rejectedUntilByTopic = new Map<string, number>();
   private pendingDelivery: { candidate: ProactiveCandidate; contextHint: string; queuedAt: number; confirmed?: boolean } | null = null;
+  private decisionCallTimestamps: number[] = [];
+  private lastDecisionEval: VisualWatchEvalSnapshot | null = null;
+  private lastWatchWindowKey = '';
+  private lastWatchIntensity: InputActivitySnapshot['intensity'] | null = null;
+  private staticPollsSinceDecision = 0;
+  private visualWatchInFlight = false;
 
   constructor(private readonly deps: ProactiveEngineDeps) {
     mkdirSync(deps.dir, { recursive: true });
@@ -354,6 +424,14 @@ export class ProactiveEngine {
       gameMinIntervalMinutes: clampInt(patch.gameMinIntervalMinutes, 2, 60, base.gameMinIntervalMinutes),
       intensityWindowSeconds: clampInt(patch.intensityWindowSeconds, 10, 120, base.intensityWindowSeconds),
       intenseThresholdPct: clampInt(patch.intenseThresholdPct, 35, 95, base.intenseThresholdPct),
+      ...(typeof patch.decisionWatchEnabled === 'boolean' ? { decisionWatchEnabled: patch.decisionWatchEnabled } : {}),
+      decisionMinSilenceSeconds: clampInt(patch.decisionMinSilenceSeconds, 5, 600, base.decisionMinSilenceSeconds),
+      decisionPollSeconds: clampInt(patch.decisionPollSeconds, 5, 60, base.decisionPollSeconds),
+      decisionHourlyBudget: clampInt(patch.decisionHourlyBudget, 0, 1000, base.decisionHourlyBudget),
+      decisionSensitivity: patch.decisionSensitivity === 'quiet' || patch.decisionSensitivity === 'balanced' || patch.decisionSensitivity === 'lively'
+        ? patch.decisionSensitivity
+        : base.decisionSensitivity,
+      decisionVisualDeltaThreshold: clampFloat(patch.decisionVisualDeltaThreshold, 0.01, 0.3, base.decisionVisualDeltaThreshold),
     };
   }
 
@@ -757,6 +835,237 @@ export class ProactiveEngine {
     return { ...base, kind: 'ready', remainingMs: 0 };
   }
 
+  private pruneDecisionBudget(nowMs: number): void {
+    const cutoff = nowMs - 3_600_000;
+    this.decisionCallTimestamps = this.decisionCallTimestamps.filter((ts) => ts >= cutoff);
+  }
+
+  /** True when Decision-driven visual watch is enabled, bound, and backed by screen vision. */
+  isVisualWatchReady(): boolean {
+    if (!this.config.decisionWatchEnabled) return false;
+    const slotBound = this.deps.client.hasSlot('proactive.watch');
+    const visionOk = this.deps.isVisionAvailable?.() === true && Boolean(this.deps.sampleVisualPulse);
+    return slotBound && visionOk;
+  }
+
+  getDecisionBudgetStatus(nowMs = this.now()): ProactiveDecisionBudgetSnapshot {
+    this.pruneDecisionBudget(nowMs);
+    return {
+      usedLastHour: this.decisionCallTimestamps.length,
+      limit: this.config.decisionHourlyBudget,
+      ready: this.isVisualWatchReady(),
+      slotBound: this.deps.client.hasSlot('proactive.watch'),
+      visionAvailable: this.deps.isVisionAvailable?.() === true,
+    };
+  }
+
+  /**
+   * Runs one local-delta + Decisions real-time visual watch pulse.
+   * When `dryRun` is true, returns the full evaluation snapshot without delivering or burning budget.
+   */
+  async evaluateVisualWatchPulse(opts: { force?: boolean; dryRun?: boolean; signal?: AbortSignal } = {}): Promise<VisualWatchEvalSnapshot> {
+    const force = opts.force === true;
+    const dryRun = opts.dryRun === true;
+    const record = (snap: VisualWatchEvalSnapshot): VisualWatchEvalSnapshot => {
+      this.lastDecisionEval = snap;
+      return snap;
+    };
+    const nowMs = this.now();
+    const at = new Date(nowMs).toISOString();
+
+    if (!force && !dryRun) {
+      if (!this.config.enabled || !this.config.decisionWatchEnabled) {
+        return record({ at, triggered: false, reason: 'disabled', visualDelta: 0 });
+      }
+      if (this.isPrivacyActive() || this.isQuietHoursNow(nowMs)) {
+        return record({ at, triggered: false, reason: this.isPrivacyActive() ? 'privacy' : 'quiet_hours', visualDelta: 0 });
+      }
+      if (this.deps.isVoiceActive?.()) {
+        return record({ at, triggered: false, reason: 'voice_active', visualDelta: 0 });
+      }
+      if (this.inFlight || this.hasPendingDelivery() || this.visualWatchInFlight) {
+        return record({ at, triggered: false, reason: 'in_flight', visualDelta: 0 });
+      }
+      if (nowMs < this.nextAttemptAt) {
+        return record({ at, triggered: false, reason: 'backoff', visualDelta: 0 });
+      }
+      const sinceLast = nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt);
+      if (sinceLast < this.config.decisionMinSilenceSeconds * 1000) {
+        return record({ at, triggered: false, reason: 'min_silence', visualDelta: 0 });
+      }
+      if (this.deps.canDeliver && !this.deps.canDeliver()) {
+        return record({ at, triggered: false, reason: 'delivery_unavailable', visualDelta: 0 });
+      }
+    }
+
+    if (!this.deps.client.hasSlot('proactive.watch')) {
+      return record({ at, triggered: false, reason: 'no_decision_model', visualDelta: 0, dryRun });
+    }
+    if (!this.deps.sampleVisualPulse || (this.deps.isVisionAvailable && !this.deps.isVisionAvailable())) {
+      return record({ at, triggered: false, reason: 'vision_unavailable', visualDelta: 0, dryRun });
+    }
+
+    this.pruneDecisionBudget(nowMs);
+    if (!dryRun && this.config.decisionHourlyBudget > 0 && this.decisionCallTimestamps.length >= this.config.decisionHourlyBudget) {
+      return record({ at, triggered: false, reason: 'budget_exhausted', visualDelta: 0 });
+    }
+
+    const windowInfo = this.readWindowInfo();
+    const inputSnap = this.readInputSnapshot();
+    const afk = this.effectiveAfkPolicy();
+    const scene = classifyScene({
+      windowInfo,
+      input: inputSnap,
+      afkDeferEnabled: afk.afkDeferEnabled,
+      afkMinutes: afk.afkMinutes,
+      privacyMode: this.isPrivacyActive(),
+      rules: this.effectiveSceneRules(),
+      focusLock: this.focusBus.getActiveLock(nowMs),
+      aiCache: this.aiSceneCache,
+      nowMs,
+    });
+    if (!force && !dryRun && afk.afkDeferEnabled && scene.scene === 'away') {
+      return record({ at, triggered: false, reason: 'user_away', visualDelta: 0 });
+    }
+
+    this.visualWatchInFlight = true;
+    const expectedSeq = this.engagementSeq;
+    try {
+      const sampled = await this.deps.sampleVisualPulse(nowMs);
+      if (!sampled || sampled.frames.length === 0) {
+        return record({ at, triggered: false, reason: 'sample_unavailable', visualDelta: 0, dryRun });
+      }
+      const winKey = `${windowInfo.processName ?? ''}|${windowInfo.title ?? ''}`;
+      const winChanged = this.lastWatchWindowKey !== '' && winKey !== this.lastWatchWindowKey;
+      const intensityDropped = this.lastWatchIntensity === 'intense' && inputSnap.intensity !== 'intense';
+      this.lastWatchWindowKey = winKey;
+      this.lastWatchIntensity = inputSnap.intensity;
+
+      const deltaHit = sampled.visualDelta >= this.config.decisionVisualDeltaThreshold;
+      const sparseHit = this.staticPollsSinceDecision >= 2;
+      if (!force && !dryRun && !deltaHit && !winChanged && !intensityDropped && !sparseHit) {
+        this.staticPollsSinceDecision += 1;
+        return record({ at, triggered: false, reason: 'static_screen', visualDelta: Math.round(sampled.visualDelta * 1000) / 1000 });
+      }
+      this.staticPollsSinceDecision = 0;
+
+      if (!dryRun) this.decisionCallTimestamps.push(this.now());
+
+      const sinceLastSec = Math.max(0, Math.round((nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt)) / 1000));
+      const recent = this.deps.readRecentDialogue?.(5) ?? [];
+      const contextLines = [
+        `Foreground window: ${windowInfo.processName ?? 'unknown'}${windowInfo.title ? ` — ${windowInfo.title}` : ''}`,
+        `Scene: ${scene.scene}, input intensity: ${inputSnap.intensity}, fullscreen: ${windowInfo.fullscreen ? 'yes' : 'no'}`,
+        `Seconds since last chat or proactive speech: ${sinceLastSec}s`,
+        `Consecutive unanswered proactive messages: ${this.unansweredStreak}`,
+        `Visual change delta (0..1): ${sampled.visualDelta.toFixed(3)}`,
+        recent.length > 0 ? `Recent dialogue:\n${recent.join('\n')}` : 'Recent dialogue: (none)',
+      ].join('\n');
+
+      const framesForCall = sampled.frames.slice(-3);
+      const decided = await this.deps.client.decide({
+        slot: 'proactive.watch',
+        input: [
+          { type: 'text', text: contextLines },
+          ...framesForCall.map((f) => ({ type: 'image' as const, dataBase64: f.jpegBase64, mimeType: 'image/jpeg' })),
+        ],
+        questions: {
+          moment_value: {
+            type: 'score',
+            instructions: 'How interesting or worth briefly commenting on is what just happened across these frames (1=nothing notable/static, 3=mildly interesting, 5=highlight/fail/surprise/funny/big change)?',
+            criteria: ['1 - Boring or static', '2 - Routine', '3 - Mildly interesting', '4 - Notable event', '5 - Exciting highlight or surprise'],
+          },
+          interrupt_cost: {
+            type: 'score',
+            instructions: 'How intrusive would a short casual remark from a desk companion be right now (1=loading/lobby/idle/great moment, 5=intense combat/rapid typing/meeting)?',
+            criteria: ['1 - Great moment', '2 - Low interruption', '3 - Moderate', '4 - Busy', '5 - Do not interrupt'],
+          },
+          speak_now: {
+            type: 'noul',
+            instructions: 'As a warm friend sitting beside the user watching their screen, would you naturally make a brief comment right now?',
+          },
+        },
+        timeoutMs: 6_000,
+        signal: opts.signal,
+      });
+      if (!decided) {
+        return record({ at, triggered: false, reason: 'decision_failed', visualDelta: Math.round(sampled.visualDelta * 1000) / 1000, dryRun });
+      }
+
+      const mvAns = decided.answers.moment_value;
+      const icAns = decided.answers.interrupt_cost;
+      const snAns = decided.answers.speak_now;
+      const momentValue = mvAns?.type === 'score' ? mvAns.score : 1;
+      const interruptCost = icAns?.type === 'score' ? icAns.score : 3;
+      const speakProb = snAns?.type === 'noul' ? snAns.probability : 0;
+      const speakConfidence = snAns?.type === 'noul' ? snAns.confidence : 0;
+
+      const netScore = (momentValue - 1) * 0.25 - (interruptCost - 1) * 0.14 + speakProb * 0.45;
+      const sensBase = this.config.decisionSensitivity === 'quiet'
+        ? 0.72
+        : this.config.decisionSensitivity === 'lively'
+          ? 0.36
+          : 0.54;
+      const earlyBoost = 0.42 * Math.exp(-sinceLastSec / 600);
+      const streakPenalty = Math.min(0.45, this.unansweredStreak * 0.12);
+      const threshold = sensBase + earlyBoost + streakPenalty;
+
+      const peakBusy = interruptCost >= 4.2 && momentValue < 4.5;
+      const passed = !peakBusy && speakProb >= 0.45 && speakConfidence >= 0.45 && netScore >= threshold;
+
+      const snap: VisualWatchEvalSnapshot = {
+        at,
+        triggered: passed,
+        reason: passed ? 'passed' : peakBusy ? 'high_interrupt_cost' : 'below_threshold',
+        visualDelta: Math.round(sampled.visualDelta * 1000) / 1000,
+        momentValue: Math.round(momentValue * 100) / 100,
+        interruptCost: Math.round(interruptCost * 100) / 100,
+        speakProb: Math.round(speakProb * 100) / 100,
+        speakConfidence: Math.round(speakConfidence * 100) / 100,
+        netScore: Math.round(netScore * 100) / 100,
+        threshold: Math.round(threshold * 100) / 100,
+        dryRun,
+      };
+      record(snap);
+
+      if (!passed || dryRun) return snap;
+      if (opts.signal?.aborted || this.engagementSeq !== expectedSeq || this.isPrivacyActive() || (!force && this.isQuietHoursNow(this.now()))) {
+        return record({ ...snap, triggered: false, reason: 'preempted_or_blocked' });
+      }
+      if (this.inFlight || this.hasPendingDelivery()) {
+        return record({ ...snap, triggered: false, reason: 'in_flight' });
+      }
+
+      const blobs: VisualWatchBlob[] = framesForCall.map((f, i) => ({
+        bytes: Buffer.from(f.jpegBase64, 'base64'),
+        mime: 'image/jpeg',
+        name: `watch_${i + 1}.jpg`,
+        fallbackText: `注视帧 ${i + 1}`,
+      }));
+      const candidate: ProactiveCandidate = {
+        kind: 'visual_watch',
+        topicKey: `visual:${nowMs}`,
+        topicCooldownMs: 0,
+        contextHint: [
+          `前台：${windowInfo.title || windowInfo.processName || '桌面'}`,
+          `沉默时长：${sinceLastSec} 秒`,
+          `注视评分：看点 ${momentValue.toFixed(1)}/5，打扰度 ${interruptCost.toFixed(1)}/5`,
+        ].join(' · '),
+        preCapturedVisual: {
+          text: `[实时注视画面] 已附带触发判断时的连续 ${blobs.length} 帧低清画面。`,
+          blobs,
+        },
+      };
+      const outcome = await this.runCandidateDelivery(candidate, scene, expectedSeq, force);
+      if (!outcome.ok) {
+        return record({ ...snap, triggered: false, reason: outcome.reasonCode });
+      }
+      return snap;
+    } finally {
+      this.visualWatchInFlight = false;
+    }
+  }
+
   getStatus(): {
     config: ProactiveConfig;
     unansweredStreak: number;
@@ -764,6 +1073,8 @@ export class ProactiveEngine {
     countdown: ProactiveCountdownSnapshot;
     currentScene: SceneAssessment;
     recentOutreach: ReturnType<AntiRepeatLedger['getRecent']>;
+    decisionBudget: ProactiveDecisionBudgetSnapshot;
+    lastDecisionEval: VisualWatchEvalSnapshot | null;
   } {
     const nowMs = this.now();
     const windowInfo = this.readWindowInfo();
@@ -788,6 +1099,8 @@ export class ProactiveEngine {
       countdown,
       currentScene,
       recentOutreach: this.ledger.getRecent(10),
+      decisionBudget: this.getDecisionBudgetStatus(nowMs),
+      lastDecisionEval: this.lastDecisionEval ? { ...this.lastDecisionEval } : null,
     };
   }
 
@@ -870,7 +1183,10 @@ export class ProactiveEngine {
       }
     }
 
-    // 3.5 Game / Entertainment Companion Check-in (verifiable sensor signals only; zero speculative narration)
+    // 3.5 Game / Entertainment Companion Check-in (suppressed while real-time visual watch is active)
+    if (!force && this.isVisualWatchReady()) {
+      return null;
+    }
     if (
       this.config.sceneAwareEnabled
       && this.config.gameCompanionEnabled
@@ -964,6 +1280,7 @@ export class ProactiveEngine {
           scene,
           ...(candidate.angle ? { angle: candidate.angle } : {}),
           ...(force ? { force: true } : {}),
+          ...(candidate.preCapturedVisual ? { preCapturedVisual: candidate.preCapturedVisual } : {}),
         });
       } catch (err) {
         if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
