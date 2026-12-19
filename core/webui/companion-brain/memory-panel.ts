@@ -87,6 +87,7 @@ export const memoryPanel: WebUiPanel = {
     overviewHead.after(overviewDesc);
 
     let snap: MemorySnapshotView | null = null;
+    let hydrated = false;
     let lastSnapDigest = '';
     let inFlightActions = 0;
     let opSeq = 0;
@@ -124,6 +125,8 @@ export const memoryPanel: WebUiPanel = {
         );
         if (signal.aborted) return false;
         if (seq === opSeq) {
+          syncErrLine.hidden = true;
+          syncErrLine.textContent = '';
           actionOpts?.onBeforeApply?.();
           applySnapshot(next, true, actionOpts);
         }
@@ -131,6 +134,8 @@ export const memoryPanel: WebUiPanel = {
       } catch (err) {
         if (!signal.aborted && seq === opSeq) {
           const msg = t.actionFailed(errText(err));
+          syncErrLine.hidden = false;
+          syncErrLine.textContent = msg;
           statusLine.classList.add('bad');
           statusLine.textContent = msg;
           ui.toast(msg, 'bad');
@@ -192,7 +197,9 @@ export const memoryPanel: WebUiPanel = {
     syncTabs();
 
     /* ==================== TAB 1: Browse Memory Layers ==================== */
-    const browseSheet = ui.sheet({ title: t.memTabBrowse });
+    const browseSheet = ui.sheet({ title: '' });
+    browseSheet.el.querySelector(':scope > h3')?.remove();
+    browseSheet.el.dataset.companionBrowse = 'true';
     const browseSubbar = ui.h('div', 'companion-subbar');
     const browseLayerBar = ui.segmented([
       { value: 'persona', label: t.memSubPersona },
@@ -372,6 +379,8 @@ export const memoryPanel: WebUiPanel = {
     const powerfulRow = row(t.memPowerfulLabel, memPowerful.el);
     const passiveRow = row(t.memPassiveLabel, memPassive.el);
     const maintRow = row(t.memMaintLabel, maintBar, timesNote);
+    powerfulRow.hidden = true;
+    passiveRow.hidden = true;
     settingsSheet.body.append(enabledRow, powerfulRow, passiveRow, maintRow);
     tabSettingsWrap.append(settingsSheet.el);
 
@@ -380,6 +389,7 @@ export const memoryPanel: WebUiPanel = {
       title: t.memTuningTitle,
       desc: t.memTuningDesc,
     });
+    tuningSheet.el.hidden = true;
     const makeTuningRow = (
       label: string,
       key: 'extractEveryUserTurns' | 'synthesisMinFacts' | 'passiveCooldownTurns',
@@ -413,8 +423,28 @@ export const memoryPanel: WebUiPanel = {
     const extractRow = makeTuningRow(t.memExtractLabel, 'extractEveryUserTurns', 1, 20, t.memExtractUnit, t.memExtractHint);
     const synthRow = makeTuningRow(t.memSynthLabel, 'synthesisMinFacts', 2, 30, t.memSynthUnit, t.memSynthHint);
     const passiveCoolRow = makeTuningRow(t.memPassiveCoolLabel, 'passiveCooldownTurns', 1, 20, t.memPassiveCoolUnit, t.memPassiveCoolHint);
+    passiveCoolRow.el.hidden = true;
     tuningSheet.body.append(extractRow.el, synthRow.el, passiveCoolRow.el);
     tabSettingsWrap.append(tuningSheet.el);
+
+    const hydratedControls: Array<{ disabled: boolean }> = [
+      memEnabled.input,
+      memPowerful.input,
+      memPassive.input,
+      runMaintBtn,
+      runIntroBtn,
+      pinCat,
+      pinLife,
+      pinInput,
+      pinAddBtn,
+      extractRow.inp,
+      synthRow.inp,
+      passiveCoolRow.inp,
+    ];
+    const setHydratedControlsEnabled = (enabled: boolean) => {
+      for (const el of hydratedControls) el.disabled = !enabled;
+    };
+    setHydratedControlsEnabled(false);
 
     wrap.append(
       overviewSheet.el,
@@ -803,6 +833,10 @@ export const memoryPanel: WebUiPanel = {
       if (!forceRender && digest === lastSnapDigest) return;
       lastSnapDigest = digest;
       snap = next;
+      if (!hydrated) {
+        hydrated = true;
+        setHydratedControlsEnabled(true);
+      }
       memEnabled.setChecked(next.config.enabled);
       memPowerful.setChecked(next.config.powerfulMemory);
       memPassive.setChecked(next.config.passiveTurnRecall);

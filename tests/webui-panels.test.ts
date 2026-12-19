@@ -1251,7 +1251,7 @@ describe('environment-client tabs, rules, and watches', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(enabledCheck.checked).toBe(false);
 
-    // Privacy mode disables testShotBtn
+      // Privacy mode disables testShotBtn
       const { root: privRoot } = mountPanel(environmentBundle.panels.environment, {
         language: 'zh',
         invoke: async () => sampleEnvironmentStatus({ guardrails: { privacyMode: true, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 } }),
@@ -1265,33 +1265,46 @@ describe('environment-client tabs, rules, and watches', () => {
     }
   });
 
-  it('hides dependent controls when parent switches are off and keeps clearSnapshots visible with leftover files', async () => {
+  it('hides dependent controls when parent switches are off, keeps clearSnapshots and recorderError visible, and clears stale test output', async () => {
     const savedPatches: Array<Record<string, unknown>> = [];
     const base = sampleEnvironmentStatus();
+    let current = {
+      ...base,
+      policy: { ...base.policy, enabled: false, watchesEnabled: false },
+      vision: {
+        ...base.vision,
+        recorderError: 'capture backend failed',
+        config: {
+          ...base.vision.config,
+          screenVisionEnabled: true,
+          rollingVideoEnabled: false,
+          snapshotArchiveEnabled: false,
+        },
+      },
+      snapshotArchive: { count: 3, totalBytes: 2 * 1024 * 1024 },
+    };
+
     const { root } = mountPanel(environmentBundle.panels.environment, {
       language: 'zh',
       invoke: async (method, args = []) => {
-        if (method === 'status') {
-          return {
-            ...base,
-            policy: { ...base.policy, enabled: false, watchesEnabled: false },
-            vision: {
-              ...base.vision,
-              recorderError: null,
-              config: {
-                ...base.vision.config,
-                screenVisionEnabled: true,
-                rollingVideoEnabled: false,
-                snapshotArchiveEnabled: false,
-              },
-            },
-            snapshotArchive: { count: 3, totalBytes: 2 * 1024 * 1024 },
-          };
-        }
+        if (method === 'status') return current;
         if (method === 'savePolicy') {
           const patch = (args[0] ?? {}) as Record<string, unknown>;
           savedPatches.push(patch);
-          return { ...base, policy: { ...base.policy, ...patch } };
+          current = { ...current, policy: { ...current.policy, ...patch } };
+          return current;
+        }
+        if (method === 'saveVision') {
+          const patch = (args[0] ?? {}) as Record<string, unknown>;
+          current = { ...current, vision: { ...current.vision, config: { ...current.vision.config, ...patch } } };
+          return current;
+        }
+        if (method === 'testClip') {
+          return { ok: true, mode: 'frames', durationSec: 5, videoBytes: 0, frameCount: 5 };
+        }
+        if (method === 'clearSnapshots') {
+          current = { ...current, snapshotArchive: { count: 0, totalBytes: 0 } };
+          return current;
         }
         throw new Error(`unexpected method ${method}`);
       },
@@ -1306,34 +1319,71 @@ describe('environment-client tabs, rules, and watches', () => {
       [...root.querySelectorAll<HTMLElement>('details.sheet.fold')].find(
         (d) => d.querySelector('summary')?.textContent?.includes(title),
       )!;
+    const findTab = (label: string) =>
+      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
 
     await vi.waitFor(() => expect(findRow(t.trackWindowsLabel).hidden).toBe(true));
     expect(findRow(t.trackBrowserLabel).hidden).toBe(true);
     expect(findRow(t.afkDeferLabel).hidden).toBe(true);
     expect(findFold(t.sensingAdvTitle).hidden).toBe(true);
 
-    // Vision tab: sensing-off notice shown, video controls hidden, leftover archive row stays visible
-    expect(root.textContent).toContain(t.visionSensingOffNote);
+    // Vision tab: sensing-off notice shown, recorderError keeps recorder row visible, leftover archive row stays visible
+    findTab(t.tabVision).click();
     const offNote = [...root.querySelectorAll<HTMLElement>('p.home-note.bad')].find(
       (p) => p.textContent === t.visionSensingOffNote,
     )!;
     expect(offNote.hidden).toBe(false);
-    expect(findRow(t.recorderStateLabel).hidden).toBe(true);
+    expect(findRow(t.recorderStateLabel).hidden).toBe(false);
     expect(findRow(t.videoDurationLabel).hidden).toBe(true);
     expect(findRow(t.snapshotIntervalLabel).hidden).toBe(true);
     expect(findRow(t.snapshotArchiveCountLabel).hidden).toBe(false);
     const testClipBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testClipBtn)!;
     expect(testClipBtn.hidden).toBe(true);
 
+    // Clearing leftover snapshots hides snapStatsRow when archive is disabled
+    const clearSnapsBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.clearSnapshotsBtn)!;
+    clearSnapsBtn.click();
+    await vi.waitFor(() => {
+      const confirmBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+        (b) => b.className.includes('primary') && b.closest('.modal, [role="dialog"]'),
+      );
+      expect(confirmBtn).toBeDefined();
+      confirmBtn!.click();
+    });
+    await vi.waitFor(() => expect(findRow(t.snapshotArchiveCountLabel).hidden).toBe(true));
+
+    // Re-enable sensing & video, run testClip, then disable video -> stale testResultLine clears
+    findTab(t.tabSensing).click();
+    const enabledCheck = findRow(t.enabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    enabledCheck.checked = true;
+    enabledCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(findRow(t.trackWindowsLabel).hidden).toBe(false));
+
+    findTab(t.tabVision).click();
+    const videoCheck = findRow(t.rollingVideoLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    videoCheck.checked = true;
+    videoCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(testClipBtn.hidden).toBe(false));
+    testClipBtn.click();
+    await vi.waitFor(() => expect(root.textContent).toContain(t.testClipFramesOk(5, 5)));
+    videoCheck.checked = false;
+    videoCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => {
+      expect(testClipBtn.hidden).toBe(true);
+      expect(root.textContent).not.toContain(t.testClipFramesOk(5, 5));
+    });
+
     // Watches tab: sub-toggles and advanced sheet hidden when watchesEnabled is false
+    findTab(t.tabLive).click();
     expect(findRow(t.selfWatchesLabel).hidden).toBe(true);
     expect(findRow(t.watchShotLabel).hidden).toBe(true);
     expect(findFold(t.watchesAdvTitle).hidden).toBe(true);
 
-    // Rules tab: sensitive patterns render as removable tag chips
+    // Rules tab: sensitive patterns render as removable tag chips via delegated listener
+    findTab(t.tabRules).click();
     const tagRemoveBtn = root.querySelector<HTMLButtonElement>('.companion-tag .companion-tag-x')!;
     expect(tagRemoveBtn).not.toBeNull();
     tagRemoveBtn.click();
-    await vi.waitFor(() => expect(savedPatches).toEqual([{ sensitivePatterns: [] }]));
+    await vi.waitFor(() => expect(savedPatches.some((p) => Array.isArray(p.sensitivePatterns) && p.sensitivePatterns.length === 0)).toBe(true));
   });
 });

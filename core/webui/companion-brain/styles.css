@@ -152,8 +152,11 @@
   font-weight: 600;
   color: var(--ink);
 }
-.companion-alert-sheet {
-  border-color: color-mix(in srgb, var(--warn) 45%, var(--border));
+.sheet.companion-alert-sheet {
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  border-radius: var(--radius-lg);
+  padding: 16px 18px;
+  background: color-mix(in srgb, var(--warn) 6%, transparent);
 }
 .companion-sheet-head[hidden],
 .companion-subbar[hidden],

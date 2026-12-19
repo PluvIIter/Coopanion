@@ -86,6 +86,7 @@ export const environmentPanel: WebUiPanel = {
     let syncInFlight = false;
     let syncSeq = 0;
     let activeTab: EnvTab = 'sensing';
+    let lastTestKind: 'shot' | 'clip' | null = null;
 
     const syncErrNote = ui.msgline('');
     syncErrNote.hidden = true;
@@ -225,6 +226,13 @@ export const environmentPanel: WebUiPanel = {
     const habitSumRow = row(t.habitSummaryLabel, habitSumSw.el, t.habitSummaryHint);
     const afkDeferRow = row(t.afkDeferLabel, afkDeferSw.el);
     const afkMinRow = row(t.afkMinutesLabel, afkMin.box);
+    trackWinRow.hidden = true;
+    trackBrowserRow.hidden = true;
+    fgInjRow.hidden = true;
+    touchVisRow.hidden = true;
+    habitSumRow.hidden = true;
+    afkDeferRow.hidden = true;
+    afkMinRow.hidden = true;
 
     sensingSheet.body.append(
       enabledRow,
@@ -239,6 +247,7 @@ export const environmentPanel: WebUiPanel = {
     tabSensingWrap.append(sensingSheet.el);
 
     const sensingAdvSheet = ui.foldSheet('env-sensing-advanced', { title: t.sensingAdvTitle });
+    sensingAdvSheet.el.hidden = true;
     sensingAdvSheet.body.append(
       row(t.minDwellLabel, minDwell.box),
       row(t.timelineWindowLabel, tlWindow.box),
@@ -288,6 +297,7 @@ export const environmentPanel: WebUiPanel = {
           () => ctx.invoke<{ ok: boolean; width?: number; height?: number; bytes: number; error?: string }>('testShot', []),
           [testShotBtn],
           (r) => {
+            lastTestKind = 'shot';
             testResultLine.hidden = false;
             testResultLine.textContent = r.ok
               ? t.testShotOk(r.width ?? 0, r.height ?? 0, Math.round(r.bytes / 1024))
@@ -303,6 +313,7 @@ export const environmentPanel: WebUiPanel = {
           () => ctx.invoke<{ ok: boolean; mode?: string; durationSec?: number; videoBytes: number; frameCount: number; error?: string }>('testClip', []),
           [testClipBtn],
           (r) => {
+            lastTestKind = 'clip';
             testResultLine.hidden = false;
             if (!r.ok) testResultLine.textContent = t.testFail(r.error ?? 'unknown');
             else if (r.mode === 'video') testResultLine.textContent = t.testClipVideoOk(r.durationSec ?? 0, Math.round(r.videoBytes / 1024));
@@ -322,6 +333,8 @@ export const environmentPanel: WebUiPanel = {
     const recorderStateRow = row(t.recorderStateLabel, recorderStateText);
     const snapStatsRow = row(t.snapshotArchiveCountLabel, snapStatsBar);
     const visionTestRow = row(t.visionTestLabel, visionTestBox);
+    recorderStateRow.hidden = true;
+    snapStatsRow.hidden = true;
 
     visionSheet.body.append(
       visionSensingOffNote,
@@ -335,11 +348,16 @@ export const environmentPanel: WebUiPanel = {
     tabVisionWrap.append(visionSheet.el);
 
     const visionAdvSheet = ui.foldSheet('env-vision-advanced', { title: t.visionAdvTitle });
+    visionAdvSheet.el.hidden = true;
     const jpgQualRow = row(t.jpegQualityLabel, jpgQual.box);
     const vidDurRow = row(t.videoDurationLabel, vidDur.box);
     const vidFpsRow = row(t.videoFpsLabel, vidFps.box);
     const snapIntervalRow = row(t.snapshotIntervalLabel, snapInterval.box);
     const snapMaxRow = row(t.snapshotMaxCountLabel, snapMax.box);
+    vidDurRow.hidden = true;
+    vidFpsRow.hidden = true;
+    snapIntervalRow.hidden = true;
+    snapMaxRow.hidden = true;
     visionAdvSheet.body.append(
       jpgQualRow,
       vidDurRow,
@@ -376,6 +394,8 @@ export const environmentPanel: WebUiPanel = {
     const watchesEnabledRow = row(t.watchesEnabledLabel, watchesEnabledSw.el);
     const selfWatchesRow = row(t.selfWatchesLabel, selfWatchesSw.el, t.selfWatchesHint);
     const watchShotRow = row(t.watchShotLabel, watchShotSw.el);
+    selfWatchesRow.hidden = true;
+    watchShotRow.hidden = true;
 
     const clearWatchesBtn = ui.button(t.clearWatchesBtn, {
       size: 'sm',
@@ -407,6 +427,7 @@ export const environmentPanel: WebUiPanel = {
     tabLiveWrap.append(watchesSheet.el);
 
     const watchesAdvSheet = ui.foldSheet('env-watches-advanced', { title: t.watchesAdvTitle });
+    watchesAdvSheet.el.hidden = true;
     watchesAdvSheet.body.append(
       row(t.maxWatchesLabel, maxWatches.box),
       row(t.maxPermanentWatchesLabel, maxPermWatches.box),
@@ -439,6 +460,17 @@ export const environmentPanel: WebUiPanel = {
     const sensAddBar = ui.rowbar();
     sensAddBar.append(sensInp, sensAddBtn);
     const sensList = ui.h('div', 'companion-chip-list');
+    sensList.addEventListener('click', (e) => {
+      const target = e.target as HTMLElement | null;
+      const btn = target?.closest<HTMLButtonElement>('.companion-tag-x');
+      if (!btn || btn.disabled || !lastStatus) return;
+      const kw = btn.dataset.pattern;
+      if (kw === undefined) return;
+      void callSavePolicy(
+        { sensitivePatterns: lastStatus.policy.sensitivePatterns.filter((x) => x !== kw) },
+        [btn],
+      );
+    }, { signal });
     sensitiveSheet.body.append(sensAddBar, sensList);
     tabRulesWrap.append(sensitiveSheet.el);
 
@@ -605,9 +637,19 @@ export const environmentPanel: WebUiPanel = {
         ? t.snapshotArchiveStats(archCount, ((arch?.totalBytes ?? 0) / (1024 * 1024)).toFixed(1))
         : t.snapshotArchiveEmpty;
       clearSnapsBtn.disabled = archCount === 0;
-      recorderStateRow.hidden = !v.config.rollingVideoEnabled && !v.recorderError;
+      recorderStateRow.hidden = !v.config.rollingVideoEnabled && !v.recorderError && !v.recorderRunning && !v.pausedReason;
       snapStatsRow.hidden = !v.config.snapshotArchiveEnabled && archCount === 0;
       testClipBtn.hidden = !v.config.rollingVideoEnabled;
+      if (
+        !p.enabled
+        || privacy
+        || (lastTestKind === 'clip' && !v.config.rollingVideoEnabled)
+        || (lastTestKind === 'shot' && !v.config.screenVisionEnabled)
+      ) {
+        lastTestKind = null;
+        testResultLine.hidden = true;
+        testResultLine.textContent = '';
+      }
       vidDurRow.hidden = !v.config.rollingVideoEnabled;
       vidFpsRow.hidden = !v.config.rollingVideoEnabled;
       snapIntervalRow.hidden = !v.config.snapshotArchiveEnabled;
@@ -628,11 +670,9 @@ export const environmentPanel: WebUiPanel = {
           const tag = ui.h('span', 'companion-tag');
           const rm = ui.h('button', 'companion-tag-x', '×');
           rm.type = 'button';
+          rm.dataset.pattern = kw;
           rm.setAttribute('aria-label', t.removeBtn);
           rm.title = t.removeBtn;
-          rm.addEventListener('click', () => {
-            void callSavePolicy({ sensitivePatterns: p.sensitivePatterns.filter((x) => x !== kw) }, [rm]);
-          }, { signal });
           tag.append(ui.h('span', null, kw), rm);
           return tag;
         })
