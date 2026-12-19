@@ -15,6 +15,11 @@ contextBridge.exposeInMainWorld('visionRecorder', {
     ipcRenderer.on('vision:capture-clip', handler);
     return () => ipcRenderer.removeListener('vision:capture-clip', handler);
   },
+  onBookmark: (cb) => {
+    const handler = (_ev, req) => cb(req);
+    ipcRenderer.on('vision:bookmark', handler);
+    return () => ipcRenderer.removeListener('vision:bookmark', handler);
+  },
   replyClip: (id, payload) => {
     ipcRenderer.send('vision:clip-reply', { ...payload, id });
   },

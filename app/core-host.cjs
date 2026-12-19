@@ -152,6 +152,8 @@ class CoreHost extends EventEmitter {
           const error = err instanceof Error ? err.message : String(err);
           if (this.child === child) this.safeSend(child, { type: 'companion:vision-clip', id: msg.id, ok: false, error });
         });
+      } else if (msg?.type === 'companion:vision-bookmark' && this.opts.vision) {
+        try { this.opts.vision.bookmark(msg); } catch { /* ignore */ }
       } else if (msg?.type === 'companion:tts-chunk' && this.opts.tts) {
         this.opts.tts.enqueueChunk(msg);
       } else if (msg?.type === 'companion:tts-stop' && this.opts.tts) {

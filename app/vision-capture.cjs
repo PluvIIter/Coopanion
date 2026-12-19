@@ -338,6 +338,12 @@ function createVisionCapture(opts = {}) {
           id,
           wantVideo: Boolean(reqOpts.wantVideo),
           maxFrames: Number(reqOpts.maxFrames) || 5,
+          ...(typeof reqOpts.targetEndAt === 'number' && Number.isFinite(reqOpts.targetEndAt)
+            ? { targetEndAt: reqOpts.targetEndAt }
+            : {}),
+          ...(typeof reqOpts.bookmarkId === 'string' && reqOpts.bookmarkId
+            ? { bookmarkId: reqOpts.bookmarkId }
+            : {}),
         });
       } catch (err) {
         clearTimeout(timer);
@@ -345,6 +351,21 @@ function createVisionCapture(opts = {}) {
         resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
       }
     });
+  }
+
+  function bookmark(reqOpts = {}) {
+    if (disposed || !win || win.isDestroyed() || !winReady || !lastConfig?.enabled) return false;
+    try {
+      win.webContents.send('vision:bookmark', {
+        action: reqOpts.action === 'clear' ? 'clear' : 'pin',
+        ...(typeof reqOpts.id === 'string' && reqOpts.id ? { id: reqOpts.id } : {}),
+        ...(typeof reqOpts.anchorAt === 'number' && Number.isFinite(reqOpts.anchorAt) ? { anchorAt: reqOpts.anchorAt } : {}),
+        ...(typeof reqOpts.ttlMs === 'number' && Number.isFinite(reqOpts.ttlMs) ? { ttlMs: reqOpts.ttlMs } : {}),
+      });
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   function setOnStateChange(fn) {
@@ -363,6 +384,7 @@ function createVisionCapture(opts = {}) {
     captureScreenshot,
     configureRecorder,
     captureClip,
+    bookmark,
     setOnStateChange,
     getState: () => ({ ...state }),
     dispose,

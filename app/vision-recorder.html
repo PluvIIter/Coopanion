@@ -20,15 +20,20 @@
   let staggerTimer = null;
   let rotateTimer = null;
   let frameTimer = null;
-  let lastCompletedClip = null; // { blob, mime, durationSec, capturedAt }
+  let clipHistory = []; // [{ blob, mime, startedAt, endedAt, durationSec, bytes }]
   let keyframes = []; // [{ jpegBase64, capturedAt }]
+  let activeBookmark = null; // { id, anchorAt, expiresAt, clips, frames }
   let configSeq = 0;
   let hostSeq = 0;
   let opChain = Promise.resolve();
   let rotating = false;
-  let cfg = { sourceId: '', durationSec: 15, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 0.72, recordVideo: true };
+  let cfg = { sourceId: '', durationSec: 15, retentionSec: 60, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 0.72, recordVideo: true };
   const MAX_VIDEO_BYTES = 8 * 1024 * 1024;
+  const MAX_HISTORY_BYTES = 48 * 1024 * 1024;
+  const MAX_HISTORY_KEYFRAMES = 90;
   const MAX_KEYFRAMES = 6;
+  const MAX_BOOKMARK_CLIPS = 4;
+  const MAX_BOOKMARK_FRAMES = 12;
 
   function emitState(st, seqForHost) {
     api.reportState({ ...st, hostSeq: typeof seqForHost === 'number' ? seqForHost : hostSeq });
@@ -91,11 +96,76 @@
     return { jpegBase64: dataUrl.slice(idx + 1), capturedAt: Date.now() };
   }
 
+  function clipKey(c) {
+    return `${c.startedAt}:${c.endedAt}`;
+  }
+
+  function clipOverlapsWindow(c, winStart, winEnd) {
+    return c.endedAt >= winStart && c.startedAt <= winEnd;
+  }
+
+  function pruneHistory(now) {
+    const cutoff = now - cfg.retentionSec * 1000;
+    while (clipHistory.length > 0 && clipHistory[0].endedAt < cutoff) {
+      clipHistory.shift();
+    }
+    let totalBytes = 0;
+    for (let i = 0; i < clipHistory.length; i++) totalBytes += clipHistory[i].bytes;
+    while (clipHistory.length > 1 && totalBytes > MAX_HISTORY_BYTES) {
+      const removed = clipHistory.shift();
+      totalBytes -= removed.bytes;
+    }
+    while (keyframes.length > 0 && keyframes[0].capturedAt < cutoff) {
+      keyframes.shift();
+    }
+    while (keyframes.length > MAX_HISTORY_KEYFRAMES) {
+      keyframes.shift();
+    }
+    if (activeBookmark && now > activeBookmark.expiresAt) {
+      activeBookmark = null;
+    }
+  }
+
+  function addClipToBookmark(bm, clip) {
+    const winStart = bm.anchorAt - cfg.durationSec * 1000;
+    const winEnd = bm.anchorAt + cfg.durationSec * 1000;
+    if (!clipOverlapsWindow(clip, winStart, winEnd)) return;
+    const key = clipKey(clip);
+    if (bm.clips.some((c) => clipKey(c) === key)) return;
+    bm.clips.push(clip);
+    bm.clips.sort((a, b) => a.startedAt - b.startedAt);
+    while (bm.clips.length > MAX_BOOKMARK_CLIPS) bm.clips.shift();
+  }
+
+  function addFrameToBookmark(bm, frame) {
+    const winStart = bm.anchorAt - cfg.durationSec * 1000;
+    const winEnd = bm.anchorAt + 5_000;
+    if (frame.capturedAt < winStart || frame.capturedAt > winEnd) return;
+    if (bm.frames.some((f) => f.capturedAt === frame.capturedAt)) return;
+    bm.frames.push(frame);
+    bm.frames.sort((a, b) => a.capturedAt - b.capturedAt);
+    while (bm.frames.length > MAX_BOOKMARK_FRAMES) bm.frames.shift();
+  }
+
+  function sampleEvenly(list, maxCount) {
+    if (list.length <= maxCount) return list.slice();
+    if (maxCount <= 1) return [list[list.length - 1]];
+    const out = [];
+    for (let i = 0; i < maxCount; i++) {
+      const idx = Math.round((i * (list.length - 1)) / (maxCount - 1));
+      out.push(list[idx]);
+    }
+    return out;
+  }
+
   function grabKeyframe() {
     const frame = captureFrameData();
     if (!frame) return;
     keyframes.push(frame);
-    while (keyframes.length > MAX_KEYFRAMES) keyframes.shift();
+    pruneHistory(frame.capturedAt);
+    if (activeBookmark && frame.capturedAt <= activeBookmark.expiresAt) {
+      addFrameToBookmark(activeBookmark, frame);
+    }
   }
 
   function stopSlotImmediate(idx) {
@@ -133,16 +203,24 @@
       videoEl = null;
     }
     keyframes = [];
-    lastCompletedClip = null;
+    clipHistory = [];
+    activeBookmark = null;
   }
 
-  function storeClipIfBetter(clip) {
+  function storeClip(clip) {
     if (!clip) return;
     const now = Date.now();
-    const prevFresh = lastCompletedClip && now - lastCompletedClip.capturedAt <= cfg.durationSec * 2500;
-    // Never overwrite a valid recent multi-second clip with a tiny fragment (< 3s)
-    if (clip.durationSec < 3 && prevFresh && lastCompletedClip.durationSec >= 3) return;
-    lastCompletedClip = clip;
+    // Skip tiny (< 2s) fragments only when a newer or overlapping clip already covers the tail
+    if (clip.durationSec < 2) {
+      const covered = clipHistory.some((c) => c.endedAt >= clip.startedAt && c.durationSec >= 2);
+      if (covered) return;
+    }
+    clipHistory.push(clip);
+    clipHistory.sort((a, b) => a.startedAt - b.startedAt);
+    pruneHistory(now);
+    if (activeBookmark && now <= activeBookmark.expiresAt) {
+      addClipToBookmark(activeBookmark, clip);
+    }
   }
 
   function finishSlot(idx) {
@@ -180,9 +258,10 @@
           const baseMime = actualMime.split(';')[0].trim() || 'video/webm';
           const blob = new Blob(s.chunks, { type: actualMime });
           if (blob.size === 0 || blob.size > MAX_VIDEO_BYTES) { done(null); return; }
-          const dur = Math.max(1, Math.round((Date.now() - s.startedAt) / 1000));
+          const endedAt = Date.now();
+          const dur = Math.max(1, Math.round((endedAt - s.startedAt) / 1000));
           // Keep raw Blob in RAM; defer Base64 encoding lazily until an on-demand `captureClip` request
-          done({ blob, mime: baseMime, durationSec: dur, capturedAt: Date.now() });
+          done({ blob, mime: baseMime, startedAt: s.startedAt, endedAt, durationSec: dur, bytes: blob.size });
         } catch {
           done(null);
         }
@@ -219,7 +298,7 @@
               if (seq !== configSeq || slots[idx] !== slot || !stream) return;
               const clip = await finishSlot(idx);
               if (seq !== configSeq || !stream) return;
-              storeClipIfBetter(clip);
+              storeClip(clip);
               startSlot(idx, seq);
             });
             return;
@@ -289,7 +368,7 @@
       if (now - s.startedAt < matureMs) continue;
       const clip = await finishSlot(idx);
       if (seq !== configSeq || !stream) return;
-      storeClipIfBetter(clip);
+      storeClip(clip);
       startSlot(idx, seq);
       // Rotate at most one slot per tick so the sibling slot stays continuously recording
       break;
@@ -322,9 +401,12 @@
       emitState({ running: false }, nextHostSeq);
       return;
     }
+    const durationSec = Math.max(10, Math.min(30, Number(next.durationSec) || 15));
+    const retentionSec = Math.max(durationSec, Math.max(30, Math.min(180, Number(next.retentionSec) || 60)));
     cfg = {
       sourceId: next.sourceId,
-      durationSec: Math.max(10, Math.min(30, Number(next.durationSec) || 15)),
+      durationSec,
+      retentionSec,
       fps: Math.max(1, Math.min(15, Number(next.fps) || 2)),
       maxWidth: Math.max(640, Math.min(1920, Number(next.maxWidth) || 1280)),
       maxHeight: Math.max(360, Math.min(1080, Number(next.maxHeight) || 720)),
@@ -390,7 +472,7 @@
       }
       grabKeyframe();
       const halfMs = Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2));
-      const frameStepMs = Math.max(2_000, Math.round((cfg.durationSec * 1000) / 5));
+      const frameStepMs = Math.max(2_000, Math.min(5_000, Math.round((cfg.durationSec * 1000) / 5)));
       frameTimer = setInterval(() => { if (seq === configSeq) grabKeyframe(); }, frameStepMs);
       if (cfg.recordVideo) {
         scheduleStaggeredSlot1(seq, halfMs);
@@ -420,51 +502,186 @@
     void enqueueOp(() => applyConfig(next, seq, nextHostSeq));
   });
 
+  if (typeof api.onBookmark === 'function') {
+    api.onBookmark((req) => {
+      void enqueueOp(() => {
+        const now = Date.now();
+        pruneHistory(now);
+        if (!req || req.action === 'clear') {
+          if (!req?.id || activeBookmark?.id === req.id) {
+            activeBookmark = null;
+          }
+          return;
+        }
+        const anchorAt = typeof req.anchorAt === 'number' && Number.isFinite(req.anchorAt)
+          ? Math.min(now, req.anchorAt)
+          : now;
+        const ttlMs = Math.max(10_000, Math.min(300_000, Number(req.ttlMs) || 180_000));
+        const prev = activeBookmark && now <= activeBookmark.expiresAt ? activeBookmark : null;
+        const nextBm = {
+          id: typeof req.id === 'string' && req.id ? req.id : `bm_${now}`,
+          anchorAt,
+          expiresAt: now + ttlMs,
+          clips: [],
+          frames: [],
+        };
+        const clipPool = prev ? [...prev.clips, ...clipHistory] : clipHistory;
+        for (const c of clipPool) addClipToBookmark(nextBm, c);
+        const framePool = prev ? [...prev.frames, ...keyframes] : keyframes;
+        for (const f of framePool) addFrameToBookmark(nextBm, f);
+        activeBookmark = nextBm;
+      });
+    });
+  }
+
   api.onCaptureClip((req) => {
     void enqueueOp(async () => {
       try {
         const seq = configSeq;
+        const now = Date.now();
+        pruneHistory(now);
+        const targetEndAt = typeof req.targetEndAt === 'number' && Number.isFinite(req.targetEndAt)
+          ? Math.min(now, req.targetEndAt)
+          : null;
+        const bookmarkId = typeof req.bookmarkId === 'string' && req.bookmarkId ? req.bookmarkId : null;
+        const liveEdge = targetEndAt === null || (now - targetEndAt <= 2_000);
+        const desiredEnd = liveEdge ? now : targetEndAt;
+        const desiredStart = desiredEnd - cfg.durationSec * 1000;
+        const bmMatch = activeBookmark && now <= activeBookmark.expiresAt && (!bookmarkId || activeBookmark.id === bookmarkId)
+          ? activeBookmark
+          : null;
+
+        // Deduplicated completed-clip pool (history + pinned bookmark)
+        const clipPool = [];
+        const seenClipKeys = new Set();
+        const addToPool = (c) => {
+          const k = clipKey(c);
+          if (seenClipKeys.has(k)) return;
+          seenClipKeys.add(k);
+          clipPool.push(c);
+        };
+        for (const c of clipHistory) addToPool(c);
+        if (bmMatch) {
+          for (const c of bmMatch.clips) addToPool(c);
+        }
+        clipPool.sort((a, b) => a.startedAt - b.startedAt);
+
         // Read an ephemeral "now" frame WITHOUT mutating the historical keyframe ring
         const nowFrame = captureFrameData();
-        const combinedFrames = nowFrame ? [...keyframes, nowFrame] : [...keyframes];
-        const now = Date.now();
+        const frameMap = new Map();
+        for (const f of keyframes) frameMap.set(f.capturedAt, f);
+        if (bmMatch) {
+          for (const f of bmMatch.frames) frameMap.set(f.capturedAt, f);
+        }
+        if (nowFrame) frameMap.set(nowFrame.capturedAt, nowFrame);
+        const framePool = [...frameMap.values()].sort((a, b) => a.capturedAt - b.capturedAt);
+
+        // Compute oldest available timestamp across completed clips, active slots, and frames
+        let oldestAt = now;
+        for (const c of clipPool) { if (c.startedAt < oldestAt) oldestAt = c.startedAt; }
+        for (const s of slots) {
+          if (s && s.rec.state === 'recording' && s.startedAt < oldestAt) oldestAt = s.startedAt;
+        }
+        for (const f of framePool) { if (f.capturedAt < oldestAt) oldestAt = f.capturedAt; }
+        const historySpanSec = Math.max(0, Math.round((now - oldestAt) / 1000));
+
         const maxFrames = Math.max(1, Math.min(MAX_KEYFRAMES, Number(req.maxFrames) || 5));
-        const frames = combinedFrames.slice(-maxFrames).map((f) => ({
+        let chosenFrames = [];
+        if (liveEdge) {
+          const inWin = framePool.filter((f) => f.capturedAt >= now - cfg.durationSec * 1000 - 2_000);
+          chosenFrames = sampleEvenly(inWin.length > 0 ? inWin : framePool.slice(-maxFrames), maxFrames);
+        } else {
+          const inWin = framePool.filter((f) => f.capturedAt >= desiredStart - 2_000 && f.capturedAt <= desiredEnd + 2_000);
+          if (inWin.length >= 2) {
+            chosenFrames = sampleEvenly(inWin, maxFrames);
+          } else if (framePool.length > 0) {
+            const desiredMid = (desiredStart + desiredEnd) / 2;
+            chosenFrames = framePool
+              .slice()
+              .sort((a, b) => Math.abs(a.capturedAt - desiredMid) - Math.abs(b.capturedAt - desiredMid))
+              .slice(0, maxFrames)
+              .sort((a, b) => a.capturedAt - b.capturedAt);
+          }
+        }
+        const frames = chosenFrames.map((f) => ({
           jpegBase64: f.jpegBase64,
           offsetSec: Math.max(0, Math.round((now - f.capturedAt) / 1000)),
         }));
 
         let video = null;
         if (req.wantVideo && cfg.recordVideo && stream) {
-          let bestIdx = -1;
-          let bestElapsedMs = -1;
-          for (let i = 0; i < slots.length; i++) {
-            const s = slots[i];
-            if (s && s.rec.state === 'recording') {
-              const elapsed = now - s.startedAt;
-              if (elapsed > bestElapsedMs) {
-                bestElapsedMs = elapsed;
-                bestIdx = i;
+          if (liveEdge) {
+            let bestIdx = -1;
+            let bestElapsedMs = -1;
+            for (let i = 0; i < slots.length; i++) {
+              const s = slots[i];
+              if (s && s.rec.state === 'recording') {
+                const elapsed = now - s.startedAt;
+                if (elapsed > bestElapsedMs) {
+                  bestElapsedMs = elapsed;
+                  bestIdx = i;
+                }
               }
             }
-          }
-          const freshLast = lastCompletedClip && now - lastCompletedClip.capturedAt <= cfg.durationSec * 2500
-            ? lastCompletedClip
-            : null;
-          if (bestIdx >= 0 && bestElapsedMs >= 2500) {
-            video = await finishSlot(bestIdx);
-            if (seq === configSeq && stream) {
-              storeClipIfBetter(video);
-              scheduleSlotRestartAfterCapture(bestIdx, seq);
+            const newestCompleted = clipPool.length > 0 ? clipPool[clipPool.length - 1] : null;
+            const freshLast = newestCompleted && now - newestCompleted.endedAt <= cfg.durationSec * 2500
+              ? newestCompleted
+              : null;
+            if (bestIdx >= 0 && bestElapsedMs >= 2500) {
+              video = await finishSlot(bestIdx);
+              if (seq === configSeq && stream) {
+                storeClip(video);
+                scheduleSlotRestartAfterCapture(bestIdx, seq);
+              }
+              if (!video && freshLast) video = freshLast;
+            } else if (freshLast) {
+              video = freshLast;
+            } else if (bestIdx >= 0) {
+              video = await finishSlot(bestIdx);
+              if (seq === configSeq && stream) {
+                storeClip(video);
+                scheduleSlotRestartAfterCapture(bestIdx, seq);
+              }
             }
-            if (!video && freshLast) video = freshLast;
-          } else if (freshLast) {
-            video = freshLast;
-          } else if (bestIdx >= 0) {
-            video = await finishSlot(bestIdx);
-            if (seq === configSeq && stream) {
-              storeClipIfBetter(video);
-              scheduleSlotRestartAfterCapture(bestIdx, seq);
+          } else {
+            const desiredMid = (desiredStart + desiredEnd) / 2;
+            let bestCand = null; // { kind: 'clip' | 'slot', clip?, idx?, overlap, dist }
+            for (const c of clipPool) {
+              const overlap = Math.max(0, Math.min(c.endedAt, desiredEnd) - Math.max(c.startedAt, desiredStart));
+              const dist = Math.abs((c.startedAt + c.endedAt) / 2 - desiredMid);
+              if (
+                !bestCand
+                || overlap > bestCand.overlap
+                || (overlap === bestCand.overlap && dist < bestCand.dist)
+              ) {
+                bestCand = { kind: 'clip', clip: c, overlap, dist };
+              }
+            }
+            for (let i = 0; i < slots.length; i++) {
+              const s = slots[i];
+              if (!s || s.rec.state !== 'recording') continue;
+              const elapsed = now - s.startedAt;
+              if (elapsed < 2500) continue;
+              const rawOverlap = Math.max(0, Math.min(now, desiredEnd) - Math.max(s.startedAt, desiredStart));
+              // Prefer already-completed clips unless an active slot covers significantly more (>2s) of the target window
+              const scoredOverlap = rawOverlap > 0 ? Math.max(1, rawOverlap - 2_000) : 0;
+              const dist = Math.abs((s.startedAt + now) / 2 - desiredMid);
+              if (
+                !bestCand
+                || scoredOverlap > bestCand.overlap
+                || (bestCand.overlap === 0 && rawOverlap === 0 && dist < bestCand.dist)
+              ) {
+                bestCand = { kind: 'slot', idx: i, overlap: scoredOverlap, dist };
+              }
+            }
+            if (bestCand?.kind === 'clip') {
+              video = bestCand.clip;
+            } else if (bestCand?.kind === 'slot') {
+              video = await finishSlot(bestCand.idx);
+              if (seq === configSeq && stream) {
+                storeClip(video);
+                scheduleSlotRestartAfterCapture(bestCand.idx, seq);
+              }
             }
           }
         }
@@ -474,10 +691,19 @@
           api.replyClip(req.id, { ok: false, error: '环形录屏缓冲尚未就绪，请等待 2–3 秒后重试' });
           return;
         }
+        const clipStartAt = videoBase64
+          ? video.startedAt
+          : (chosenFrames.length > 0 ? chosenFrames[0].capturedAt : now);
+        const clipEndAt = videoBase64
+          ? video.endedAt
+          : (chosenFrames.length > 0 ? chosenFrames[chosenFrames.length - 1].capturedAt : now);
         api.replyClip(req.id, {
           ok: true,
           ...(videoBase64 ? { videoBase64, videoMime: video.mime, durationSec: video.durationSec } : {}),
           frames,
+          clipStartAt,
+          clipEndAt,
+          historySpanSec,
         });
       } catch (err) {
         api.replyClip(req.id, { ok: false, error: String(err) });
