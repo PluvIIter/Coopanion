@@ -46,6 +46,7 @@ export const tiersPanel: WebUiPanel = {
 
     let latestView: ModelPoolPublicView | null = null;
     let syncSeq = 0;
+    let mutationSeq = 0;
     let inFlightOps = 0;
     let editingCap: ModelCapability | null = null;
     let editingProfileId: string | null = null;
@@ -77,6 +78,7 @@ export const tiersPanel: WebUiPanel = {
       primaryMsg.textContent = t.saving;
       inFlightOps += 1;
       syncSeq += 1;
+      const myMutSeq = ++mutationSeq;
       try {
         const next = await runLocked(ui, [primaryThinkingSw.input], () =>
           ctx.invoke<ModelPoolPublicView>('savePrimaryThinking', [on]),
@@ -84,12 +86,12 @@ export const tiersPanel: WebUiPanel = {
         if (signal.aborted) return;
         syncSeq += 1;
         primaryMsg.textContent = t.saved;
-        applyView(next);
+        if (myMutSeq === mutationSeq) applyView(next);
       } catch (e) {
         if (!signal.aborted) {
           primaryMsg.classList.add('bad');
           primaryMsg.textContent = t.saveFailed(errText(e));
-          if (latestView) primaryThinkingSw.setChecked(latestView.primaryThinking);
+          if (myMutSeq === mutationSeq && latestView) primaryThinkingSw.setChecked(latestView.primaryThinking);
         }
       } finally {
         inFlightOps = Math.max(0, inFlightOps - 1);
@@ -231,7 +233,7 @@ export const tiersPanel: WebUiPanel = {
       });
       const canReuseGemini = cap === 'decision' && Boolean(latestView?.primary.hasGeminiKey);
       const reuseKeySw = ui.checkbox(t.reuseKeyCheck, {
-        checked: Boolean(existing?.reusePrimaryGeminiKey && canReuseGemini),
+        checked: Boolean(existing?.reusePrimaryGeminiKey),
         onChange: (on) => {
           formDirty = true;
           keyRow.hidden = on;
@@ -296,6 +298,7 @@ export const tiersPanel: WebUiPanel = {
         msgLine.textContent = t.saving;
         inFlightOps += 1;
         syncSeq += 1;
+        const myMutSeq = ++mutationSeq;
         try {
           const res = await runLocked(ui, [saveBtn, testBtn, cancelBtn], () =>
             ctx.invoke<{ view: ModelPoolPublicView }>('upsertProfile', [buildDraft()]),
@@ -303,7 +306,7 @@ export const tiersPanel: WebUiPanel = {
           if (signal.aborted) return;
           syncSeq += 1;
           closeForm();
-          applyView(res.view);
+          if (myMutSeq === mutationSeq) applyView(res.view);
         } catch (e) {
           if (!signal.aborted) {
             msgLine.classList.add('bad');
@@ -321,7 +324,7 @@ export const tiersPanel: WebUiPanel = {
         row(t.modelLabel, modelIn),
       );
       if (canReuseGemini || existing?.reusePrimaryGeminiKey) {
-        box.append(row(t.reuseKeyLabel, reuseKeySw.el));
+        box.append(row(t.reuseKeyLabel, reuseKeySw.el, !canReuseGemini ? t.reuseKeyMissingHint : undefined));
       }
       box.append(keyRow);
       if (cap === 'chat') box.append(row(t.thinkingLabel, thinkingSw.el));
@@ -360,14 +363,16 @@ export const tiersPanel: WebUiPanel = {
       const editBtn = outlineButton(ui, t.editBtn, () => openForm(p.capability, p));
       const toggleBtn = outlineButton(ui, p.enabled ? t.disableBtn : t.enableBtn, () => {
         inFlightOps += 1;
-        const mySeq = ++syncSeq;
+        syncSeq += 1;
+        const myMutSeq = ++mutationSeq;
         void runLocked(ui, [toggleBtn], () =>
           ctx.invoke<{ view: ModelPoolPublicView }>('upsertProfile', [{ id: p.id, capability: p.capability, enabled: !p.enabled }]),
         ).then((res) => {
-          if (signal.aborted || mySeq !== syncSeq) return;
-          applyView(res.view);
+          if (signal.aborted) return;
+          syncSeq += 1;
+          if (myMutSeq === mutationSeq) applyView(res.view);
         }).catch((e) => {
-          if (!signal.aborted && mySeq === syncSeq) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
+          if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
         }).finally(() => { inFlightOps = Math.max(0, inFlightOps - 1); });
       });
 
@@ -380,17 +385,19 @@ export const tiersPanel: WebUiPanel = {
           variant: 'danger',
           onClick: () => {
             inFlightOps += 1;
-            const mySeq = ++syncSeq;
+            syncSeq += 1;
+            const myMutSeq = ++mutationSeq;
             void runLocked(ui, [yesBtn], () =>
               ctx.invoke<ModelPoolPublicView>('deleteProfile', [p.id]),
             ).then((view) => {
-              if (signal.aborted || mySeq !== syncSeq) return;
-              confirmDeleteId = null;
+              if (signal.aborted) return;
+              syncSeq += 1;
+              if (confirmDeleteId === p.id) confirmDeleteId = null;
               probeResults.delete(p.id);
               if (editingProfileId === p.id) closeForm();
-              applyView(view);
+              if (myMutSeq === mutationSeq) applyView(view);
             }).catch((e) => {
-              if (!signal.aborted && mySeq === syncSeq) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
+              if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
             }).finally(() => { inFlightOps = Math.max(0, inFlightOps - 1); });
           },
         });

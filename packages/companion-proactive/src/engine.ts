@@ -284,8 +284,10 @@ export interface ProactiveEngineDeps {
   random?: () => number;
   /** Optional check returning true when screen vision is available for visual watch sampling. */
   isVisionAvailable?: () => boolean;
+  /** Optional stricter check returning true only when direct screenshot capture is enabled (required for visual watch pulse frames). */
+  isScreenshotAvailable?: () => boolean;
   /** Optional RAM-only pulse frame sampler wired from `world:environment`. */
-  sampleVisualPulse?: (nowMs: number) => Promise<{ frames: VisualWatchFrame[]; visualDelta: number } | null>;
+  sampleVisualPulse?: (nowMs: number, opts?: { dryRun?: boolean }) => Promise<{ frames: VisualWatchFrame[]; visualDelta: number } | null>;
   /** Optional rolling recent dialogue lines (e.g. last 3–5 turns). */
   readRecentDialogue?: (limit: number) => string[];
 }
@@ -840,11 +842,16 @@ export class ProactiveEngine {
     this.decisionCallTimestamps = this.decisionCallTimestamps.filter((ts) => ts >= cutoff);
   }
 
+  private isVisualWatchVisionOk(): boolean {
+    const check = this.deps.isScreenshotAvailable ?? this.deps.isVisionAvailable;
+    return check?.() === true;
+  }
+
   /** True when Decision-driven visual watch is enabled, bound, and backed by screen vision. */
   isVisualWatchReady(): boolean {
     if (!this.config.decisionWatchEnabled) return false;
     const slotBound = this.deps.client.hasSlot('proactive.watch');
-    const visionOk = this.deps.isVisionAvailable?.() === true && Boolean(this.deps.sampleVisualPulse);
+    const visionOk = this.isVisualWatchVisionOk() && Boolean(this.deps.sampleVisualPulse);
     return slotBound && visionOk;
   }
 
@@ -855,7 +862,7 @@ export class ProactiveEngine {
       limit: this.config.decisionHourlyBudget,
       ready: this.isVisualWatchReady(),
       slotBound: this.deps.client.hasSlot('proactive.watch'),
-      visionAvailable: this.deps.isVisionAvailable?.() === true,
+      visionAvailable: this.isVisualWatchVisionOk(),
     };
   }
 
@@ -901,7 +908,7 @@ export class ProactiveEngine {
     if (!this.deps.client.hasSlot('proactive.watch')) {
       return record({ at, triggered: false, reason: 'no_decision_model', visualDelta: 0, dryRun });
     }
-    if (!this.deps.sampleVisualPulse || (this.deps.isVisionAvailable && !this.deps.isVisionAvailable())) {
+    if (!this.deps.sampleVisualPulse || ((this.deps.isScreenshotAvailable ?? this.deps.isVisionAvailable) && !this.isVisualWatchVisionOk())) {
       return record({ at, triggered: false, reason: 'vision_unavailable', visualDelta: 0, dryRun });
     }
 
@@ -931,7 +938,7 @@ export class ProactiveEngine {
     if (!dryRun) this.visualWatchInFlight = true;
     const expectedSeq = this.engagementSeq;
     try {
-      const sampled = await this.deps.sampleVisualPulse(nowMs);
+      const sampled = await this.deps.sampleVisualPulse(nowMs, { dryRun });
       if (!sampled || sampled.frames.length === 0) {
         return record({ at, triggered: false, reason: 'sample_unavailable', visualDelta: 0, dryRun });
       }
@@ -1040,7 +1047,18 @@ export class ProactiveEngine {
       record(snap);
 
       if (!passed || dryRun) return snap;
-      if (opts.signal?.aborted || this.engagementSeq !== expectedSeq || this.isPrivacyActive() || (!force && this.isQuietHoursNow(this.now()))) {
+      if (
+        opts.signal?.aborted
+        || this.engagementSeq !== expectedSeq
+        || this.isPrivacyActive()
+        || (!force && (
+          !this.config.enabled
+          || !this.config.decisionWatchEnabled
+          || this.isQuietHoursNow(this.now())
+          || this.deps.isVoiceActive?.()
+          || (this.deps.canDeliver && !this.deps.canDeliver())
+        ))
+      ) {
         return record({ ...snap, triggered: false, reason: 'preempted_or_blocked' });
       }
       if (this.inFlight || this.hasPendingDelivery()) {

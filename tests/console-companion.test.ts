@@ -1037,5 +1037,8 @@ describe('unknownTemplateVars', () => {
       { name: 'a', description: '', multiline: false, value: 'ok' },
       { name: 'b', description: '', multiline: false },
     ])).toEqual(['b']);
+    expect(unknownTemplateVars(['memory.entries'], [
+      { name: 'memory.entries', description: '', multiline: true },
+    ], false)).toEqual(['memory.entries']);
   });
 });

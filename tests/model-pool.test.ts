@@ -220,6 +220,14 @@ describe('ModelPoolStore & AuxiliaryModelClient Decisions', () => {
     });
     expect(badKeyProbe.ok).toBe(false);
     expect(badKeyProbe.error).toContain('换行符');
+    // Unnormalized id still catches capability mismatch in resolveProfileForTest
+    const capMismatch = store.resolveProfileForTest({
+      id: 'Foo_Bar',
+      capability: 'decision',
+      baseUrl: 'https://a.test/v1',
+      model: 'gemini-decision-2',
+    });
+    expect('error' in capMismatch).toBe(true);
     await store.flush();
   });
 });

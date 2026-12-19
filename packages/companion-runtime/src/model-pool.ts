@@ -468,10 +468,18 @@ export class ModelPoolStore {
       profiles,
       bindings,
     };
+    let secretsOk = true;
     if (Object.keys(secretPatch).length > 0) {
-      this.envStore.setMany(secretPatch);
+      try {
+        this.envStore.setMany(secretPatch);
+      } catch (err) {
+        secretsOk = false;
+        console.warn('[companion-runtime] failed to migrate legacy secrets to .env.companion; keeping v1 file for retry:', err);
+      }
     }
-    void this.writer.writeAtomic(this.configFile, `${JSON.stringify(migrated, null, 2)}\n`);
+    if (secretsOk) {
+      void this.writer.writeAtomic(this.configFile, `${JSON.stringify(migrated, null, 2)}\n`);
+    }
     return migrated;
   }
 
@@ -840,7 +848,7 @@ export class ModelPoolStore {
       draft = target;
       const cap = sanitizeCapability(target.capability);
       if (!cap) return { error: '无效的模型能力类型' };
-      const existingRaw = target.id ? this.getProfile(target.id) : null;
+      const existingRaw = target.id ? this.getProfile(sanitizeProfileId(target.id)) : null;
       if (existingRaw && existingRaw.capability !== cap) {
         return { error: '模型档案能力类型与当前表单不匹配' };
       }

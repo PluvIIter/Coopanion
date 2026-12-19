@@ -332,14 +332,16 @@ export const proactivePanel: WebUiPanel = {
       slot: 'proactive.watch',
       capability: 'decision',
       label: isZh ? '实时注视模型' : 'Visual watch model',
-      onBound: () => void sync(true),
+      onBound: (next) => { lastSlotsView = next; slotSyncSeq += 1; void sync(true); },
     });
     const sceneSlotRow = createModelSlotRow(ctx, {
       slot: 'proactive.scene',
       capability: 'chat',
       label: isZh ? '场景分类模型' : 'Scene classifier model',
+      onBound: (next) => { lastSlotsView = next; slotSyncSeq += 1; },
     });
     let lastSlotsView: PluginModelSlotsView | null = null;
+    let slotSyncSeq = 0;
     const syncWatchSlotVisibility = () => {
       watchSlotRow.refresh(lastSlotsView);
       const st = lastStatus;
@@ -352,11 +354,13 @@ export const proactivePanel: WebUiPanel = {
       }
     };
     const syncModelSlots = () => {
+      const mySeq = ++slotSyncSeq;
       void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
-        if (signal.aborted) return;
+        if (signal.aborted || mySeq !== slotSyncSeq) return;
         lastSlotsView = view;
         syncWatchSlotVisibility();
       }).catch(() => {
+        if (signal.aborted || mySeq !== slotSyncSeq) return;
         lastSlotsView = null;
         syncWatchSlotVisibility();
       });

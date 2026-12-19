@@ -383,8 +383,10 @@ export const environmentPanel: WebUiPanel = {
       slot: 'environment.visualAttach',
       capability: 'decision',
       label: isZh ? '对话附图决策模型' : 'Visual attach model',
+      onBound: (next) => { lastSlotsView = next; slotSyncSeq += 1; },
     });
     let lastSlotsView: PluginModelSlotsView | null = null;
+    let slotSyncSeq = 0;
     const syncVisualAttachVisibility = () => {
       const st = lastStatus;
       const visionOn = Boolean(st && (st.vision.config.screenVisionEnabled || st.vision.config.rollingVideoEnabled));
@@ -395,11 +397,13 @@ export const environmentPanel: WebUiPanel = {
       }
     };
     const syncModelSlots = () => {
+      const mySeq = ++slotSyncSeq;
       void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
-        if (signal.aborted) return;
+        if (signal.aborted || mySeq !== slotSyncSeq) return;
         lastSlotsView = view;
         syncVisualAttachVisibility();
       }).catch(() => {
+        if (signal.aborted || mySeq !== slotSyncSeq) return;
         lastSlotsView = null;
         syncVisualAttachVisibility();
       });

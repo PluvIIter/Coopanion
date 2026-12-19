@@ -142,10 +142,16 @@ export const expressionPanel: WebUiPanel = {
       capability: 'chat',
       label: isZh ? '分析判定模型' : 'Analysis model',
     });
+    let slotSyncSeq = 0;
     const syncModelSlots = () => {
+      const mySeq = ++slotSyncSeq;
       void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
-        if (!signal.aborted) analysisSlotRow.refresh(view);
-      }).catch(() => analysisSlotRow.refresh(null));
+        if (signal.aborted || mySeq !== slotSyncSeq) return;
+        analysisSlotRow.refresh(view);
+      }).catch(() => {
+        if (signal.aborted || mySeq !== slotSyncSeq) return;
+        analysisSlotRow.refresh(null);
+      });
     };
 
     mainSheet.body.append(

@@ -221,13 +221,16 @@ export const memoryPanel: WebUiPanel = {
       capability: 'embedding',
       label: isZh ? '向量检索模型' : 'Embedding model',
     });
+    let slotSyncSeq = 0;
     const syncModelSlots = () => {
+      const mySeq = ++slotSyncSeq;
       void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
-        if (signal.aborted) return;
+        if (signal.aborted || mySeq !== slotSyncSeq) return;
         synSlotRow.refresh(view);
         chkSlotRow.refresh(view);
         embSlotRow.refresh(view);
       }).catch(() => {
+        if (signal.aborted || mySeq !== slotSyncSeq) return;
         synSlotRow.refresh(null);
         chkSlotRow.refresh(null);
         embSlotRow.refresh(null);

@@ -125,7 +125,8 @@ export interface ProactiveWorldAssembly {
   canDeliverProactive?: () => boolean;
   focusBus?: FocusSignalBus;
   isVisionAvailable?: () => boolean;
-  sampleVisualPulse?: (nowMs: number) => Promise<{ frames: Array<{ at: number; jpegBase64: string; width: number; height: number }>; visualDelta: number } | null>;
+  isScreenshotAvailable?: () => boolean;
+  sampleVisualPulse?: (nowMs: number, opts?: { dryRun?: boolean }) => Promise<{ frames: Array<{ at: number; jpegBase64: string; width: number; height: number }>; visualDelta: number } | null>;
   readRecentDialogue?: (limit: number) => string[];
   captureProactiveVisual?: () => Promise<{ text: string; blobs: BlobInput[] } | null>;
   legacyAttachVisual?: boolean;
@@ -175,6 +176,7 @@ export class ProactiveWorld implements World {
       isVoiceActive: a.isVoiceActive,
       isUserBusy: a.isUserBusy,
       isVisionAvailable: a.isVisionAvailable,
+      isScreenshotAvailable: a.isScreenshotAvailable,
       sampleVisualPulse: a.sampleVisualPulse,
       readRecentDialogue: a.readRecentDialogue,
       focusBus: a.focusBus,
@@ -184,7 +186,13 @@ export class ProactiveWorld implements World {
         const isForce = payload.force === true;
         if (!this.host || !this.running || !this.loopIdle) return false;
         if (this.a.guardrails.isPrivacyMode()) return false;
-        if (!isForce && (!this.proactive.getConfig().enabled || this.a.guardrails.isQuietHours())) return false;
+        const curCfg = this.proactive.getConfig();
+        if (!isForce && (
+          !curCfg.enabled
+          || (payload.kind === 'visual_watch' && !curCfg.decisionWatchEnabled)
+          || this.a.guardrails.isQuietHours()
+          || this.a.isVoiceActive?.()
+        )) return false;
         if (this.a.canDeliverProactive && !this.a.canDeliverProactive()) return false;
         this.pendingVisualAttachment = payload.preCapturedVisual ? {
           text: payload.preCapturedVisual.text,
@@ -203,7 +211,12 @@ export class ProactiveWorld implements World {
             const freshCfg = this.proactive.getConfig();
             const blocked = !this.running
               || this.a.guardrails.isPrivacyMode()
-              || (!isForce && (!freshCfg.enabled || this.a.guardrails.isQuietHours()))
+              || (!isForce && (
+                !freshCfg.enabled
+                || (payload.kind === 'visual_watch' && !freshCfg.decisionWatchEnabled)
+                || this.a.guardrails.isQuietHours()
+                || this.a.isVoiceActive?.()
+              ))
               || !this.proactive.hasPendingDelivery()
               || (this.a.canDeliverProactive && !this.a.canDeliverProactive());
             if (blocked) {
@@ -380,7 +393,7 @@ export class ProactiveWorld implements World {
         this.pendingVisualAttachment = null;
         if (
           !privacy
-          && (proactiveForced || (cfg.enabled && !this.a.guardrails.isQuietHours()))
+          && (proactiveForced || (cfg.enabled && cfg.decisionWatchEnabled && !this.a.guardrails.isQuietHours() && !this.a.isVoiceActive?.()))
           && handoff.blobs.length > 0
           && (!this.a.canDeliverProactive || this.a.canDeliverProactive())
         ) {

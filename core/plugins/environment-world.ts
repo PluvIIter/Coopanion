@@ -584,7 +584,7 @@ export class EnvironmentWorld implements World {
   /** Synchronizes background Electron rolling recorder with world enablement, privacy, AFK, and sensitive windows. */
   syncRecorder(): void {
     if (!this.running) return;
-    if (!this.a.vision.isRecorderNeededOrRunning()) return;
+    if (!this.a.vision.isRecorderNeededOrRunning() && !this.a.vision.getConfig().screenVisionEnabled) return;
     const cfg = this.a.engine.policy.getConfig();
     const privacy = this.a.guardrails.isPrivacyMode() || !cfg.enabled;
     const winInfo = this.a.sensors.readForegroundWindow(!privacy);
@@ -726,7 +726,10 @@ export class EnvironmentWorld implements World {
    * Captures a RAM-only low-res pulse frame for `world:proactive` visual watch.
    * Returns `null` when disabled, in privacy mode, or on a sensitive window.
    */
-  async sampleProactivePulseFrames(nowMs = Date.now()): Promise<{ frames: VisualPulseFrame[]; visualDelta: number } | null> {
+  async sampleProactivePulseFrames(
+    nowMs = Date.now(),
+    opts?: { dryRun?: boolean },
+  ): Promise<{ frames: VisualPulseFrame[]; visualDelta: number } | null> {
     if (!this.running || !this.a.vision.isWorldEnabled() || !this.a.engine.policy.getConfig().enabled) return null;
     if (this.a.guardrails.isPrivacyMode() || !this.a.vision.getConfig().screenVisionEnabled) {
       this.a.vision.clearVisualPulse();
@@ -743,6 +746,7 @@ export class EnvironmentWorld implements World {
         visibleWindows,
         privacyMode: this.a.guardrails.isPrivacyMode(),
         nowMs,
+        dryRun: opts?.dryRun,
       });
       if (!res.ok) return null;
       if (this.captureBlockedReason() || !this.a.vision.getConfig().screenVisionEnabled) {
@@ -1345,7 +1349,15 @@ export class EnvironmentWorld implements World {
         const ctxText = this.a.engine.formatDeliveryContext();
         if (ctxText) injectInternal(ctxText, 'foreground_context');
       }
-      if (sawUserInput && cfg.smartVisualAttachEnabled && this.isAnyVisualAvailable() && this.isSmartVisualSlotActive()) {
+      const mainAcceptsImage = this.host?.modelFacts?.accepts?.('image/jpeg') !== false;
+      const mainAcceptsVideo = this.host?.modelFacts?.accepts?.('video/webm') === true;
+      if (
+        sawUserInput
+        && cfg.smartVisualAttachEnabled
+        && (mainAcceptsImage || mainAcceptsVideo)
+        && this.isAnyVisualAvailable()
+        && this.isSmartVisualSlotActive()
+      ) {
         try {
           const userLines = events
             .filter((ev) => ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true))
@@ -1391,8 +1403,12 @@ export class EnvironmentWorld implements World {
                 if (!attachment && this.isScreenshotAvailable()) {
                   attachment = await this.captureDirectScreenshot('[当前屏幕画面] 已随本次对话自动附带当前屏幕截图');
                 }
-              } else if (ans.choice === 'screenshot' && this.isScreenshotAvailable()) {
-                attachment = await this.captureDirectScreenshot('[当前屏幕画面] 已随本次对话自动附带当前屏幕截图');
+              } else if (ans.choice === 'screenshot') {
+                if (this.isScreenshotAvailable()) {
+                  attachment = await this.captureDirectScreenshot('[当前屏幕画面] 已随本次对话自动附带当前屏幕截图');
+                } else if (this.a.vision.getConfig().rollingVideoEnabled) {
+                  attachment = await this.captureRecentReplayAttachment('[近期屏幕回放] 已随本次对话自动附带');
+                }
               }
               const postCfg = this.a.engine.policy.getConfig();
               if (

@@ -315,6 +315,7 @@ export class ScreenVisionController {
   private unsubState: (() => void) | null = null;
   private pulseRing: VisualPulseFrame[] = [];
   private lastPulseLuma: string | undefined;
+  private pulseClearEpoch = 0;
 
   private readonly getExternalSensitivePatterns?: () => string[];
 
@@ -539,19 +540,19 @@ export class ScreenVisionController {
       return;
     }
     let reason: string | null = null;
-    if (!this.config.rollingVideoEnabled) {
-      reason = null;
-    } else if (opts.privacyMode) {
-      reason = '隐私模式已开启，已自动暂停后台录屏';
-      this.clearVisualPulse();
-    } else if (opts.isAway) {
-      reason = '检测到已离席，已自动暂停后台录屏省电';
-      this.clearVisualPulse();
-    } else {
-      const sensitive = findSensitiveWindow(opts.windowInfo, this.resolveSensitivePatterns(), opts.visibleWindows);
-      if (sensitive) {
-        reason = `检测到敏感窗口（${sensitive}），已自动暂停后台录屏`;
+    if (this.config.rollingVideoEnabled || this.config.screenVisionEnabled) {
+      if (opts.privacyMode) {
+        if (this.config.rollingVideoEnabled) reason = '隐私模式已开启，已自动暂停后台录屏';
         this.clearVisualPulse();
+      } else if (opts.isAway) {
+        if (this.config.rollingVideoEnabled) reason = '检测到已离席，已自动暂停后台录屏省电';
+        this.clearVisualPulse();
+      } else {
+        const sensitive = findSensitiveWindow(opts.windowInfo, this.resolveSensitivePatterns(), opts.visibleWindows);
+        if (sensitive) {
+          if (this.config.rollingVideoEnabled) reason = `检测到敏感窗口（${sensitive}），已自动暂停后台录屏`;
+          this.clearVisualPulse();
+        }
       }
     }
     this.pausedReason = reason;
@@ -647,7 +648,9 @@ export class ScreenVisionController {
     privacyMode: boolean;
     visibleWindows?: readonly ForegroundWindowInfo[];
     nowMs?: number;
+    dryRun?: boolean;
   }): Promise<{ ok: true; frames: VisualPulseFrame[]; visualDelta: number } | { ok: false; error: string }> {
+    const dryRun = opts.dryRun === true;
     if (!this.worldEnabled) { this.clearVisualPulse(); return { ok: false, error: WORLD_DISABLED_REASON }; }
     if (!this.config.screenVisionEnabled) { this.clearVisualPulse(); return { ok: false, error: '屏幕视觉感知开关未开启' }; }
     if (opts.privacyMode) { this.clearVisualPulse(); return { ok: false, error: '隐私模式已开启，已拒绝采样' }; }
@@ -656,6 +659,7 @@ export class ScreenVisionController {
       this.clearVisualPulse();
       return { ok: false, error: `当前检测到敏感窗口（命中「${sensitive}」）` };
     }
+    const epochBefore = this.pulseClearEpoch;
     const res = await this.transport.captureScreenshot({
       maxWidth: 640,
       maxHeight: 360,
@@ -666,17 +670,27 @@ export class ScreenVisionController {
       this.clearVisualPulse();
       return { ok: false, error: '采样期间屏幕视觉已关闭' };
     }
+    if (this.pulseClearEpoch !== epochBefore) {
+      return { ok: false, error: '采样期间画面缓存已清空' };
+    }
     if (!res.ok || !res.jpegBase64) {
       return { ok: false, error: res.error ?? '采样截屏失败' };
     }
     const delta = computeLumaDelta(this.lastPulseLuma, res.lumaGridBase64);
-    this.lastPulseLuma = res.lumaGridBase64;
     const frame: VisualPulseFrame = {
       at: opts.nowMs ?? Date.now(),
       jpegBase64: res.jpegBase64,
       width: res.width ?? 640,
       height: res.height ?? 360,
     };
+    if (dryRun) {
+      return {
+        ok: true,
+        frames: [...this.pulseRing.map((f) => ({ ...f })), frame].slice(-3),
+        visualDelta: delta,
+      };
+    }
+    this.lastPulseLuma = res.lumaGridBase64;
     this.pulseRing.push(frame);
     if (this.pulseRing.length > 3) {
       this.pulseRing = this.pulseRing.slice(-3);
@@ -690,6 +704,7 @@ export class ScreenVisionController {
 
   /** Clears the RAM-only visual pulse ring (e.g. on privacy toggle or stop). */
   clearVisualPulse(): void {
+    this.pulseClearEpoch += 1;
     this.pulseRing = [];
     this.lastPulseLuma = undefined;
   }

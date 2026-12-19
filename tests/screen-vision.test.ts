@@ -1112,7 +1112,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(computeLumaDelta(gridA, gridB)).toBe(0);
     expect(computeLumaDelta(gridA, gridC)).toBeCloseTo(128 / 255, 4);
 
-    const grids = [gridA, gridB, gridC, gridA];
+    const grids = [gridA, gridB, gridC, gridA, gridA, gridA, gridC, gridA, gridB];
     let idx = 0;
     const vision = new ScreenVisionController(join(dir, 'v'), {
       captureScreenshot: async (opts) => {
@@ -1159,6 +1159,20 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     vision.setWorldEnabled(true);
     const s6 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 7000 });
     expect(s6.ok && s6.frames).toHaveLength(1);
+
+    // dryRun sample does not mutate pulseRing or lastPulseLuma
+    const dryRes = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 7500, dryRun: true });
+    expect(dryRes.ok && dryRes.frames).toHaveLength(2);
+    expect(dryRes.ok && dryRes.visualDelta).toBeCloseTo(128 / 255, 4);
+    const afterDry = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 8000 });
+    expect(afterDry.ok && afterDry.frames).toHaveLength(2);
+    expect(afterDry.ok && afterDry.visualDelta).toBe(0);
+
+    // syncRecorderState clears pulse ring on away even when rollingVideoEnabled is false
+    vision.syncRecorderState({ privacyMode: false, isAway: true, windowInfo: win });
+    const afterAway = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 9000 });
+    expect(afterAway.ok && afterAway.frames).toHaveLength(1);
+    expect(afterAway.ok && afterAway.visualDelta).toBe(1);
 
     // createElectronVisionTransport forwards lumaGridBase64 from IPC reply
     const origSend = process.send;

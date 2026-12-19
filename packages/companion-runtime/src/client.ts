@@ -252,9 +252,10 @@ function parseDecisionAnswers(
     } else {
       const score = finiteNumber(ans.score) ?? finiteNumber(ans.value);
       if (score === null) continue;
+      const maxScore = Math.max(1, spec.criteria.length);
       out[key] = {
         type: 'score',
-        score,
+        score: Math.max(1, Math.min(maxScore, score)),
         probabilities: parseProbMap(ans.probabilities),
         confidence,
       };
@@ -391,14 +392,23 @@ export class AuxiliaryModelClient {
   hasSlot(slot: ModelSlotId): boolean {
     if (slot === 'memory.embedding') {
       const ep = this.deps.store.resolveEmbedding(slot);
-      return !!ep && !this.isCircuitOpen(ep.profileId);
+      if (!ep) return false;
+      this.syncEndpointKey(ep.profileId, `embed|${ep.baseUrl}|${ep.model}|${ep.dimensions ?? ''}|${hashApiKey(ep.apiKey)}`);
+      return !this.isCircuitOpen(ep.profileId);
     }
     if (slot === 'proactive.watch' || slot === 'environment.visualAttach') {
       const ep = this.deps.store.resolveDecision(slot);
-      return !!ep && !this.isCircuitOpen(ep.profileId);
+      if (!ep) return false;
+      this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+      return !this.isCircuitOpen(ep.profileId);
     }
     const ep = this.deps.store.resolveChat(slot);
-    return !!ep && !this.isCircuitOpen(ep.profileId);
+    if (!ep) return false;
+    this.syncEndpointKey(
+      ep.profileId,
+      `chat|${ep.source}|${ep.providerName ?? ''}|${ep.baseUrl ?? ''}|${ep.model}|${hashApiKey(ep.apiKey)}`,
+    );
+    return !this.isCircuitOpen(ep.profileId);
   }
 
   /** Executes a budgeted, timeout-bounded chat completion for `slot`. Returns `null` if unavailable or breaker open. */
