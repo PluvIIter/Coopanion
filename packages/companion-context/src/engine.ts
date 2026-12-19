@@ -314,7 +314,7 @@ export class DesktopContextEngine {
       processName: windowInfo.processName,
       title: windowInfo.title,
       policy: cfg,
-      sensitive,
+      sensitive: sensitive && sceneInfo.scene !== 'away',
     });
     for (const tr of transitionEvents) {
       for (const fn of this.transitionListeners) {
@@ -344,7 +344,7 @@ export class DesktopContextEngine {
       this.prevScene = null;
       this.prevIdleMs = null;
     } else {
-      if (!sensitive) this.prevScene = sceneInfo.scene;
+      if (!sensitive || sceneInfo.scene === 'away') this.prevScene = sceneInfo.scene;
       this.prevIdleMs = input.idleMs;
     }
   }

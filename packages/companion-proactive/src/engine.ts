@@ -1180,9 +1180,13 @@ export class ProactiveEngine {
     }
 
     const topicKey = `transition:${ev.kind}`;
+    const transitionCooldownMs = 2 * 3600_000;
     this.pruneRejectedTopics(nowMs);
     if (this.isTopicRejected(topicKey, nowMs, false)) {
-      return { ok: false, reasonCode: 'blocked_directive', topicKey, scene: scene.scene };
+      return { ok: false, reasonCode: 'cooldown_active', topicKey, scene: scene.scene };
+    }
+    if (this.ledger.isTopicOnCooldown(topicKey, transitionCooldownMs, nowMs)) {
+      return { ok: false, reasonCode: 'blocked_anti_repeat', topicKey, scene: scene.scene };
     }
 
     const timeline = this.isPrivacyActive() ? null : (this.deps.readTimelineSummary?.() ?? null);
@@ -1193,7 +1197,7 @@ export class ProactiveEngine {
     const candidate: ProactiveCandidate = {
       kind: 'desktop_transition',
       topicKey,
-      topicCooldownMs: 2 * 3600_000,
+      topicCooldownMs: transitionCooldownMs,
       contextHint: contextParts.join('\n'),
     };
     return this.runCandidateDelivery(candidate, scene, expectedSeq, false);

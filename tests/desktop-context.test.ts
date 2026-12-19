@@ -1049,4 +1049,90 @@ describe('DesktopContextWorld integration', () => {
     expect(wD.tools()).toEqual([]);
     await engD.flush();
   });
+
+  it('prevents duplicate transition backoff, re-checks sensitivePatterns on deferred render, and updates scene on away under sensitive window (Round 5)', async () => {
+    // A. Round-5 P2-1: duplicate transition returns blocked_anti_repeat without setting global nextAttemptAt backoff
+    const dirA = makeTempDir();
+    dirs.push(dirA);
+    let nowMs = Date.parse('2026-12-19T14:00:00');
+    const proactive = new ProactiveEngine({
+      dir: join(dirA, 'proactive'),
+      client: makeFakeClient(),
+      now: () => nowMs,
+      canDeliver: () => true,
+      readForegroundWindow: () => ({ title: 'Desktop', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
+      readInputActivity: () => ({ idleMs: 10_000, keyboardMouseIdleMs: 10_000, gamepadIdleMs: null, gamepadActive: false, intensity: 'low', activeTicksInWindow: 1, windowSec: 30 }),
+      deliver: () => true,
+    });
+    nowMs += 20 * 60_000;
+    const ev = {
+      kind: 'long_focus_ended' as const,
+      at: nowMs,
+      summary: '连续专注结束',
+      durationMinutes: 60,
+      fromScene: 'deep_work' as const,
+      toScene: 'casual' as const,
+      processName: 'code.exe',
+      title: 'Editor',
+    };
+    expect((await proactive.triggerFromTransition(ev)).ok).toBe(true);
+    nowMs += 25 * 60_000; // within 2h transition topic cooldown
+    const dupRes = await proactive.triggerFromTransition(ev);
+    expect(dupRes).toMatchObject({ ok: false, reasonCode: 'blocked_anti_repeat' });
+    expect(proactive.getStatus().countdown.backoffRemainingMs).toBe(0);
+    await proactive.flush();
+
+    // B. Round-5 P2-2: newly added sensitivePatterns suppress already-queued deferred watch render()
+    const { world: wB, engine: engB, host: hB, pushed: pB } = setup({
+      fg: { title: '工资表.txt - Notepad', processName: 'notepad.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    await wB.start(hB);
+    try {
+      const w = engB.watches.createWatch({
+        kind: 'window_focus',
+        origin: 'user_requested',
+        match: { processPattern: 'notepad' },
+        reason: 'Watch notepad',
+      }, engB.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      wB.handleWatchTrigger({
+        watch: w,
+        at: Date.now(),
+        summary: '当前窗口切换到：notepad.exe · 工资表.txt',
+        attachScreenshot: false,
+        windowInfo: { title: '工资表.txt - Notepad', processName: 'notepad.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+        scene: 'casual',
+      });
+      expect(pB).toHaveLength(1);
+      engB.policy.update({ sensitivePatterns: ['工资表'] });
+      expect((pB[0]!.event.render as () => string | null)()).toBeNull();
+    } finally {
+      await wB.stop();
+    }
+
+    // C. Round-5 P2-3: going AFK while a sensitive window is focused updates prevScene to 'away'
+    const { world: wC, engine: engC, host: hC, pushed: pC, sensorState: stC, advanceMs: advC } = setup({
+      fg: { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    engC.policy.update({ afkDeferEnabled: true, afkMinutes: 1 });
+    await wC.start(hC);
+    try {
+      engC.watches.createWatch({
+        kind: 'scene_change',
+        origin: 'user_requested',
+        match: { fromScene: 'deep_work', scene: 'casual' },
+        reason: 'Must not fire after AFK on sensitive window',
+      }, engC.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      stC.fg = { title: 'Vault - 1Password', processName: '1password.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      stC.input = { idleMs: 120_000, keyboardMouseIdleMs: 120_000 };
+      advC(120_000);
+      engC.tick(); // enters 'away' even while sensitive window is focused
+      stC.fg = { title: 'Desktop', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      stC.input = { idleMs: 500, keyboardMouseIdleMs: 500 };
+      advC(1000);
+      engC.tick(); // away -> casual, NOT deep_work -> casual
+      expect(pC).toHaveLength(0);
+    } finally {
+      await wC.stop();
+    }
+  });
 });

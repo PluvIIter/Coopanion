@@ -89,7 +89,7 @@ export async function runStage1Extraction(
   const lastIncludedSeq = includedRows[includedRows.length - 1]!.seq;
   const allEngagedIncluded = lastIncludedSeq === engagedRows[engagedRows.length - 1]!.seq;
   const advanceSeq = allEngagedIncluded ? lastRawSeq : lastIncludedSeq;
-  const includedUserRows = includedRows.filter((r) => r.role === 'user');
+  const includedUserRows = includedRows.filter((r) => r.role === 'user' && !r.source?.startsWith('desktop-context.habit:'));
   const processedUserTurns = includedUserRows.length;
 
   const transcript = batch.transcript;

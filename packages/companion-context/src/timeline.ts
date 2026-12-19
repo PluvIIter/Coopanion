@@ -435,7 +435,9 @@ export class ActivityTimeline {
   }
 
   getPendingHabitDigestDate(nowMs = Date.now()): string | null {
-    const yesterdayKey = localDateKey(nowMs - 24 * 3600_000);
+    const d = new Date(nowMs);
+    d.setDate(d.getDate() - 1);
+    const yesterdayKey = localDateKey(d.getTime());
     if (this.persisted.lastDigestDate && this.persisted.lastDigestDate >= yesterdayKey) return null;
     const day = this.persisted.days[yesterdayKey];
     if (!day || day.totalTrackedSec < MIN_DIGEST_MINUTES * 60) return null;

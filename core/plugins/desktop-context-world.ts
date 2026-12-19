@@ -14,6 +14,7 @@ import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
 import {
+  isSensitiveWindow,
   parseBrowserTitle,
   type ActivityScene,
   type CreateWatchInput,
@@ -402,6 +403,7 @@ export class DesktopContextWorld implements World {
         const freshCfg = this.a.engine.policy.getConfig();
         if (!this.running || !freshCfg.enabled || freshCfg.privacyMode || !freshCfg.watchesEnabled) return null;
         if (origin === 'self_initiated' && (!freshCfg.allowSelfInitiatedWatches || this.a.isQuietHours?.() === true)) return null;
+        if (isSensitiveWindow(trigger.windowInfo, freshCfg.sensitivePatterns) !== null) return null;
         const originLabel = origin === 'user_requested' ? '用户委托' : '你自主订阅';
         const trigBrowser = parseBrowserTitle(trigger.windowInfo.processName, trigger.windowInfo.title);
         const safeSummary = !freshCfg.trackBrowserTitles && trigBrowser.isBrowser
@@ -471,7 +473,8 @@ export class DesktopContextWorld implements World {
       if (sawTouch && !sawUserInput && cfg.touchAttachVisual && this.a.captureScreenshot) {
         try {
           const shot = await this.a.captureScreenshot('[当前屏幕画面] 已附带互动时的当前屏幕截图');
-          if (this.running && !this.a.engine.policy.getConfig().privacyMode && shot && shot.blobs.length > 0) {
+          const afterCfg = this.a.engine.policy.getConfig();
+          if (this.running && afterCfg.enabled && !afterCfg.privacyMode && afterCfg.touchAttachVisual && shot && shot.blobs.length > 0) {
             injectInternal(shot.text, 'touch_visual', shot.blobs);
           }
         } catch (err) {
@@ -483,7 +486,8 @@ export class DesktopContextWorld implements World {
     if (wantWatchShot && cfg.watchAttachScreenshot && this.a.captureScreenshot) {
       try {
         const shot = await this.a.captureScreenshot('[订阅触发画面] 已附带事件触发时的当前屏幕截图');
-        if (this.running && !this.a.engine.policy.getConfig().privacyMode && shot && shot.blobs.length > 0) {
+        const afterCfg = this.a.engine.policy.getConfig();
+        if (this.running && afterCfg.enabled && !afterCfg.privacyMode && afterCfg.watchAttachScreenshot && shot && shot.blobs.length > 0) {
           injectInternal(shot.text, 'watch_visual', shot.blobs);
         }
       } catch (err) {
