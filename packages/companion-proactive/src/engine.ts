@@ -905,8 +905,8 @@ export class ProactiveEngine {
       }
     }
 
-    if (!dryRun && this.isPrivacyActive()) {
-      return record({ at, triggered: false, reason: 'privacy', visualDelta: 0 });
+    if (this.isPrivacyActive()) {
+      return record({ at, triggered: false, reason: 'privacy', visualDelta: 0, dryRun });
     }
     if (!this.deps.client.hasSlot('proactive.watch')) {
       return record({ at, triggered: false, reason: 'no_decision_model', visualDelta: 0, dryRun });

@@ -294,5 +294,28 @@ describe('ModelPoolStore & AuxiliaryModelClient Decisions', () => {
     expect(reloaded.getProfile(autoProf.id)?.model).toBe('auto-m2');
     expect(reloaded.getBoundProfileId('memory.synthesis')).toBe(autoProf.id);
     await store.flush();
+
+    // Legacy v2 JSON with underscore profile ID (p_<hex>) normalizes cleanly and preserves binding + secret
+    const legacyDir = mkdtempSync(join(tmpdir(), 'coo-pool-legacy-v2-'));
+    dirs.push(legacyDir);
+    writeFileSync(join(legacyDir, 'companion-tiers.json'), JSON.stringify({
+      version: 2,
+      primaryThinking: false,
+      profiles: [{
+        id: 'p_deadbeef',
+        name: 'Legacy Auto',
+        capability: 'chat',
+        enabled: true,
+        baseUrl: 'https://legacy-v2.test/v1',
+        model: 'legacy-m',
+      }],
+      bindings: { 'memory.synthesis': 'p_deadbeef' },
+    }, null, 2));
+    writeFileSync(join(legacyDir, '.env.companion'), 'COMPANION_PROFILE_KEY_P_DEADBEEF=legacy-secret\n');
+    const legacyStore = new ModelPoolStore(legacyDir);
+    expect(legacyStore.getProfile('p-deadbeef')?.model).toBe('legacy-m');
+    expect(legacyStore.getBoundProfileId('memory.synthesis')).toBe('p-deadbeef');
+    expect(legacyStore.resolveChat('memory.synthesis')?.apiKey).toBe('legacy-secret');
+    await legacyStore.flush();
   });
 });
