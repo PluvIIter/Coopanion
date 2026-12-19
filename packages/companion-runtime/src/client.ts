@@ -216,7 +216,7 @@ function parseProbMap(raw: unknown): Record<string, number> {
   if (!raw || typeof raw !== 'object') return out;
   for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
     const n = finiteNumber(v);
-    if (n !== null) out[k] = n;
+    if (n !== null) out[k] = Math.max(0, Math.min(1, n));
   }
   return out;
 }

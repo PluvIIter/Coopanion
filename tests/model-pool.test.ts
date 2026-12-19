@@ -243,6 +243,33 @@ describe('ModelPoolStore & AuxiliaryModelClient Decisions', () => {
       model: 'm1',
     });
     expect(invalidProbe.ok).toBe(false);
+    // Repeated hyphens collapse so a-b and a--b share one normalized ID
+    const { profile: collapsed } = store.upsertProfile({ id: 'a--b', capability: 'chat', baseUrl: 'https://a.test/v1', model: 'm1' });
+    expect(collapsed.id).toBe('a-b');
+    // Confidence, probability, and score clamp to valid ranges
+    const clampClient = new AuxiliaryModelClient({
+      store,
+      fetchImpl: async () => new Response(JSON.stringify({
+        answers: {
+          speak_now: { type: 'noul', noul: 1.8, confidence: 1.5 },
+          moment_value: { type: 'score', score: 99, probabilities: { '5': 1.4, '1': -0.2 }, confidence: -0.5 },
+        },
+        usage: { inputTokens: 10, outputTokens: 0 },
+      }), { status: 200 }),
+    });
+    const decClamp = store.upsertProfile({ id: 'dec-clamp', capability: 'decision', baseUrl: DEFAULT_DECISION_BASE_URL, model: 'gemini-decision-2', apiKey: 'k' }).profile;
+    store.bindSlot('proactive.watch', decClamp.id);
+    const clamped = await clampClient.decide({
+      slot: 'proactive.watch',
+      input: [{ type: 'text', text: 'x' }],
+      questions: {
+        speak_now: { type: 'noul', instructions: '?' },
+        moment_value: { type: 'score', instructions: '?', criteria: ['1', '2', '3', '4', '5'] },
+      },
+      timeoutMs: 2_000,
+    });
+    expect(clamped?.answers.speak_now).toEqual({ type: 'noul', probability: 1, confidence: 1 });
+    expect(clamped?.answers.moment_value).toEqual({ type: 'score', score: 5, probabilities: { '5': 1, '1': 0 }, confidence: 0 });
     await store.flush();
   });
 });

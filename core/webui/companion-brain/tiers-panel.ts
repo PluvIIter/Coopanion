@@ -51,6 +51,7 @@ export const tiersPanel: WebUiPanel = {
     let editingCap: ModelCapability | null = null;
     let editingProfileId: string | null = null;
     let formDirty = false;
+    let formGen = 0;
     let confirmDeleteId: string | null = null;
     const probeResults = new Map<string, { ok: boolean; text: string }>();
 
@@ -91,10 +92,10 @@ export const tiersPanel: WebUiPanel = {
           applyView(next);
         }
       } catch (e) {
-        if (!signal.aborted) {
+        if (!signal.aborted && myMutSeq === mutationSeq) {
           primaryMsg.classList.add('bad');
           primaryMsg.textContent = t.saveFailed(errText(e));
-          if (myMutSeq === mutationSeq && latestView) primaryThinkingSw.setChecked(latestView.primaryThinking);
+          if (latestView) primaryThinkingSw.setChecked(latestView.primaryThinking);
         }
       } finally {
         inFlightOps = Math.max(0, inFlightOps - 1);
@@ -162,6 +163,7 @@ export const tiersPanel: WebUiPanel = {
     }
 
     const closeForm = () => {
+      formGen += 1;
       editingCap = null;
       editingProfileId = null;
       formDirty = false;
@@ -171,6 +173,7 @@ export const tiersPanel: WebUiPanel = {
     const openForm = (cap: ModelCapability, existing: ModelProfilePublicView | null) => {
       if (formDirty && !doc.defaultView?.confirm(t.unsavedLeave)) return;
       closeForm();
+      const myFormGen = formGen;
       editingCap = cap;
       editingProfileId = existing?.id ?? null;
       formDirty = false;
@@ -308,7 +311,7 @@ export const tiersPanel: WebUiPanel = {
           );
           if (signal.aborted) return;
           syncSeq += 1;
-          closeForm();
+          if (myFormGen === formGen) closeForm();
           if (myMutSeq === mutationSeq) applyView(res.view);
         } catch (e) {
           if (!signal.aborted) {

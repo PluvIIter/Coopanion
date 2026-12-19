@@ -242,7 +242,7 @@ function sanitizeSecret(raw: string): string {
 function sanitizeProfileId(raw: unknown): string {
   const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   if (!s) return `p_${randomUUID().slice(0, 8)}`;
-  const cleaned = s.replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  const cleaned = s.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
   if (!cleaned || cleaned === PRIMARY_CHAT_PROFILE_ID) {
     throw new Error('无效或保留的模型档案 ID');
   }

@@ -290,6 +290,8 @@ function prefixPolicyKey(
   visCfg: ScreenVisionConfig,
   privacyMode: boolean,
   smartVisualActive = false,
+  acceptsImage = true,
+  acceptsVideo = false,
 ): string {
   return [
     cfg.enabled,
@@ -298,6 +300,8 @@ function prefixPolicyKey(
     cfg.touchAttachVisual,
     cfg.smartVisualAttachEnabled,
     smartVisualActive,
+    acceptsImage,
+    acceptsVideo,
     cfg.watchesEnabled,
     cfg.allowSelfInitiatedWatches,
     cfg.maxPermanentWatches,
@@ -711,6 +715,8 @@ export class EnvironmentWorld implements World {
       this.a.vision.getConfig(),
       this.a.guardrails.isPrivacyMode(),
       this.isSmartVisualSlotActive(),
+      this.host?.modelFacts?.accepts?.('image/jpeg') !== false,
+      this.host?.modelFacts?.accepts?.('video/webm') === true,
     );
     if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
       this.lastPrefixPolicyKey = nextKey;
@@ -818,7 +824,9 @@ export class EnvironmentWorld implements World {
     const visCfg = this.a.vision.getConfig();
     const privacy = this.a.guardrails.isPrivacyMode();
     const smartActive = this.isSmartVisualSlotActive();
-    this.lastPrefixPolicyKey = prefixPolicyKey(cfg, visCfg, privacy, smartActive);
+    const mainAcceptsImage = this.host?.modelFacts?.accepts?.('image/jpeg') !== false;
+    const mainAcceptsVideo = this.host?.modelFacts?.accepts?.('video/webm') === true;
+    this.lastPrefixPolicyKey = prefixPolicyKey(cfg, visCfg, privacy, smartActive, mainAcceptsImage, mainAcceptsVideo);
     if (!cfg.enabled || privacy) {
       return null;
     }
@@ -846,12 +854,11 @@ export class EnvironmentWorld implements World {
     } else if (visCfg.rollingVideoEnabled) {
       vision = `\n- Use \`look_recent_video\` when you want to see recent screen replay (retains up to ${visCfg.videoRetentionSec}s; on user turns it defaults to when the user started speaking/typing, or pass \`secondsAgo\` to inspect another offset).`;
     }
-    const mainAcceptsImage = this.host?.modelFacts?.accepts?.('image/jpeg') !== false;
-    const mainAcceptsVideo = this.host?.modelFacts?.accepts?.('video/webm') === true;
     const canSmartVisual = (visCfg.screenVisionEnabled && mainAcceptsImage)
       || (visCfg.rollingVideoEnabled && (mainAcceptsVideo || mainAcceptsImage));
     if (cfg.smartVisualAttachEnabled && smartActive && canSmartVisual) {
-      vision += '\n- User messages referencing the screen may already include a `[当前屏幕画面]` or `[近期屏幕回放]` attachment; use it directly instead of calling `look_screen` again unless you need a fresh view.';
+      const toolHint = visCfg.screenVisionEnabled ? '`look_screen`' : '`look_recent_video`';
+      vision += `\n- User messages referencing the screen may already include a \`[当前屏幕画面]\` or \`[近期屏幕回放]\` attachment; use it directly instead of calling ${toolHint} again unless you need a fresh view.`;
     }
 
     const archive = visCfg.snapshotArchiveEnabled && this.a.snapshots

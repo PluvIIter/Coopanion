@@ -942,17 +942,17 @@ export class ProactiveEngine {
       if (!sampled || sampled.frames.length === 0) {
         return record({ at, triggered: false, reason: 'sample_unavailable', visualDelta: 0, dryRun });
       }
+      const visionCheck = this.deps.isScreenshotAvailable ?? this.deps.isVisionAvailable;
+      if (!dryRun && (opts.signal?.aborted || this.engagementSeq !== expectedSeq || this.isPrivacyActive())) {
+        return record({ at, triggered: false, reason: 'preempted_or_blocked', visualDelta: 0 });
+      }
       if (!force && !dryRun) {
-        if (opts.signal?.aborted || this.engagementSeq !== expectedSeq) {
-          return record({ at, triggered: false, reason: 'preempted_or_blocked', visualDelta: 0 });
-        }
         if (
           !this.config.enabled
           || !this.config.decisionWatchEnabled
-          || this.isPrivacyActive()
           || this.isQuietHoursNow(this.now())
           || this.deps.isVoiceActive?.()
-          || !this.isVisualWatchVisionOk()
+          || (visionCheck && !visionCheck())
           || (this.deps.canDeliver && !this.deps.canDeliver())
         ) {
           return record({ at, triggered: false, reason: 'preempted_or_blocked', visualDelta: 0 });
@@ -1064,7 +1064,7 @@ export class ProactiveEngine {
           || !this.config.decisionWatchEnabled
           || this.isQuietHoursNow(this.now())
           || this.deps.isVoiceActive?.()
-          || !this.isVisualWatchVisionOk()
+          || (visionCheck && !visionCheck())
           || (this.deps.canDeliver && !this.deps.canDeliver())
         ))
       ) {

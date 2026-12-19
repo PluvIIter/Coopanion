@@ -1327,4 +1327,69 @@ describe('companion-proactive gate chain', () => {
     await store.flush();
     rmSync(dir, { recursive: true, force: true });
   });
+
+  it('allows evaluateVisualWatchPulse without optional vision callbacks and blocks when revoked mid-sample', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-watch-rev-'));
+    const store = new ModelPoolStore(dir);
+    const dec = store.upsertProfile({
+      id: 'dec-rev', capability: 'decision', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-decision-2', apiKey: 'k',
+    }).profile;
+    store.bindSlot('proactive.watch', dec.id);
+    let now = new Date(2026, 11, 19, 14, 0, 0).getTime();
+    let decideCalls = 0;
+    const client = new AuxiliaryModelClient({
+      store,
+      fetchImpl: async () => {
+        decideCalls += 1;
+        return new Response(JSON.stringify({
+          answers: {
+            moment_value: { type: 'score', score: 5, confidence: 0.9 },
+            interrupt_cost: { type: 'score', score: 1, confidence: 0.9 },
+            speak_now: { type: 'noul', noul: 0.95, confidence: 0.95 },
+          },
+          usage: { inputTokens: 100, outputTokens: 0 },
+        }), { status: 200 });
+      },
+    });
+    const noCbEngine = new ProactiveEngine({
+      dir: join(dir, 'p1'),
+      guardrails: makeGuardrails().reader,
+      client,
+      now: () => now,
+      readForegroundWindow: () => ({ title: 'Game', processName: 'game.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' }),
+      sampleVisualPulse: async () => ({ frames: [{ at: now, jpegBase64: 'AAAA', width: 640, height: 360 }], visualDelta: 0.5 }),
+      deliver: () => 'queued',
+    });
+    noCbEngine.updateConfig({ enabled: true, decisionWatchEnabled: true, decisionMinSilenceSeconds: 5, decisionHourlyBudget: 0 });
+    now += 10_000;
+    expect((await noCbEngine.evaluateVisualWatchPulse()).triggered).toBe(true);
+    expect(decideCalls).toBe(1);
+    noCbEngine.dispose();
+
+    let shotOk = true;
+    const revEngine = new ProactiveEngine({
+      dir: join(dir, 'p2'),
+      guardrails: makeGuardrails().reader,
+      client,
+      now: () => now,
+      readForegroundWindow: () => ({ title: 'Game', processName: 'game.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' }),
+      isScreenshotAvailable: () => shotOk,
+      sampleVisualPulse: async () => {
+        shotOk = false;
+        return { frames: [{ at: now, jpegBase64: 'AAAA', width: 640, height: 360 }], visualDelta: 0.5 };
+      },
+      deliver: () => 'queued',
+    });
+    revEngine.updateConfig({ enabled: true, decisionWatchEnabled: true, decisionMinSilenceSeconds: 5, decisionHourlyBudget: 0 });
+    now += 10_000;
+    const revSnap = await revEngine.evaluateVisualWatchPulse();
+    expect(revSnap.triggered).toBe(false);
+    expect(revSnap.reason).toBe('preempted_or_blocked');
+    expect(decideCalls).toBe(1);
+    revEngine.dispose();
+    await noCbEngine.flush();
+    await revEngine.flush();
+    await store.flush();
+    rmSync(dir, { recursive: true, force: true });
+  });
 });

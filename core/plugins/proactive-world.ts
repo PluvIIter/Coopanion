@@ -211,6 +211,7 @@ export class ProactiveWorld implements World {
             const freshCfg = this.proactive.getConfig();
             const blocked = !this.running
               || this.a.guardrails.isPrivacyMode()
+              || (payload.kind === 'visual_watch' && !this.pendingVisualAttachment)
               || (!isForce && (
                 !freshCfg.enabled
                 || (payload.kind === 'visual_watch' && (!freshCfg.decisionWatchEnabled || (this.a.isScreenshotAvailable && !this.a.isScreenshotAvailable())))
@@ -392,11 +393,12 @@ export class ProactiveWorld implements World {
       this.activeProactiveBatch = { spoken: false, mixedWithUser: false, kind, force: proactiveForced };
       const cfg = this.proactive.getConfig();
       const privacy = this.a.guardrails.isPrivacyMode();
-      if (kind === 'visual_watch' && this.pendingVisualAttachment) {
+      if (kind === 'visual_watch') {
         const handoff = this.pendingVisualAttachment;
         this.pendingVisualAttachment = null;
         if (
-          !privacy
+          handoff
+          && !privacy
           && (proactiveForced || (
             cfg.enabled
             && cfg.decisionWatchEnabled
@@ -408,6 +410,9 @@ export class ProactiveWorld implements World {
           && (!this.a.canDeliverProactive || this.a.canDeliverProactive())
         ) {
           injectInternal(handoff.text, 'proactive_visual', handoff.blobs);
+        } else {
+          this.proactive.abortPendingDelivery(0);
+          injectInternal('[实时注视画面] 实时画面在送达前已失效或被拦截，未附带截图；请勿提及画面内容，直接调用 end_turn。', 'proactive_visual');
         }
       } else if (kind === 'game_companion' && cfg.attachVisual && !privacy && this.a.captureProactiveVisual) {
         try {
