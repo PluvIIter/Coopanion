@@ -77,6 +77,23 @@ export const proactivePanel: WebUiPanel = {
     const deactivatedNotice = createDeactivatedNotice(ui, t, () => openWorldsPage(doc), t.proWorldDeactivatedDesc);
     wrap.append(deactivatedNotice);
 
+    type ProactiveTab = 'overview' | 'pacing' | 'diagnostics';
+    let activeTab: ProactiveTab = 'overview';
+
+    /* ---------- 3-Tab Primary Navigation ---------- */
+    const tabBar = ui.segmented([
+      { value: 'overview', label: t.proTabOverview },
+      { value: 'pacing', label: t.proTabPacing },
+      { value: 'diagnostics', label: t.proTabDiagnostics },
+    ], {
+      value: activeTab,
+      onSelect: (val) => {
+        activeTab = val as ProactiveTab;
+        syncTabs();
+      },
+    });
+    tabBar.el.classList.add('companion-page-tabs');
+
     /* ---------- Compact Global Guardrails Status Bar ---------- */
     const guardrailsBar = ui.rowbar();
     guardrailsBar.classList.add('companion-guardrails-bar');
@@ -90,16 +107,24 @@ export const proactivePanel: WebUiPanel = {
       ui.h('span', 'grow'),
       goHabitsBtn,
     );
-    wrap.append(guardrailsBar);
 
-    const sheet = ui.sheet({
-      title: t.proTitle,
-      desc: t.proDesc,
-    });
-    const statusPill = ui.pill(t.statusLoading, 'off');
-    sheet.el.querySelector(':scope > h3')?.append(statusPill);
+    const syncErrLine = ui.msgline('', true);
+    syncErrLine.hidden = true;
+
+    const tabOverviewWrap = ui.h('div', 'companion-section-group');
+    const tabPacingWrap = ui.h('div', 'companion-section-group');
+    const tabDiagWrap = ui.h('div', 'companion-section-group');
+    const syncTabs = () => {
+      tabOverviewWrap.hidden = activeTab !== 'overview';
+      tabPacingWrap.hidden = activeTab !== 'pacing';
+      tabDiagWrap.hidden = activeTab !== 'diagnostics';
+    };
+    syncTabs();
+
+    wrap.append(tabBar.el, guardrailsBar, syncErrLine, tabOverviewWrap, tabPacingWrap, tabDiagWrap);
 
     let lastStatus: ProactiveStatusView | null = null;
+    let hydrated = false;
     let lastDigest = '';
     let lastCountdownText = '';
     let lastDetailText = '';
@@ -231,37 +256,6 @@ export const proactivePanel: WebUiPanel = {
 
     const intervalRow = makeUnitRow(t.proIntervalLabel, 'intervalMinutes', 5, 480, t.proIntervalUnit, t.proIntervalHint);
 
-    const sceneAwareRow = row(t.proSceneAwareLabel, sceneAwareSw.el);
-    const gameCompRow = row(t.proGameCompLabel, gameCompSw.el);
-    const attachVisualRow = row(t.proAttachVisualLabel, attachVisualSw.el);
-    attachVisualRow.hidden = true;
-    const workQuietRow = row(t.proWorkQuietLabel, workQuietSw.el);
-    const transitionTriggersRow = row(t.proTransitionLabel, transitionTriggersSw.el);
-    const naturalRhythmRow = row(t.proNaturalRhythmLabel, naturalRhythmSw.el);
-    const recoveryBufferRow = row(t.proRecoveryBufferLabel, recoveryBufferSw.el);
-
-    sheet.body.append(
-      statGrid,
-      sceneDetailNote,
-      countdownDetailNote,
-      privacyNote,
-      row(t.proEnabledLabel, enabledSw.el),
-      sceneAwareRow,
-      gameCompRow,
-      attachVisualRow,
-      workQuietRow,
-      transitionTriggersRow,
-      intervalRow.el,
-      naturalRhythmRow,
-      recoveryBufferRow,
-    );
-
-    /* ---------- Advanced Folded Sheet: Pacing, App Rules, Gate Test & Ledger ---------- */
-    const advSheet = ui.foldSheet('companion-proactive-advanced', {
-      title: t.proAdvTitle,
-      desc: t.proAdvDesc,
-    });
-
     const aiSceneSw = ui.checkbox(t.proAiSceneCheck, {
       onChange: (on) => void callSave({ aiSceneClassifierEnabled: on }, aiSceneSw.el, [aiSceneSw.input]),
     });
@@ -271,6 +265,73 @@ export const proactivePanel: WebUiPanel = {
     const breakSw = ui.checkbox(t.proBreakCheck, {
       onChange: (on) => void callSave({ breakReminder: on }, breakSw.el, [breakSw.input]),
     });
+
+    const enabledRow = row(t.proEnabledLabel, enabledSw.el);
+    const sceneAwareRow = row(t.proSceneAwareLabel, sceneAwareSw.el);
+    const gameCompRow = row(t.proGameCompLabel, gameCompSw.el);
+    const attachVisualRow = row(t.proAttachVisualLabel, attachVisualSw.el);
+    const workQuietRow = row(t.proWorkQuietLabel, workQuietSw.el);
+    const transitionTriggersRow = row(t.proTransitionLabel, transitionTriggersSw.el);
+    const greetRow = row(t.proGreetLabel, greetSw.el);
+    const breakToggleRow = row(t.proBreakLabel, breakSw.el);
+    const naturalRhythmRow = row(t.proNaturalRhythmLabel, naturalRhythmSw.el);
+    const recoveryBufferRow = row(t.proRecoveryBufferLabel, recoveryBufferSw.el);
+
+    /* Environment policy summary (SSOT lives in world:environment) */
+    const unifiedPolicyText = ui.h('span', 'home-note');
+    const unifiedPolicyBtn = outlineButton(ui, t.openDesktopContextBtn, openEnvironment);
+    const unifiedPolicyBar = ui.rowbar();
+    unifiedPolicyBar.style.marginBottom = '0';
+    unifiedPolicyBar.append(unifiedPolicyText, unifiedPolicyBtn);
+    const unifiedPolicyRow = row(t.proUnifiedPolicyLabel, unifiedPolicyBar, t.proUnifiedPolicyHint);
+
+    /* Pre-hide dependent rows to avoid flash before initial status resolves */
+    sceneAwareRow.hidden = true;
+    gameCompRow.hidden = true;
+    attachVisualRow.hidden = true;
+    workQuietRow.hidden = true;
+    transitionTriggersRow.hidden = true;
+    greetRow.hidden = true;
+    breakToggleRow.hidden = true;
+
+    /* ==================== TAB 1: Overview & Toggles ==================== */
+    const overviewSheet = ui.sheet({
+      title: t.proTitle,
+      desc: t.proDesc,
+    });
+    overviewSheet.el.classList.add('companion-overview-sheet');
+    const statusPill = ui.pill(t.statusLoading, 'off');
+    overviewSheet.el.querySelector(':scope > h3')?.append(statusPill);
+    overviewSheet.body.append(
+      statGrid,
+      sceneDetailNote,
+      countdownDetailNote,
+      privacyNote,
+    );
+
+    const strategySheet = ui.sheet({ title: t.proStrategyTitle });
+    strategySheet.body.append(
+      enabledRow,
+      sceneAwareRow,
+      gameCompRow,
+      attachVisualRow,
+      workQuietRow,
+      transitionTriggersRow,
+      greetRow,
+      breakToggleRow,
+      unifiedPolicyRow,
+    );
+    tabOverviewWrap.append(overviewSheet.el, strategySheet.el);
+
+    /* ==================== TAB 2: Pacing & Thresholds ==================== */
+    const pacingDisabledNote = ui.h('p', 'home-note bad', t.proDisabledNote);
+    pacingDisabledNote.hidden = true;
+
+    const pacingSheet = ui.sheet({
+      title: t.proPacingTitle,
+      desc: t.proAdvDesc,
+    });
+    pacingSheet.el.hidden = true;
 
     const rhythmMinIn = makeNumField(t.proNaturalRhythmMinLabel, 'naturalRhythmMinMultiplier', 0.3, 2.5, '0.05', true);
     const rhythmMaxIn = makeNumField(t.proNaturalRhythmMaxLabel, 'naturalRhythmMaxMultiplier', 0.3, 2.5, '0.05', true);
@@ -282,6 +343,7 @@ export const proactivePanel: WebUiPanel = {
       ui.h('span', 'companion-rangeval', t.proGameMultUnit),
     );
     const rhythmRangeRow = row(t.proNaturalRhythmRangeLabel, rhythmBox, t.proNaturalRhythmRangeHint);
+    rhythmRangeRow.hidden = true;
 
     const recMinIn = makeNumField(t.proRecoveryBufferMinLabel, 'recoveryBufferMinSeconds', 0, 600, '1', false);
     const recMaxIn = makeNumField(t.proRecoveryBufferMaxLabel, 'recoveryBufferMaxSeconds', 0, 600, '1', false);
@@ -293,6 +355,18 @@ export const proactivePanel: WebUiPanel = {
       ui.h('span', 'companion-rangeval', t.proSecUnit),
     );
     const recoveryRangeRow = row(t.proRecoveryBufferRangeLabel, recBox, t.proRecoveryBufferRangeHint);
+    recoveryRangeRow.hidden = true;
+
+    pacingSheet.body.append(
+      intervalRow.el,
+      naturalRhythmRow,
+      rhythmRangeRow,
+      recoveryBufferRow,
+      recoveryRangeRow,
+    );
+
+    const thresholdsSheet = ui.sheet({ title: t.proThresholdsTitle });
+    thresholdsSheet.el.hidden = true;
 
     const breakRow = makeUnitRow(t.proBreakMinLabel, 'breakMinutes', 20, 360, t.proIntervalUnit);
     const breakResetAwayRow = makeUnitRow(t.proBreakResetAwayLabel, 'breakResetAwayMinutes', 3, 120, t.proIntervalUnit, t.proBreakResetAwayHint);
@@ -300,15 +374,31 @@ export const proactivePanel: WebUiPanel = {
     const intenseThresholdRow = makeUnitRow(t.proIntenseThresholdLabel, 'intenseThresholdPct', 35, 95, '%', t.proIntenseThresholdHint);
     const gameMultRow = makeUnitRow(t.proGameMultLabel, 'gameCooldownMultiplier', 0.15, 1, t.proGameMultUnit, t.proGameMultHint, true);
     const gameMinRow = makeUnitRow(t.proGameMinLabel, 'gameMinIntervalMinutes', 2, 60, t.proIntervalUnit);
+    const aiSceneRow = row(t.proAiSceneLabel, aiSceneSw.el);
+    aiSceneRow.hidden = true;
+    intensityWinRow.el.hidden = true;
+    intenseThresholdRow.el.hidden = true;
+    gameMultRow.el.hidden = true;
+    gameMinRow.el.hidden = true;
+    breakRow.el.hidden = true;
+    breakResetAwayRow.el.hidden = true;
 
-    /* Environment policy summary (SSOT lives in world:environment) */
-    const unifiedPolicyText = ui.h('span', 'home-note');
-    const unifiedPolicyBtn = outlineButton(ui, t.openDesktopContextBtn, openEnvironment);
-    const unifiedPolicyBar = ui.rowbar();
-    unifiedPolicyBar.style.marginBottom = '0';
-    unifiedPolicyBar.append(unifiedPolicyText, unifiedPolicyBtn);
+    thresholdsSheet.body.append(
+      aiSceneRow,
+      intensityWinRow.el,
+      intenseThresholdRow.el,
+      gameMultRow.el,
+      gameMinRow.el,
+      breakRow.el,
+      breakResetAwayRow.el,
+    );
+    tabPacingWrap.append(pacingDisabledNote, pacingSheet.el, thresholdsSheet.el);
 
-    /* Live Gate Test */
+    /* ==================== TAB 3: Diagnostics & Ledger ==================== */
+    const testSheet = ui.sheet({
+      title: t.proTestLabel,
+      desc: t.proTestHint,
+    });
     const testResultLine = ui.msgline('');
     const testBtn = outlineButton(ui, t.proTestBtn, () => {
       testResultLine.classList.remove('bad');
@@ -340,32 +430,48 @@ export const proactivePanel: WebUiPanel = {
       })();
     });
     const testBar = ui.rowbar();
+    testBar.style.marginBottom = '0';
     testBar.append(testBtn, testResultLine);
+    testSheet.body.append(testBar);
 
-    /* Recent Outreach Ledger */
+    const ledgerSheet = ui.sheet({
+      title: t.proLedgerLabel,
+      desc: t.proLedgerHint,
+    });
     const ledgerList = ui.h('div', 'companion-card-list');
+    ledgerSheet.body.append(ledgerList);
+    tabDiagWrap.append(testSheet.el, ledgerSheet.el);
 
-    const aiSceneRow = row(t.proAiSceneLabel, aiSceneSw.el);
-    const unifiedPolicyRow = row(t.proUnifiedPolicyLabel, unifiedPolicyBar, t.proUnifiedPolicyHint);
+    const hydratedControls: Array<{ disabled: boolean }> = [
+      enabledSw.input,
+      sceneAwareSw.input,
+      gameCompSw.input,
+      attachVisualSw.input,
+      workQuietSw.input,
+      transitionTriggersSw.input,
+      naturalRhythmSw.input,
+      recoveryBufferSw.input,
+      aiSceneSw.input,
+      greetSw.input,
+      breakSw.input,
+      intervalRow.inp,
+      rhythmMinIn,
+      rhythmMaxIn,
+      recMinIn,
+      recMaxIn,
+      breakRow.inp,
+      breakResetAwayRow.inp,
+      intensityWinRow.inp,
+      intenseThresholdRow.inp,
+      gameMultRow.inp,
+      gameMinRow.inp,
+      testBtn,
+    ];
+    const setHydratedControlsEnabled = (enabled: boolean) => {
+      for (const el of hydratedControls) el.disabled = !enabled;
+    };
+    setHydratedControlsEnabled(false);
 
-    advSheet.body.append(
-      rhythmRangeRow,
-      recoveryRangeRow,
-      aiSceneRow,
-      row(t.proGreetLabel, greetSw.el),
-      row(t.proBreakLabel, breakSw.el),
-      breakRow.el,
-      breakResetAwayRow.el,
-      intensityWinRow.el,
-      intenseThresholdRow.el,
-      gameMultRow.el,
-      gameMinRow.el,
-      unifiedPolicyRow,
-      row(t.proTestLabel, testBar, t.proTestHint),
-      row(t.proLedgerLabel, ledgerList, t.proLedgerHint),
-    );
-
-    wrap.append(sheet.el, advSheet.el);
     ctx.root.appendChild(wrap);
 
     /* ---------- Renderers ---------- */
@@ -495,7 +601,13 @@ export const proactivePanel: WebUiPanel = {
       lastStatus = st;
       if (freshSnapshot) {
         syncErrored = false;
+        syncErrLine.hidden = true;
+        syncErrLine.textContent = '';
         snapshotReceivedAtMs = Date.now();
+      }
+      if (!hydrated) {
+        hydrated = true;
+        setHydratedControlsEnabled(true);
       }
       renderLiveCountdown(false);
 
@@ -541,10 +653,11 @@ export const proactivePanel: WebUiPanel = {
       attachVisualRow.hidden = !(gameOn && st.visionAvailable === true && !effectivePrivacy);
       workQuietRow.hidden = !sceneOn;
       transitionTriggersRow.hidden = !on;
-      intervalRow.el.hidden = !on;
-      naturalRhythmRow.hidden = !on;
-      recoveryBufferRow.hidden = !on;
-      advSheet.el.hidden = !on;
+      greetRow.hidden = !on;
+      breakToggleRow.hidden = !on;
+      pacingDisabledNote.hidden = on;
+      pacingSheet.el.hidden = !on;
+      thresholdsSheet.el.hidden = !on || (!sceneOn && !c.breakReminder);
       rhythmRangeRow.hidden = !c.naturalRhythm;
       recoveryRangeRow.hidden = !c.recoveryBufferEnabled;
       aiSceneRow.hidden = !sceneOn;
@@ -615,7 +728,9 @@ export const proactivePanel: WebUiPanel = {
         sceneDetailNote.hidden = !sceneDetailNote.textContent;
       }
 
-      renderLedger(st.recentOutreach ?? []);
+      const ledgerRecords = st.recentOutreach ?? [];
+      ledgerSheet.note.textContent = `${ledgerRecords.length}`;
+      renderLedger(ledgerRecords);
     }
 
     async function sync(force = false): Promise<void> {
@@ -633,8 +748,11 @@ export const proactivePanel: WebUiPanel = {
           setCountdownDom('—', '', true);
           statusPill.textContent = t.statusReadFailed;
           statusPill.className = 'pill off';
+          const msg = t.proLoadFailed(errText(err));
+          syncErrLine.hidden = false;
+          syncErrLine.textContent = msg;
           sceneDetailNote.hidden = false;
-          sceneDetailNote.textContent = t.proLoadFailed(errText(err));
+          sceneDetailNote.textContent = msg;
         }
       } finally {
         if (mySync === syncSeq) syncInFlight = false;

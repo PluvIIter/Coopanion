@@ -455,6 +455,10 @@ describe('environment-client', () => {
       });
       const t = ENVIRONMENT_TEXT[lang];
       await vi.waitFor(() => expect(root.textContent).toContain(t.sensingTitle));
+      const tabBar = root.querySelector<HTMLElement>('.segwrap.companion-page-tabs')!;
+      const guardrailsBar = root.querySelector<HTMLElement>('.companion-guardrails-bar')!;
+      expect(tabBar).not.toBeNull();
+      expect(tabBar.compareDocumentPosition(guardrailsBar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(root.textContent).toContain(t.tabSensing);
       expect(root.textContent).toContain(t.tabVision);
       expect(root.textContent).toContain(t.tabLive);

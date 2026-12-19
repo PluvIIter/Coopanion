@@ -203,24 +203,21 @@ export const environmentPanel: WebUiPanel = {
       ui.h('span', 'grow'),
       goHabitsBtn,
     );
-    wrap.append(guardrailsBar, syncErrNote);
-
-    /* ---------- 4-Tab Switcher ---------- */
+    /* ---------- 4-Tab Primary Switcher ---------- */
     const tabBar = ui.segmented([
       { value: 'sensing', label: t.tabSensing },
       { value: 'vision', label: t.tabVision },
       { value: 'live', label: t.tabLive },
       { value: 'rules', label: t.tabRules },
     ], {
-      size: 'sm',
       value: activeTab,
       onSelect: (val) => {
         activeTab = val as EnvTab;
         syncTabs();
       },
     });
-    tabBar.el.style.alignSelf = 'flex-start';
-    wrap.append(tabBar.el);
+    tabBar.el.classList.add('companion-page-tabs');
+    wrap.append(tabBar.el, guardrailsBar, syncErrNote);
 
     const tabSensingWrap = ui.h('div', 'companion-section-group');
     const tabVisionWrap = ui.h('div', 'companion-section-group');

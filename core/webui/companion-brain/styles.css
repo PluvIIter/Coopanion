@@ -5,11 +5,62 @@
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  padding: 8px 12px;
+  padding: 6px 12px;
   margin-bottom: 0;
-  border: 1px solid var(--border);
+  border: 1px solid transparent;
   border-radius: var(--radius-md);
-  background: var(--surface);
+  background: var(--surface-hover);
+  font-size: 12.5px;
+}
+
+.segwrap.companion-page-tabs {
+  display: flex;
+  width: 100%;
+  align-items: flex-end;
+  gap: 4px;
+  padding: 0;
+  margin: 2px 0 4px;
+  background: transparent;
+  border: 0;
+  border-bottom: 1.5px solid var(--border-strong);
+  border-radius: 0;
+  overflow: visible;
+}
+.segwrap.companion-page-tabs[data-thumb]::before {
+  top: auto;
+  bottom: -1.5px;
+  height: 2.5px;
+  border-radius: 2px 2px 0 0;
+  background: var(--accent);
+  transform: translateX(var(--seg-x));
+  z-index: 1;
+}
+.segwrap.companion-page-tabs > .seg {
+  position: relative;
+  padding: 10px 16px 11px;
+  border: 0;
+  border-radius: var(--radius-sm) var(--radius-sm) 0 0;
+  background: transparent;
+  color: var(--ink-soft);
+  font: 500 14.5px/1.3 var(--sans);
+  letter-spacing: .01em;
+  transition: color var(--motion-fast) ease, background-color var(--motion-fast) ease;
+}
+.segwrap.companion-page-tabs > .seg:hover:not(.active) {
+  color: var(--foreground);
+  background: var(--hover);
+}
+.segwrap.companion-page-tabs > .seg.active {
+  color: var(--accent);
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+.segwrap.companion-page-tabs:not([data-thumb]) > .seg.active {
+  box-shadow: inset 0 -2.5px 0 var(--accent);
+}
+:root[data-motion="low"] .segwrap.companion-page-tabs > .seg,
+:root[data-motion="low"] .segwrap.companion-page-tabs[data-thumb]::before {
+  transition: none;
 }
 
 .companion-card-list {
@@ -110,14 +161,6 @@
 .companion-drawer-body > .home-note {
   margin-top: 0;
 }
-.companion-sheet-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 10px;
-}
 .companion-sheet-title {
   display: inline-flex;
   align-items: center;
@@ -129,14 +172,6 @@
 }
 .companion-overview-sheet .statgrid {
   margin-bottom: 0;
-}
-.companion-subbar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-  margin-bottom: 12px;
 }
 .companion-list-head {
   display: flex;
@@ -152,14 +187,6 @@
   font-weight: 600;
   color: var(--ink);
 }
-.sheet.companion-alert-sheet {
-  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
-  border-radius: var(--radius-lg);
-  padding: 16px 18px;
-  background: color-mix(in srgb, var(--warn) 6%, transparent);
-}
-.companion-sheet-head[hidden],
-.companion-subbar[hidden],
 .companion-list-head[hidden] {
   display: none;
 }

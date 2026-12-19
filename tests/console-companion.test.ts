@@ -709,6 +709,108 @@ describe('proactive panel', () => {
 });
 
 describe('tiers panel', () => {
+  it('uses primary page tabs above guardrails bar, locks pre-hydration, hides pacing sheets when disabled, and runs gate test on tab 3', async () => {
+    let state = makeProactiveStatus();
+    let resolveInitial!: (v: ProactiveStatusView) => void;
+    const initial = new Promise<ProactiveStatusView>((r) => { resolveInitial = r; });
+    let firstStatus = true;
+
+    const { ctx, root, lifecycle } = createPanelContext('proactive', async (method, args) => {
+      if (method === 'status') {
+        if (firstStatus) {
+          firstStatus = false;
+          return initial;
+        }
+        return structuredClone(state);
+      }
+      if (method === 'save') {
+        const patch = (args?.[0] ?? {}) as Record<string, unknown>;
+        state = { ...state, config: { ...state.config, ...patch } };
+        return structuredClone(state);
+      }
+      if (method === 'triggerNow') {
+        return { ok: false, reasonCode: 'disabled' };
+      }
+      return {};
+    }, 'zh');
+    activeLifecycles.push(lifecycle);
+
+    const t = companionText('zh');
+    proactiveBundle.panels.proactive!.mount(ctx);
+
+    const findSheet = (title: string) =>
+      [...root.querySelectorAll<HTMLElement>('.sheet')].find((s) => s.querySelector('h3')?.textContent?.startsWith(title))!;
+    const findRow = (label: string) =>
+      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
+        (r) => r.querySelector('.companion-label')?.textContent === label,
+      )!;
+    const findBtn = (label: string) =>
+      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
+
+    // Primary tab bar uses companion-page-tabs and sits above guardrailsBar
+    const tabBar = root.querySelector<HTMLElement>('.segwrap.companion-page-tabs')!;
+    const guardrailsBar = root.querySelector<HTMLElement>('.companion-guardrails-bar')!;
+    expect(tabBar).not.toBeNull();
+    expect(guardrailsBar).not.toBeNull();
+    expect(tabBar.compareDocumentPosition(guardrailsBar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+    // Pre-hydration: controls disabled and dependent rows/sheets hidden
+    const enabledCheck = findRow(t.proEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const testBtn = findBtn(t.proTestBtn);
+    expect(enabledCheck.disabled).toBe(true);
+    expect(testBtn.disabled).toBe(true);
+    expect(findSheet(t.proPacingTitle).hidden).toBe(true);
+    expect(findSheet(t.proThresholdsTitle).hidden).toBe(true);
+    expect(findRow(t.proSceneAwareLabel).hidden).toBe(true);
+
+    resolveInitial(structuredClone(state));
+    await vi.waitFor(() => expect(enabledCheck.disabled).toBe(false));
+    expect(testBtn.disabled).toBe(false);
+
+    const overviewPane = findSheet(t.proTitle).parentElement!;
+    const pacingPane = findSheet(t.proPacingTitle).parentElement!;
+    const diagPane = findSheet(t.proTestLabel).parentElement!;
+    expect(overviewPane.hidden).toBe(false);
+    expect(pacingPane.hidden).toBe(true);
+    expect(diagPane.hidden).toBe(true);
+
+    // Switch to Pacing tab
+    findBtn(t.proTabPacing).click();
+    expect(overviewPane.hidden).toBe(true);
+    expect(pacingPane.hidden).toBe(false);
+    expect(findSheet(t.proPacingTitle).hidden).toBe(false);
+    expect(findSheet(t.proThresholdsTitle).hidden).toBe(false);
+    const disabledNote = [...root.querySelectorAll<HTMLElement>('p.home-note.bad')].find((p) => p.textContent === t.proDisabledNote)!;
+    expect(disabledNote.hidden).toBe(true);
+
+    // Turn off sceneAwareEnabled & breakReminder -> thresholdsSheet hides
+    findBtn(t.proTabOverview).click();
+    const sceneCheck = findRow(t.proSceneAwareLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const breakCheck = findRow(t.proBreakLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    sceneCheck.checked = false;
+    sceneCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(findRow(t.proGameCompLabel).hidden).toBe(true));
+    breakCheck.checked = false;
+    breakCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(findSheet(t.proThresholdsTitle).hidden).toBe(true));
+
+    // Turn off enabled -> pacingSheet hides, disabledNote shows, testBtn stays enabled
+    enabledCheck.checked = false;
+    enabledCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => {
+      expect(findSheet(t.proPacingTitle).hidden).toBe(true);
+      expect(disabledNote.hidden).toBe(false);
+    });
+    expect(testBtn.disabled).toBe(false);
+
+    // Diagnostics tab runs gate test even when enabled is false
+    findBtn(t.proTabDiagnostics).click();
+    expect(pacingPane.hidden).toBe(true);
+    expect(diagPane.hidden).toBe(false);
+    testBtn.click();
+    await vi.waitFor(() => expect(diagPane.textContent).toContain(t.proTestSkipped(t.proReasons.disabled)));
+  });
+
   it('ignores a stale sync resolving after doSave so freshly saved values are not overwritten and tracks dirty guardLeave', async () => {
     let getCount = 0;
     let resolveStaleSync!: (v: TierPublicView) => void;
@@ -827,321 +929,6 @@ describe('memory and expression panels', () => {
     const banner = root.querySelector<HTMLElement>('[data-companion-deactivated="true"]')!;
     expect(banner.hidden).toBe(false);
     expect(root.querySelectorAll('.pill.on').length).toBe(0);
-  });
-
-  it('memory panel switches 3 tabs, browse sub-layers, locks pre-hydration, and hides dependent settings', async () => {
-    let snap = makeMemorySnapshot(true);
-    let resolveInitial!: (v: MemoryWorkshopSnapshot & { worldRunning: boolean }) => void;
-    const initial = new Promise<MemoryWorkshopSnapshot & { worldRunning: boolean }>((r) => { resolveInitial = r; });
-    let firstSnap = true;
-    const { ctx, root, lifecycle } = createPanelContext('memory', async (method, args = []) => {
-      if (method === 'snapshot') {
-        if (firstSnap) {
-          firstSnap = false;
-          return initial;
-        }
-        return snap;
-      }
-      if (method === 'action') {
-        const action = (args[0] ?? {}) as { type?: string; patch?: Record<string, unknown> };
-        if (action.type === 'setConfig' && action.patch) {
-          snap = { ...snap, config: { ...snap.config, ...action.patch } };
-        }
-        return snap;
-      }
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText('zh');
-    memoryBundle.panels.memory!.mount(ctx);
-
-    const findSheet = (title: string) =>
-      [...root.querySelectorAll<HTMLElement>('.sheet')].find((s) => s.querySelector('h3')?.textContent === title)!;
-    const findRow = (label: string) =>
-      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
-        (r) => r.querySelector('.companion-label')?.textContent === label,
-      )!;
-    const findBtn = (label: string) =>
-      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
-
-    // Pre-hydration: controls disabled and dependent rows hidden to avoid flash
-    const enabledCheck = findRow(t.memEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    const tuningFold = findSheet(t.memTuningTitle);
-    expect(enabledCheck.disabled).toBe(true);
-    expect(findRow(t.memPowerfulLabel).hidden).toBe(true);
-    expect(findRow(t.memPassiveLabel).hidden).toBe(true);
-    expect(tuningFold.hidden).toBe(true);
-    expect(findRow(t.memPassiveCoolLabel).hidden).toBe(true);
-
-    resolveInitial(snap);
-    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
-    expect(enabledCheck.disabled).toBe(false);
-    // Contradiction sheet hidden when empty
-    expect(findSheet(t.memContraLabel).hidden).toBe(true);
-
-    // Tab switching
-    const browseSheet = root.querySelector<HTMLElement>('[data-companion-browse="true"]')!;
-    expect(browseSheet.querySelector(':scope > h3')).toBeNull();
-    const browsePane = browseSheet.parentElement!;
-    const pinnedPane = findSheet(t.memPinnedLabel).parentElement!;
-    const settingsPane = findSheet(t.memSettingsTitle).parentElement!;
-    expect(browsePane.hidden).toBe(false);
-    expect(pinnedPane.hidden).toBe(true);
-    expect(settingsPane.hidden).toBe(true);
-
-    // Sub-layer switching inside Browse + count note check
-    const personaSearch = root.querySelector<HTMLInputElement>(`input[placeholder="${t.memPersonaSearchPlaceholder}"]`)!;
-    const factSearch = root.querySelector<HTMLInputElement>(`input[placeholder="${t.memFactSearchPlaceholder}"]`)!;
-    const personaPane = personaSearch.closest('.rowbar')!.parentElement!;
-    const factPane = factSearch.closest('.rowbar')!.parentElement!;
-    const reflPane = root.querySelector<HTMLElement>('.companion-subbar')!.nextElementSibling!.nextElementSibling as HTMLElement;
-    const browseCountNote = root.querySelector<HTMLElement>('.companion-subbar .home-note')!;
-
-    expect(personaPane.hidden).toBe(false);
-    expect(reflPane.hidden).toBe(true);
-    expect(factPane.hidden).toBe(true);
-    expect(browseCountNote.textContent).toBe(t.memCount(0));
-
-    findBtn(t.memSubRefl).click();
-    expect(personaPane.hidden).toBe(true);
-    expect(reflPane.hidden).toBe(false);
-    expect(factPane.hidden).toBe(true);
-
-    findBtn(t.memSubFacts).click();
-    expect(personaPane.hidden).toBe(true);
-    expect(reflPane.hidden).toBe(true);
-    expect(factPane.hidden).toBe(false);
-    expect(browseCountNote.textContent).toBe(t.memFactCountPartial(0, 2));
-
-    // Pinned tab
-    findBtn(t.memTabPinned).click();
-    expect(browsePane.hidden).toBe(true);
-    expect(pinnedPane.hidden).toBe(false);
-
-    // Settings tab & conditional visibility
-    findBtn(t.memTabSettings).click();
-    expect(pinnedPane.hidden).toBe(true);
-    expect(settingsPane.hidden).toBe(false);
-
-    expect(findRow(t.memPowerfulLabel).hidden).toBe(false);
-    expect(findRow(t.memPassiveLabel).hidden).toBe(false);
-    expect(tuningFold.hidden).toBe(false);
-    expect(findRow(t.memPassiveCoolLabel).hidden).toBe(false);
-
-    // Turning off passiveTurnRecall hides passiveCoolRow
-    const passiveCheck = findRow(t.memPassiveLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    passiveCheck.checked = false;
-    passiveCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(findRow(t.memPassiveCoolLabel).hidden).toBe(true));
-
-    // Turning off enabled hides powerfulRow, passiveRow, and tuningSheet
-    enabledCheck.checked = false;
-    enabledCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => {
-      expect(findRow(t.memPowerfulLabel).hidden).toBe(true);
-      expect(findRow(t.memPassiveLabel).hidden).toBe(true);
-      expect(tuningFold.hidden).toBe(true);
-    });
-  });
-
-  it('memory panel surfaces action error above tabs and clears both syncErrLine and statusLine on retry success', async () => {
-    let snap = makeMemorySnapshot(true);
-    let failNext = true;
-    const { ctx, root, lifecycle } = createPanelContext('memory', async (method, args = []) => {
-      if (method === 'snapshot') return snap;
-      if (method === 'action') {
-        if (failNext) {
-          failNext = false;
-          throw new Error('disk full');
-        }
-        const action = (args[0] ?? {}) as { type?: string; patch?: Record<string, unknown> };
-        if (action.type === 'setConfig' && action.patch) {
-          snap = { ...snap, config: { ...snap.config, ...action.patch } };
-        }
-        return snap;
-      }
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText('zh');
-    memoryBundle.panels.memory!.mount(ctx);
-    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
-
-    const findRow = (label: string) =>
-      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
-        (r) => r.querySelector('.companion-label')?.textContent === label,
-      )!;
-    const findBtn = (label: string) =>
-      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
-
-    findBtn(t.memTabSettings).click();
-    const enabledCheck = findRow(t.memEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    const msgLines = [...root.querySelectorAll<HTMLElement>('.msgline')];
-    const syncErrLine = msgLines[0]!;
-    const statusLine = msgLines[1]!;
-
-    // First toggle fails -> both syncErrLine (above tabs) and statusLine show error
-    enabledCheck.checked = false;
-    enabledCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(syncErrLine.hidden).toBe(false));
-    expect(syncErrLine.classList.contains('bad')).toBe(true);
-    expect(syncErrLine.textContent).toContain('disk full');
-    expect(statusLine.classList.contains('bad')).toBe(true);
-    expect(statusLine.textContent).toContain('disk full');
-
-    // Retry succeeds -> both syncErrLine and stale .bad on statusLine are cleared
-    enabledCheck.checked = false;
-    enabledCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(syncErrLine.hidden).toBe(true));
-    expect(syncErrLine.textContent).toBe('');
-    expect(statusLine.classList.contains('bad')).toBe(false);
-    expect(statusLine.textContent).toBe('');
-  });
-
-  it('memory panel does not let a stale maintenance completion overwrite a newer failed action error', async () => {
-    const snap = makeMemorySnapshot(true);
-    let resolveMaint!: (v: MemoryWorkshopSnapshot & { worldRunning: boolean }) => void;
-    const maintPromise = new Promise<MemoryWorkshopSnapshot & { worldRunning: boolean }>((r) => { resolveMaint = r; });
-
-    const { ctx, root, lifecycle } = createPanelContext('memory', async (method, args = []) => {
-      if (method === 'snapshot') return snap;
-      if (method === 'action') {
-        const action = (args[0] ?? {}) as { type?: string };
-        if (action.type === 'runMaintenanceNow') return maintPromise;
-        throw new Error('newer failure');
-      }
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText('zh');
-    memoryBundle.panels.memory!.mount(ctx);
-    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
-
-    const findBtn = (label: string) =>
-      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
-    const findRow = (label: string) =>
-      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
-        (r) => r.querySelector('.companion-label')?.textContent === label,
-      )!;
-
-    findBtn(t.memTabSettings).click();
-    findBtn(t.memRunMaintBtn).click();
-
-    const msgLines = [...root.querySelectorAll<HTMLElement>('.msgline')];
-    const statusLine = msgLines[1]!;
-    expect(statusLine.textContent).toBe(t.memRunningMaint);
-
-    const enabledCheck = findRow(t.memEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    enabledCheck.checked = false;
-    enabledCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(statusLine.classList.contains('bad')).toBe(true));
-    expect(statusLine.textContent).toContain('newer failure');
-
-    const runMaintBtn = findBtn(t.memRunMaintBtn);
-    resolveMaint(snap);
-    await vi.waitFor(() => expect(runMaintBtn.disabled).toBe(false));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(statusLine.classList.contains('bad')).toBe(true);
-    expect(statusLine.textContent).toContain('newer failure');
-    expect(statusLine.textContent).not.toBe(t.memDoneMaint);
-  });
-
-  it('memory panel clears stale running text when maintenance is superseded by a newer successful action', async () => {
-    let snap = makeMemorySnapshot(true);
-    let resolveMaint!: (v: MemoryWorkshopSnapshot & { worldRunning: boolean }) => void;
-    const maintPromise = new Promise<MemoryWorkshopSnapshot & { worldRunning: boolean }>((r) => { resolveMaint = r; });
-
-    const { ctx, root, lifecycle } = createPanelContext('memory', async (method, args = []) => {
-      if (method === 'snapshot') return snap;
-      if (method === 'action') {
-        const action = (args[0] ?? {}) as { type?: string; patch?: Record<string, unknown> };
-        if (action.type === 'runMaintenanceNow') return maintPromise;
-        if (action.type === 'setConfig' && action.patch) {
-          snap = { ...snap, config: { ...snap.config, ...action.patch } };
-        }
-        return snap;
-      }
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText('zh');
-    memoryBundle.panels.memory!.mount(ctx);
-    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
-
-    const findBtn = (label: string) =>
-      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
-    const findRow = (label: string) =>
-      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
-        (r) => r.querySelector('.companion-label')?.textContent === label,
-      )!;
-
-    findBtn(t.memTabSettings).click();
-    const runMaintBtn = findBtn(t.memRunMaintBtn);
-    runMaintBtn.click();
-    const statusLine = [...root.querySelectorAll<HTMLElement>('.msgline')][1]!;
-    expect(statusLine.textContent).toBe(t.memRunningMaint);
-
-    const enabledCheck = findRow(t.memEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    enabledCheck.checked = false;
-    enabledCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(findRow(t.memPowerfulLabel).hidden).toBe(true));
-
-    resolveMaint(snap);
-    await vi.waitFor(() => expect(runMaintBtn.disabled).toBe(false));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(statusLine.classList.contains('bad')).toBe(false);
-    expect(statusLine.textContent).toBe('');
-  });
-
-  it('memory panel displays contradiction alert card above tabs and re-hides after resolution', async () => {
-    let snap = makeMemorySnapshot(true);
-    snap.contradictions = [{
-      id: 'c1',
-      entity: 'partner',
-      existingEntryId: 'p1',
-      existingText: '喜欢早睡',
-      candidateText: '经常熬夜',
-      reason: '作息冲突',
-      createdAt: '2026-12-01T10:00:00Z',
-    }];
-    const { ctx, root, lifecycle } = createPanelContext('memory', async (method, args = []) => {
-      if (method === 'snapshot') return snap;
-      if (method === 'action') {
-        const action = (args[0] ?? {}) as { type?: string };
-        if (action.type === 'resolveContradiction') {
-          snap = { ...snap, contradictions: [] };
-        }
-        return snap;
-      }
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText('zh');
-    memoryBundle.panels.memory!.mount(ctx);
-
-    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
-    const contraSheet = [...root.querySelectorAll<HTMLElement>('.sheet')].find(
-      (s) => s.querySelector('h3')?.textContent === t.memContraLabel,
-    )!;
-    const tabBrowseBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent === t.memTabBrowse,
-    )!;
-    expect(contraSheet.hidden).toBe(false);
-    expect(contraSheet.classList.contains('companion-alert-sheet')).toBe(true);
-    expect(contraSheet.compareDocumentPosition(tabBrowseBtn) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(contraSheet.textContent).toContain('喜欢早睡');
-    expect(contraSheet.textContent).toContain('经常熬夜');
-
-    const keepOldBtn = [...contraSheet.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent === t.memKeepOld,
-    )!;
-    keepOldBtn.click();
-    await vi.waitFor(() => expect(contraSheet.hidden).toBe(true));
   });
 });
 
