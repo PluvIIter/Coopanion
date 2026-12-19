@@ -87,6 +87,24 @@ export const environmentPanel: WebUiPanel = {
     let syncSeq = 0;
     let activeTab: EnvTab = 'sensing';
     let lastTestKind: 'shot' | 'clip' | null = null;
+    const busyCounts = new Map<string, number>();
+
+    const isBusy = (key: string) => (busyCounts.get(key) ?? 0) > 0;
+
+    const syncActionDisabledStates = (st: EnvironmentStatusView) => {
+      const privacy = st.guardrails.privacyMode;
+      const archCount = st.snapshotArchive?.count ?? 0;
+      const sensBusy = isBusy('sens');
+      clearSnapsBtn.disabled = archCount === 0 || isBusy('clearSnaps');
+      clearWatchesBtn.disabled = st.watches.length === 0 || isBusy('clearWatches');
+      testShotBtn.disabled = !st.worldRunning || privacy || !st.policy.enabled || !st.vision.config.screenVisionEnabled || isBusy('testShot');
+      testClipBtn.disabled = !st.worldRunning || privacy || !st.policy.enabled || !st.vision.config.rollingVideoEnabled || isBusy('testClip');
+      sensAddBtn.disabled = sensBusy;
+      sensInp.disabled = sensBusy;
+      for (const btn of sensList.querySelectorAll<HTMLButtonElement>('.companion-tag-x')) {
+        btn.disabled = sensBusy;
+      }
+    };
 
     const syncErrNote = ui.msgline('', true);
     syncErrNote.hidden = true;
@@ -95,9 +113,11 @@ export const environmentPanel: WebUiPanel = {
       fn: () => Promise<T>,
       lockEls: Array<{ disabled: boolean }> = [],
       onOk?: (res: T) => void,
+      busyKey?: string,
     ): Promise<boolean> => {
       const seq = ++opSeq;
       inFlight += 1;
+      if (busyKey) busyCounts.set(busyKey, (busyCounts.get(busyKey) ?? 0) + 1);
       const lock = ui.disable(...lockEls);
       try {
         const res = await fn();
@@ -113,6 +133,12 @@ export const environmentPanel: WebUiPanel = {
       } finally {
         lock.dispose();
         inFlight = Math.max(0, inFlight - 1);
+        if (busyKey) {
+          const next = (busyCounts.get(busyKey) ?? 1) - 1;
+          if (next <= 0) busyCounts.delete(busyKey);
+          else busyCounts.set(busyKey, next);
+        }
+        if (lastStatus && !signal.aborted) syncActionDisabledStates(lastStatus);
       }
     };
 
@@ -122,11 +148,16 @@ export const environmentPanel: WebUiPanel = {
       applyStatus(next, force);
     };
 
-    const callSavePolicy = (patch: Partial<DesktopContextConfig>, lockEls: Array<{ disabled: boolean }> = []) =>
+    const callSavePolicy = (
+      patch: Partial<DesktopContextConfig>,
+      lockEls: Array<{ disabled: boolean }> = [],
+      busyKey?: string,
+    ) =>
       callRpc<EnvironmentStatusView>(
         () => ctx.invoke<EnvironmentStatusView>('savePolicy', [patch]),
         lockEls,
         (next) => applyFreshStatus(next, true),
+        busyKey,
       );
 
     const callSaveVision = (patch: Partial<ScreenVisionConfig>, lockEls: Array<{ disabled: boolean }> = []) =>
@@ -282,6 +313,7 @@ export const environmentPanel: WebUiPanel = {
             () => ctx.invoke<EnvironmentStatusView>('clearSnapshots', []),
             [clearSnapsBtn],
             (next) => applyFreshStatus(next, true),
+            'clearSnaps',
           );
         });
       },
@@ -308,6 +340,7 @@ export const environmentPanel: WebUiPanel = {
               ? t.testShotOk(r.width ?? 0, r.height ?? 0, Math.round(r.bytes / 1024))
               : t.testFail(r.error ?? 'unknown');
           },
+          'testShot',
         );
       },
     });
@@ -324,6 +357,7 @@ export const environmentPanel: WebUiPanel = {
             else if (r.mode === 'video') testResultLine.textContent = t.testClipVideoOk(r.durationSec ?? 0, Math.round(r.videoBytes / 1024));
             else testResultLine.textContent = t.testClipFramesOk(r.frameCount, r.durationSec ?? 0);
           },
+          'testClip',
         );
       },
     });
@@ -411,6 +445,7 @@ export const environmentPanel: WebUiPanel = {
             () => ctx.invoke<EnvironmentStatusView>('clearWatches', []),
             [clearWatchesBtn],
             (next) => applyFreshStatus(next, true),
+            'clearWatches',
           );
         });
       },
@@ -457,7 +492,7 @@ export const environmentPanel: WebUiPanel = {
         if (!kw || !lastStatus) return;
         const next = [...new Set([...lastStatus.policy.sensitivePatterns, kw])];
         const lockEls = [sensInp, sensAddBtn, ...sensList.querySelectorAll<HTMLButtonElement>('.companion-tag-x')];
-        void callSavePolicy({ sensitivePatterns: next }, lockEls).then((ok) => {
+        void callSavePolicy({ sensitivePatterns: next }, lockEls, 'sens').then((ok) => {
           if (ok) sensInp.value = '';
         });
       },
@@ -476,6 +511,7 @@ export const environmentPanel: WebUiPanel = {
       void callSavePolicy(
         { sensitivePatterns: lastStatus.policy.sensitivePatterns.filter((x) => x !== kw) },
         lockEls,
+        'sens',
       );
     }, { signal });
     sensitiveSheet.body.append(sensAddBar, sensList);
@@ -643,7 +679,6 @@ export const environmentPanel: WebUiPanel = {
       snapStatsText.textContent = archCount > 0
         ? t.snapshotArchiveStats(archCount, ((arch?.totalBytes ?? 0) / (1024 * 1024)).toFixed(1))
         : t.snapshotArchiveEmpty;
-      clearSnapsBtn.disabled = archCount === 0;
       recorderStateRow.hidden = !v.config.rollingVideoEnabled && !v.recorderError && !v.recorderRunning && !v.pausedReason;
       snapStatsRow.hidden = !v.config.snapshotArchiveEnabled && archCount === 0;
       testClipBtn.hidden = !v.config.rollingVideoEnabled;
@@ -663,9 +698,6 @@ export const environmentPanel: WebUiPanel = {
       snapIntervalRow.hidden = !v.config.snapshotArchiveEnabled;
       snapMaxRow.hidden = !v.config.snapshotArchiveEnabled;
       visionAdvSheet.el.hidden = !v.config.screenVisionEnabled && !v.config.rollingVideoEnabled && !v.config.snapshotArchiveEnabled;
-      testShotBtn.disabled = !st.worldRunning || privacy || !p.enabled || !v.config.screenVisionEnabled;
-      testClipBtn.disabled = !st.worldRunning || privacy || !p.enabled || !v.config.rollingVideoEnabled;
-      sensAddBtn.disabled = false;
       ruleAddBtn.disabled = false;
       videoCapNote.textContent = v.modelAcceptsVideo ? t.videoCapabilityNative : t.videoCapabilityKeyframes;
       if (v.recorderError) recorderStateText.textContent = t.recorderError(v.recorderError);
@@ -717,10 +749,10 @@ export const environmentPanel: WebUiPanel = {
       watchShotRow.hidden = !p.watchesEnabled;
       watchesAdvSheet.el.hidden = !p.watchesEnabled;
       watchesActiveCount.textContent = `${st.watches.length} ${t.entriesUnit}`;
-      clearWatchesBtn.disabled = st.watches.length === 0;
       watchesList.replaceChildren(...(st.watches.length
         ? st.watches.map(renderWatchItem)
         : [ui.h('div', 'companion-empty-inline', t.watchesEmpty)]));
+      syncActionDisabledStates(st);
 
       const sessions = st.recentSessions.slice(-12).reverse();
       tlSheet.note.textContent = `${sessions.length} ${t.entriesUnit}`;

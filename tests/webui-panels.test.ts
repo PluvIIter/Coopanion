@@ -1546,4 +1546,89 @@ describe('environment-client tabs, rules, and watches', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps clearWatchesBtn disabled after emptying watches and keeps sensitive-pattern controls locked across concurrent saveVision', async () => {
+    const base = {
+      ...sampleEnvironmentStatus(),
+      policy: { ...sampleEnvironmentStatus().policy, sensitivePatterns: ['alpha', 'beta'] },
+    };
+    const pendingSens = deferred<typeof base>();
+    const pendingVision = deferred<typeof base>();
+    let current = base;
+
+    const { root } = mountPanel(environmentBundle.panels.environment, {
+      language: 'zh',
+      invoke: async (method, args = []) => {
+        if (method === 'status') return current;
+        if (method === 'clearWatches') {
+          current = { ...current, watches: [] };
+          return current;
+        }
+        if (method === 'savePolicy') {
+          const patch = (args[0] ?? {}) as Record<string, unknown>;
+          current = { ...current, policy: { ...current.policy, ...patch } };
+          return pendingSens.promise;
+        }
+        if (method === 'saveVision') {
+          const patch = (args[0] ?? {}) as Record<string, unknown>;
+          current = { ...current, vision: { ...current.vision, config: { ...current.vision.config, ...patch } } };
+          return pendingVision.promise;
+        }
+        throw new Error(`unexpected method ${method}`);
+      },
+    });
+
+    const t = ENVIRONMENT_TEXT.zh;
+    const findTab = (label: string) =>
+      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
+    const findRow = (label: string) =>
+      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
+        (r) => r.querySelector('.companion-label')?.textContent === label,
+      )!;
+
+    await vi.waitFor(() => expect(root.textContent).toContain(t.statusOn));
+
+    // clearWatches returning [] must stay disabled after lock.dispose()
+    findTab(t.tabLive).click();
+    const clearWatchesBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.clearWatchesBtn)!;
+    expect(clearWatchesBtn.disabled).toBe(false);
+    clearWatchesBtn.click();
+    await vi.waitFor(() => {
+      const confirmBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+        (b) => b.className.includes('primary') && b.closest('.modal, [role="dialog"]'),
+      );
+      expect(confirmBtn).toBeDefined();
+      confirmBtn!.click();
+    });
+    await vi.waitFor(() => expect(root.textContent).toContain(t.watchesEmpty));
+    expect(clearWatchesBtn.disabled).toBe(true);
+
+    // Deleting 'alpha' locks sens controls; concurrent saveVision resolving must NOT unlock recreated chips or sensAddBtn
+    findTab(t.tabRules).click();
+    const sensInp = root.querySelector<HTMLInputElement>(`input[placeholder="${t.sensitivePlaceholder}"]`)!;
+    const sensAddBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.addBtn)!;
+    const firstRm = root.querySelector<HTMLButtonElement>('.companion-tag .companion-tag-x')!;
+    firstRm.click();
+    expect(sensInp.disabled).toBe(true);
+    expect(sensAddBtn.disabled).toBe(true);
+
+    findTab(t.tabVision).click();
+    const videoCheck = findRow(t.rollingVideoLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    videoCheck.checked = false;
+    videoCheck.dispatchEvent(new Event('change'));
+    pendingVision.resolve(current);
+    await vi.waitFor(() => expect(videoCheck.checked).toBe(false));
+
+    findTab(t.tabRules).click();
+    expect(sensInp.disabled).toBe(true);
+    expect(sensAddBtn.disabled).toBe(true);
+    const recreatedBtns = [...root.querySelectorAll<HTMLButtonElement>('.companion-tag .companion-tag-x')];
+    expect(recreatedBtns.length).toBeGreaterThan(0);
+    expect(recreatedBtns.every((b) => b.disabled)).toBe(true);
+
+    pendingSens.resolve(current);
+    await vi.waitFor(() => expect(sensAddBtn.disabled).toBe(false));
+    expect(sensInp.disabled).toBe(false);
+    expect([...root.querySelectorAll<HTMLButtonElement>('.companion-tag .companion-tag-x')].every((b) => !b.disabled)).toBe(true);
+  });
 });

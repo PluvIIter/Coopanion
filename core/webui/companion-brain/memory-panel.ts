@@ -133,8 +133,9 @@ export const memoryPanel: WebUiPanel = {
           }
           actionOpts?.onBeforeApply?.();
           applySnapshot(next, true, actionOpts);
+          return true;
         }
-        return true;
+        return false;
       } catch (err) {
         if (!signal.aborted && seq === opSeq) {
           const msg = t.actionFailed(errText(err));

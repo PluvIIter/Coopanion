@@ -1000,6 +1000,54 @@ describe('memory and expression panels', () => {
     expect(statusLine.textContent).toBe('');
   });
 
+  it('memory panel does not let a stale maintenance completion overwrite a newer failed action error', async () => {
+    const snap = makeMemorySnapshot(true);
+    let resolveMaint!: (v: MemoryWorkshopSnapshot & { worldRunning: boolean }) => void;
+    const maintPromise = new Promise<MemoryWorkshopSnapshot & { worldRunning: boolean }>((r) => { resolveMaint = r; });
+
+    const { ctx, root, lifecycle } = createPanelContext('memory', async (method, args = []) => {
+      if (method === 'snapshot') return snap;
+      if (method === 'action') {
+        const action = (args[0] ?? {}) as { type?: string };
+        if (action.type === 'runMaintenanceNow') return maintPromise;
+        throw new Error('newer failure');
+      }
+      return {};
+    }, 'zh');
+    activeLifecycles.push(lifecycle);
+
+    const t = companionText('zh');
+    memoryBundle.panels.memory!.mount(ctx);
+    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
+
+    const findBtn = (label: string) =>
+      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
+    const findRow = (label: string) =>
+      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
+        (r) => r.querySelector('.companion-label')?.textContent === label,
+      )!;
+
+    findBtn(t.memTabSettings).click();
+    findBtn(t.memRunMaintBtn).click();
+
+    const msgLines = [...root.querySelectorAll<HTMLElement>('.msgline')];
+    const statusLine = msgLines[1]!;
+    expect(statusLine.textContent).toBe(t.memRunningMaint);
+
+    const enabledCheck = findRow(t.memEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    enabledCheck.checked = false;
+    enabledCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(statusLine.classList.contains('bad')).toBe(true));
+    expect(statusLine.textContent).toContain('newer failure');
+
+    resolveMaint(snap);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(statusLine.classList.contains('bad')).toBe(true);
+    expect(statusLine.textContent).toContain('newer failure');
+    expect(statusLine.textContent).not.toBe(t.memDoneMaint);
+  });
+
   it('memory panel displays contradiction alert card above tabs and re-hides after resolution', async () => {
     let snap = makeMemorySnapshot(true);
     snap.contradictions = [{
