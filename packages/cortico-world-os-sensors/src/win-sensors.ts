@@ -548,7 +548,7 @@ export class ClipboardWatcher {
       this.latest = { sequence: seq, text: safe, capturedAtMs: opts.nowMs ?? Date.now() };
       return this.getLatest();
     } catch {
-      return this.getLatest();
+      return this.seqDirty ? null : this.getLatest();
     }
   }
 }

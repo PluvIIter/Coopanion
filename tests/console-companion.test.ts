@@ -387,23 +387,26 @@ describe('proactive panel', () => {
     rhythmMaxIn!.blur();
     expect(rhythmMaxIn!.value).toBe('1.5'); // reconciled on blur
 
-    // Out-of-order stale save #1 (min=2.0) resolving AFTER save #2 (max=1.0) must NOT corrupt dataset.saved
+    // Serialized FIFO saveChain: save #2 (max=1.0) waits behind save #1 (min=2.0), then commits and wins cleanly
+    const beforeHeld = savePatches.length;
     holdFirstRhythmSave = true;
     rhythmMinIn!.value = '2';
     rhythmMinIn!.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(savePatches.length).toBe(beforeHeld + 1));
 
     rhythmMaxIn!.value = '1';
     rhythmMaxIn!.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(rhythmMinIn!.dataset.saved).toBe('1'));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(savePatches.length).toBe(beforeHeld + 1); // save #2 waits behind save #1
 
-    // Now resolve stale save #1 (which returned min=2, max=2)
+    // Resolve save #1 (which returned min=2, max=2); save #2 then executes and wins with min=1, max=1
     resolveHeldSave({
       ...state,
       config: { ...state.config, naturalRhythmMinMultiplier: 2, naturalRhythmMaxMultiplier: 2 },
     });
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(rhythmMinIn!.dataset.saved).toBe('1');
+    await vi.waitFor(() => expect(savePatches.length).toBe(beforeHeld + 2));
+    await vi.waitFor(() => expect(rhythmMinIn!.dataset.saved).toBe('1'));
     expect(rhythmMinIn!.value).toBe('1');
 
     // Entering '2' again must NOT be ignored as already saved

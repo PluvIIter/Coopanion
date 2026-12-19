@@ -178,6 +178,7 @@ export const proactivePanel: WebUiPanel = {
       anchor: HTMLElement,
       lockEls: Array<{ disabled: boolean }> = [],
     ): Promise<boolean> => {
+      if (typeof patchOrBuild === 'function' && !lastStatus) return Promise.resolve(false);
       inFlight += 1;
       const seq = ++opSeq;
       let ok = false;
@@ -187,7 +188,10 @@ export const proactivePanel: WebUiPanel = {
           const patch = typeof patchOrBuild === 'function'
             ? (base ? patchOrBuild(base) : null)
             : patchOrBuild;
-          if (!patch) return;
+          if (!patch) {
+            if (!signal.aborted && seq === opSeq && lastStatus) applyStatus(lastStatus, true, false);
+            return;
+          }
           const next = await runLocked(ui, lockEls, () =>
             ctx.invoke<ProactiveStatusView>('save', [patch]),
           );
@@ -749,6 +753,8 @@ export const proactivePanel: WebUiPanel = {
       sensSelect,
       deltaRow.inp,
       confirmDelayRow.inp,
+      scenarioSel,
+      recipeVisSel,
       testBtn,
       watchTestBtn,
     ];

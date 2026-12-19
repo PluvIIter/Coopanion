@@ -292,7 +292,9 @@ export class ContextAttachWorld implements World {
         acceptsVideo,
         userText: userLines.join('\n'),
       });
-      if (!this.running || !this.store.get().enabled || this.bus.guardrails?.isPrivacyMode()) return;
+      const postBlocksCfg = this.store.get();
+      const postBlocksRecipe = triggerId === 'user_message' ? postBlocksCfg.userMessage : postBlocksCfg.petTouch;
+      if (!this.running || !postBlocksCfg.enabled || !postBlocksRecipe.enabled || this.bus.guardrails?.isPrivacyMode()) return;
       if (collected.text) {
         injectInternal(collected.text, 'context_blocks');
       }
@@ -388,7 +390,17 @@ export class ContextAttachWorld implements World {
       }
     }
 
-    if (this.running && this.store.get().enabled && !this.bus.guardrails?.isPrivacyMode() && attachment && attachment.blobs.length > 0) {
+    const postCapCfg = this.store.get();
+    const postCapRecipe = triggerId === 'user_message' ? postCapCfg.userMessage : postCapCfg.petTouch;
+    if (
+      this.running
+      && postCapCfg.enabled
+      && postCapRecipe.enabled
+      && postCapRecipe.visualMode !== 'off'
+      && !this.bus.guardrails?.isPrivacyMode()
+      && attachment
+      && attachment.blobs.length > 0
+    ) {
       injectInternal(attachment.text, 'context_visual', attachment.blobs);
     }
   }

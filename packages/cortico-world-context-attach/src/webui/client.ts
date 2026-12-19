@@ -27,6 +27,8 @@ export const contextAttachPanel: WebUiPanel = {
     let hydrated = false;
     let syncSeq = 0;
     let saveInFlight = 0;
+    let slotSeq = 0;
+    let slotBindInFlight = 0;
     let saveChain: Promise<void> = Promise.resolve();
 
     const cloneStatus = (st: ContextAttachStatusView): ContextAttachStatusView => ({
@@ -61,13 +63,17 @@ export const contextAttachPanel: WebUiPanel = {
       onChange: (val) => {
         const profileId = val === '__none__' ? null : val;
         slotSel.disabled = true;
+        slotBindInFlight += 1;
+        slotSeq += 1;
         void ctx.invoke<PluginModelSlotsView>('bindModelSlot', [{ slot: SLOT_ID, profileId }])
           .then((nextSlots) => {
             if (signal.aborted) return;
             if (latest) latest = { ...latest, modelSlots: nextSlots };
             if (lastConfirmed) lastConfirmed = { ...lastConfirmed, modelSlots: nextSlots };
-            msgLine.classList.remove('bad');
-            msgLine.textContent = '';
+            if (saveInFlight === 0) {
+              msgLine.classList.remove('bad');
+              msgLine.textContent = '';
+            }
             if (latest) renderSlots(nextSlots, computeNeedsDecision(latest.config));
             sync();
           })
@@ -77,7 +83,10 @@ export const contextAttachPanel: WebUiPanel = {
             msgLine.textContent = e instanceof Error ? e.message : String(e);
             if (latest) renderSlots(latest.modelSlots, computeNeedsDecision(latest.config));
           })
-          .finally(() => { if (!signal.aborted) slotSel.disabled = false; });
+          .finally(() => {
+            slotBindInFlight = Math.max(0, slotBindInFlight - 1);
+            if (!signal.aborted) slotSel.disabled = false;
+          });
       },
     });
     const manageBtn = ui.button(t.manageBtn, { size: 'sm', onClick: () => openAuxModels(doc) });
@@ -157,6 +166,8 @@ export const contextAttachPanel: WebUiPanel = {
 
     const userCard = makeRecipeCard('userMessage', t.userTitle, t.userEnabledCheck);
     const touchCard = makeRecipeCard('petTouch', t.touchTitle, t.touchEnabledCheck);
+    userCard.el.hidden = true;
+    touchCard.el.hidden = true;
 
     const renderSlots = (view: PluginModelSlotsView | null, showSlot: boolean) => {
       slotRow.hidden = !showSlot || !view;
@@ -196,6 +207,7 @@ export const contextAttachPanel: WebUiPanel = {
     const savePatch = (
       patchOrBuild: Partial<ContextAttachConfig> | ((base: ContextAttachConfig) => Partial<ContextAttachConfig>),
     ): Promise<void> => {
+      if (typeof patchOrBuild === 'function' && !hydrated) return Promise.resolve();
       saveInFlight += 1;
       const mySeq = ++syncSeq;
       msgLine.classList.remove('bad');
@@ -210,14 +222,18 @@ export const contextAttachPanel: WebUiPanel = {
             if (!signal.aborted && mySeq === syncSeq) msgLine.textContent = '';
             return;
           }
+          const slotSeqBefore = slotSeq;
           const next = await ctx.invoke<ContextAttachStatusView>('save', [patch]);
           if (signal.aborted) return;
+          const mergedNext = (slotSeqBefore !== slotSeq || slotBindInFlight > 0) && (lastConfirmed?.modelSlots ?? latest?.modelSlots)
+            ? { ...next, modelSlots: lastConfirmed?.modelSlots ?? latest?.modelSlots ?? next.modelSlots }
+            : next;
           // Always advance lastConfirmed from committed server responses so rollback never reverts an earlier save.
-          lastConfirmed = cloneStatus(next);
+          lastConfirmed = cloneStatus(mergedNext);
           if (mySeq === syncSeq) {
             msgLine.classList.remove('bad');
             msgLine.textContent = t.saved;
-            apply(next);
+            apply(mergedNext);
           }
         } catch (e) {
           if (!signal.aborted && mySeq === syncSeq) {
@@ -237,9 +253,13 @@ export const contextAttachPanel: WebUiPanel = {
     const sync = () => {
       if (saveInFlight > 0) return;
       const mySeq = ++syncSeq;
+      const slotSeqBefore = slotSeq;
       void ctx.invoke<ContextAttachStatusView>('status', []).then((st) => {
         if (signal.aborted || mySeq !== syncSeq) return;
-        apply(st);
+        const merged = (slotSeqBefore !== slotSeq || slotBindInFlight > 0) && (lastConfirmed?.modelSlots ?? latest?.modelSlots)
+          ? { ...st, modelSlots: lastConfirmed?.modelSlots ?? latest?.modelSlots ?? st.modelSlots }
+          : st;
+        apply(merged);
       }).catch(() => {});
     };
 
