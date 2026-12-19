@@ -119,6 +119,7 @@ export class MemoryEngine {
   ingestHabitDigest(digestText: string, dateKey: string, ts = new Date().toISOString()): boolean {
     const clean = digestText.trim();
     if (!clean || !this.store.getConfig().enabled) return false;
+    if (this.store.isFileLoadBlocked('journal.ndjson')) return false;
     const source = `desktop-context.habit:${dateKey}`;
     if (this.store.getJournal().some((r) => r.source === source)) return false;
     this.store.appendJournal({

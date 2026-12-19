@@ -197,4 +197,18 @@ describe('first-run seed', () => {
       },
     });
   });
+
+  it('uses safe OR when migrating privacyMode across context and proactive configs (P0-2)', () => {
+    const home = mkdtempSync(join(tmpdir(), 'cc-seed-'));
+    seed(home, 'zh');
+    const deploy = join(home, DEPLOYMENT);
+    const cfg = join(deploy, 'config.json');
+    mkdirSync(join(deploy, 'context'), { recursive: true });
+    mkdirSync(join(deploy, 'proactive'), { recursive: true });
+    writeFileSync(join(deploy, 'context', 'context_config.json'), JSON.stringify({ privacyMode: false }));
+    writeFileSync(join(deploy, 'proactive', 'proactive_config.json'), JSON.stringify({ privacyMode: true }));
+    writeFileSync(cfg, JSON.stringify({ companion: { proxyUrl: '' }, worlds: {} }));
+    seed(home, 'zh');
+    expect((read(cfg) as { companion: { privacyMode?: boolean } }).companion.privacyMode).toBe(true);
+  });
 });

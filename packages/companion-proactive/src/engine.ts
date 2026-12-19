@@ -403,6 +403,7 @@ export class ProactiveEngine {
 
   /** Serialized, targeted rollback-safe persistence for RPC saves. */
   saveConfig(patch: Partial<ProactiveConfig>): Promise<ProactiveConfig> {
+    const patchKeys = Object.keys(patch) as Array<keyof ProactiveConfig>;
     return this.cfgStore.transact((cur) => {
       const prev = { ...cur };
       const prevRecoveryHoldUntil = this.recoveryHoldUntil;
@@ -413,8 +414,12 @@ export class ProactiveEngine {
       return {
         result: { ...cur },
         snapshot: (live) => ({ ...live }),
-        rollback: () => {
-          this.config = prev;
+        rollback: (live) => {
+          const mutable = live as unknown as Record<string, unknown>;
+          const prevRec = prev as unknown as Record<string, unknown>;
+          for (const key of patchKeys) {
+            if (key in prevRec) mutable[key] = prevRec[key];
+          }
           this.recoveryHoldUntil = prevRecoveryHoldUntil;
           this.cycleJitterFactor = prevJitterFactor;
         },

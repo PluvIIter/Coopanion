@@ -4,7 +4,7 @@
  *    `scripts/pack.ts`'s `WORKSPACE` array so release packages never crash with `ERR_MODULE_NOT_FOUND`.
  * 2. `scripts/pack.ts` MUST NOT bundle removed upstream `electron-updater` in `DEPS`.
  * 3. `scripts/stage.ts` `WORLD_PACKAGES` and `PANEL_BUNDLES` MUST include every bundled World package
- *    and app-side World panel (`coopanion`, `companion-brain`, `proactive`, `screen-vision`, `tts`, `webdav-sync`).
+ *    and app-side World panel (`coopanion`, `environment`, `expression`, `memory`, `proactive`, `tts`, `webdav-sync`).
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';

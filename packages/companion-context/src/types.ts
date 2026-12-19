@@ -207,6 +207,8 @@ export interface DesktopWatchTrigger {
   summary: string;
   attachScreenshot: boolean;
   windowInfo: ForegroundWindowInfo;
+  /** Matched event window for `app_opened`, `app_closed`, or `window_focus` (may differ from foreground). */
+  eventWindowInfo?: { processName: string | null; title: string | null };
   scene: ActivityScene;
 }
 

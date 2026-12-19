@@ -78,6 +78,7 @@ export const environmentPanel: WebUiPanel = {
     /* ---------- Shared concurrency guard ---------- */
     let lastStatus: EnvironmentStatusView | null = null;
     let lastDigest = '';
+    let hydrated = false;
     let inFlight = 0;
     let opSeq = 0;
     let syncInFlight = false;
@@ -269,6 +270,8 @@ export const environmentPanel: WebUiPanel = {
     });
     const testBar = ui.rowbar();
     testBar.append(testShotBtn, testClipBtn);
+    testShotBtn.disabled = true;
+    testClipBtn.disabled = true;
 
     visionSheet.body.append(
       row(t.screenVisionLabel, screenVisionSw.el),
@@ -432,10 +435,28 @@ export const environmentPanel: WebUiPanel = {
     };
 
     const applyStatus = (st: EnvironmentStatusView, force = false) => {
-      const digest = JSON.stringify([st.worldRunning, st.guardrails, st.policy, st.vision, st.scene, st.watches, st.recentSessions.length, st.todayStats?.totalTrackedSec]);
+      const lastSess = st.recentSessions.at(-1);
+      const digest = JSON.stringify([
+        st.worldRunning,
+        st.guardrails,
+        st.policy,
+        st.vision,
+        st.scene,
+        st.watches,
+        st.recentSessions.length,
+        lastSess?.id,
+        lastSess?.durationSec,
+        lastSess?.title,
+        lastSess?.browserPageTitle,
+        st.todayStats?.totalTrackedSec,
+      ]);
       lastStatus = st;
       if (!force && digest === lastDigest) return;
       lastDigest = digest;
+      if (!hydrated) {
+        hydrated = true;
+        setHydratedControlsEnabled(true);
+      }
 
       deactivatedCard.el.hidden = st.worldRunning;
       const privacy = st.guardrails.privacyMode;
@@ -480,8 +501,8 @@ export const environmentPanel: WebUiPanel = {
       syncNum(vidDur.inp, v.config.videoDurationSec);
       syncNum(vidFps.inp, v.config.videoFps);
       syncNum(jpgQual.inp, v.config.jpegQuality);
-      testShotBtn.disabled = !v.config.screenVisionEnabled;
-      testClipBtn.disabled = !v.config.rollingVideoEnabled;
+      testShotBtn.disabled = !st.worldRunning || privacy || !v.config.screenVisionEnabled;
+      testClipBtn.disabled = !st.worldRunning || privacy || !v.config.rollingVideoEnabled;
       sensAddBtn.disabled = false;
       ruleAddBtn.disabled = false;
       videoCapNote.textContent = v.modelAcceptsVideo ? t.videoCapabilityNative : t.videoCapabilityKeyframes;
@@ -543,13 +564,26 @@ export const environmentPanel: WebUiPanel = {
         : [ui.h('div', 'companion-empty-inline', t.timelineEmpty)]));
     };
 
-    const refresh = async () => {
+    const hydratedControls: Array<{ disabled: boolean }> = [
+      enabledSw.input, trackWinSw.input, trackBrowserSw.input, fgInjSw.input, touchVisSw.input, habitSumSw.input, afkDeferSw.input,
+      minDwell.inp, tlWindow.inp, maxEntries.inp, afkMin.inp,
+      screenVisionSw.input, rollingVideoSw.input, vidDur.inp, vidFps.inp, jpgQual.inp,
+      watchesEnabledSw.input, selfWatchesSw.input, watchShotSw.input, maxWatches.inp, defaultTtl.inp, watchCd.inp,
+    ];
+    const setHydratedControlsEnabled = (enabled: boolean) => {
+      for (const el of hydratedControls) el.disabled = !enabled;
+    };
+    setHydratedControlsEnabled(false);
+
+    const refresh = async (skipWhenHidden = false) => {
+      if (skipWhenHidden && doc.hidden) return;
       if (syncInFlight || inFlight > 0 || signal.aborted) return;
       syncInFlight = true;
       const mySeq = ++syncSeq;
+      const syncAt = opSeq;
       try {
         const st = await ctx.invoke<EnvironmentStatusView>('status', []);
-        if (signal.aborted || mySeq !== syncSeq || inFlight > 0) return;
+        if (signal.aborted || mySeq !== syncSeq || syncAt !== opSeq || inFlight > 0) return;
         syncErrNote.hidden = true;
         applyStatus(st);
       } catch (err) {
@@ -563,8 +597,8 @@ export const environmentPanel: WebUiPanel = {
     };
 
     ctx.root.append(wrap);
-    void refresh();
-    ctx.interval(() => void refresh(), 3_000);
+    void refresh(false);
+    ctx.interval(() => void refresh(true), 3_000);
   },
 };
 

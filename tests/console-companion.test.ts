@@ -151,7 +151,7 @@ function createPanelContext(
   });
   const guards = new Set<() => string | null>();
   const ctx: WebUiPanelContext = {
-    pageId: 'world:companion-brain',
+    pageId: `world:${panelId}`,
     panelId,
     language,
     root,

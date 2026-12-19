@@ -173,6 +173,7 @@ export class WatchManager {
       const ok = this.cancelWatch(id, false);
       return {
         result: ok,
+        skipWrite: !ok,
         rollback: () => {
           if (!snapshot) return;
           if (!state.watches.some((w) => w.id === snapshot.id)) {
@@ -193,6 +194,7 @@ export class WatchManager {
       const count = this.clearAll(false);
       return {
         result: count,
+        skipWrite: count === 0,
         rollback: () => {
           for (const w of cleared) {
             if (!state.watches.some((cur) => cur.id === w.id)) {
@@ -340,6 +342,7 @@ export class WatchManager {
       // Stateful kinds (`window_dwell`, `idle_for`) must still update/reset their tracking during cooldown;
       // stateless kinds can skip matching when onCooldown.
       let summary: string | null = null;
+      let eventWindowInfo: { processName: string | null; title: string | null } | undefined;
       if (watch.kind === 'app_opened' || watch.kind === 'app_closed') {
         if (onCooldown) continue;
         for (const ev of sensorEvents) {
@@ -348,6 +351,7 @@ export class WatchManager {
           if (matchesWindowPatterns({ processName: ev.processName, title: ev.title }, watch.match)) {
             const label = [ev.processName, ev.title].filter(Boolean).join(' · ') || '目标应用';
             summary = watch.kind === 'app_opened' ? `检测到打开了：${label}` : `检测到关闭了：${label}`;
+            eventWindowInfo = { processName: ev.processName ?? null, title: ev.title ?? null };
             break;
           }
         }
@@ -360,6 +364,7 @@ export class WatchManager {
             if (matchesWindowPatterns({ processName: ev.processName, title: ev.title }, watch.match)) {
               const label = [ev.processName, ev.title].filter(Boolean).join(' · ') || '目标窗口';
               summary = `当前窗口切换到：${label}`;
+              eventWindowInfo = { processName: ev.processName ?? null, title: ev.title ?? null };
               break;
             }
           }
@@ -424,6 +429,7 @@ export class WatchManager {
         windowInfo: fgSensitive
           ? { title: null, processName: null, processPath: null, fullscreen: windowInfo.fullscreen, fullscreenKind: windowInfo.fullscreenKind }
           : { ...windowInfo },
+        ...(eventWindowInfo ? { eventWindowInfo } : {}),
         scene,
       });
 

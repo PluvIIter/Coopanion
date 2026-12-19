@@ -1138,4 +1138,69 @@ describe('environment-client tabs, rules, and watches', () => {
     await vi.waitFor(() => expect(calls.some((c) => c.method === 'clearWatches')).toBe(true));
     expect(root.textContent).toContain(t.watchesEmpty);
   });
+
+  it('ignores stale in-flight refresh() after savePolicy() and disables test capture when stopped or private (P1-4)', async () => {
+    vi.useFakeTimers();
+    try {
+      const staleRefresh = deferred<ReturnType<typeof sampleEnvironmentStatus>>();
+      let statusCalls = 0;
+      const { root } = mountPanel(environmentBundle.panels.environment, {
+        language: 'zh',
+        invoke: async (method, args = []) => {
+          if (method === 'status') {
+            statusCalls += 1;
+            if (statusCalls === 1) return sampleEnvironmentStatus();
+            if (statusCalls === 2) return staleRefresh.promise;
+            return sampleEnvironmentStatus();
+          }
+          if (method === 'savePolicy') {
+            const patch = (args[0] ?? {}) as Record<string, unknown>;
+            const base = sampleEnvironmentStatus();
+            return { ...base, policy: { ...base.policy, ...patch } };
+          }
+          throw new Error(`unexpected method ${method}`);
+        },
+      });
+
+      const t = ENVIRONMENT_TEXT.zh;
+      const enabledCheck = [...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find(
+        (c) => c.closest('label')?.textContent?.includes(t.enabledCheck),
+      )!;
+      const testShotBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
+        (b) => b.textContent === t.testShotBtn,
+      )!;
+      expect(enabledCheck.disabled).toBe(true);
+      expect(testShotBtn.disabled).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(0);
+      expect(enabledCheck.disabled).toBe(false);
+      expect(enabledCheck.checked).toBe(true);
+      expect(testShotBtn.disabled).toBe(false);
+
+      // Start poll #2 in flight, then user toggles enabled off before poll #2 resolves
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(statusCalls).toBe(2);
+      enabledCheck.checked = false;
+      enabledCheck.dispatchEvent(new Event('change'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(enabledCheck.checked).toBe(false);
+
+      // Stale poll #2 resolves with enabled: true -> must NOT revert the UI back to true
+      staleRefresh.resolve(sampleEnvironmentStatus());
+      await vi.advanceTimersByTimeAsync(0);
+      expect(enabledCheck.checked).toBe(false);
+
+      // Privacy mode disables testShotBtn
+      const { root: privRoot } = mountPanel(environmentBundle.panels.environment, {
+        language: 'zh',
+        invoke: async () => sampleEnvironmentStatus({ guardrails: { privacyMode: true, quietStartHour: 23, quietEndHour: 8 } }),
+      });
+      const privShotBtn = [...privRoot.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testShotBtn)!;
+      await vi.advanceTimersByTimeAsync(0);
+      expect(privRoot.textContent).toContain(t.guardrailsPrivacyOn);
+      expect(privShotBtn.disabled).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

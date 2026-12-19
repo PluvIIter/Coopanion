@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { renderWorldEnvPrompt } from 'cortico/core/prefix.ts';
 import type { EventEnvelope } from 'cortico/core/types.ts';
 import { record, type ContextRecord } from 'cortico/protocol/open-responses/context.ts';
+import { ExpressionGuard } from 'companion-expression';
 import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
 import { CompanionGuardrails } from '../core/guardrails.ts';
 import { ExpressionWorld, wrapResponseClientForSlop } from '../core/plugins/expression-world.ts';
@@ -430,5 +431,120 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('guards maybePullHabitDigest against empty/loadBlocked writes and marks duplicate dateKey consumed (P1-2)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-habit-p1-'));
+    dirs.push(dir);
+    const tierStore = new TierSettingsStore(dir);
+    const client = new AuxiliaryModelClient({ store: tierStore });
+
+    // Empty summary must NOT consume
+    let consumed = 0;
+    let summary = '   ';
+    const w1 = new MemoryWorld({
+      deployDir: join(dir, 'd1'),
+      getWorkspaceDir: () => null,
+      client,
+      getHabitDigest: () => ({ dateKey: '2026-12-18', summary, markConsumed: () => { consumed += 1; } }),
+      reloadPrefix: async () => {},
+    });
+    await w1.start({ pushDeferred: () => {} } as never);
+    expect(w1.maybePullHabitDigest()).toBe(false);
+    expect(consumed).toBe(0);
+
+    // Valid summary ingests once and consumes
+    summary = '[2026-12-18 桌面行为摘要] 专注 30 分钟';
+    expect(w1.maybePullHabitDigest()).toBe(true);
+    expect(consumed).toBe(1);
+
+    // Duplicate dateKey already present in journal marks consumed cleanly without re-inserting
+    expect(w1.maybePullHabitDigest()).toBe(false);
+    expect(consumed).toBe(2);
+    await w1.stop();
+
+    // journal.ndjson readError (loadBlocked) must NOT consume
+    const d2 = join(dir, 'd2');
+    const memDir2 = join(d2, 'memory-engine');
+    const { mkdirSync } = await import('node:fs');
+    mkdirSync(join(memDir2, 'journal.ndjson'), { recursive: true });
+    let consumed2 = 0;
+    const w2 = new MemoryWorld({
+      deployDir: d2,
+      getWorkspaceDir: () => null,
+      client,
+      getHabitDigest: () => ({ dateKey: '2026-12-18', summary, markConsumed: () => { consumed2 += 1; } }),
+      reloadPrefix: async () => {},
+    });
+    await w2.start({ pushDeferred: () => {} } as never);
+    expect(w2.maybePullHabitDigest()).toBe(false);
+    expect(consumed2).toBe(0);
+    await w2.stop();
+  });
+
+  it('re-checks ProactiveWorld guardrails in deferred render() and post-await capture (P1-3)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-pro-p13-'));
+    dirs.push(dir);
+    const tierStore = new TierSettingsStore(dir);
+    const client = new AuxiliaryModelClient({ store: tierStore });
+    const guardCfg = { privacyMode: false, quietStartHour: 0, quietEndHour: 0 };
+    const guardrails = new CompanionGuardrails(guardCfg);
+    guardrails.attachConfig(guardCfg);
+
+    const pushed: Array<{ render: () => string | null }> = [];
+    let captureResolve!: (v: { text: string; blobs: Array<{ bytes: Uint8Array; mime: string; name: string; fallbackText: string }> } | null) => void;
+    const proWorld = new ProactiveWorld({
+      deployDir: dir,
+      client,
+      guardrails,
+      canDeliverProactive: () => true,
+      readForegroundWindow: () => ({ title: 'Elden Ring', processName: 'eldenring.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' }),
+      readInputActivity: () => ({ idleMs: 100, keyboardMouseIdleMs: 100, gamepadIdleMs: 100, gamepadActive: true, intensity: 'intense', activeTicksInWindow: 25, windowSec: 30 }),
+      captureProactiveVisual: () => new Promise((res) => { captureResolve = res; }),
+    });
+    await proWorld.start({
+      pushDeferred: (ev: { render: () => string | null }) => { pushed.push(ev); },
+    } as never);
+    proWorld.proactive.updateConfig({ enabled: true, startupGreeting: false, gameCompanionEnabled: true, attachVisual: true });
+
+    const trig = await proWorld.proactive.maybeTrigger({ force: true });
+    expect(trig.ok).toBe(true);
+    expect(pushed).toHaveLength(1);
+
+    // Toggling privacyMode after pushDeferred suppresses deferred render()
+    guardCfg.privacyMode = true;
+    expect(pushed[0]!.render()).toBeNull();
+    guardCfg.privacyMode = false;
+    expect(pushed[0]!.render()).toContain('[主动陪伴时机]');
+
+    // Turning off attachVisual while captureProactiveVisual() is awaiting drops injected visual
+    const injected: Array<{ kind?: string }> = [];
+    const deliveryPromise = proWorld.handleDelivery(
+      [{ type: PROACTIVE_EVENT_TYPE, origin: 'internal', ts: new Date().toISOString(), meta: { kind: 'game_companion' } } as never],
+      (_t, kind) => { injected.push({ kind }); },
+    );
+    proWorld.proactive.updateConfig({ attachVisual: false });
+    captureResolve({ text: '[shot]', blobs: [{ bytes: new Uint8Array([1, 2]), mime: 'image/jpeg', name: 's.jpg', fallbackText: 's' }] });
+    await deliveryPromise;
+    expect(injected).toHaveLength(0);
+    await proWorld.stop();
+  });
+
+  it('rolls back ExpressionGuard and UserDirectivesStore mutations on write failure (P1-6)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-expr-p16-'));
+    dirs.push(dir);
+    const { mkdirSync } = await import('node:fs');
+    const exprDir = join(dir, 'expression-guard');
+    const expr = new ExpressionGuard(exprDir);
+    // Block atomic rename onto expression_config.json and user_directives.json using directories
+    mkdirSync(join(exprDir, 'expression_config.json'), { recursive: true });
+    mkdirSync(join(exprDir, 'user_directives.json'), { recursive: true });
+
+    const beforeEnabled = expr.getConfig().slopFilterEnabled;
+    await expect(expr.saveConfigPatch({ slopFilterEnabled: !beforeEnabled })).rejects.toThrow();
+    expect(expr.getConfig().slopFilterEnabled).toBe(beforeEnabled);
+
+    await expect(expr.directives.saveAddManual('不要再提加班', ['加班'])).rejects.toThrow();
+    expect(expr.directives.listActive()).toHaveLength(0);
   });
 });

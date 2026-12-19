@@ -135,4 +135,44 @@ describe('SerializedJsonStore', () => {
 
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ log: ['one', 'two', 'three'] });
   });
+
+  it('rolls back when serialize throws and skips disk write on skipWrite (P1-5)', async () => {
+    const dir = makeTmpDir();
+    const file = join(dir, 'ser.json');
+    let failSer = true;
+    const store = new SerializedJsonStore<{ items: string[] }>({
+      file,
+      label: 'test',
+      createDefault: () => ({ items: ['ok'] }),
+      parse: (raw) => ({ items: (raw as { items: string[] }).items }),
+      serialize: (v) => {
+        if (failSer) throw new Error('serialize boom');
+        return JSON.stringify(v);
+      },
+    });
+
+    await expect(store.transact((s) => {
+      s.items.push('bad');
+      return {
+        result: 'added',
+        rollback: (cur) => {
+          const i = cur.items.indexOf('bad');
+          if (i >= 0) cur.items.splice(i, 1);
+        },
+      };
+    })).rejects.toThrow('serialize boom');
+    expect(store.get().items).toEqual(['ok']);
+
+    // skipWrite returns immediately without calling serialize or writing a file
+    const res = await store.transact(() => ({ result: 'noop', skipWrite: true, rollback: () => {} }));
+    expect(res).toBe('noop');
+
+    // Unrelated failing write on the same store does not break a valid transact()
+    failSer = false;
+    await store.transact((s) => {
+      s.items.push('persisted');
+      return { result: 'ok', rollback: () => {} };
+    });
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ items: ['ok', 'persisted'] });
+  });
 });

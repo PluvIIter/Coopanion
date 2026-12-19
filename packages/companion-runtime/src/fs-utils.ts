@@ -203,6 +203,21 @@ export class FileWriteQueue {
     return this.enqueue(() => atomicWriteFileAsync(file, content, opts));
   }
 
+  /**
+   * Queues an atomic write in FIFO order and rejects strictly if *this* write fails,
+   * without being poisoned by unrelated concurrent writes on the same queue.
+   */
+  async writeAtomicStrict(file: string, content: string, opts?: AtomicWriteOptions): Promise<void> {
+    const seq = ++this.writeSeq;
+    this.ops.push({ kind: 'fn', seqs: [seq], fn: () => atomicWriteFileAsync(file, content, opts) });
+    this.kick();
+    await this.waitForSeq(seq);
+    if (this.failedSeqs.has(seq)) {
+      const err = this.failedSeqs.get(seq);
+      throw err instanceof Error ? err : new Error(String(err));
+    }
+  }
+
   append(file: string, content: string): Promise<void> {
     const seq = ++this.writeSeq;
     const tail = this.ops.at(-1);

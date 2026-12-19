@@ -717,8 +717,10 @@ export class EnvironmentWorld implements World {
         if (!this.running || !freshCfg.enabled || this.a.guardrails.isPrivacyMode() || !freshCfg.watchesEnabled) return null;
         if (origin === 'self_initiated' && (!freshCfg.allowSelfInitiatedWatches || this.a.guardrails.isQuietHours())) return null;
         if (isSensitiveWindow(trigger.windowInfo, freshCfg.sensitivePatterns) !== null) return null;
+        if (trigger.eventWindowInfo && isSensitiveWindow(trigger.eventWindowInfo, freshCfg.sensitivePatterns) !== null) return null;
         const originLabel = origin === 'user_requested' ? '用户委托' : '你自主订阅';
-        const trigBrowser = parseBrowserTitle(trigger.windowInfo.processName, trigger.windowInfo.title);
+        const targetWin = trigger.eventWindowInfo ?? trigger.windowInfo;
+        const trigBrowser = parseBrowserTitle(targetWin.processName, targetWin.title);
         const safeSummary = !freshCfg.trackBrowserTitles && trigBrowser.isBrowser
           ? `${origin === 'user_requested' ? '委托' : '关注'}事件已触发（${trigBrowser.browserName ?? '浏览器'}，网页标题已按当前设置隐藏）`
           : trigger.summary;

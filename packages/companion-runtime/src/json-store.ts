@@ -31,6 +31,8 @@ export interface JsonStoreTransaction<R, T> {
   rollback: (current: T) => void;
   /** Optional snapshot selector (defaults to live state right after `apply`). */
   snapshot?: (current: T) => T;
+  /** When true, returns `result` without writing to disk (no-op mutation). */
+  skipWrite?: boolean;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -173,10 +175,8 @@ export class SerializedJsonStore<T> {
   saveStrict(snapshot?: T): Promise<void> {
     const run = async () => {
       this.assertWritable();
-      const mark = this.writer.markSeq();
       const content = this.serializeFn(snapshot ?? this.value);
-      await this.writer.writeAtomic(this.file, content, this.secret ? { secret: true } : undefined);
-      await this.writer.flushStrictSince(mark);
+      await this.writer.writeAtomicStrict(this.file, content, this.secret ? { secret: true } : undefined);
     };
     const next = this.saveChain.then(run, run);
     this.saveChain = next.then(() => undefined, () => undefined);
@@ -186,19 +186,18 @@ export class SerializedJsonStore<T> {
   /**
    * Serialized atomic state mutation with targeted per-operation rollback.
    * Rejects immediately if `loadBlocked` before touching memory.
-   * If disk persistence fails, calls `rollback(this.value)` on the live state rather than
-   * overwriting concurrent changes that may have arrived while awaiting I/O.
+   * If serialization or disk persistence fails, calls `rollback(this.value)` on the live state
+   * rather than overwriting concurrent changes that may have arrived while awaiting I/O.
    */
   transact<R>(apply: (state: T) => JsonStoreTransaction<R, T>): Promise<R> {
     const run = async () => {
       this.assertWritable();
       const tx = apply(this.value);
-      const target = tx.snapshot ? tx.snapshot(this.value) : this.value;
-      const content = this.serializeFn(target);
-      const mark = this.writer.markSeq();
+      if (tx.skipWrite) return tx.result;
       try {
-        await this.writer.writeAtomic(this.file, content, this.secret ? { secret: true } : undefined);
-        await this.writer.flushStrictSince(mark);
+        const target = tx.snapshot ? tx.snapshot(this.value) : this.value;
+        const content = this.serializeFn(target);
+        await this.writer.writeAtomicStrict(this.file, content, this.secret ? { secret: true } : undefined);
         return tx.result;
       } catch (err) {
         tx.rollback(this.value);

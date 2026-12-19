@@ -103,7 +103,17 @@ export class ProactiveWorld implements World {
           origin: 'internal',
           meta: { kind: payload.kind, topicKey: payload.topicKey },
           render: () => {
-            if (!this.running || !this.proactive.hasPendingDelivery()) return null;
+            const freshCfg = this.proactive.getConfig();
+            if (
+              !this.running
+              || !freshCfg.enabled
+              || this.a.guardrails.isPrivacyMode()
+              || this.a.guardrails.isQuietHours()
+              || !this.proactive.hasPendingDelivery()
+              || (this.a.canDeliverProactive && !this.a.canDeliverProactive())
+            ) {
+              return null;
+            }
             return `[主动陪伴时机] ${payload.contextHint}\n请自行决定此刻是否开口：如果适合，用你自己的自然语气经 pet_say 说 1~2 句简短的话（遵守用户禁令并避免重复近期说过的话）；如果此刻不适合打扰，请直接调用 end_turn 保持安静。`;
           },
         }, { trigger: 'flush' });
@@ -200,9 +210,14 @@ export class ProactiveWorld implements World {
       if (kind === 'game_companion' && cfg.attachVisual && !privacy && this.a.captureProactiveVisual) {
         try {
           const captured = await this.a.captureProactiveVisual();
+          const afterCfg = this.proactive.getConfig();
           if (
             this.running
+            && afterCfg.enabled
+            && afterCfg.attachVisual
             && !this.a.guardrails.isPrivacyMode()
+            && !this.a.guardrails.isQuietHours()
+            && (!this.a.canDeliverProactive || this.a.canDeliverProactive())
             && this.activeProactiveBatch
             && !this.activeProactiveBatch.mixedWithUser
             && captured

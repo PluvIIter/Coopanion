@@ -180,9 +180,16 @@ export class MemoryWorld implements World {
   maybePullHabitDigest(nowMs = Date.now()): boolean {
     if (!this.running || !this.a.getHabitDigest) return false;
     if (!this.memory.store.getConfig().enabled) return false;
+    if (this.memory.store.isFileLoadBlocked('journal.ndjson')) return false;
     const digest = this.a.getHabitDigest(nowMs);
     if (!digest) return false;
-    this.memory.ingestHabitDigest(digest.summary, digest.dateKey);
+    const source = `desktop-context.habit:${digest.dateKey}`;
+    if (this.memory.store.getJournal().some((r) => r.source === source)) {
+      digest.markConsumed();
+      return false;
+    }
+    const ingested = this.memory.ingestHabitDigest(digest.summary, digest.dateKey);
+    if (!ingested) return false;
     digest.markConsumed();
     return true;
   }

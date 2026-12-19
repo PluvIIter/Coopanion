@@ -529,7 +529,7 @@ describe('Phase 2D: Streaming TTS Engine', () => {
       },
     });
     persona.registerHook({
-      id: 'companion-brain',
+      id: 'expression',
       priority: 40,
       onAfterSpeak: (ctx) => {
         if (ctx.displayText.trim()) recordedForBrain.push(ctx.displayText);

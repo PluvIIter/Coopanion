@@ -185,11 +185,12 @@ function migrateAtomicWorldsAndGuardrails(deploy: string, file: string): void {
   }
 
   if (typeof existingComp.privacyMode !== 'boolean') {
-    const migratedPrivacy = typeof ctxFile?.privacyMode === 'boolean'
-      ? ctxFile.privacyMode
-      : typeof proFile?.privacyMode === 'boolean'
-        ? proFile.privacyMode
-        : undefined;
+    const hasCtx = typeof ctxFile?.privacyMode === 'boolean';
+    const hasPro = typeof proFile?.privacyMode === 'boolean';
+    // Safe OR: if either legacy store enabled privacyMode, keep it enabled after migration.
+    const migratedPrivacy = ctxFile?.privacyMode === true || proFile?.privacyMode === true
+      ? true
+      : (hasCtx || hasPro ? false : undefined);
     if (migratedPrivacy !== undefined) {
       existingComp.privacyMode = migratedPrivacy;
       compChanged = true;

@@ -1191,4 +1191,43 @@ describe('EnvironmentWorld integration', () => {
       await wC.stop();
     }
   });
+
+  it('redacts and suppresses deferred watch render() using eventWindowInfo when policy tightens after app_opened (P1-1)', async () => {
+    const { world, engine, host, pushed } = setup({
+      fg: { title: 'main.ts - VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    await world.start(host);
+    try {
+      const w = engine.watches.createWatch({
+        kind: 'app_opened',
+        origin: 'user_requested',
+        match: { processPattern: 'chrome' },
+        reason: 'Watch browser open',
+      }, engine.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+
+      world.handleWatchTrigger({
+        watch: w,
+        at: Date.now(),
+        summary: '检测到打开了：chrome.exe · SecretTab - Google Chrome',
+        attachScreenshot: false,
+        windowInfo: { title: 'main.ts - VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+        eventWindowInfo: { processName: 'chrome.exe', title: 'SecretTab - Google Chrome' },
+        scene: 'deep_work',
+      });
+      expect(pushed).toHaveLength(1);
+      const render = pushed[0]!.event.render as () => string | null;
+
+      // Tightening trackBrowserTitles hides the browser tab title from eventWindowInfo
+      engine.policy.update({ trackBrowserTitles: false });
+      const redacted = render();
+      expect(redacted).not.toBeNull();
+      expect(redacted).not.toContain('SecretTab');
+
+      // Adding SecretTab to sensitivePatterns suppresses render() even though foreground is VS Code
+      engine.policy.update({ trackBrowserTitles: true, sensitivePatterns: ['secrettab'] });
+      expect(render()).toBeNull();
+    } finally {
+      await world.stop();
+    }
+  });
 });

@@ -145,6 +145,55 @@ export class UserDirectivesStore {
     return true;
   }
 
+  /** Serialized, rollback-safe manual directive insertion for RPC calls. */
+  saveAddManual(rule: string, keywords: string[] = []): Promise<UserDirective> {
+    const cleanRule = rule.trim();
+    if (!cleanRule) return Promise.reject(new Error('禁令规则不能为空'));
+    const cleanKeywords = [...new Set(keywords.map((k) => k.trim()).filter(isValidKeyword))];
+    return this.store.transact((list) => {
+      const nowMs = Date.now();
+      const prev = list.slice();
+      const item: UserDirective = {
+        id: `dir_${randomUUID().slice(0, 8)}`,
+        rule: cleanRule,
+        keywords: cleanKeywords,
+        source: 'manual',
+        createdAt: new Date(nowMs).toISOString(),
+        expiresAt: null,
+      };
+      list.push(item);
+      const pruned = list.filter((d) => !d.expiresAt || Date.parse(d.expiresAt) > nowMs);
+      const manual = pruned.filter((d) => d.source === 'manual').slice(-MAX_DIRECTIVES);
+      const auto = pruned.filter((d) => d.source !== 'manual').slice(-Math.max(0, MAX_DIRECTIVES - manual.length));
+      list.splice(0, list.length, ...manual, ...auto);
+      return {
+        result: item,
+        snapshot: (live) => live.slice(),
+        rollback: (live) => {
+          live.splice(0, live.length, ...prev);
+        },
+      };
+    });
+  }
+
+  /** Serialized, rollback-safe directive removal for RPC calls. */
+  saveRemove(id: string): Promise<boolean> {
+    return this.store.transact((list) => {
+      const idx = list.findIndex((d) => d.id === id);
+      const removed = idx >= 0 ? list.splice(idx, 1)[0]! : null;
+      return {
+        result: removed !== null,
+        skipWrite: removed === null,
+        snapshot: (live) => live.slice(),
+        rollback: (live) => {
+          if (removed && !live.some((d) => d.id === removed.id)) {
+            live.splice(Math.min(idx, live.length), 0, removed);
+          }
+        },
+      };
+    });
+  }
+
   /** Fast check + `recognition` LLM extraction when the user states a clear boundary/prohibition. */
   async maybeExtractFromUserMessage(
     userMessage: string,

@@ -247,64 +247,52 @@ export class ExpressionWorld implements World {
         const exprSnap = () => ({ ...this.expression.getSnapshot(), worldRunning: this.running });
         if (method === 'snapshot') return exprSnap();
         if (method === 'setConfig') {
-          this.expression.updateConfig((args[0] ?? {}) as Partial<ExpressionConfig>);
-          await this.expression.flushStrict();
+          await this.expression.saveConfigPatch((args[0] ?? {}) as Partial<ExpressionConfig>);
           this.triggerReloadAsync();
           return exprSnap();
         }
         if (method === 'addDirective') {
-          this.expression.assertWritable('directives');
           const arg = (args[0] ?? {}) as { rule?: string; keywords?: string[] };
-          this.expression.directives.addManual(String(arg.rule ?? ''), Array.isArray(arg.keywords) ? arg.keywords.map(String) : []);
-          await this.expression.flushStrict();
+          await this.expression.directives.saveAddManual(String(arg.rule ?? ''), Array.isArray(arg.keywords) ? arg.keywords.map(String) : []);
           this.triggerReloadAsync();
           return exprSnap();
         }
         if (method === 'removeDirective') {
-          this.expression.assertWritable('directives');
-          this.expression.directives.remove(String(args[0] ?? ''));
-          await this.expression.flushStrict();
+          await this.expression.directives.saveRemove(String(args[0] ?? ''));
           this.triggerReloadAsync();
           return exprSnap();
         }
         if (method === 'setHabitualOverride') {
-          this.expression.assertWritable('habitual');
           const arg = (args[0] ?? {}) as { phrase?: string; action?: 'allow' | 'ban' | 'clear' };
           const act = arg.action === 'allow' || arg.action === 'ban' || arg.action === 'clear' ? arg.action : 'clear';
-          this.expression.habitual.setOverride(String(arg.phrase ?? ''), act);
-          await this.expression.flushStrict();
+          await this.expression.habitual.saveOverride(String(arg.phrase ?? ''), act);
           this.triggerReloadAsync();
           return exprSnap();
         }
         if (method === 'removeBehaviorNote') {
-          this.expression.assertWritable('behavior');
-          this.expression.behavior.remove(String(args[0] ?? ''));
-          await this.expression.flushStrict();
+          await this.expression.behavior.saveRemove(String(args[0] ?? ''));
           this.triggerReloadAsync();
           return exprSnap();
         }
         if (method === 'toggleSlopRule') {
           const arg = (args[0] ?? {}) as { id?: string; enabled?: boolean };
           if (typeof arg.id === 'string' && arg.id.trim()) {
-            this.expression.toggleSlopRule(arg.id.trim(), Boolean(arg.enabled));
-            await this.expression.flushStrict();
+            await this.expression.saveToggleSlopRule(arg.id.trim(), Boolean(arg.enabled));
           }
           return exprSnap();
         }
         if (method === 'addSlopRule') {
           const arg = (args[0] ?? {}) as { name?: string; pattern?: string; flags?: string; replacements?: string[] };
-          this.expression.addCustomSlopRule({
+          await this.expression.saveAddCustomSlopRule({
             name: String(arg.name ?? ''),
             pattern: String(arg.pattern ?? ''),
             flags: typeof arg.flags === 'string' ? arg.flags : undefined,
             replacements: Array.isArray(arg.replacements) ? arg.replacements.map(String) : [],
           });
-          await this.expression.flushStrict();
           return exprSnap();
         }
         if (method === 'removeSlopRule') {
-          this.expression.removeCustomSlopRule(String(args[0] ?? ''));
-          await this.expression.flushStrict();
+          await this.expression.saveRemoveCustomSlopRule(String(args[0] ?? ''));
           return exprSnap();
         }
         if (method === 'runReviewNow') {

@@ -192,10 +192,17 @@ export class ExpressionGuard {
     }
   }
 
-  updateConfig(patch: Partial<ExpressionConfig>): ExpressionConfig {
-    this.assertWritable('config');
-    const next: ExpressionConfig = {
-      ...this.config,
+  private cloneConfig(cfg: ExpressionConfig): ExpressionConfig {
+    return {
+      ...cfg,
+      disabledSlopRuleIds: [...cfg.disabledSlopRuleIds],
+      customSlopRules: cfg.customSlopRules.map((r) => ({ ...r, replacements: [...r.replacements] })),
+    };
+  }
+
+  private mergeConfig(base: ExpressionConfig, patch: Partial<ExpressionConfig>): ExpressionConfig {
+    return {
+      ...base,
       ...(typeof patch.slopFilterEnabled === 'boolean' ? { slopFilterEnabled: patch.slopFilterEnabled } : {}),
       ...(typeof patch.habitualRadarEnabled === 'boolean' ? { habitualRadarEnabled: patch.habitualRadarEnabled } : {}),
       ...(typeof patch.behaviorNotesEnabled === 'boolean' ? { behaviorNotesEnabled: patch.behaviorNotesEnabled } : {}),
@@ -203,10 +210,37 @@ export class ExpressionGuard {
       ...(Array.isArray(patch.disabledSlopRuleIds) ? { disabledSlopRuleIds: [...new Set(patch.disabledSlopRuleIds.map(String))] } : {}),
       ...(Array.isArray(patch.customSlopRules) ? { customSlopRules: patch.customSlopRules } : {}),
     };
-    this.config = next;
+  }
+
+  updateConfig(patch: Partial<ExpressionConfig>): ExpressionConfig {
+    this.assertWritable('config');
+    this.config = this.mergeConfig(this.config, patch);
     this.saveConfig();
     if (patch.customSlopRules || patch.disabledSlopRuleIds) this.rebuildSlopFilter();
     return this.getConfig();
+  }
+
+  /** Serialized, rollback-safe config save for RPC calls. */
+  saveConfigPatch(patch: Partial<ExpressionConfig>): Promise<ExpressionConfig> {
+    const patchKeys = Object.keys(patch) as Array<keyof ExpressionConfig>;
+    return this.cfgStore.transact((cur) => {
+      const prev = this.cloneConfig(cur);
+      const next = this.mergeConfig(cur, patch);
+      Object.assign(cur, next);
+      if (patch.customSlopRules || patch.disabledSlopRuleIds) this.rebuildSlopFilter();
+      return {
+        result: this.cloneConfig(cur),
+        snapshot: (live) => this.cloneConfig(live),
+        rollback: (live) => {
+          const mutable = live as unknown as Record<string, unknown>;
+          const prevRec = prev as unknown as Record<string, unknown>;
+          for (const key of patchKeys) {
+            if (key in prevRec) mutable[key] = prevRec[key];
+          }
+          if (patch.customSlopRules || patch.disabledSlopRuleIds) this.rebuildSlopFilter();
+        },
+      };
+    });
   }
 
   /** Enables or disables any built-in or custom slop rule by ID. */
@@ -217,8 +251,52 @@ export class ExpressionGuard {
     return this.updateConfig({ disabledSlopRuleIds: [...set] });
   }
 
+  /** Serialized, rollback-safe slop rule toggle for RPC calls. */
+  saveToggleSlopRule(ruleId: string, enabled: boolean): Promise<ExpressionConfig> {
+    return this.cfgStore.transact((cur) => {
+      const prev = this.cloneConfig(cur);
+      const set = new Set(cur.disabledSlopRuleIds);
+      if (enabled) set.delete(ruleId);
+      else set.add(ruleId);
+      cur.disabledSlopRuleIds = [...set];
+      this.rebuildSlopFilter();
+      return {
+        result: this.cloneConfig(cur),
+        snapshot: (live) => this.cloneConfig(live),
+        rollback: (live) => {
+          Object.assign(live, prev);
+          this.rebuildSlopFilter();
+        },
+      };
+    });
+  }
+
   /** Adds a validated custom slop rule. */
   addCustomSlopRule(input: { name: string; pattern: string; flags?: string; replacements: string[] }): SlopRule {
+    const rule = this.buildValidatedCustomSlopRule(input);
+    this.updateConfig({ customSlopRules: [...this.config.customSlopRules, rule] });
+    return rule;
+  }
+
+  /** Serialized, rollback-safe custom slop rule addition for RPC calls. */
+  saveAddCustomSlopRule(input: { name: string; pattern: string; flags?: string; replacements: string[] }): Promise<SlopRule> {
+    const rule = this.buildValidatedCustomSlopRule(input);
+    return this.cfgStore.transact((cur) => {
+      const prev = this.cloneConfig(cur);
+      cur.customSlopRules = [...cur.customSlopRules, rule];
+      this.rebuildSlopFilter();
+      return {
+        result: { ...rule, replacements: [...rule.replacements] },
+        snapshot: (live) => this.cloneConfig(live),
+        rollback: (live) => {
+          Object.assign(live, prev);
+          this.rebuildSlopFilter();
+        },
+      };
+    });
+  }
+
+  private buildValidatedCustomSlopRule(input: { name: string; pattern: string; flags?: string; replacements: string[] }): SlopRule {
     const rawFlags = input.flags?.trim();
     const candidate: SlopRule = {
       id: `CUSTOM_${randomUUID().slice(0, 6).toUpperCase()}`,
@@ -230,12 +308,10 @@ export class ExpressionGuard {
     };
     const check = validateCustomSlopRule(candidate);
     if (!check.ok) throw new Error(check.error);
-    const rule: SlopRule = {
+    return {
       ...candidate,
       flags: normalizeSlopFlags(rawFlags),
     };
-    this.updateConfig({ customSlopRules: [...this.config.customSlopRules, rule] });
-    return rule;
   }
 
   /** Removes a user-authored custom slop rule by ID. */
@@ -246,6 +322,29 @@ export class ExpressionGuard {
     const disabled = this.config.disabledSlopRuleIds.filter((id) => id !== ruleId);
     this.updateConfig({ customSlopRules: next, disabledSlopRuleIds: disabled });
     return true;
+  }
+
+  /** Serialized, rollback-safe custom slop rule removal for RPC calls. */
+  saveRemoveCustomSlopRule(ruleId: string): Promise<boolean> {
+    return this.cfgStore.transact((cur) => {
+      const prev = this.cloneConfig(cur);
+      const before = cur.customSlopRules.length;
+      const next = cur.customSlopRules.filter((r) => r.id !== ruleId);
+      if (next.length === before) {
+        return { result: false, skipWrite: true, rollback: () => {} };
+      }
+      cur.customSlopRules = next;
+      cur.disabledSlopRuleIds = cur.disabledSlopRuleIds.filter((id) => id !== ruleId);
+      this.rebuildSlopFilter();
+      return {
+        result: true,
+        snapshot: (live) => this.cloneConfig(live),
+        rollback: (live) => {
+          Object.assign(live, prev);
+          this.rebuildSlopFilter();
+        },
+      };
+    });
   }
 
   /** Lists all built-in + custom slop rules with their compiled active state (SSOT with `activeTotal`). */

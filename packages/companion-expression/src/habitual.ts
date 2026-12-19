@@ -226,6 +226,25 @@ export class HabitualPhraseStore {
     this.saveOverrides();
   }
 
+  /** Serialized, rollback-safe override update for RPC calls. */
+  saveOverride(phrase: string, action: 'allow' | 'ban' | 'clear'): Promise<void> {
+    const clean = phrase.trim();
+    if (!clean) return Promise.resolve();
+    return this.overrideStore.transact((list) => {
+      const prev = list.map((o) => ({ ...o }));
+      const next = list.filter((o) => o.phrase !== clean);
+      if (action !== 'clear') next.push({ phrase: clean, action });
+      list.splice(0, list.length, ...next);
+      return {
+        result: undefined,
+        snapshot: (live) => live.map((o) => ({ ...o })),
+        rollback: (live) => {
+          live.splice(0, live.length, ...prev);
+        },
+      };
+    });
+  }
+
   getOverrides(): readonly HabitualOverride[] {
     return this.overrides.map((o) => ({ ...o }));
   }

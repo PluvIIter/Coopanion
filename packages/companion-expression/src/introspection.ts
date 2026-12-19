@@ -121,6 +121,24 @@ export class BehaviorNotesStore {
     return true;
   }
 
+  /** Serialized, rollback-safe behavior note removal for RPC calls. */
+  saveRemove(id: string): Promise<boolean> {
+    return this.store.transact((cur) => {
+      const idx = cur.notes.findIndex((n) => n.id === id);
+      const removed = idx >= 0 ? cur.notes.splice(idx, 1)[0]! : null;
+      return {
+        result: removed !== null,
+        skipWrite: removed === null,
+        snapshot: (live) => ({ lastReviewedAt: live.lastReviewedAt, notes: live.notes.map((n) => ({ ...n })) }),
+        rollback: (live) => {
+          if (removed && !live.notes.some((n) => n.id === removed.id)) {
+            live.notes.splice(Math.min(idx, live.notes.length), 0, removed);
+          }
+        },
+      };
+    });
+  }
+
   /** Reviews a sample of recent assistant utterances against `constitutionText` for persona drift / AI-speak. */
   async reviewBehavior(
     recentAssistantSamples: readonly string[],

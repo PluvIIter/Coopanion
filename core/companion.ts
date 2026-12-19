@@ -518,10 +518,52 @@ export async function main(): Promise<void> {
   /** Figure pack directories besides the data directory's `figures/`, from the main process (the Steam Workshop's, app/steam.cjs). */
   const packRoots = (process.env.COOPANION_PACK_ROOTS ?? '').split(delimiter).filter(Boolean);
   const home = deploymentRoot();
+  const deployDir = join(home, DEPLOYMENT);
+  const contextDir = join(deployDir, 'context');
+  const readLegacyContextSeed = (): { seed: Partial<DesktopContextConfig>; legacyProactiveAttachVisual?: boolean } => {
+    const seed: Partial<DesktopContextConfig> = {};
+    let legacyProactiveAttachVisual: boolean | undefined;
+    try {
+      const rawCfg = JSON.parse(readFileSync(join(deployDir, 'config.json'), 'utf8')) as { companion?: Record<string, unknown> };
+      const comp = rawCfg.companion;
+      if (comp && typeof comp === 'object') {
+        if (typeof comp.foregroundContext === 'boolean') seed.foregroundInjection = comp.foregroundContext;
+        if (typeof comp.touchAttachVisual === 'boolean') seed.touchAttachVisual = comp.touchAttachVisual;
+      }
+    } catch { /* missing or unreadable config.json */ }
+    try {
+      const rawPro = JSON.parse(readFileSync(join(deployDir, 'proactive', 'proactive_config.json'), 'utf8')) as {
+        afkDeferEnabled?: unknown;
+        afkMinutes?: unknown;
+        sceneRules?: unknown;
+      };
+      if (typeof rawPro.afkDeferEnabled === 'boolean') seed.afkDeferEnabled = rawPro.afkDeferEnabled;
+      if (typeof rawPro.afkMinutes === 'number' && Number.isFinite(rawPro.afkMinutes)) seed.afkMinutes = rawPro.afkMinutes;
+      if (Array.isArray(rawPro.sceneRules)) seed.sceneRules = rawPro.sceneRules as SceneAppRule[];
+    } catch { /* no legacy proactive config */ }
+    try {
+      const rawVis = JSON.parse(readFileSync(join(deployDir, 'vision', 'vision_config.json'), 'utf8')) as {
+        foregroundContextEnabled?: unknown;
+        touchAttachVisual?: unknown;
+        proactiveAttachVisual?: unknown;
+        sensitivePatterns?: unknown;
+      };
+      if (seed.foregroundInjection === undefined && typeof rawVis.foregroundContextEnabled === 'boolean') {
+        seed.foregroundInjection = rawVis.foregroundContextEnabled;
+      }
+      if (seed.touchAttachVisual === undefined && typeof rawVis.touchAttachVisual === 'boolean') {
+        seed.touchAttachVisual = rawVis.touchAttachVisual;
+      }
+      if (typeof rawVis.proactiveAttachVisual === 'boolean') legacyProactiveAttachVisual = rawVis.proactiveAttachVisual;
+      if (Array.isArray(rawVis.sensitivePatterns)) seed.sensitivePatterns = rawVis.sensitivePatterns.filter((x): x is string => typeof x === 'string');
+    } catch { /* no legacy vision config */ }
+    return { seed, legacyProactiveAttachVisual };
+  };
+  // Read legacy keys BEFORE seed() runs migrateAtomicWorldsAndGuardrails() and deletes them from config.json.
+  const legacyContext = readLegacyContextSeed();
   // the system's language, as the Electron main process read it; Chinese when the Core runs without it
   const system = process.env.COOPANION_SYSTEM_LANGUAGE;
   seed(home, isLanguage(system) ? system : 'zh');
-  const deployDir = join(home, DEPLOYMENT);
   let resolvedMemoryDir: string | null = null;
   const envStore = new CompanionEnvStore(deployDir);
   const tierStore = new TierSettingsStore(deployDir, () => readPrimaryProvider(config), envStore);
@@ -567,47 +609,6 @@ export async function main(): Promise<void> {
   const guardrails = new CompanionGuardrails();
   const desktopSensors = createDesktopSensors();
   const focusBus = new FocusSignalBus();
-  const contextDir = join(deployDir, 'context');
-  const readLegacyContextSeed = (): { seed: Partial<DesktopContextConfig>; legacyProactiveAttachVisual?: boolean } => {
-    const seed: Partial<DesktopContextConfig> = {};
-    let legacyProactiveAttachVisual: boolean | undefined;
-    try {
-      const rawCfg = JSON.parse(readFileSync(join(deployDir, 'config.json'), 'utf8')) as { companion?: Record<string, unknown> };
-      const comp = rawCfg.companion;
-      if (comp && typeof comp === 'object') {
-        if (typeof comp.foregroundContext === 'boolean') seed.foregroundInjection = comp.foregroundContext;
-        if (typeof comp.touchAttachVisual === 'boolean') seed.touchAttachVisual = comp.touchAttachVisual;
-      }
-    } catch { /* missing or unreadable config.json */ }
-    try {
-      const rawPro = JSON.parse(readFileSync(join(deployDir, 'proactive', 'proactive_config.json'), 'utf8')) as {
-        afkDeferEnabled?: unknown;
-        afkMinutes?: unknown;
-        sceneRules?: unknown;
-      };
-      if (typeof rawPro.afkDeferEnabled === 'boolean') seed.afkDeferEnabled = rawPro.afkDeferEnabled;
-      if (typeof rawPro.afkMinutes === 'number' && Number.isFinite(rawPro.afkMinutes)) seed.afkMinutes = rawPro.afkMinutes;
-      if (Array.isArray(rawPro.sceneRules)) seed.sceneRules = rawPro.sceneRules as SceneAppRule[];
-    } catch { /* no legacy proactive config */ }
-    try {
-      const rawVis = JSON.parse(readFileSync(join(deployDir, 'vision', 'vision_config.json'), 'utf8')) as {
-        foregroundContextEnabled?: unknown;
-        touchAttachVisual?: unknown;
-        proactiveAttachVisual?: unknown;
-        sensitivePatterns?: unknown;
-      };
-      if (seed.foregroundInjection === undefined && typeof rawVis.foregroundContextEnabled === 'boolean') {
-        seed.foregroundInjection = rawVis.foregroundContextEnabled;
-      }
-      if (seed.touchAttachVisual === undefined && typeof rawVis.touchAttachVisual === 'boolean') {
-        seed.touchAttachVisual = rawVis.touchAttachVisual;
-      }
-      if (typeof rawVis.proactiveAttachVisual === 'boolean') legacyProactiveAttachVisual = rawVis.proactiveAttachVisual;
-      if (Array.isArray(rawVis.sensitivePatterns)) seed.sensitivePatterns = rawVis.sensitivePatterns.filter((x): x is string => typeof x === 'string');
-    } catch { /* no legacy vision config */ }
-    return { seed, legacyProactiveAttachVisual };
-  };
-  const legacyContext = readLegacyContextSeed();
   const desktopContextEngine = new DesktopContextEngine({
     dir: contextDir,
     sensors: desktopSensors,
