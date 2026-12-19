@@ -438,6 +438,8 @@ export const proactivePanel: WebUiPanel = {
       title: t.proLedgerLabel,
       desc: t.proLedgerHint,
     });
+    const ledgerCountPill = ui.pill('0', 'off');
+    ledgerSheet.el.querySelector(':scope > h3')?.append(ledgerCountPill);
     const ledgerList = ui.h('div', 'companion-card-list');
     ledgerSheet.body.append(ledgerList);
     tabDiagWrap.append(testSheet.el, ledgerSheet.el);
@@ -729,7 +731,7 @@ export const proactivePanel: WebUiPanel = {
       }
 
       const ledgerRecords = st.recentOutreach ?? [];
-      ledgerSheet.note.textContent = `${ledgerRecords.length}`;
+      ledgerCountPill.textContent = String(ledgerRecords.length);
       renderLedger(ledgerRecords);
     }
 
@@ -751,8 +753,8 @@ export const proactivePanel: WebUiPanel = {
           const msg = t.proLoadFailed(errText(err));
           syncErrLine.hidden = false;
           syncErrLine.textContent = msg;
-          sceneDetailNote.hidden = false;
-          sceneDetailNote.textContent = msg;
+          sceneDetailNote.hidden = true;
+          sceneDetailNote.textContent = '';
         }
       } finally {
         if (mySync === syncSeq) syncInFlight = false;

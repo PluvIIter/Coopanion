@@ -609,14 +609,14 @@ describe('proactive panel', () => {
       expect(getCountdownVal()).toBe('—');
       expect(getDetailNote()).toBeNull();
       expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed);
-      expect(root.textContent).toContain(t.proLoadFailed('offline'));
+      expect(root.querySelector<HTMLElement>('.msgline.bad')?.textContent).toBe(t.proLoadFailed('offline'));
       failSave = true;
       enabledCheck.checked = false;
       enabledCheck.dispatchEvent(new Event('change'));
       await vi.advanceTimersByTimeAsync(0);
       expect(enabledCheck.checked).toBe(true); // control rolled back
       expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed); // error pill preserved
-      expect(root.textContent).toContain(t.proLoadFailed('offline')); // load error preserved
+      expect(root.querySelector<HTMLElement>('.msgline.bad')?.textContent).toBe(t.proLoadFailed('offline')); // load error preserved
       expect(getCountdownVal()).toBe('—'); // countdown stays cleared
       failSave = false;
       const callsAtErr = statusCalls;
@@ -706,11 +706,9 @@ describe('proactive panel', () => {
       hiddenSpy.mockRestore();
     }
   });
-});
-
-describe('tiers panel', () => {
-  it('uses primary page tabs above guardrails bar, locks pre-hydration, hides pacing sheets when disabled, and runs gate test on tab 3', async () => {
+  it('uses primary page tabs above guardrails bar, locks pre-hydration, hides pacing sheets when disabled, surfaces syncErrLine across tabs, and runs gate test on tab 3', async () => {
     let state = makeProactiveStatus();
+    let failStatus = false;
     let resolveInitial!: (v: ProactiveStatusView) => void;
     const initial = new Promise<ProactiveStatusView>((r) => { resolveInitial = r; });
     let firstStatus = true;
@@ -721,6 +719,7 @@ describe('tiers panel', () => {
           firstStatus = false;
           return initial;
         }
+        if (failStatus) throw new Error('net down');
         return structuredClone(state);
       }
       if (method === 'save') {
@@ -754,10 +753,12 @@ describe('tiers panel', () => {
     expect(guardrailsBar).not.toBeNull();
     expect(tabBar.compareDocumentPosition(guardrailsBar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 
-    // Pre-hydration: controls disabled and dependent rows/sheets hidden
+    // Pre-hydration: controls (including numeric inputs) disabled and dependent rows/sheets hidden
     const enabledCheck = findRow(t.proEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const intervalInput = findRow(t.proIntervalLabel).querySelector<HTMLInputElement>('input[type="number"]')!;
     const testBtn = findBtn(t.proTestBtn);
     expect(enabledCheck.disabled).toBe(true);
+    expect(intervalInput.disabled).toBe(true);
     expect(testBtn.disabled).toBe(true);
     expect(findSheet(t.proPacingTitle).hidden).toBe(true);
     expect(findSheet(t.proThresholdsTitle).hidden).toBe(true);
@@ -765,6 +766,7 @@ describe('tiers panel', () => {
 
     resolveInitial(structuredClone(state));
     await vi.waitFor(() => expect(enabledCheck.disabled).toBe(false));
+    expect(intervalInput.disabled).toBe(false);
     expect(testBtn.disabled).toBe(false);
 
     const overviewPane = findSheet(t.proTitle).parentElement!;
@@ -783,13 +785,26 @@ describe('tiers panel', () => {
     const disabledNote = [...root.querySelectorAll<HTMLElement>('p.home-note.bad')].find((p) => p.textContent === t.proDisabledNote)!;
     expect(disabledNote.hidden).toBe(true);
 
-    // Turn off sceneAwareEnabled & breakReminder -> thresholdsSheet hides
+    // sync() failure shows once in syncErrLine above all tabs and clears on recovery
+    const syncErrLine = root.querySelector<HTMLElement>('.msgline.bad')!;
+    failStatus = true;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(syncErrLine.hidden).toBe(false);
+    expect(syncErrLine.textContent).toBe(t.proLoadFailed('net down'));
     findBtn(t.proTabOverview).click();
+    expect(root.textContent?.match(new RegExp(t.proLoadFailed('net down').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))).toHaveLength(1);
+    failStatus = false;
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(syncErrLine.hidden).toBe(true);
+    expect(syncErrLine.textContent).toBe('');
+
+    // Turn off sceneAwareEnabled & breakReminder -> thresholdsSheet hides
     const sceneCheck = findRow(t.proSceneAwareLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     const breakCheck = findRow(t.proBreakLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     sceneCheck.checked = false;
     sceneCheck.dispatchEvent(new Event('change'));
     await vi.waitFor(() => expect(findRow(t.proGameCompLabel).hidden).toBe(true));
+    expect(findRow(t.proAiSceneLabel).hidden).toBe(true);
     breakCheck.checked = false;
     breakCheck.dispatchEvent(new Event('change'));
     await vi.waitFor(() => expect(findSheet(t.proThresholdsTitle).hidden).toBe(true));
@@ -803,13 +818,17 @@ describe('tiers panel', () => {
     });
     expect(testBtn.disabled).toBe(false);
 
-    // Diagnostics tab runs gate test even when enabled is false
+    // Diagnostics tab runs gate test even when enabled is false and shows ledger count pill
     findBtn(t.proTabDiagnostics).click();
     expect(pacingPane.hidden).toBe(true);
     expect(diagPane.hidden).toBe(false);
+    expect(findSheet(t.proLedgerLabel).querySelector('h3 .pill')?.textContent).toBe('0');
     testBtn.click();
     await vi.waitFor(() => expect(diagPane.textContent).toContain(t.proTestSkipped(t.proReasons.disabled)));
   });
+});
+
+describe('tiers panel', () => {
 
   it('ignores a stale sync resolving after doSave so freshly saved values are not overwritten and tracks dirty guardLeave', async () => {
     let getCount = 0;

@@ -33,7 +33,21 @@
   border-radius: 2px 2px 0 0;
   background: var(--accent);
   transform: translateX(var(--seg-x));
+  pointer-events: none;
   z-index: 1;
+}
+.segwrap.companion-page-tabs[data-stack] {
+  border-bottom: 0;
+  border-left: 1.5px solid var(--border-strong);
+}
+.segwrap.companion-page-tabs[data-stack][data-thumb]::before {
+  top: 0;
+  bottom: auto;
+  left: -1.5px;
+  width: 2.5px;
+  height: var(--seg-h);
+  border-radius: 0 2px 2px 0;
+  transform: translateY(var(--seg-y));
 }
 .segwrap.companion-page-tabs > .seg {
   position: relative;
@@ -44,12 +58,17 @@
   color: var(--ink-soft);
   font: 500 14.5px/1.3 var(--sans);
   letter-spacing: .01em;
+  white-space: nowrap;
   transition: color var(--motion-fast) ease, background-color var(--motion-fast) ease;
+}
+.segwrap.companion-page-tabs[data-stack] > .seg {
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
 }
 .segwrap.companion-page-tabs > .seg:hover:not(.active) {
   color: var(--foreground);
   background: var(--hover);
 }
+.segwrap.companion-page-tabs[data-thumb] > .seg.active,
 .segwrap.companion-page-tabs > .seg.active {
   color: var(--accent);
   font-weight: 600;
@@ -57,6 +76,9 @@
 }
 .segwrap.companion-page-tabs:not([data-thumb]) > .seg.active {
   box-shadow: inset 0 -2.5px 0 var(--accent);
+}
+.segwrap.companion-page-tabs[data-stack]:not([data-thumb]) > .seg.active {
+  box-shadow: inset 2.5px 0 0 var(--accent);
 }
 :root[data-motion="low"] .segwrap.companion-page-tabs > .seg,
 :root[data-motion="low"] .segwrap.companion-page-tabs[data-thumb]::before {
