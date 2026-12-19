@@ -1386,4 +1386,164 @@ describe('environment-client tabs, rules, and watches', () => {
     tagRemoveBtn.click();
     await vi.waitFor(() => expect(savedPatches.some((p) => Array.isArray(p.sensitivePatterns) && p.sensitivePatterns.length === 0)).toBe(true));
   });
+
+  it('starts dependent controls hidden pre-hydration, preserves recorder state rows, clears test output on world stop/privacy/out-of-order, isolates syncErrNote, and locks sibling chips during removal', async () => {
+    vi.useFakeTimers();
+    try {
+      let statusCall = 0;
+      let failStatus = false;
+      let deleteCalls = 0;
+      let current = {
+        ...sampleEnvironmentStatus(),
+        policy: { ...sampleEnvironmentStatus().policy, sensitivePatterns: ['alpha', 'beta'] },
+        vision: {
+          ...sampleEnvironmentStatus().vision,
+          recorderRunning: true,
+          pausedReason: null as string | null,
+          recorderError: null as string | null,
+          config: { ...sampleEnvironmentStatus().vision.config, rollingVideoEnabled: false },
+        },
+      };
+      const initial = deferred<typeof current>();
+      const delayedShot = deferred<{ ok: boolean; width: number; height: number; bytes: number }>();
+      const pendingDelete = deferred<typeof current>();
+
+      const { root } = mountPanel(environmentBundle.panels.environment, {
+        language: 'zh',
+        invoke: async (method, args = []) => {
+          if (method === 'status') {
+            statusCall += 1;
+            if (statusCall === 1) return initial.promise;
+            if (failStatus) throw new Error('status timeout');
+            return current;
+          }
+          if (method === 'testShot') {
+            return delayedShot.promise;
+          }
+          if (method === 'testClip') {
+            return { ok: true, mode: 'frames', durationSec: 5, videoBytes: 0, frameCount: 4 };
+          }
+          if (method === 'saveVision') {
+            const patch = (args[0] ?? {}) as Record<string, unknown>;
+            current = { ...current, vision: { ...current.vision, config: { ...current.vision.config, ...patch } } };
+            return current;
+          }
+          if (method === 'savePolicy') {
+            const patch = (args[0] ?? {}) as Record<string, unknown>;
+            deleteCalls += 1;
+            current = { ...current, policy: { ...current.policy, ...patch } };
+            if (deleteCalls === 1) return pendingDelete.promise;
+            return current;
+          }
+          throw new Error(`unexpected method ${method}`);
+        },
+      });
+
+      const t = ENVIRONMENT_TEXT.zh;
+      const findRow = (label: string) =>
+        [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
+          (r) => r.querySelector('.companion-label')?.textContent === label,
+        )!;
+      const findFold = (title: string) =>
+        [...root.querySelectorAll<HTMLElement>('details.sheet.fold')].find(
+          (d) => d.querySelector('summary')?.textContent?.includes(title),
+        )!;
+      const findTab = (label: string) =>
+        [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
+      const syncErrNote = root.querySelector<HTMLElement>('.msgline')!;
+
+      // Pre-hydration: dependent rows and folds start hidden
+      expect(findRow(t.trackWindowsLabel).hidden).toBe(true);
+      expect(findFold(t.sensingAdvTitle).hidden).toBe(true);
+      expect(findRow(t.recorderStateLabel).hidden).toBe(true);
+      expect(findFold(t.visionAdvTitle).hidden).toBe(true);
+      expect(findRow(t.selfWatchesLabel).hidden).toBe(true);
+      expect(findFold(t.watchesAdvTitle).hidden).toBe(true);
+      expect(syncErrNote.classList.contains('bad')).toBe(true);
+
+      // Hydrate with recorderRunning: true while rollingVideoEnabled: false -> row stays visible
+      initial.resolve(current);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(findRow(t.recorderStateLabel).hidden).toBe(false);
+      expect(findRow(t.recorderStateLabel).textContent).toContain(t.recorderRunning);
+
+      // pausedReason also keeps recorderStateRow visible when rollingVideoEnabled: false
+      current = {
+        ...current,
+        vision: { ...current.vision, recorderRunning: false, pausedReason: 'privacy' },
+      };
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(findRow(t.recorderStateLabel).hidden).toBe(false);
+      expect(findRow(t.recorderStateLabel).textContent).toContain(t.recorderPaused('privacy'));
+
+      // Out-of-order testShot must not overwrite newer testClip result
+      findTab(t.tabVision).click();
+      const videoCheck = findRow(t.rollingVideoLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+      videoCheck.checked = true;
+      videoCheck.dispatchEvent(new Event('change'));
+      await vi.advanceTimersByTimeAsync(0);
+
+      const testShotBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testShotBtn)!;
+      const testClipBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testClipBtn)!;
+      testShotBtn.click();
+      testClipBtn.click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(root.textContent).toContain(t.testClipFramesOk(4, 5));
+
+      delayedShot.resolve({ ok: true, width: 1920, height: 1080, bytes: 2048 });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(root.textContent).toContain(t.testClipFramesOk(4, 5));
+      expect(root.textContent).not.toContain(t.testShotOk(1920, 1080, 2));
+
+      // syncErrNote shows on status failure, is NOT hidden by read-only testClip, and clears on next status success
+      failStatus = true;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(syncErrNote.hidden).toBe(false);
+      expect(syncErrNote.textContent).toContain('status timeout');
+      testClipBtn.click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(syncErrNote.hidden).toBe(false);
+
+      failStatus = false;
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(syncErrNote.hidden).toBe(true);
+      expect(syncErrNote.textContent).toBe('');
+
+      // worldRunning flipping to false clears testResultLine
+      current = { ...current, worldRunning: false };
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(root.textContent).not.toContain(t.testClipFramesOk(4, 5));
+
+      // Restart world, run testClip, then privacyMode: true clears it
+      current = { ...current, worldRunning: true };
+      await vi.advanceTimersByTimeAsync(3_000);
+      testClipBtn.click();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(root.textContent).toContain(t.testClipFramesOk(4, 5));
+      current = { ...current, guardrails: { ...current.guardrails, privacyMode: true } };
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(root.textContent).not.toContain(t.testClipFramesOk(4, 5));
+
+      // Re-render sensList across polls, then verify removing 'alpha' locks 'beta' and sends only one savePolicy
+      current = {
+        ...current,
+        guardrails: { ...current.guardrails, privacyMode: false },
+        recentSessions: [{ ...current.recentSessions[0]!, durationSec: 999 }],
+      };
+      await vi.advanceTimersByTimeAsync(3_000);
+      findTab(t.tabRules).click();
+      const removeBtns = [...root.querySelectorAll<HTMLButtonElement>('.companion-tag .companion-tag-x')];
+      expect(removeBtns).toHaveLength(2);
+      removeBtns[0]!.click();
+      expect(removeBtns[0]!.disabled).toBe(true);
+      expect(removeBtns[1]!.disabled).toBe(true);
+      removeBtns[1]!.click();
+      expect(deleteCalls).toBe(1);
+      pendingDelete.resolve(current);
+      await vi.advanceTimersByTimeAsync(0);
+      expect([...root.querySelectorAll<HTMLButtonElement>('.companion-tag .companion-tag-x')]).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

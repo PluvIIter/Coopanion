@@ -127,6 +127,10 @@ export const memoryPanel: WebUiPanel = {
         if (seq === opSeq) {
           syncErrLine.hidden = true;
           syncErrLine.textContent = '';
+          if (statusLine.classList.contains('bad')) {
+            statusLine.classList.remove('bad');
+            statusLine.textContent = '';
+          }
           actionOpts?.onBeforeApply?.();
           applySnapshot(next, true, actionOpts);
         }

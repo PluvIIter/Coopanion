@@ -881,7 +881,9 @@ describe('memory and expression panels', () => {
     expect(findSheet(t.memContraLabel).hidden).toBe(true);
 
     // Tab switching
-    const browsePane = root.querySelector<HTMLElement>('[data-companion-browse="true"]')!.parentElement!;
+    const browseSheet = root.querySelector<HTMLElement>('[data-companion-browse="true"]')!;
+    expect(browseSheet.querySelector(':scope > h3')).toBeNull();
+    const browsePane = browseSheet.parentElement!;
     const pinnedPane = findSheet(t.memPinnedLabel).parentElement!;
     const settingsPane = findSheet(t.memSettingsTitle).parentElement!;
     expect(browsePane.hidden).toBe(false);
@@ -941,6 +943,61 @@ describe('memory and expression panels', () => {
       expect(findRow(t.memPassiveLabel).hidden).toBe(true);
       expect(tuningFold.hidden).toBe(true);
     });
+  });
+
+  it('memory panel surfaces action error above tabs and clears both syncErrLine and statusLine on retry success', async () => {
+    let snap = makeMemorySnapshot(true);
+    let failNext = true;
+    const { ctx, root, lifecycle } = createPanelContext('memory', async (method, args = []) => {
+      if (method === 'snapshot') return snap;
+      if (method === 'action') {
+        if (failNext) {
+          failNext = false;
+          throw new Error('disk full');
+        }
+        const action = (args[0] ?? {}) as { type?: string; patch?: Record<string, unknown> };
+        if (action.type === 'setConfig' && action.patch) {
+          snap = { ...snap, config: { ...snap.config, ...action.patch } };
+        }
+        return snap;
+      }
+      return {};
+    }, 'zh');
+    activeLifecycles.push(lifecycle);
+
+    const t = companionText('zh');
+    memoryBundle.panels.memory!.mount(ctx);
+    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
+
+    const findRow = (label: string) =>
+      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
+        (r) => r.querySelector('.companion-label')?.textContent === label,
+      )!;
+    const findBtn = (label: string) =>
+      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
+
+    findBtn(t.memTabSettings).click();
+    const enabledCheck = findRow(t.memEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    const msgLines = [...root.querySelectorAll<HTMLElement>('.msgline')];
+    const syncErrLine = msgLines[0]!;
+    const statusLine = msgLines[1]!;
+
+    // First toggle fails -> both syncErrLine (above tabs) and statusLine show error
+    enabledCheck.checked = false;
+    enabledCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(syncErrLine.hidden).toBe(false));
+    expect(syncErrLine.classList.contains('bad')).toBe(true);
+    expect(syncErrLine.textContent).toContain('disk full');
+    expect(statusLine.classList.contains('bad')).toBe(true);
+    expect(statusLine.textContent).toContain('disk full');
+
+    // Retry succeeds -> both syncErrLine and stale .bad on statusLine are cleared
+    enabledCheck.checked = false;
+    enabledCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(syncErrLine.hidden).toBe(true));
+    expect(syncErrLine.textContent).toBe('');
+    expect(statusLine.classList.contains('bad')).toBe(false);
+    expect(statusLine.textContent).toBe('');
   });
 
   it('memory panel displays contradiction alert card above tabs and re-hides after resolution', async () => {

@@ -88,7 +88,7 @@ export const environmentPanel: WebUiPanel = {
     let activeTab: EnvTab = 'sensing';
     let lastTestKind: 'shot' | 'clip' | null = null;
 
-    const syncErrNote = ui.msgline('');
+    const syncErrNote = ui.msgline('', true);
     syncErrNote.hidden = true;
 
     const callRpc = async <T>(
@@ -102,7 +102,6 @@ export const environmentPanel: WebUiPanel = {
       try {
         const res = await fn();
         if (signal.aborted) return false;
-        syncErrNote.hidden = true;
         if (seq === opSeq) onOk?.(res);
         return true;
       } catch (err) {
@@ -117,18 +116,24 @@ export const environmentPanel: WebUiPanel = {
       }
     };
 
+    const applyFreshStatus = (next: EnvironmentStatusView, force = false) => {
+      syncErrNote.hidden = true;
+      syncErrNote.textContent = '';
+      applyStatus(next, force);
+    };
+
     const callSavePolicy = (patch: Partial<DesktopContextConfig>, lockEls: Array<{ disabled: boolean }> = []) =>
       callRpc<EnvironmentStatusView>(
         () => ctx.invoke<EnvironmentStatusView>('savePolicy', [patch]),
         lockEls,
-        (next) => applyStatus(next, true),
+        (next) => applyFreshStatus(next, true),
       );
 
     const callSaveVision = (patch: Partial<ScreenVisionConfig>, lockEls: Array<{ disabled: boolean }> = []) =>
       callRpc<EnvironmentStatusView>(
         () => ctx.invoke<EnvironmentStatusView>('saveVision', [patch]),
         lockEls,
-        (next) => applyStatus(next, true),
+        (next) => applyFreshStatus(next, true),
       );
 
     const makeNumInput = (min: number, max: number, unit: string, onCommit: (val: number, el: HTMLInputElement) => void) => {
@@ -276,7 +281,7 @@ export const environmentPanel: WebUiPanel = {
           void callRpc<EnvironmentStatusView>(
             () => ctx.invoke<EnvironmentStatusView>('clearSnapshots', []),
             [clearSnapsBtn],
-            (next) => applyStatus(next, true),
+            (next) => applyFreshStatus(next, true),
           );
         });
       },
@@ -405,7 +410,7 @@ export const environmentPanel: WebUiPanel = {
           void callRpc<EnvironmentStatusView>(
             () => ctx.invoke<EnvironmentStatusView>('clearWatches', []),
             [clearWatchesBtn],
-            (next) => applyStatus(next, true),
+            (next) => applyFreshStatus(next, true),
           );
         });
       },
@@ -451,7 +456,8 @@ export const environmentPanel: WebUiPanel = {
         const kw = sensInp.value.trim();
         if (!kw || !lastStatus) return;
         const next = [...new Set([...lastStatus.policy.sensitivePatterns, kw])];
-        void callSavePolicy({ sensitivePatterns: next }, [sensInp, sensAddBtn]).then((ok) => {
+        const lockEls = [sensInp, sensAddBtn, ...sensList.querySelectorAll<HTMLButtonElement>('.companion-tag-x')];
+        void callSavePolicy({ sensitivePatterns: next }, lockEls).then((ok) => {
           if (ok) sensInp.value = '';
         });
       },
@@ -466,9 +472,10 @@ export const environmentPanel: WebUiPanel = {
       if (!btn || btn.disabled || !lastStatus) return;
       const kw = btn.dataset.pattern;
       if (kw === undefined) return;
+      const lockEls = [...sensList.querySelectorAll<HTMLButtonElement>('.companion-tag-x'), sensInp, sensAddBtn];
       void callSavePolicy(
         { sensitivePatterns: lastStatus.policy.sensitivePatterns.filter((x) => x !== kw) },
-        [btn],
+        lockEls,
       );
     }, { signal });
     sensitiveSheet.body.append(sensAddBar, sensList);
@@ -542,7 +549,7 @@ export const environmentPanel: WebUiPanel = {
         onClick: () => void callRpc<EnvironmentStatusView>(
           () => ctx.invoke<EnvironmentStatusView>('cancelWatch', [w.id]),
           [cancelBtn],
-          (next) => applyStatus(next, true),
+          (next) => applyFreshStatus(next, true),
         ),
       });
       head.append(cancelBtn);
@@ -641,7 +648,8 @@ export const environmentPanel: WebUiPanel = {
       snapStatsRow.hidden = !v.config.snapshotArchiveEnabled && archCount === 0;
       testClipBtn.hidden = !v.config.rollingVideoEnabled;
       if (
-        !p.enabled
+        !st.worldRunning
+        || !p.enabled
         || privacy
         || (lastTestKind === 'clip' && !v.config.rollingVideoEnabled)
         || (lastTestKind === 'shot' && !v.config.screenVisionEnabled)
@@ -747,8 +755,7 @@ export const environmentPanel: WebUiPanel = {
       try {
         const st = await ctx.invoke<EnvironmentStatusView>('status', []);
         if (signal.aborted || mySeq !== syncSeq || syncAt !== opSeq || inFlight > 0) return;
-        syncErrNote.hidden = true;
-        applyStatus(st);
+        applyFreshStatus(st);
       } catch (err) {
         if (!signal.aborted && mySeq === syncSeq && syncAt === opSeq) {
           syncErrNote.hidden = false;
