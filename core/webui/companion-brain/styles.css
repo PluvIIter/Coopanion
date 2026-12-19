@@ -37,6 +37,7 @@
   z-index: 1;
 }
 .segwrap.companion-page-tabs[data-stack] {
+  align-items: stretch;
   border-bottom: 0;
   border-left: 1.5px solid var(--border-strong);
 }
@@ -51,6 +52,8 @@
 }
 .segwrap.companion-page-tabs > .seg {
   position: relative;
+  min-width: 0;
+  overflow: hidden;
   padding: 10px 16px 11px;
   border: 0;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;

@@ -438,7 +438,7 @@ export const proactivePanel: WebUiPanel = {
       title: t.proLedgerLabel,
       desc: t.proLedgerHint,
     });
-    const ledgerCountPill = ui.pill('0', 'off');
+    const ledgerCountPill = ui.pill('—', 'off');
     ledgerSheet.el.querySelector(':scope > h3')?.append(ledgerCountPill);
     const ledgerList = ui.h('div', 'companion-card-list');
     ledgerSheet.body.append(ledgerList);
@@ -748,6 +748,7 @@ export const proactivePanel: WebUiPanel = {
           syncErrored = true;
           lastDigest = '';
           setCountdownDom('—', '', true);
+          ledgerCountPill.textContent = '—';
           statusPill.textContent = t.statusReadFailed;
           statusPill.className = 'pill off';
           const msg = t.proLoadFailed(errText(err));

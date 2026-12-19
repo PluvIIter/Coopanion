@@ -609,14 +609,17 @@ describe('proactive panel', () => {
       expect(getCountdownVal()).toBe('—');
       expect(getDetailNote()).toBeNull();
       expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed);
-      expect(root.querySelector<HTMLElement>('.msgline.bad')?.textContent).toBe(t.proLoadFailed('offline'));
+      const errLine = root.querySelector<HTMLElement>('.msgline.bad')!;
+      expect(errLine.hidden).toBe(false);
+      expect(errLine.textContent).toBe(t.proLoadFailed('offline'));
       failSave = true;
       enabledCheck.checked = false;
       enabledCheck.dispatchEvent(new Event('change'));
       await vi.advanceTimersByTimeAsync(0);
       expect(enabledCheck.checked).toBe(true); // control rolled back
       expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed); // error pill preserved
-      expect(root.querySelector<HTMLElement>('.msgline.bad')?.textContent).toBe(t.proLoadFailed('offline')); // load error preserved
+      expect(errLine.hidden).toBe(false);
+      expect(errLine.textContent).toBe(t.proLoadFailed('offline')); // load error preserved // load error preserved
       expect(getCountdownVal()).toBe('—'); // countdown stays cleared
       failSave = false;
       const callsAtErr = statusCalls;
@@ -707,7 +710,13 @@ describe('proactive panel', () => {
     }
   });
   it('uses primary page tabs above guardrails bar, locks pre-hydration, hides pacing sheets when disabled, surfaces syncErrLine across tabs, and runs gate test on tab 3', async () => {
-    let state = makeProactiveStatus();
+    let state = makeProactiveStatus({
+      recentOutreach: [{
+        deliveredAt: '2026-12-19T10:00:00.000Z',
+        topicKey: 'game',
+        text: '测试播报',
+      }],
+    });
     let failStatus = false;
     let resolveInitial!: (v: ProactiveStatusView) => void;
     const initial = new Promise<ProactiveStatusView>((r) => { resolveInitial = r; });
@@ -763,6 +772,7 @@ describe('proactive panel', () => {
     expect(findSheet(t.proPacingTitle).hidden).toBe(true);
     expect(findSheet(t.proThresholdsTitle).hidden).toBe(true);
     expect(findRow(t.proSceneAwareLabel).hidden).toBe(true);
+    expect(findSheet(t.proLedgerLabel).querySelector('h3 .pill')?.textContent).toBe('—');
 
     resolveInitial(structuredClone(state));
     await vi.waitFor(() => expect(enabledCheck.disabled).toBe(false));
@@ -793,6 +803,10 @@ describe('proactive panel', () => {
     expect(syncErrLine.textContent).toBe(t.proLoadFailed('net down'));
     findBtn(t.proTabOverview).click();
     expect(root.textContent?.match(new RegExp(t.proLoadFailed('net down').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))).toHaveLength(1);
+    findBtn(t.proTabDiagnostics).click();
+    expect(syncErrLine.hidden).toBe(false);
+    expect(syncErrLine.textContent).toBe(t.proLoadFailed('net down'));
+    findBtn(t.proTabOverview).click();
     failStatus = false;
     await vi.advanceTimersByTimeAsync(10_000);
     expect(syncErrLine.hidden).toBe(true);
@@ -820,9 +834,10 @@ describe('proactive panel', () => {
 
     // Diagnostics tab runs gate test even when enabled is false and shows ledger count pill
     findBtn(t.proTabDiagnostics).click();
+    expect(overviewPane.hidden).toBe(true);
     expect(pacingPane.hidden).toBe(true);
     expect(diagPane.hidden).toBe(false);
-    expect(findSheet(t.proLedgerLabel).querySelector('h3 .pill')?.textContent).toBe('0');
+    expect(findSheet(t.proLedgerLabel).querySelector('h3 .pill')?.textContent).toBe('1');
     testBtn.click();
     await vi.waitFor(() => expect(diagPane.textContent).toContain(t.proTestSkipped(t.proReasons.disabled)));
   });
