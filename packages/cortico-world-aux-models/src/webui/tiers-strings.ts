@@ -1,6 +1,6 @@
 import type { Language } from 'cortico/core/language.ts';
 import type { ModelSlotId } from 'companion-runtime';
-import { pickText, type FullLanguageTable } from '../panel-helpers.ts';
+import { pickText, type FullLanguageTable } from './shared.ts';
 
 const zh = {
   title: '辅助模型',

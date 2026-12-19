@@ -2,7 +2,13 @@
  * `proactive` panel of `world:proactive`: Proactive Companion Engine,
  * 4-state scene rules, AFK deferral, and live gate test.
  */
-import type { CompanionGuardrailsSnapshot, PluginModelSlotsView } from 'companion-runtime';
+import type {
+  CompanionGuardrailsSnapshot,
+  ContextBlockDescriptor,
+  PluginModelSlotsView,
+  TriggerRecipe,
+  VisualAttachMode,
+} from 'companion-runtime';
 import type {
   OutreachRecord,
   ProactiveConfig,
@@ -11,11 +17,11 @@ import type {
   ProactiveDecisionBudgetSnapshot,
   ProactiveOutcome,
   ProactiveReasonCode,
+  ProactiveScenarioKind,
   SceneAssessment,
   VisualWatchEvalSnapshot,
 } from 'companion-proactive';
-import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
-import { actionProblem } from '../../../shared/ui/problem.ts';
+import type { WebUi, WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import {
   createDeactivatedNotice,
   createModelSlotRow,
@@ -28,6 +34,13 @@ import {
   runLocked,
 } from './shared.ts';
 import { companionText } from './strings.ts';
+
+function actionProblem(ui: WebUi, _doc: Document, signal: AbortSignal) {
+  return (_anchor: Element | null | undefined, text: string): void => {
+    if (signal.aborted) return;
+    ui.toast(text, 'bad');
+  };
+}
 
 export interface ProactiveStatusView {
   config: ProactiveConfig;
@@ -45,6 +58,7 @@ export interface ProactiveStatusView {
   visionAvailable?: boolean;
   effectiveAfk?: { afkDeferEnabled: boolean; afkMinutes: number };
   effectiveSceneRuleCount?: number;
+  availableBlocks?: ContextBlockDescriptor[];
   decisionBudget?: ProactiveDecisionBudgetSnapshot;
   lastDecisionEval?: VisualWatchEvalSnapshot | null;
 }
@@ -67,7 +81,7 @@ export const proactivePanel: WebUiPanel = {
     const t = companionText(language);
     const formatTime = (iso: string | null | undefined) => fmtTime(iso, language, t.neverRun);
     const row = makeRowBuilder(ui);
-    const problem = actionProblem(ui, doc, signal, language);
+    const problem = actionProblem(ui, doc, signal);
 
     const openEnvironment = () => {
       const win = doc.defaultView;
@@ -470,15 +484,120 @@ export const proactivePanel: WebUiPanel = {
     });
     const deltaRow = makeUnitRow(isZh ? '画面变化阈值' : 'Visual delta threshold', 'decisionVisualDeltaThreshold', 0.01, 0.3, '', isZh ? '值越小越灵敏（默认 0.06）。' : 'Lower = more sensitive (default 0.06).', true);
     deltaRow.inp.step = '0.01';
+    const confirmDelayRow = makeUnitRow(
+      isZh ? '确认延迟' : 'Confirm delay',
+      'decisionConfirmDelaySeconds',
+      0,
+      10,
+      t.proSecUnit,
+      isZh ? '画面突变后等待片刻再截取确认帧（默认 2.5 秒）。' : 'Wait before capturing confirmation frame (default 2.5 s).',
+      true,
+    );
+    confirmDelayRow.inp.step = '0.5';
     watchSheet.body.append(
       minSilenceRow.el,
       pollSecRow.el,
       budgetRow.el,
       row(isZh ? '开口积极度' : 'Sensitivity', sensSelect),
       deltaRow.el,
+      confirmDelayRow.el,
     );
 
-    tabPacingWrap.append(pacingDisabledNote, watchSheet.el, pacingSheet.el, thresholdsSheet.el);
+    /* ==================== Composable TriggerRecipe Editor ==================== */
+    const SCENARIO_LABELS: Record<ProactiveScenarioKind, string> = isZh
+      ? {
+          startup_greeting: '启动问候',
+          break_reminder: '久坐提醒',
+          game_companion: '游戏陪玩',
+          desktop_transition: '状态转折',
+          visual_watch: '实时注视',
+          gentle_checkin: '日常陪伴',
+        }
+      : {
+          startup_greeting: 'Startup greeting',
+          break_reminder: 'Break reminder',
+          game_companion: 'Game companion',
+          desktop_transition: 'State transition',
+          visual_watch: 'Visual watch',
+          gentle_checkin: 'Gentle check-in',
+        };
+    const VISUAL_LABELS: Record<VisualAttachMode, string> = isZh
+      ? {
+          off: '关闭',
+          screenshot: '当前截图',
+          recent_video: '近期回放',
+          decision_auto: '智能判断',
+          pulse_frames: '变化脉冲帧',
+        }
+      : {
+          off: 'Off',
+          screenshot: 'Screenshot',
+          recent_video: 'Recent replay',
+          decision_auto: 'Auto (Decisions)',
+          pulse_frames: 'Pulse frames',
+        };
+    const ALLOWED_PROACTIVE_VIS: readonly VisualAttachMode[] = ['off', 'screenshot', 'recent_video', 'pulse_frames'];
+    let selectedScenario: ProactiveScenarioKind = 'game_companion';
+    let lastRecipes: Record<ProactiveScenarioKind, TriggerRecipe> | null = null;
+    let lastBlocks: ContextBlockDescriptor[] = [];
+
+    const recipesSheet = ui.sheet({
+      title: isZh ? '场景上下文配方' : 'Scenario context recipes',
+    });
+    const scenarioSel = ui.select({
+      value: selectedScenario,
+      options: (Object.keys(SCENARIO_LABELS) as ProactiveScenarioKind[]).map((k) => ({ value: k, label: SCENARIO_LABELS[k] })),
+      onChange: (val) => {
+        selectedScenario = val as ProactiveScenarioKind;
+        renderRecipeEditor();
+      },
+    });
+    const recipeVisSel = ui.select({
+      value: 'off',
+      options: ALLOWED_PROACTIVE_VIS.map((m) => ({ value: m, label: VISUAL_LABELS[m] })),
+      onChange: (val) => {
+        if (!lastRecipes) return;
+        const cur = lastRecipes[selectedScenario];
+        const nextRecipe: TriggerRecipe = { ...cur, visualMode: val as VisualAttachMode };
+        void callSave({ recipes: { ...lastRecipes, [selectedScenario]: nextRecipe } }, recipeVisSel, [recipeVisSel]);
+      },
+    });
+    const recipeBlocksBox = ui.h('div', 'companion-card-list');
+    recipesSheet.body.append(
+      row(isZh ? '选择场景' : 'Scenario', scenarioSel),
+      row(isZh ? '视觉附带' : 'Visual attach', recipeVisSel),
+      row(isZh ? '文本信息块' : 'Context blocks', recipeBlocksBox),
+    );
+    const renderRecipeEditor = () => {
+      recipeBlocksBox.replaceChildren();
+      if (!lastRecipes) return;
+      const cur = lastRecipes[selectedScenario];
+      if (!cur) return;
+      recipeVisSel.value = cur.visualMode;
+      recipeVisSel.disabled = selectedScenario === 'visual_watch';
+      if (lastBlocks.length === 0) {
+        recipeBlocksBox.append(emptyInline(ui, isZh ? '暂无已注册的信息块。' : 'No registered context blocks.'));
+        return;
+      }
+      for (const blk of lastBlocks) {
+        const checked = cur.contextBlocks.includes(blk.id);
+        const cb = ui.checkbox(blk.available ? blk.label : `${blk.label}（未启用）`, {
+          checked,
+          onChange: (on) => {
+            if (!lastRecipes) return;
+            const latestCur = lastRecipes[selectedScenario];
+            const set = new Set(latestCur.contextBlocks);
+            if (on) set.add(blk.id);
+            else set.delete(blk.id);
+            const nextRecipe: TriggerRecipe = { ...latestCur, contextBlocks: [...set] };
+            void callSave({ recipes: { ...lastRecipes, [selectedScenario]: nextRecipe } }, cb.el, [cb.input]);
+          },
+        });
+        recipeBlocksBox.append(cb.el);
+      }
+    };
+
+    tabPacingWrap.append(pacingDisabledNote, watchSheet.el, pacingSheet.el, thresholdsSheet.el, recipesSheet.el);
 
     /* ==================== TAB 3: Diagnostics & Ledger ==================== */
     const testSheet = ui.sheet({
@@ -840,6 +959,10 @@ export const proactivePanel: WebUiPanel = {
       setNum(pollSecRow.inp, c.decisionPollSeconds ?? 10);
       setNum(budgetRow.inp, c.decisionHourlyBudget ?? 240);
       setNum(deltaRow.inp, c.decisionVisualDeltaThreshold ?? 0.06);
+      setNum(confirmDelayRow.inp, c.decisionConfirmDelaySeconds ?? 2.5);
+      if (c.recipes) lastRecipes = c.recipes;
+      if (Array.isArray(st.availableBlocks)) lastBlocks = st.availableBlocks;
+      renderRecipeEditor();
 
       const sc = st.currentScene;
       if (!syncErrored) {

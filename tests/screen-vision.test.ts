@@ -12,7 +12,7 @@ import { DesktopContextWorld } from 'cortico-world-desktop-context';
 import { ScreenVisionWorld, screenVisionWorldDefinition } from 'cortico-world-screen-vision';
 import { CompanionGuardrails } from '../core/guardrails.ts';
 import { ExpressionWorld } from '../core/plugins/expression-world.ts';
-import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
+import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from 'cortico-world-proactive';
 import { TtsWorld, ttsWorldDefinition } from '../core/plugins/tts-world.ts';
 import {
   computeLumaDelta,

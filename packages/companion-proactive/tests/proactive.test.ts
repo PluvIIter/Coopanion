@@ -1246,6 +1246,7 @@ describe('companion-proactive gate chain', () => {
       decisionMinSilenceSeconds: 30,
       decisionHourlyBudget: 3,
       decisionVisualDeltaThreshold: 0.06,
+      decisionConfirmDelaySeconds: 0,
       decisionSensitivity: 'balanced',
       startupGreeting: true,
       breakReminder: true,
@@ -1364,7 +1365,7 @@ describe('companion-proactive gate chain', () => {
       sampleVisualPulse: async () => ({ frames: [{ at: now, jpegBase64: 'AAAA', width: 640, height: 360 }], visualDelta: 0.5 }),
       deliver: () => 'queued',
     });
-    noCbEngine.updateConfig({ enabled: true, decisionWatchEnabled: true, decisionMinSilenceSeconds: 5, decisionHourlyBudget: 0 });
+    noCbEngine.updateConfig({ enabled: true, decisionWatchEnabled: true, decisionMinSilenceSeconds: 5, decisionHourlyBudget: 0, decisionConfirmDelaySeconds: 0 });
     now += 10_000;
     expect((await noCbEngine.evaluateVisualWatchPulse()).triggered).toBe(true);
     expect(decideCalls).toBe(1);
@@ -1384,7 +1385,7 @@ describe('companion-proactive gate chain', () => {
       },
       deliver: () => 'queued',
     });
-    revEngine.updateConfig({ enabled: true, decisionWatchEnabled: true, decisionMinSilenceSeconds: 5, decisionHourlyBudget: 0 });
+    revEngine.updateConfig({ enabled: true, decisionWatchEnabled: true, decisionMinSilenceSeconds: 5, decisionHourlyBudget: 0, decisionConfirmDelaySeconds: 0 });
     now += 10_000;
     const revSnap = await revEngine.evaluateVisualWatchPulse();
     expect(revSnap.triggered).toBe(false);
@@ -1393,6 +1394,137 @@ describe('companion-proactive gate chain', () => {
     revEngine.dispose();
     await noCbEngine.flush();
     await revEngine.flush();
+    await store.flush();
+    rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('runs Catch-and-Confirm delay on deltaHit/winChanged, skips on intensityDropped/sparseHit, and aborts on privacy or engagement', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-confirm-'));
+    const store = new ModelPoolStore(dir);
+    const dec = store.upsertProfile({
+      id: 'dec-cc', capability: 'decision', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: 'gemini-decision-2', apiKey: 'k',
+    }).profile;
+    store.bindSlot('proactive.watch', dec.id);
+    const g = makeGuardrails();
+    let now = new Date(2026, 11, 19, 14, 0, 0).getTime();
+    let delta = 0.25;
+    let intensity: 'idle' | 'medium' | 'intense' = 'medium';
+    const sleeps: number[] = [];
+    let decideBodies: Array<{ input: Array<{ type: string; data?: string }> }> = [];
+    let engageDuringSleep = false;
+    let privacyDuringSleep = false;
+    const client = new AuxiliaryModelClient({
+      store,
+      fetchImpl: async (_url, init) => {
+        if (init?.body) decideBodies.push(JSON.parse(String(init.body)) as { input: Array<{ type: string; data?: string }> });
+        return new Response(JSON.stringify({
+          answers: {
+            moment_value: { type: 'score', score: 5, confidence: 0.9 },
+            interrupt_cost: { type: 'score', score: 1, confidence: 0.9 },
+            speak_now: { type: 'noul', noul: 0.95, confidence: 0.95 },
+          },
+          usage: { inputTokens: 80, outputTokens: 0 },
+        }), { status: 200 });
+      },
+    });
+    let frameSeq = 0;
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'p'),
+      guardrails: g.reader,
+      client,
+      now: () => now,
+      sleep: async (ms) => {
+        sleeps.push(ms);
+        now += ms;
+        if (engageDuringSleep) engine.noteUserEngagement();
+        if (privacyDuringSleep) g.state.privacyMode = true;
+      },
+      readForegroundWindow: () => ({ title: 'Arena', processName: 'game.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' }),
+      readInputActivity: () => ({
+        idleMs: 100, keyboardMouseIdleMs: 100, gamepadIdleMs: null, gamepadActive: false, intensity, activeTicksInWindow: 5, windowSec: 30,
+      }),
+      sampleVisualPulse: async () => {
+        frameSeq += 1;
+        return {
+          frames: [{ at: now + frameSeq, jpegBase64: Buffer.from(`F${frameSeq}`).toString('base64'), width: 640, height: 360 }],
+          visualDelta: delta,
+        };
+      },
+      deliver: () => 'queued',
+    });
+    engine.updateConfig({
+      enabled: true,
+      decisionWatchEnabled: true,
+      decisionMinSilenceSeconds: 5,
+      decisionHourlyBudget: 0,
+      decisionVisualDeltaThreshold: 0.06,
+      decisionConfirmDelaySeconds: 2.5,
+    });
+    expect(engine.getConfig().decisionConfirmDelaySeconds).toBe(2.5);
+    expect(engine.updateConfig({ decisionConfirmDelaySeconds: 2.7 }).decisionConfirmDelaySeconds).toBe(2.5);
+
+    // 1. deltaHit triggers Catch-and-Confirm sleep(2500) and sends T0 + T1 (2 images)
+    now += 10_000;
+    const r1 = await engine.evaluateVisualWatchPulse();
+    expect(r1.triggered).toBe(true);
+    expect(sleeps).toEqual([2500]);
+    expect(decideBodies).toHaveLength(1);
+    const imgCount = decideBodies[0]!.input.filter((x) => x.type === 'image').length;
+    expect(imgCount).toBe(2);
+    engine.abortPendingDelivery(0);
+
+    // 2. intensityDropped skips sleep completely
+    sleeps.length = 0;
+    intensity = 'intense';
+    delta = 0.01;
+    now += 10_000;
+    await engine.evaluateVisualWatchPulse(); // primes lastWatchIntensity = 'intense'
+    intensity = 'medium';
+    now += 10_000;
+    const rDrop = await engine.evaluateVisualWatchPulse();
+    expect(rDrop.triggered).toBe(true);
+    expect(sleeps).toEqual([]);
+    engine.abortPendingDelivery(0);
+
+    // 3. sparseHit skips sleep completely
+    sleeps.length = 0;
+    delta = 0.01;
+    now += 10_000;
+    expect((await engine.evaluateVisualWatchPulse()).reason).toBe('static_screen');
+    expect((await engine.evaluateVisualWatchPulse()).reason).toBe('static_screen');
+    const rSparse = await engine.evaluateVisualWatchPulse();
+    expect(rSparse.triggered).toBe(true);
+    expect(sleeps).toEqual([]);
+    engine.abortPendingDelivery(0);
+
+    // 4. User engagement during wait aborts without burning Decisions call
+    delta = 0.3;
+    engageDuringSleep = true;
+    const beforeAbort = decideBodies.length;
+    now += 10_000;
+    const rEng = await engine.evaluateVisualWatchPulse();
+    expect(rEng.reason).toBe('preempted_or_blocked');
+    expect(decideBodies.length).toBe(beforeAbort);
+    engageDuringSleep = false;
+
+    // 5. Privacy mode flipped during wait aborts without calling Decisions
+    privacyDuringSleep = true;
+    now += 10_000;
+    const rPriv = await engine.evaluateVisualWatchPulse();
+    expect(rPriv.reason).toBe('preempted_or_blocked');
+    expect(decideBodies.length).toBe(beforeAbort);
+    privacyDuringSleep = false;
+    g.state.privacyMode = false;
+
+    // 6. Legacy attachVisual stays synced with recipes.game_companion.visualMode
+    engine.updateConfig({ attachVisual: false });
+    expect(engine.getConfig().recipes.game_companion.visualMode).toBe('off');
+    engine.updateConfig({ recipes: { ...engine.getConfig().recipes, game_companion: { enabled: true, contextBlocks: ['os.media'], visualMode: 'screenshot' } } });
+    expect(engine.getConfig().attachVisual).toBe(true);
+    expect(engine.getConfig().recipes.game_companion.contextBlocks).toEqual(['os.media']);
+
+    engine.dispose();
+    await engine.flush();
     await store.flush();
     rmSync(dir, { recursive: true, force: true });
   });

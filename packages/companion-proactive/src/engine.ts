@@ -12,9 +12,12 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   isWithinQuietHours,
+  sanitizeTriggerRecipe,
   SerializedJsonStore,
   type AuxiliaryModelClient,
   type CompanionGuardrailsReader,
+  type TriggerRecipe,
+  type VisualAttachMode,
 } from 'companion-runtime';
 import type { DesktopTransitionEvent } from 'companion-context';
 import { AntiRepeatLedger } from './anti-repeat.ts';
@@ -31,6 +34,64 @@ import {
 } from './scene.ts';
 
 export { isWithinQuietHours };
+
+export type ProactiveScenarioKind =
+  | 'startup_greeting'
+  | 'break_reminder'
+  | 'game_companion'
+  | 'desktop_transition'
+  | 'visual_watch'
+  | 'gentle_checkin';
+
+export const PROACTIVE_SCENARIO_KINDS: readonly ProactiveScenarioKind[] = [
+  'startup_greeting',
+  'break_reminder',
+  'game_companion',
+  'desktop_transition',
+  'visual_watch',
+  'gentle_checkin',
+];
+
+export const PROACTIVE_VISUAL_MODES: readonly VisualAttachMode[] = [
+  'off',
+  'screenshot',
+  'recent_video',
+  'pulse_frames',
+];
+
+export function defaultProactiveRecipes(attachVisual = true): Record<ProactiveScenarioKind, TriggerRecipe> {
+  return {
+    startup_greeting: { enabled: true, contextBlocks: ['os.hardware'], visualMode: 'off' },
+    break_reminder: { enabled: true, contextBlocks: ['desktop.foreground', 'desktop.timeline'], visualMode: 'off' },
+    game_companion: { enabled: true, contextBlocks: ['desktop.foreground'], visualMode: attachVisual ? 'recent_video' : 'off' },
+    desktop_transition: { enabled: true, contextBlocks: ['desktop.foreground', 'desktop.timeline'], visualMode: 'off' },
+    visual_watch: { enabled: true, contextBlocks: ['desktop.foreground', 'os.media'], visualMode: 'pulse_frames' },
+    gentle_checkin: { enabled: true, contextBlocks: ['desktop.foreground', 'os.media'], visualMode: 'off' },
+  };
+}
+
+function defaultSleepMs(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => {
+    if (signal?.aborted) { resolve(); return; }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function clampHalfStep(val: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof val === 'number' ? val : (typeof val === 'string' && val.trim() !== '' ? Number(val) : Number.NaN);
+  if (!Number.isFinite(n)) return fallback;
+  const clamped = Math.max(min, Math.min(max, n));
+  return Math.round(clamped * 2) / 2;
+}
 
 export interface ProactiveConfig {
   /** Master on/off toggle for proactive emotional outreach. */
@@ -89,6 +150,10 @@ export interface ProactiveConfig {
   decisionSensitivity: 'quiet' | 'balanced' | 'lively';
   /** Minimum normalized 16x9 luma delta (0.01–0.30) treated as a significant visual change. */
   decisionVisualDeltaThreshold: number;
+  /** Catch-and-Confirm delay (seconds, 0–10, step 0.5) before sending delta/window-change frames to Decisions. */
+  decisionConfirmDelaySeconds: number;
+  /** Composable per-scenario context block & visual attachment recipes. */
+  recipes: Record<ProactiveScenarioKind, TriggerRecipe>;
 }
 
 export function defaultProactiveConfig(): ProactiveConfig {
@@ -121,6 +186,8 @@ export function defaultProactiveConfig(): ProactiveConfig {
     decisionHourlyBudget: 240,
     decisionSensitivity: 'balanced',
     decisionVisualDeltaThreshold: 0.06,
+    decisionConfirmDelaySeconds: 2.5,
+    recipes: defaultProactiveRecipes(true),
   };
 }
 
@@ -290,6 +357,8 @@ export interface ProactiveEngineDeps {
   sampleVisualPulse?: (nowMs: number, opts?: { dryRun?: boolean }) => Promise<{ frames: VisualWatchFrame[]; visualDelta: number } | null>;
   /** Optional rolling recent dialogue lines (e.g. last 3–5 turns). */
   readRecentDialogue?: (limit: number) => string[];
+  /** Optional sleep hook for Catch-and-Confirm delay (injectable in tests). */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
 }
 
 const GREETING_ANGLES = ['warm_hello', 'day_curiosity', 'gentle_checkin', 'light_mood'] as const;
@@ -402,6 +471,27 @@ export class ProactiveEngine {
       else [recMin, recMax] = [recMax, recMin];
     }
 
+    const baseRecipes = base.recipes ?? defaultProactiveRecipes(base.attachVisual);
+    const rawRecipes = patch.recipes && typeof patch.recipes === 'object' ? patch.recipes as Partial<Record<ProactiveScenarioKind, unknown>> : null;
+    const nextRecipes: Record<ProactiveScenarioKind, TriggerRecipe> = {
+      startup_greeting: sanitizeTriggerRecipe(rawRecipes?.startup_greeting, baseRecipes.startup_greeting, PROACTIVE_VISUAL_MODES),
+      break_reminder: sanitizeTriggerRecipe(rawRecipes?.break_reminder, baseRecipes.break_reminder, PROACTIVE_VISUAL_MODES),
+      game_companion: sanitizeTriggerRecipe(rawRecipes?.game_companion, baseRecipes.game_companion, PROACTIVE_VISUAL_MODES),
+      desktop_transition: sanitizeTriggerRecipe(rawRecipes?.desktop_transition, baseRecipes.desktop_transition, PROACTIVE_VISUAL_MODES),
+      visual_watch: sanitizeTriggerRecipe(rawRecipes?.visual_watch, baseRecipes.visual_watch, PROACTIVE_VISUAL_MODES),
+      gentle_checkin: sanitizeTriggerRecipe(rawRecipes?.gentle_checkin, baseRecipes.gentle_checkin, PROACTIVE_VISUAL_MODES),
+    };
+    let nextAttachVisual = typeof patch.attachVisual === 'boolean' ? patch.attachVisual : base.attachVisual;
+    if (rawRecipes?.game_companion) {
+      nextAttachVisual = nextRecipes.game_companion.visualMode !== 'off';
+    } else if (typeof patch.attachVisual === 'boolean') {
+      if (!patch.attachVisual) {
+        nextRecipes.game_companion = { ...nextRecipes.game_companion, visualMode: 'off' };
+      } else if (nextRecipes.game_companion.visualMode === 'off') {
+        nextRecipes.game_companion = { ...nextRecipes.game_companion, visualMode: 'recent_video' };
+      }
+    }
+
     return {
       ...base,
       ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
@@ -411,7 +501,7 @@ export class ProactiveEngine {
       ...(typeof patch.breakReminder === 'boolean' ? { breakReminder: patch.breakReminder } : {}),
       ...(typeof patch.sceneAwareEnabled === 'boolean' ? { sceneAwareEnabled: patch.sceneAwareEnabled } : {}),
       ...(typeof patch.gameCompanionEnabled === 'boolean' ? { gameCompanionEnabled: patch.gameCompanionEnabled } : {}),
-      ...(typeof patch.attachVisual === 'boolean' ? { attachVisual: patch.attachVisual } : {}),
+      attachVisual: nextAttachVisual,
       ...(typeof patch.workQuietEnabled === 'boolean' ? { workQuietEnabled: patch.workQuietEnabled } : {}),
       ...(typeof patch.aiSceneClassifierEnabled === 'boolean' ? { aiSceneClassifierEnabled: patch.aiSceneClassifierEnabled } : {}),
       ...(typeof patch.transitionTriggersEnabled === 'boolean' ? { transitionTriggersEnabled: patch.transitionTriggersEnabled } : {}),
@@ -434,6 +524,8 @@ export class ProactiveEngine {
         ? patch.decisionSensitivity
         : base.decisionSensitivity,
       decisionVisualDeltaThreshold: clampFloat(patch.decisionVisualDeltaThreshold, 0.01, 0.3, base.decisionVisualDeltaThreshold),
+      decisionConfirmDelaySeconds: clampHalfStep(patch.decisionConfirmDelaySeconds, 0, 10, base.decisionConfirmDelaySeconds),
+      recipes: nextRecipes,
     };
   }
 
@@ -442,7 +534,18 @@ export class ProactiveEngine {
   }
 
   getConfig(): ProactiveConfig {
-    return { ...this.config };
+    const r = this.config.recipes;
+    return {
+      ...this.config,
+      recipes: {
+        startup_greeting: { ...r.startup_greeting, contextBlocks: [...r.startup_greeting.contextBlocks] },
+        break_reminder: { ...r.break_reminder, contextBlocks: [...r.break_reminder.contextBlocks] },
+        game_companion: { ...r.game_companion, contextBlocks: [...r.game_companion.contextBlocks] },
+        desktop_transition: { ...r.desktop_transition, contextBlocks: [...r.desktop_transition.contextBlocks] },
+        visual_watch: { ...r.visual_watch, contextBlocks: [...r.visual_watch.contextBlocks] },
+        gentle_checkin: { ...r.gentle_checkin, contextBlocks: [...r.gentle_checkin.contextBlocks] },
+      },
+    };
   }
 
   private rollJitterFactor(cfg: ProactiveConfig = this.config): number {
@@ -977,21 +1080,86 @@ export class ProactiveEngine {
       }
       if (!dryRun) {
         this.staticPollsSinceDecision = 0;
+      }
+
+      // Catch-and-Confirm: wait briefly on deltaHit / winChanged so Decisions sees the settled outcome (T0 + T1).
+      // Explicitly skipped on intensityDropped and sparseHit where context is already settled.
+      let framesForCall = sampled.frames.slice(-3);
+      let activeWindowInfo = windowInfo;
+      let activeInputSnap = inputSnap;
+      let activeScene = scene;
+      const shouldConfirm = !force
+        && !dryRun
+        && (deltaHit || winChanged)
+        && !intensityDropped
+        && !sparseHit
+        && this.config.decisionConfirmDelaySeconds > 0;
+      if (shouldConfirm) {
+        const t0Frame = sampled.frames[sampled.frames.length - 1]!;
+        const sleepFn = this.deps.sleep ?? defaultSleepMs;
+        await sleepFn(this.config.decisionConfirmDelaySeconds * 1000, opts.signal);
+        if (
+          opts.signal?.aborted
+          || this.engagementSeq !== expectedSeq
+          || this.isPrivacyActive()
+          || !this.config.enabled
+          || !this.config.decisionWatchEnabled
+          || this.isQuietHoursNow(this.now())
+          || this.deps.isVoiceActive?.()
+          || (visionCheck && !visionCheck())
+          || (this.deps.canDeliver && !this.deps.canDeliver())
+        ) {
+          return record({ at, triggered: false, reason: 'preempted_or_blocked', visualDelta: Math.round(sampled.visualDelta * 1000) / 1000 });
+        }
+        const confirmSample = await this.deps.sampleVisualPulse(this.now(), { dryRun });
+        if (
+          !confirmSample
+          || confirmSample.frames.length === 0
+          || opts.signal?.aborted
+          || this.engagementSeq !== expectedSeq
+          || this.isPrivacyActive()
+          || !this.config.enabled
+          || !this.config.decisionWatchEnabled
+          || this.isQuietHoursNow(this.now())
+          || this.deps.isVoiceActive?.()
+          || (visionCheck && !visionCheck())
+          || (this.deps.canDeliver && !this.deps.canDeliver())
+        ) {
+          return record({ at, triggered: false, reason: 'preempted_or_blocked', visualDelta: Math.round(sampled.visualDelta * 1000) / 1000 });
+        }
+        const t1Tail = confirmSample.frames.filter((f) => f.at !== t0Frame.at).slice(-2);
+        framesForCall = t1Tail.length > 0 ? [t0Frame, ...t1Tail] : confirmSample.frames.slice(-3);
+        const afterNow = this.now();
+        activeWindowInfo = this.readWindowInfo();
+        activeInputSnap = this.readInputSnapshot();
+        activeScene = classifyScene({
+          windowInfo: activeWindowInfo,
+          input: activeInputSnap,
+          afkDeferEnabled: afk.afkDeferEnabled,
+          afkMinutes: afk.afkMinutes,
+          privacyMode: this.isPrivacyActive(),
+          rules: this.effectiveSceneRules(),
+          focusLock: this.focusBus.getActiveLock(afterNow),
+          aiCache: this.aiSceneCache,
+          nowMs: afterNow,
+        });
+      }
+
+      if (!dryRun) {
         this.decisionCallTimestamps.push(this.now());
       }
 
-      const sinceLastSec = Math.max(0, Math.round((nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt)) / 1000));
+      const sinceLastSec = Math.max(0, Math.round((this.now() - Math.max(this.lastUserActivityAt, this.lastProactiveAt)) / 1000));
       const recent = this.deps.readRecentDialogue?.(5) ?? [];
       const contextLines = [
-        `Foreground window: ${windowInfo.processName ?? 'unknown'}${windowInfo.title ? ` — ${windowInfo.title}` : ''}`,
-        `Scene: ${scene.scene}, input intensity: ${inputSnap.intensity}, fullscreen: ${windowInfo.fullscreen ? 'yes' : 'no'}`,
+        `Foreground window: ${activeWindowInfo.processName ?? 'unknown'}${activeWindowInfo.title ? ` — ${activeWindowInfo.title}` : ''}`,
+        `Scene: ${activeScene.scene}, input intensity: ${activeInputSnap.intensity}, fullscreen: ${activeWindowInfo.fullscreen ? 'yes' : 'no'}`,
         `Seconds since last chat or proactive speech: ${sinceLastSec}s`,
         `Consecutive unanswered proactive messages: ${this.unansweredStreak}`,
         `Visual change delta (0..1): ${sampled.visualDelta.toFixed(3)}`,
         recent.length > 0 ? `Recent dialogue:\n${recent.join('\n')}` : 'Recent dialogue: (none)',
       ].join('\n');
 
-      const framesForCall = sampled.frames.slice(-3);
       const decided = await this.deps.client.decide({
         slot: 'proactive.watch',
         input: [
@@ -1088,7 +1256,7 @@ export class ProactiveEngine {
         topicKey: `visual:${nowMs}`,
         topicCooldownMs: 0,
         contextHint: [
-          `前台：${windowInfo.title || windowInfo.processName || '桌面'}`,
+          `前台：${activeWindowInfo.title || activeWindowInfo.processName || '桌面'}`,
           `沉默时长：${sinceLastSec} 秒`,
           `注视评分：看点 ${momentValue.toFixed(1)}/5，打扰度 ${interruptCost.toFixed(1)}/5`,
         ].join(' · '),
@@ -1097,7 +1265,7 @@ export class ProactiveEngine {
           blobs,
         },
       };
-      const outcome = await this.runCandidateDelivery(candidate, scene, expectedSeq, force);
+      const outcome = await this.runCandidateDelivery(candidate, activeScene, expectedSeq, force);
       if (!outcome.ok) {
         return record({ ...snap, triggered: false, reason: outcome.reasonCode });
       }

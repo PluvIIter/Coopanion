@@ -1,0 +1,29 @@
+{
+  "name": "cortico-world-proactive",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cortico World: proactive companion scheduler with Catch-and-Confirm visual watch and composable TriggerRecipe context assembly",
+  "author": "Pal AI Lab",
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["cortico-world", "cortico", "proactive"],
+  "engines": { "node": ">=22" },
+  "main": "./src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css"
+  },
+  "files": ["src", "dist"],
+  "scripts": {
+    "build": "node scripts/build-webui.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "companion-context": "workspace:*",
+    "companion-proactive": "workspace:*",
+    "companion-runtime": "workspace:*"
+  }
+}

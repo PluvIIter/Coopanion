@@ -9,7 +9,7 @@ import { ExpressionGuard } from 'companion-expression';
 import { AuxiliaryModelClient, ModelPoolStore } from 'companion-runtime';
 import { CompanionGuardrails } from '../core/guardrails.ts';
 import { ExpressionWorld, wrapResponseClientForSlop } from '../core/plugins/expression-world.ts';
-import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
+import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from 'cortico-world-proactive';
 import { createDesktopSensors } from '../core/desktop-sensors.ts';
 import type { PersonaSpeechContext } from '../core/persona.ts';
 

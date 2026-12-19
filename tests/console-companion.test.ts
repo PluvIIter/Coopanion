@@ -8,12 +8,12 @@ import { Lifecycle } from '../console/base/lifecycle.ts';
 import { unknownTemplateVars } from '../console/advanced/features/prompts/variables.ts';
 import { createConsoleUi } from '../console/base/ui/index.ts';
 import expressionBundle from '../core/webui/expression-client.ts';
-import proactiveBundle from '../core/webui/proactive-client.ts';
+import proactiveBundle from '../packages/cortico-world-proactive/src/webui/client.ts';
 import coopanionBundle from '../core/webui/client.ts';
-import auxModelsBundle from '../core/webui/aux-models-client.ts';
-import type { ProactiveStatusView } from '../core/webui/companion-brain/proactive-panel.ts';
+import auxModelsBundle from '../packages/cortico-world-aux-models/src/webui/client.ts';
+import type { ProactiveStatusView } from '../packages/cortico-world-proactive/src/webui/proactive-panel.ts';
 import { COMPANION_STRINGS, companionText } from '../core/webui/companion-brain/strings.ts';
-import { TIERS_STRINGS, tiersText } from '../core/webui/companion-brain/tiers-strings.ts';
+import { TIERS_STRINGS, tiersText } from '../packages/cortico-world-aux-models/src/webui/tiers-strings.ts';
 
 const ALL_LANGUAGES: readonly Language[] = [
   'zh', 'en', 'zh-Hant', 'ja', 'ko', 'fr', 'de', 'es-419', 'pt-BR', 'it', 'ru',
@@ -50,6 +50,15 @@ function makeProactiveStatus(overrides: Partial<ProactiveStatusView> = {}): Proa
       decisionHourlyBudget: 240,
       decisionSensitivity: 'balanced',
       decisionVisualDeltaThreshold: 0.06,
+      decisionConfirmDelaySeconds: 2.5,
+      recipes: {
+        startup_greeting: { enabled: true, contextBlocks: ['os.hardware'], visualMode: 'off' },
+        break_reminder: { enabled: true, contextBlocks: ['desktop.foreground', 'desktop.timeline'], visualMode: 'off' },
+        game_companion: { enabled: true, contextBlocks: ['desktop.foreground'], visualMode: 'recent_video' },
+        desktop_transition: { enabled: true, contextBlocks: ['desktop.foreground', 'desktop.timeline'], visualMode: 'off' },
+        visual_watch: { enabled: true, contextBlocks: ['desktop.foreground', 'os.media'], visualMode: 'pulse_frames' },
+        gentle_checkin: { enabled: true, contextBlocks: ['desktop.foreground', 'os.media'], visualMode: 'off' },
+      },
     },
     unansweredStreak: 0,
     effectiveCooldownMinutes: 30,

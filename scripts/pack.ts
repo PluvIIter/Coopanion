@@ -61,11 +61,13 @@ if (PORTABLE && process.platform !== 'win32') {
 }
 const rootPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as Record<string, unknown> & { version: string };
 const WORKSPACE = [
+  'cortico-world-aux-models',
   'cortico-world-context-attach',
   'cortico-world-desktop-context',
   'cortico-world-desktop-pet',
   'cortico-world-os-sensors',
   'cortico-world-pomodoro',
+  'cortico-world-proactive',
   'cortico-world-screen-vision',
   'cortico-world-web-search',
   'cortico-provider-coo',

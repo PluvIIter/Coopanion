@@ -72,8 +72,7 @@ import { NOTICE_ID, noticeDefinition, type NoticeWorld } from './notice.ts';
 import {
   AUX_MODELS_WORLD_ID,
   auxModelsWorldDefinition,
-} from './plugins/aux-models-world.ts';
-import { createModelSlotsBridge } from './plugins/model-slots-bridge.ts';
+} from 'cortico-world-aux-models';
 import {
   CONTEXT_ATTACH_WORLD_ID,
   contextAttachWorldDefinition,
@@ -138,7 +137,7 @@ import { createElectronVisionTransport, ScreenVisionController } from './screen-
 import { ScreenSnapshotArchive } from './screen-snapshot-archive.ts';
 import { createElectronTtsTransport, TtsEngine } from './tts-engine.ts';
 import { POMODORO_WORLD_ID, pomodoroWorldDefinition } from 'cortico-world-pomodoro';
-import { PROACTIVE_WORLD_ID, proactiveWorldDefinition, type ProactiveWorld } from './plugins/proactive-world.ts';
+import { PROACTIVE_WORLD_ID, proactiveWorldDefinition, type ProactiveWorld } from 'cortico-world-proactive';
 import { TTS_WORLD_ID, ttsWorldDefinition } from './plugins/tts-world.ts';
 import { WebdavSyncEngine } from './webdav-sync.ts';
 import { WEBDAV_SYNC_WORLD_ID, webdavSyncWorldDefinition, type WebdavSyncWorld } from './plugins/webdav-sync-world.ts';
@@ -750,7 +749,6 @@ export async function main(): Promise<void> {
     return voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true));
   };
   const isDesktopContextVisible = () => Boolean(desktopContextWorld?.isRunning && (!core || core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID)));
-  const isScreenVisionVisible = () => Boolean(screenVisionWorld?.isRunning && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID)));
   companionBus.isVoiceActive = isVoiceActive;
   companionBus.isUserBusy = () => {
     if (isVoiceActive()) return true;
@@ -766,7 +764,6 @@ export async function main(): Promise<void> {
   };
   guardrails.onChange(() => {
     companionBus.emitGuardrailsChanged();
-    proactiveWorld?.onGuardrailsChanged();
   });
   desktopContextEngine.policy.onChange(() => {
     screenVisionWorld?.syncRecorder();
@@ -849,40 +846,16 @@ export async function main(): Promise<void> {
   });
   const PROACTIVE = proactiveWorldDefinition({
     deployDir,
-    client: auxClient,
-    guardrails,
-    isEnvironmentAvailable: isDesktopContextVisible,
-    getAfkPolicy: () => (isDesktopContextVisible() && companionBus.desktopContext ? companionBus.desktopContext.getAfkPolicy() : { afkDeferEnabled: false, afkMinutes: 10 }),
-    getSceneRules: () => (isDesktopContextVisible() && companionBus.desktopContext ? companionBus.desktopContext.getSceneRules() : []),
-    readTimelineSummary: () => (isDesktopContextVisible() && companionBus.desktopContext ? companionBus.desktopContext.readSanitizedTimelineSummary(8) : null),
-    readActivitySummary: () => (isDesktopContextVisible() && companionBus.desktopContext ? companionBus.desktopContext.readSanitizedActivitySummary() : null),
-    readForegroundWindow: (includeTitle) => (
-      isDesktopContextVisible() && companionBus.desktopContext
-        ? companionBus.desktopContext.readSanitizedForegroundWindow(includeTitle)
-        : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' }
-    ),
-    readInputActivity: (windowSec, intenseThresholdPct) => desktopSensors.readInputActivity(windowSec, intenseThresholdPct),
-    isFullscreenActive: () => desktopSensors.isFullscreenActive(),
-    getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
-    isVoiceActive,
-    isUserBusy: () => companionBus.isUserBusy?.() ?? false,
-    canDeliverProactive: () => companionBus.canDeliverProactive?.() ?? false,
-    focusBus,
-    isVisionAvailable: () => Boolean(isScreenVisionVisible() && screenVisionWorld?.isAnyVisualAvailable()),
-    isScreenshotAvailable: () => Boolean(isScreenVisionVisible() && screenVisionWorld?.isScreenshotAvailable()),
-    sampleVisualPulse: (nowMs, opts) => (isScreenVisionVisible() && screenVisionWorld ? screenVisionWorld.sampleVisualPulse(nowMs, opts) : Promise.resolve(null)),
-    readRecentDialogue,
-    captureProactiveVisual: async () => (
-      isScreenVisionVisible() && screenVisionWorld ? screenVisionWorld.captureDirectProactiveVisual() : null
-    ),
+    bus: companionBus,
     legacyAttachVisual: legacyContext.legacyProactiveAttachVisual,
-    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
-    modelSlots: createModelSlotsBridge(modelPool, ['proactive.watch', 'proactive.scene']),
     language,
     onActiveChange: (world) => { proactiveWorld = world; },
   });
   const AUX_MODELS = auxModelsWorldDefinition({
     rpc: tiersRpc,
+    bus: companionBus,
+    modelPool,
+    auxClient,
     language,
   });
   const TTS = ttsWorldDefinition({
@@ -1118,16 +1091,16 @@ export async function main(): Promise<void> {
   registerProviderModules([COO, CHATGPT_PROVIDER, ...extensions.providers]);
   extensions.webUiAssets.push(...bundledWebUiAssets([
     { id: DESKTOP_PET.id, packageName: 'cortico-world-desktop-pet' },
+    { id: AUX_MODELS_WORLD_ID, packageName: 'cortico-world-aux-models' },
     { id: DESKTOP_CONTEXT_WORLD_ID, packageName: 'cortico-world-desktop-context' },
     { id: SCREEN_VISION_WORLD_ID, packageName: 'cortico-world-screen-vision' },
     { id: CONTEXT_ATTACH_WORLD_ID, packageName: 'cortico-world-context-attach' },
     { id: OS_SENSORS_WORLD_ID, packageName: 'cortico-world-os-sensors' },
+    { id: PROACTIVE_WORLD_ID, packageName: 'cortico-world-proactive' },
     { id: WEB_SEARCH_WORLD_ID, packageName: 'cortico-world-web-search' },
     { id: POMODORO_WORLD_ID, packageName: 'cortico-world-pomodoro' },
   ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION),
-  ...appWebUiAsset(AUX_MODELS_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'aux-models'), APP_VERSION),
   ...appWebUiAsset(EXPRESSION_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'expression'), APP_VERSION),
-  ...appWebUiAsset(PROACTIVE_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'proactive'), APP_VERSION),
   ...appWebUiAsset(TTS_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'tts'), APP_VERSION),
   ...appWebUiAsset(WEBDAV_SYNC_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'webdav-sync'), APP_VERSION));
   const definition = withWorlds(definitionBase, [...bundled, ...extensions.worlds]);

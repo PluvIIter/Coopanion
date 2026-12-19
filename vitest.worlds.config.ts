@@ -11,6 +11,7 @@ export default defineConfig({
       'packages/cortico-world-desktop-pet/tests/**/*.test.ts',
       'packages/cortico-world-os-sensors/tests/**/*.test.ts',
       'packages/cortico-world-pomodoro/tests/**/*.test.ts',
+      'packages/cortico-world-proactive/tests/**/*.test.ts',
       'packages/cortico-world-screen-vision/tests/**/*.test.ts',
       'packages/cortico-world-web-search/tests/**/*.test.ts',
     ],

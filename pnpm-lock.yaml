@@ -23,6 +23,9 @@ importers:
       cortico-provider-coo:
         specifier: workspace:*
         version: link:packages/cortico-provider-coo
+      cortico-world-aux-models:
+        specifier: workspace:*
+        version: link:packages/cortico-world-aux-models
       cortico-world-context-attach:
         specifier: workspace:*
         version: link:packages/cortico-world-context-attach
@@ -38,6 +41,9 @@ importers:
       cortico-world-pomodoro:
         specifier: workspace:*
         version: link:packages/cortico-world-pomodoro
+      cortico-world-proactive:
+        specifier: workspace:*
+        version: link:packages/cortico-world-proactive
       cortico-world-screen-vision:
         specifier: workspace:*
         version: link:packages/cortico-world-screen-vision
@@ -165,6 +171,12 @@ importers:
         specifier: 0.128.0
         version: 0.128.0
 
+  packages/cortico-world-aux-models:
+    dependencies:
+      companion-runtime:
+        specifier: workspace:*
+        version: link:../companion-runtime
+
   packages/cortico-world-context-attach:
     dependencies:
       companion-runtime:
@@ -237,6 +249,18 @@ importers:
 
   packages/cortico-world-pomodoro:
     dependencies:
+      companion-runtime:
+        specifier: workspace:*
+        version: link:../companion-runtime
+
+  packages/cortico-world-proactive:
+    dependencies:
+      companion-context:
+        specifier: workspace:*
+        version: link:../companion-context
+      companion-proactive:
+        specifier: workspace:*
+        version: link:../companion-proactive
       companion-runtime:
         specifier: workspace:*
         version: link:../companion-runtime

@@ -1,12 +1,18 @@
 /**
- * Independent Pluggable World Plugin: `world:aux-models` (辅助模型)
+ * Standalone Cortico World Plugin: `cortico-world-aux-models` (辅助模型)
  *
  * Hosts the global auxiliary Decision model pool (`decision` profiles and slot bindings)
- * independently from `world:coopanion` (应用通知/闹钟) and `world:expression`.
+ * independently from `world:coopanion` and `world:expression`.
  */
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { WorldDefinition, WorldDescribe, WorldSection } from 'cortico/world.ts';
+import {
+  getSharedCompanionServiceBus,
+  type AuxiliaryModelClient,
+  type CompanionServiceBus,
+  type ModelPoolStore,
+} from 'companion-runtime';
 
 export const AUX_MODELS_WORLD_ID = 'aux-models';
 
@@ -21,6 +27,9 @@ export interface AuxModelsRpc {
 
 export interface AuxModelsWorldAssembly {
   rpc: AuxModelsRpc;
+  bus?: CompanionServiceBus;
+  modelPool?: ModelPoolStore;
+  auxClient?: AuxiliaryModelClient;
   language?: () => Language;
 }
 
@@ -40,8 +49,11 @@ const LABELS: Readonly<Record<Language, string>> = {
 
 export class AuxModelsWorld implements World {
   readonly id = AUX_MODELS_WORLD_ID;
+  private readonly bus: CompanionServiceBus;
 
-  constructor(private readonly a: AuxModelsWorldAssembly) {}
+  constructor(private readonly a: AuxModelsWorldAssembly) {
+    this.bus = a.bus ?? getSharedCompanionServiceBus();
+  }
 
   envPromptVars(): null { return null; }
   tools(): ToolDef[] { return []; }
@@ -66,7 +78,12 @@ export class AuxModelsWorld implements World {
     };
   }
 
-  async start(_host: WorldHost): Promise<void> {}
+  async start(_host: WorldHost): Promise<void> {
+    if (this.a.modelPool && !this.bus.modelPool) this.bus.modelPool = this.a.modelPool;
+    if (this.a.auxClient && !this.bus.auxClient) this.bus.auxClient = this.a.auxClient;
+    this.bus.notifyServicesChanged();
+  }
+
   async stop(): Promise<void> {}
 }
 

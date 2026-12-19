@@ -2,6 +2,7 @@
   "extends": "./tsconfig.json",
   "compilerOptions": { "lib": ["ES2022", "DOM", "DOM.Iterable"] },
   "include": [
+    "packages/cortico-world-aux-models/src/**/*.ts",
     "packages/cortico-world-context-attach/src/**/*.ts",
     "packages/cortico-world-context-attach/tests/**/*.ts",
     "packages/cortico-world-desktop-context/src/**/*.ts",
@@ -12,6 +13,8 @@
     "packages/cortico-world-os-sensors/tests/**/*.ts",
     "packages/cortico-world-pomodoro/src/**/*.ts",
     "packages/cortico-world-pomodoro/tests/**/*.ts",
+    "packages/cortico-world-proactive/src/**/*.ts",
+    "packages/cortico-world-proactive/tests/**/*.ts",
     "packages/cortico-world-screen-vision/src/**/*.ts",
     "packages/cortico-world-screen-vision/tests/**/*.ts",
     "packages/cortico-world-web-search/src/**/*.ts",

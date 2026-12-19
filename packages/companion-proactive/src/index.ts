@@ -23,7 +23,10 @@ export {
 
 export {
   defaultProactiveConfig,
+  defaultProactiveRecipes,
   isWithinQuietHours,
+  PROACTIVE_SCENARIO_KINDS,
+  PROACTIVE_VISUAL_MODES,
   ProactiveEngine,
   type DeliverResult,
   type ProactiveCandidate,
@@ -35,6 +38,7 @@ export {
   type ProactiveEngineDeps,
   type ProactiveOutcome,
   type ProactiveReasonCode,
+  type ProactiveScenarioKind,
   type VisualWatchBlob,
   type VisualWatchEvalSnapshot,
   type VisualWatchFrame,
