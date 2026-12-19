@@ -1699,7 +1699,25 @@ describe('EnvironmentWorld integration', () => {
       ], () => {});
       expect(Math.abs((bookmarkOps.at(-1)?.anchorAt ?? 0) - postBatchSpeech)).toBeLessThan(1_000);
 
-      // 9. Sensing disabled blocks markUserSpeechStart
+      // 9. Expiring stale queue head re-pins bookmark to surviving utterance start
+      world.onRunPhase({ state: 'running' } as never);
+      world.onRunPhase({ state: 'idle' } as never);
+      const staleHead = Date.now() - 25_000;
+      const freshTail = Date.now() - 3_000;
+      world.markUserSpeechStart(staleHead);
+      world.markUserSpeechStart(freshTail);
+      expect(bookmarkOps.at(-1)).toMatchObject({ action: 'pin', anchorAt: staleHead });
+      await world.handleDelivery([{
+        cursor: 91,
+        type: DESKTOP_WATCH_EVENT_TYPE,
+        ts: new Date().toISOString(),
+        source: 'environment',
+        origin: 'internal',
+        text: '[订阅触发]',
+      }], () => {});
+      expect(bookmarkOps.at(-1)).toMatchObject({ action: 'pin', anchorAt: freshTail });
+
+      // 10. Sensing disabled blocks markUserSpeechStart
       const opsBeforeOff = bookmarkOps.length;
       await invoke('environment', 'savePolicy', [{ enabled: false }]);
       world.markUserSpeechStart(Date.now());
@@ -1707,7 +1725,7 @@ describe('EnvironmentWorld integration', () => {
       expect(bookmarkOps.at(-1)?.action).toBe('clear');
       await invoke('environment', 'savePolicy', [{ enabled: true }]);
 
-      // 10. Privacy mode clears pending speech anchor & bookmark and ignores new speech starts
+      // 11. Privacy mode clears pending speech anchor & bookmark and ignores new speech starts
       world.markUserSpeechStart(Date.now());
       gCfg.privacyMode = true;
       world.onGuardrailsChanged();

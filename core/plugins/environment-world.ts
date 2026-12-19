@@ -344,7 +344,7 @@ export class EnvironmentWorld implements World {
   private snapshotInFlight = false;
   private snapshotClearEpoch = 0;
   private pendingSpeechStarts: number[] = [];
-  private turnAnchor: { anchorAt: number; bookmarkId: string; recordedAt: number } | null = null;
+  private turnAnchor: { anchorAt: number; bookmarkId: string } | null = null;
   private bookmarkSeq = 0;
   private prevVoiceActive = false;
 
@@ -418,9 +418,19 @@ export class EnvironmentWorld implements World {
 
   private expirePendingSpeech(now: number, maxAgeMs: number, voiceActive = false): void {
     if (voiceActive || this.pendingSpeechStarts.length === 0) return;
+    const prevHead = this.pendingSpeechStarts[0];
     this.pendingSpeechStarts = this.pendingSpeechStarts.filter((t) => now - t <= maxAgeMs);
     if (this.pendingSpeechStarts.length === 0 && !this.turnAnchor) {
       this.a.vision.clearBookmark();
+    } else if (
+      this.pendingSpeechStarts.length > 0
+      && this.pendingSpeechStarts[0] !== prevHead
+      && !this.turnAnchor
+      && this.a.engine.policy.getConfig().enabled
+      && this.a.vision.getConfig().rollingVideoEnabled
+      && !this.a.guardrails.isPrivacyMode()
+    ) {
+      this.a.vision.pinBookmark(`speech_${++this.bookmarkSeq}`, this.pendingSpeechStarts[0]!, 180_000);
     }
   }
 
@@ -1197,7 +1207,7 @@ export class EnvironmentWorld implements World {
           : now;
       }
       const bookmarkId = `turn_${++this.bookmarkSeq}`;
-      this.turnAnchor = { anchorAt, bookmarkId, recordedAt: now };
+      this.turnAnchor = { anchorAt, bookmarkId };
       if (this.a.vision.getConfig().rollingVideoEnabled) {
         this.a.vision.pinBookmark(bookmarkId, anchorAt, 180_000);
       }
