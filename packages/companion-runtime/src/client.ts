@@ -1,32 +1,33 @@
 /**
- * Resilient auxiliary LLM & Embedding client.
+ * Resilient auxiliary LLM, Embedding & Decisions client backed by `ModelPoolStore`.
  *
  * Architecture:
- * - When a chat tier is in `inherit` mode and a native `primaryInvoker` (Cortico's `ProviderRegistry`)
- *   is attached, requests run directly through Cortico's active provider — natively supporting ALL 14
- *   providers (Anthropic Claude, Google Gemini, ChatGPT OAuth, Zhipu GLM Responses, DeepSeek, OpenAI,
- *   etc.) AND native `thinking` controls.
- * - When a chat tier is in `custom` mode (or standalone without Cortico), requests run via an
- *   OpenAI-compatible `/chat/completions` client that honors `thinking` (`reasoning_effort`) and
- *   surfaces upstream HTTP 400/422 errors directly without silent parameter stripping.
- *
- * Hard invariants:
- * 1. Every chat call MUST specify `maxCompletionTokens` and `timeoutMs` (compile-time required).
- * 2. NEVER sends a `temperature` parameter (reasoning models reject it; provider defaults win).
- * 3. Per-tier circuit breaker with half-open single-probe guard protects background loops.
- * 4. `chatJson()` and `embed()` degrade gracefully to `null` when disabled, unconfigured, or failing.
+ * - Resolves endpoints by explicit capability slot (`ChatSlotId`, `EmbeddingSlotId`, `DecisionSlotId`).
+ * - Circuit breakers are keyed by `profileId` (so two plugins sharing a profile share health state,
+ *   while independent profiles never block each other).
+ * - `inherit` chat calls delegate to Cortico's active provider (`primaryInvoker`), supporting all
+ *   providers and native thinking controls.
+ * - `custom` chat calls use OpenAI-compatible `/chat/completions` (no `temperature`).
+ * - `embedding` calls use OpenAI-compatible `/embeddings`.
+ * - `decision` calls use Gemini Decisions API (`POST <baseUrl>/decisions`) with zero output tokens.
+ * - All high-level calls (`chatJson`, `embed`, `decide`) degrade gracefully to `null` when unbound,
+ *   disabled, failing, or circuit-broken.
  */
 import { createHash } from 'node:crypto';
 import { extractJson, stripThinkingBlocks, truncateToTokens } from './budget.ts';
 import type {
-  ChatTierDraftOverride,
-  ChatTierName,
-  EmbeddingTierDraftOverride,
+  ChatSlotId,
+  DecisionImageResolution,
+  DecisionSlotId,
+  EmbeddingSlotId,
+  ModelCapability,
+  ModelPoolStore,
+  ModelProfileUpsertInput,
+  ModelSlotId,
   ResolvedChatEndpoint,
+  ResolvedDecisionEndpoint,
   ResolvedEmbeddingEndpoint,
-  TierName,
-  TierSettingsStore,
-} from './tiers.ts';
+} from './model-pool.ts';
 
 export interface ChatMessage {
   role: 'system' | 'user' | 'assistant';
@@ -34,7 +35,7 @@ export interface ChatMessage {
 }
 
 export interface ChatCompletionOptions {
-  tier: ChatTierName;
+  slot: ChatSlotId;
   messages: readonly ChatMessage[];
   /** Hard output token budget (mandatory). */
   maxCompletionTokens: number;
@@ -44,7 +45,7 @@ export interface ChatCompletionOptions {
   maxMessageInputTokens?: number;
   /** Request JSON output when supported (`response_format: { type: 'json_object' }`). */
   jsonMode?: boolean;
-  /** Per-call thinking override (e.g. deep merge/introspection); defaults to tier's `thinking` setting. */
+  /** Per-call thinking override; defaults to the resolved profile's `thinking` setting. */
   thinking?: boolean;
   signal?: AbortSignal;
 }
@@ -57,13 +58,12 @@ export interface ChatCompletionResult {
 }
 
 export interface PrimaryChatRequest {
-  tier: ChatTierName;
+  slot: ChatSlotId;
   messages: readonly ChatMessage[];
   maxCompletionTokens: number;
   timeoutMs: number;
   thinking: boolean;
   jsonMode?: boolean;
-  /** True for connectivity probes so rate-limited providers fail fast instead of sleeping on retry. */
   diagnostic?: boolean;
   signal?: AbortSignal;
 }
@@ -72,10 +72,40 @@ export interface PrimaryChatRequest {
 export type PrimaryLlmInvoker = (req: PrimaryChatRequest) => Promise<ChatCompletionResult>;
 
 export interface EmbeddingOptions {
+  slot?: EmbeddingSlotId;
   texts: readonly string[];
   timeoutMs: number;
   maxTextTokens?: number;
   signal?: AbortSignal;
+}
+
+export type DecisionInputBlock =
+  | { type: 'text'; text: string }
+  | { type: 'image'; mimeType?: string; dataBase64: string; resolution?: DecisionImageResolution };
+
+export type DecisionQuestionSpec =
+  | { type: 'noul'; instructions: string }
+  | { type: 'choice'; instructions: string; criteria: Record<string, string> }
+  | { type: 'score'; instructions: string; criteria: string[] };
+
+export type DecisionAnswer =
+  | { type: 'noul'; probability: number; confidence: number }
+  | { type: 'choice'; choice: string; probabilities: Record<string, number>; confidence: number }
+  | { type: 'score'; score: number; probabilities: Record<string, number>; confidence: number };
+
+export interface DecisionOptions {
+  slot: DecisionSlotId;
+  input: readonly DecisionInputBlock[];
+  questions: Record<string, DecisionQuestionSpec>;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+export interface DecisionResult {
+  model: string;
+  profileId: string;
+  answers: Record<string, DecisionAnswer>;
+  inputTokens: number;
 }
 
 export interface ConnectivityResult {
@@ -85,11 +115,6 @@ export interface ConnectivityResult {
   dimensions?: number;
   dimensionsMismatch?: boolean;
   error?: string;
-}
-
-export interface TestConnectivityOptions {
-  timeoutMs?: number;
-  draft?: ChatTierDraftOverride | EmbeddingTierDraftOverride;
 }
 
 interface BreakerState {
@@ -127,7 +152,9 @@ export function dotProduct(a: Float32Array, b: Float32Array): number {
 }
 
 export interface AuxiliaryUsageEntry {
-  tier: TierName;
+  slot: ModelSlotId | 'probe';
+  profileId: string;
+  capability: ModelCapability;
   model: string;
   promptTokens: number;
   completionTokens: number;
@@ -135,14 +162,12 @@ export interface AuxiliaryUsageEntry {
 }
 
 export interface AuxiliaryClientDeps {
-  store: TierSettingsStore;
-  /** Optional native Cortico primary provider invoker for `inherit` mode (supports all 14 providers + thinking). */
+  store: ModelPoolStore;
   primaryInvoker?: PrimaryLlmInvoker;
   fetchImpl?: typeof fetch;
   now?: () => number;
   failureThreshold?: number;
   cooldownMs?: number;
-  /** Optional usage callback invoked for custom chat and remote embedding HTTP calls. */
   onUsage?: (entry: AuxiliaryUsageEntry) => void;
 }
 
@@ -157,15 +182,95 @@ function sanitizeTimeoutMs(timeoutMs: number, fallback = 15_000): number {
   return Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : fallback;
 }
 
+function resolveDecisionsUrl(baseUrl: string): string {
+  const clean = baseUrl.trim().replace(/\/+$/, '');
+  return clean.endsWith('/decisions') ? clean : `${clean}/decisions`;
+}
+
+function isOfficialGoogleHost(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === 'generativelanguage.googleapis.com';
+  } catch {
+    return false;
+  }
+}
+
+function decisionHeaders(baseUrl: string, apiKey: string): Record<string, string> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (apiKey) {
+    headers['x-goog-api-key'] = apiKey;
+    if (!isOfficialGoogleHost(baseUrl)) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
+  }
+  return headers;
+}
+
+function finiteNumber(val: unknown): number | null {
+  return typeof val === 'number' && Number.isFinite(val) ? val : null;
+}
+
+function parseProbMap(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    const n = finiteNumber(v);
+    if (n !== null) out[k] = n;
+  }
+  return out;
+}
+
+function parseDecisionAnswers(
+  rawAnswers: unknown,
+  specs: Record<string, DecisionQuestionSpec>,
+): Record<string, DecisionAnswer> {
+  const out: Record<string, DecisionAnswer> = {};
+  if (!rawAnswers || typeof rawAnswers !== 'object') return out;
+  const rec = rawAnswers as Record<string, Record<string, unknown>>;
+  for (const [key, spec] of Object.entries(specs)) {
+    const ans = rec[key];
+    if (!ans || typeof ans !== 'object') continue;
+    const confidence = finiteNumber(ans.confidence) ?? 0;
+    if (spec.type === 'noul') {
+      const prob = finiteNumber(ans.noul) ?? finiteNumber(ans.noid) ?? finiteNumber(ans.probability) ?? finiteNumber(ans.value);
+      if (prob === null) continue;
+      out[key] = { type: 'noul', probability: Math.max(0, Math.min(1, prob)), confidence };
+    } else if (spec.type === 'choice') {
+      const choice = typeof ans.choice === 'string'
+        ? ans.choice
+        : typeof ans.value === 'string'
+          ? ans.value
+          : '';
+      if (!choice) continue;
+      out[key] = {
+        type: 'choice',
+        choice,
+        probabilities: parseProbMap(ans.probabilities),
+        confidence,
+      };
+    } else {
+      const score = finiteNumber(ans.score) ?? finiteNumber(ans.value);
+      if (score === null) continue;
+      out[key] = {
+        type: 'score',
+        score,
+        probabilities: parseProbMap(ans.probabilities),
+        confidence,
+      };
+    }
+  }
+  return out;
+}
+
 export class AuxiliaryModelClient {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly failureThreshold: number;
   private readonly cooldownMs: number;
-  private readonly breakers = new Map<TierName, BreakerState>();
-  private readonly lastEndpointKey = new Map<TierName, string>();
+  private readonly breakers = new Map<string, BreakerState>();
+  private readonly lastEndpointKey = new Map<string, string>();
   private breakerEpoch = 0;
-  private readonly tierEpoch = new Map<TierName, number>();
+  private readonly profileEpoch = new Map<string, number>();
 
   constructor(private readonly deps: AuxiliaryClientDeps) {
     this.fetchImpl = deps.fetchImpl ?? globalThis.fetch;
@@ -178,50 +283,45 @@ export class AuxiliaryModelClient {
     });
   }
 
-  private currentEpoch(tier: TierName): number {
-    return this.breakerEpoch + (this.tierEpoch.get(tier) ?? 0);
+  private currentEpoch(profileId: string): number {
+    return this.breakerEpoch + (this.profileEpoch.get(profileId) ?? 0);
   }
 
   private emitUsage(entry: AuxiliaryUsageEntry): void {
     if (!this.deps.onUsage) return;
-    try {
-      this.deps.onUsage(entry);
-    } catch {
-      /* isolate usage hook failure */
-    }
+    try { this.deps.onUsage(entry); } catch { /* isolate usage hook failure */ }
   }
 
-  /** Returns true when a tier's circuit breaker is currently tripped open (or a half-open probe is in flight). */
-  isCircuitOpen(tier: TierName): boolean {
-    const b = this.breakers.get(tier);
+  /** Returns true when a profile's circuit breaker is tripped open or probing. */
+  isCircuitOpen(profileId: string): boolean {
+    const b = this.breakers.get(profileId);
     if (!b) return false;
     if (b.openUntil > this.now()) return true;
     return b.probing;
   }
 
-  /** Resets a tier's circuit breaker manually. */
-  resetBreaker(tier?: TierName): void {
-    if (tier) {
-      this.breakers.delete(tier);
-      this.tierEpoch.set(tier, (this.tierEpoch.get(tier) ?? 0) + 1);
+  /** Resets circuit breaker state for a single profile or all profiles. */
+  resetBreaker(profileId?: string): void {
+    if (profileId) {
+      this.breakers.delete(profileId);
+      this.profileEpoch.set(profileId, (this.profileEpoch.get(profileId) ?? 0) + 1);
     } else {
       this.breakers.clear();
       this.breakerEpoch += 1;
     }
   }
 
-  /** Automatically resets breaker when an inherited primary provider changes endpoint/model/key. */
-  private syncEndpointKey(tier: TierName, key: string): void {
-    const prev = this.lastEndpointKey.get(tier);
+  private syncEndpointKey(profileId: string, key: string): void {
+    const prev = this.lastEndpointKey.get(profileId);
     if (prev !== undefined && prev !== key) {
-      this.breakers.delete(tier);
-      this.tierEpoch.set(tier, (this.tierEpoch.get(tier) ?? 0) + 1);
+      this.breakers.delete(profileId);
+      this.profileEpoch.set(profileId, (this.profileEpoch.get(profileId) ?? 0) + 1);
     }
-    this.lastEndpointKey.set(tier, key);
+    this.lastEndpointKey.set(profileId, key);
   }
 
-  private tryAcquire(tier: TierName): boolean {
-    const b = this.breakers.get(tier);
+  private tryAcquire(profileId: string): boolean {
+    const b = this.breakers.get(profileId);
     if (!b) return true;
     if (b.openUntil > this.now()) return false;
     if (b.probing) return false;
@@ -229,12 +329,12 @@ export class AuxiliaryModelClient {
     return true;
   }
 
-  private recordSuccess(tier: TierName): void {
-    this.breakers.delete(tier);
+  private recordSuccess(profileId: string): void {
+    this.breakers.delete(profileId);
   }
 
-  private recordFailure(tier: TierName): void {
-    const cur = this.breakers.get(tier) ?? { consecutiveFailures: 0, openUntil: 0, probing: false };
+  private recordFailure(profileId: string): void {
+    const cur = this.breakers.get(profileId) ?? { consecutiveFailures: 0, openUntil: 0, probing: false };
     cur.probing = false;
     cur.consecutiveFailures += 1;
     if (cur.consecutiveFailures >= this.failureThreshold) {
@@ -242,11 +342,11 @@ export class AuxiliaryModelClient {
       const wait = Math.min(MAX_COOLDOWN_MS, this.cooldownMs * (2 ** exponent));
       cur.openUntil = this.now() + wait;
     }
-    this.breakers.set(tier, cur);
+    this.breakers.set(profileId, cur);
   }
 
-  private releaseProbeOnAbort(tier: TierName): void {
-    const b = this.breakers.get(tier);
+  private releaseProbeOnAbort(profileId: string): void {
+    const b = this.breakers.get(profileId);
     if (b) b.probing = false;
   }
 
@@ -262,16 +362,30 @@ export class AuxiliaryModelClient {
     return headers;
   }
 
-  /** Executes a budgeted, timeout-bounded chat completion. Returns `null` if unconfigured or breaker open. */
+  /** Returns true when a slot resolves to an enabled, configured, non-circuit-broken endpoint. */
+  hasSlot(slot: ModelSlotId): boolean {
+    if (slot === 'memory.embedding') {
+      const ep = this.deps.store.resolveEmbedding(slot);
+      return !!ep && !this.isCircuitOpen(ep.profileId);
+    }
+    if (slot === 'proactive.watch' || slot === 'environment.visualAttach') {
+      const ep = this.deps.store.resolveDecision(slot);
+      return !!ep && !this.isCircuitOpen(ep.profileId);
+    }
+    const ep = this.deps.store.resolveChat(slot);
+    return !!ep && !this.isCircuitOpen(ep.profileId);
+  }
+
+  /** Executes a budgeted, timeout-bounded chat completion for `slot`. Returns `null` if unavailable or breaker open. */
   async chat(opts: ChatCompletionOptions): Promise<ChatCompletionResult | null> {
-    const ep = this.deps.store.resolveChat(opts.tier);
+    const ep = this.deps.store.resolveChat(opts.slot);
     if (!ep) return null;
     this.syncEndpointKey(
-      opts.tier,
-      `${ep.source}|${ep.providerName ?? ''}|${ep.baseUrl ?? ''}|${ep.model}|${hashApiKey(ep.apiKey)}`,
+      ep.profileId,
+      `chat|${ep.source}|${ep.providerName ?? ''}|${ep.baseUrl ?? ''}|${ep.model}|${hashApiKey(ep.apiKey)}`,
     );
-    if (!this.tryAcquire(opts.tier)) return null;
-    return this.chatWithEndpoint(opts.tier, ep, opts);
+    if (!this.tryAcquire(ep.profileId)) return null;
+    return this.chatWithEndpoint(ep, opts);
   }
 
   /** Executes a chat completion and parses a JSON payload (`null` on failure, breaker open, or parse error). */
@@ -286,13 +400,12 @@ export class AuxiliaryModelClient {
   }
 
   private async chatWithEndpoint(
-    tier: ChatTierName,
     ep: ResolvedChatEndpoint,
     opts: ChatCompletionOptions,
-    controls: { updateBreaker?: boolean; diagnostic?: boolean } = {},
+    controls: { updateBreaker?: boolean; diagnostic?: boolean; slotLabel?: ModelSlotId | 'probe' } = {},
   ): Promise<ChatCompletionResult | null> {
     const updateBreaker = controls.updateBreaker !== false;
-    const epoch = this.currentEpoch(tier);
+    const epoch = this.currentEpoch(ep.profileId);
     const safeTimeoutMs = sanitizeTimeoutMs(opts.timeoutMs);
     const maxMsgTokens = opts.maxMessageInputTokens ?? 4000;
     const messages: ChatMessage[] = opts.messages.map((m) => ({
@@ -301,12 +414,11 @@ export class AuxiliaryModelClient {
     }));
     const useThinking = opts.thinking ?? ep.thinking;
 
-    // Native Cortico multi-provider delegation for `inherit` mode (supports Claude/Gemini/ChatGPT OAuth/GLM/etc.)
     if (ep.source === 'inherit' && this.deps.primaryInvoker) {
       const signal = this.combineSignals(safeTimeoutMs, opts.signal);
       try {
         const res = await this.deps.primaryInvoker({
-          tier,
+          slot: opts.slot,
           messages,
           maxCompletionTokens: Math.max(16, opts.maxCompletionTokens),
           timeoutMs: safeTimeoutMs,
@@ -315,23 +427,23 @@ export class AuxiliaryModelClient {
           diagnostic: controls.diagnostic,
           signal,
         });
-        if (updateBreaker && this.currentEpoch(tier) === epoch) this.recordSuccess(tier);
+        if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordSuccess(ep.profileId);
         return {
           ...res,
           text: stripThinkingBlocks(res.text),
         };
       } catch (err) {
         if (opts.signal?.aborted) {
-          if (updateBreaker && this.currentEpoch(tier) === epoch) this.releaseProbeOnAbort(tier);
+          if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.releaseProbeOnAbort(ep.profileId);
           return null;
         }
-        if (updateBreaker && this.currentEpoch(tier) === epoch) this.recordFailure(tier);
+        if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordFailure(ep.profileId);
         throw err;
       }
     }
 
     if (!ep.baseUrl) {
-      if (updateBreaker && this.currentEpoch(tier) === epoch) this.releaseProbeOnAbort(tier);
+      if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.releaseProbeOnAbort(ep.profileId);
       return null;
     }
 
@@ -344,10 +456,8 @@ export class AuxiliaryModelClient {
     if (opts.jsonMode) body.response_format = { type: 'json_object' };
     if (useThinking) body.reasoning_effort = 'medium';
 
-    const url = `${ep.baseUrl}/chat/completions`;
-
     try {
-      const res = await this.fetchImpl(url, {
+      const res = await this.fetchImpl(`${ep.baseUrl}/chat/completions`, {
         method: 'POST',
         headers: this.headersFor(ep.apiKey ?? ''),
         body: JSON.stringify(body),
@@ -371,16 +481,16 @@ export class AuxiliaryModelClient {
       const rawText = typeof contentRaw === 'string'
         ? contentRaw
         : Array.isArray(contentRaw)
-          ? contentRaw
-            .map((p) => (p && typeof p === 'object' && typeof p.text === 'string' ? p.text : ''))
-            .join('')
+          ? contentRaw.map((p) => (p && typeof p === 'object' && typeof p.text === 'string' ? p.text : '')).join('')
           : '';
-      if (updateBreaker && this.currentEpoch(tier) === epoch) this.recordSuccess(tier);
+      if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordSuccess(ep.profileId);
       const resolvedModel = data.model ?? ep.model;
       const promptTokens = data.usage?.prompt_tokens ?? 0;
       const completionTokens = data.usage?.completion_tokens ?? 0;
       this.emitUsage({
-        tier,
+        slot: controls.slotLabel ?? opts.slot,
+        profileId: ep.profileId,
+        capability: 'chat',
         model: resolvedModel,
         promptTokens,
         completionTokens,
@@ -394,31 +504,24 @@ export class AuxiliaryModelClient {
       };
     } catch (err) {
       if (opts.signal?.aborted) {
-        if (updateBreaker && this.currentEpoch(tier) === epoch) this.releaseProbeOnAbort(tier);
+        if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.releaseProbeOnAbort(ep.profileId);
         return null;
       }
-      if (updateBreaker && this.currentEpoch(tier) === epoch) this.recordFailure(tier);
+      if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordFailure(ep.profileId);
       throw err;
     }
   }
 
-  /** Returns true when a remote embedding endpoint is enabled, configured, and healthy. */
-  hasEmbedding(): boolean {
-    return !this.isCircuitOpen('embedding') && this.deps.store.resolveEmbedding() !== null;
-  }
-
-  /**
-   * Computes L2-normalized embeddings via the configured remote OpenAI-compatible `/embeddings` API.
-   * Gracefully returns `null` when disabled, unconfigured, failing, or circuit-broken (callers degrade to BM25).
-   */
+  /** Computes L2-normalized embeddings for `slot` (defaults to `memory.embedding`). */
   async embed(opts: EmbeddingOptions): Promise<Float32Array[] | null> {
     if (opts.texts.length === 0) return [];
-    const ep = this.deps.store.resolveEmbedding();
+    const slot: EmbeddingSlotId = opts.slot ?? 'memory.embedding';
+    const ep = this.deps.store.resolveEmbedding(slot);
     if (!ep) return null;
-    this.syncEndpointKey('embedding', `${ep.baseUrl}|${ep.model}|${ep.dimensions ?? ''}|${hashApiKey(ep.apiKey)}`);
-    if (!this.tryAcquire('embedding')) return null;
+    this.syncEndpointKey(ep.profileId, `embed|${ep.baseUrl}|${ep.model}|${ep.dimensions ?? ''}|${hashApiKey(ep.apiKey)}`);
+    if (!this.tryAcquire(ep.profileId)) return null;
     try {
-      return await this.embedWithEndpoint(ep, opts);
+      return await this.embedWithEndpoint(ep, opts, { slotLabel: slot });
     } catch {
       return null;
     }
@@ -427,10 +530,10 @@ export class AuxiliaryModelClient {
   private async embedWithEndpoint(
     ep: ResolvedEmbeddingEndpoint,
     opts: EmbeddingOptions,
-    controls: { updateBreaker?: boolean; diagnostic?: boolean } = {},
+    controls: { updateBreaker?: boolean; diagnostic?: boolean; slotLabel?: ModelSlotId | 'probe' } = {},
   ): Promise<Float32Array[] | null> {
     const updateBreaker = controls.updateBreaker !== false;
-    const epoch = this.currentEpoch('embedding');
+    const epoch = this.currentEpoch(ep.profileId);
     const safeTimeoutMs = sanitizeTimeoutMs(opts.timeoutMs);
     const maxTokens = opts.maxTextTokens ?? 1024;
     const input = opts.texts.map((t) => truncateToTokens(t, maxTokens) || ' ');
@@ -462,10 +565,12 @@ export class AuxiliaryModelClient {
         }
         return l2Normalize(r.embedding);
       });
-      if (updateBreaker && this.currentEpoch('embedding') === epoch) this.recordSuccess('embedding');
+      if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordSuccess(ep.profileId);
       const promptTokens = data.usage?.prompt_tokens ?? data.usage?.total_tokens ?? 0;
       this.emitUsage({
-        tier: 'embedding',
+        slot: controls.slotLabel ?? 'memory.embedding',
+        profileId: ep.profileId,
+        capability: 'embedding',
         model: ep.model,
         promptTokens,
         completionTokens: 0,
@@ -474,51 +579,172 @@ export class AuxiliaryModelClient {
       return vectors;
     } catch (err) {
       if (opts.signal?.aborted) {
-        if (updateBreaker && this.currentEpoch('embedding') === epoch) this.releaseProbeOnAbort('embedding');
+        if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.releaseProbeOnAbort(ep.profileId);
         return null;
       }
-      if (updateBreaker && this.currentEpoch('embedding') === epoch) this.recordFailure('embedding');
+      if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordFailure(ep.profileId);
       throw err;
     }
   }
 
-  /** Tests connectivity for any tier (unsaved `draft` probes are strictly isolated from live circuit breakers). */
-  async testConnectivity(
-    tier: TierName,
-    timeoutOrOpts: number | TestConnectivityOptions = 15_000,
-  ): Promise<ConnectivityResult> {
-    const opts: TestConnectivityOptions = typeof timeoutOrOpts === 'number'
-      ? { timeoutMs: timeoutOrOpts }
-      : timeoutOrOpts;
-    const timeoutMs = sanitizeTimeoutMs(opts.timeoutMs ?? 15_000);
-    const isDraftProbe = opts.draft !== undefined;
-    const t0 = this.now();
-    if (!isDraftProbe) this.resetBreaker(tier);
+  /** Evaluates closed-set multimodal questions via Gemini Decisions API (zero output tokens). */
+  async decide(opts: DecisionOptions): Promise<DecisionResult | null> {
+    if (opts.input.length === 0 || Object.keys(opts.questions).length === 0) return null;
+    const ep = this.deps.store.resolveDecision(opts.slot);
+    if (!ep) return null;
+    this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+    if (!this.tryAcquire(ep.profileId)) return null;
     try {
-      if (tier === 'embedding') {
-        const ep = this.deps.store.resolveEmbedding(opts.draft as EmbeddingTierDraftOverride | undefined);
-        if (!ep) return { ok: false, latencyMs: 0, error: '向量模型未启用或接口地址/模型名未填写完整' };
-        const vecs = await this.embedWithEndpoint(ep, { texts: ['ping'], timeoutMs }, { updateBreaker: !isDraftProbe, diagnostic: true });
-        const dims = vecs?.[0]?.length ?? 0;
-        const mismatch = ep.dimensions !== null && dims > 0 && dims !== ep.dimensions;
-        return { ok: dims > 0, latencyMs: this.now() - t0, model: ep.model, dimensions: dims, dimensionsMismatch: mismatch };
+      return await this.decideWithEndpoint(ep, opts, { slotLabel: opts.slot });
+    } catch {
+      return null;
+    }
+  }
+
+  private async decideWithEndpoint(
+    ep: ResolvedDecisionEndpoint,
+    opts: DecisionOptions,
+    controls: { updateBreaker?: boolean; diagnostic?: boolean; slotLabel?: ModelSlotId | 'probe' } = {},
+  ): Promise<DecisionResult> {
+    const updateBreaker = controls.updateBreaker !== false;
+    const epoch = this.currentEpoch(ep.profileId);
+    const safeTimeoutMs = sanitizeTimeoutMs(opts.timeoutMs, 8_000);
+    const input = opts.input.map((blk) => (
+      blk.type === 'text'
+        ? { type: 'text', text: blk.text }
+        : {
+          type: 'image',
+          mime_type: blk.mimeType || 'image/jpeg',
+          data: blk.dataBase64.replace(/^data:[^;]+;base64,/, ''),
+          resolution: blk.resolution ?? ep.imageResolution,
+        }
+    ));
+    const url = resolveDecisionsUrl(ep.baseUrl);
+    try {
+      const res = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: decisionHeaders(ep.baseUrl, ep.apiKey),
+        body: JSON.stringify({
+          model: ep.model,
+          input,
+          questions: opts.questions,
+        }),
+        signal: this.combineSignals(safeTimeoutMs, opts.signal),
+      });
+      if (!res.ok) {
+        const text = await res.text().catch(() => '');
+        throw new Error(`Decisions HTTP ${res.status}: ${text.slice(0, 200)}`);
       }
-      const ep = this.deps.store.resolveChat(tier, opts.draft as ChatTierDraftOverride | undefined);
-      if (!ep) return { ok: false, latencyMs: 0, error: '未配置可用的对话模型端点（请检查主模型密钥或自定义接口）' };
-      // Give always-thinking / reasoning models (o3, deepseek-reasoner, gemini-3/4, claude-opus-5) enough headroom
-      // to finish minimal reasoning and emit "OK" (regular models still stop after ~2 tokens).
-      const res = await this.chatWithEndpoint(tier, ep, {
-        tier,
-        messages: [{ role: 'user', content: 'Reply with OK.' }],
-        maxCompletionTokens: 512,
-        thinking: ep.thinking,
-        timeoutMs,
-      }, { updateBreaker: !isDraftProbe, diagnostic: true });
+      const data = await res.json() as {
+        answers?: unknown;
+        usage?: { inputTokens?: number; input_tokens?: number; prompt_tokens?: number };
+        error?: { message?: string } | string;
+      };
+      if (data.error && !data.answers) {
+        const msg = typeof data.error === 'string' ? data.error : data.error.message ?? JSON.stringify(data.error);
+        throw new Error(`Decisions error: ${msg.slice(0, 200)}`);
+      }
+      const answers = parseDecisionAnswers(data.answers, opts.questions);
+      if (Object.keys(answers).length === 0) {
+        throw new Error('Decisions API returned no valid answers');
+      }
+      if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordSuccess(ep.profileId);
+      const inputTokens = finiteNumber(data.usage?.inputTokens)
+        ?? finiteNumber(data.usage?.input_tokens)
+        ?? finiteNumber(data.usage?.prompt_tokens)
+        ?? 0;
+      this.emitUsage({
+        slot: controls.slotLabel ?? opts.slot,
+        profileId: ep.profileId,
+        capability: 'decision',
+        model: ep.model,
+        promptTokens: inputTokens,
+        completionTokens: 0,
+        ...(controls.diagnostic ? { diagnostic: true } : {}),
+      });
+      return {
+        model: ep.model,
+        profileId: ep.profileId,
+        answers,
+        inputTokens,
+      };
+    } catch (err) {
+      if (opts.signal?.aborted) {
+        if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.releaseProbeOnAbort(ep.profileId);
+        throw err;
+      }
+      if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordFailure(ep.profileId);
+      throw err;
+    }
+  }
+
+  /** Tests connectivity for `'primary'`, a saved profile ID, or an unsaved draft profile. */
+  async testProfile(
+    target: string | ModelProfileUpsertInput,
+    timeoutMs = 15_000,
+  ): Promise<ConnectivityResult> {
+    const safeTimeoutMs = sanitizeTimeoutMs(timeoutMs);
+    const isDraftProbe = typeof target !== 'string';
+    const t0 = this.now();
+    const resolved = this.deps.store.resolveProfileForTest(target);
+    if ('error' in resolved) {
+      return { ok: false, latencyMs: 0, error: resolved.error };
+    }
+    if (!isDraftProbe) this.resetBreaker(resolved.endpoint.profileId);
+    try {
+      if (resolved.capability === 'embedding') {
+        const vecs = await this.embedWithEndpoint(
+          resolved.endpoint,
+          { texts: ['ping'], timeoutMs: safeTimeoutMs },
+          { updateBreaker: !isDraftProbe, diagnostic: true, slotLabel: 'probe' },
+        );
+        const dims = vecs?.[0]?.length ?? 0;
+        const mismatch = resolved.endpoint.dimensions !== null && dims > 0 && dims !== resolved.endpoint.dimensions;
+        return {
+          ok: dims > 0,
+          latencyMs: this.now() - t0,
+          model: resolved.endpoint.model,
+          dimensions: dims,
+          dimensionsMismatch: mismatch,
+        };
+      }
+      if (resolved.capability === 'decision') {
+        const res = await this.decideWithEndpoint(
+          resolved.endpoint,
+          {
+            slot: 'proactive.watch',
+            input: [{ type: 'text', text: 'System connectivity ping. Reply with probability.' }],
+            questions: {
+              ping: { type: 'noul', instructions: 'Is this text a connectivity ping?' },
+            },
+            timeoutMs: safeTimeoutMs,
+          },
+          { updateBreaker: !isDraftProbe, diagnostic: true, slotLabel: 'probe' },
+        );
+        const ok = !!res.answers.ping;
+        return {
+          ok,
+          latencyMs: this.now() - t0,
+          model: res.model,
+          ...(!ok ? { error: '决策接口未返回有效答案' } : {}),
+        };
+      }
+      const res = await this.chatWithEndpoint(
+        resolved.endpoint,
+        {
+          slot: 'memory.synthesis',
+          messages: [{ role: 'user', content: 'Reply with OK.' }],
+          maxCompletionTokens: 512,
+          thinking: resolved.endpoint.thinking,
+          timeoutMs: safeTimeoutMs,
+        },
+        { updateBreaker: !isDraftProbe, diagnostic: true, slotLabel: 'probe' },
+      );
       const ok = !!res && res.text.trim().length > 0;
       return {
         ok,
         latencyMs: this.now() - t0,
-        model: res?.model ?? ep.model,
+        model: res?.model ?? resolved.endpoint.model,
         ...(!ok ? { error: '模型返回内容为空，请检查模型名称与接口兼容性' } : {}),
       };
     } catch (err) {

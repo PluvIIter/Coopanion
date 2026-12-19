@@ -12,8 +12,11 @@ export const AUX_MODELS_WORLD_ID = 'aux-models';
 
 export interface AuxModelsRpc {
   get(): unknown;
-  save(patch: unknown): Promise<unknown>;
-  test(tier: unknown, draft?: unknown): Promise<unknown>;
+  savePrimaryThinking(thinking: unknown): Promise<unknown>;
+  upsertProfile(input: unknown): Promise<unknown>;
+  deleteProfile(id: unknown): Promise<unknown>;
+  bindSlot(slot: unknown, profileId: unknown): Promise<unknown>;
+  testProfile(target: unknown): Promise<unknown>;
 }
 
 export interface AuxModelsWorldAssembly {
@@ -53,8 +56,11 @@ export class AuxModelsWorld implements World {
       invoke: async (panel, method, args) => {
         if (panel !== 'tiers') throw new Error(`no panel ${panel}`);
         if (method === 'get') return this.a.rpc.get();
-        if (method === 'save') return this.a.rpc.save(args[0]);
-        if (method === 'test') return this.a.rpc.test(args[0], args[1]);
+        if (method === 'savePrimaryThinking') return this.a.rpc.savePrimaryThinking(args[0]);
+        if (method === 'upsertProfile') return this.a.rpc.upsertProfile(args[0]);
+        if (method === 'deleteProfile') return this.a.rpc.deleteProfile(args[0]);
+        if (method === 'bindSlot') return this.a.rpc.bindSlot(args[0], args[1]);
+        if (method === 'testProfile') return this.a.rpc.testProfile(args[0]);
         throw new Error(`no method ${method}`);
       },
     };

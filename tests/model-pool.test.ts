@@ -1,0 +1,210 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  AuxiliaryModelClient,
+  CompanionEnvStore,
+  DEFAULT_DECISION_BASE_URL,
+  ModelPoolStore,
+  PRIMARY_CHAT_PROFILE_ID,
+} from 'companion-runtime';
+
+describe('ModelPoolStore & AuxiliaryModelClient Decisions', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  it('migrates legacy v1 companion-tiers.json and secrets to v2 without losing custom profiles', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-pool-mig-'));
+    dirs.push(dir);
+    writeFileSync(join(dir, 'companion-tiers.json'), JSON.stringify({
+      memory: { mode: 'custom', baseUrl: 'https://chat.example.com/v1', model: 'small-chat', thinking: true },
+      recognition: { mode: 'custom', baseUrl: 'https://chat.example.com/v1', model: 'small-chat', thinking: true },
+      embedding: { enabled: true, baseUrl: 'https://emb.example.com/v1', model: 'emb-1', dimensions: 512 },
+    }), 'utf8');
+    writeFileSync(join(dir, '.env.companion'), [
+      'COMPANION_MEMORY_API_KEY=sk-mem-1',
+      'COMPANION_RECOGNITION_API_KEY=sk-mem-1',
+      'COMPANION_EMBEDDING_API_KEY=sk-emb-1',
+    ].join('\n'), 'utf8');
+
+    const store = new ModelPoolStore(dir);
+    const view = store.getPublicView();
+    expect(view.primaryThinking).toBe(true);
+    // Identical memory & recognition endpoints collapse into a single shared profile
+    expect(view.profiles.filter((p) => p.capability === 'chat')).toHaveLength(1);
+    const chatP = view.profiles.find((p) => p.capability === 'chat')!;
+    expect(chatP.hasApiKey).toBe(true);
+    expect(chatP.usedBy.sort()).toEqual([
+      'expression.analysis',
+      'memory.check',
+      'memory.synthesis',
+      'proactive.scene',
+    ]);
+    const embP = view.profiles.find((p) => p.capability === 'embedding')!;
+    expect(embP.dimensions).toBe(512);
+    expect(embP.hasApiKey).toBe(true);
+    expect(embP.usedBy).toEqual(['memory.embedding']);
+    await store.flush();
+
+    // Reload reads persisted v2 identically
+    const reloaded = new ModelPoolStore(dir);
+    expect(reloaded.getPublicView().bindings).toEqual(view.bindings);
+    expect(reloaded.getPublicView().profiles).toHaveLength(2);
+  });
+
+  it('resets slot bindings cleanly on profile disable/delete and enforces capability matching', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-pool-bind-'));
+    dirs.push(dir);
+    const envStore = new CompanionEnvStore(dir);
+    let geminiKey = 'gm-live-key';
+    const store = new ModelPoolStore(
+      dir,
+      () => ({ available: true, model: 'primary-m', kind: 'google-genai', providerName: 'gemini' }),
+      envStore,
+      () => (geminiKey ? { baseUrl: DEFAULT_DECISION_BASE_URL, apiKey: geminiKey } : null),
+    );
+
+    const { profile: dec } = store.upsertProfile({
+      id: 'dec-main',
+      name: 'Gemini Decision',
+      capability: 'decision',
+      baseUrl: DEFAULT_DECISION_BASE_URL,
+      model: 'gemini-decision-2',
+      imageResolution: 'low',
+      reusePrimaryGeminiKey: true,
+    });
+    expect(store.getPublicView().profiles[0]!.hasApiKey).toBe(true);
+
+    store.bindSlot('proactive.watch', dec.id);
+    store.bindSlot('environment.visualAttach', dec.id);
+    expect(() => store.bindSlot('memory.synthesis', dec.id)).toThrow(/不匹配/);
+    expect(() => store.bindSlot('proactive.watch', PRIMARY_CHAT_PROFILE_ID)).toThrow(/仅对话槽位/);
+    expect(() => store.bindSlot('memory.synthesis', null)).toThrow(/不能清空/);
+
+    // Removing primary Gemini key makes reuse profile unresolvable
+    geminiKey = '';
+    expect(store.resolveDecision('proactive.watch')).toBeNull();
+    geminiKey = 'gm-live-key';
+    expect(store.resolveDecision('proactive.watch')?.apiKey).toBe('gm-live-key');
+
+    // Disabling profile resets bound slots to null
+    store.upsertProfile({ id: dec.id, capability: 'decision', enabled: false });
+    expect(store.getBoundProfileId('proactive.watch')).toBeNull();
+    expect(store.getBoundProfileId('environment.visualAttach')).toBeNull();
+
+    // Re-enable, bind, and delete
+    store.upsertProfile({ id: dec.id, capability: 'decision', enabled: true });
+    store.bindSlot('proactive.watch', dec.id);
+    store.deleteProfile(dec.id);
+    expect(store.getProfile(dec.id)).toBeNull();
+    expect(store.getBoundProfileId('proactive.watch')).toBeNull();
+    await store.flush();
+  });
+
+  it('calls Decisions API with proper headers, parses noul/noid/choice/score, and isolates breakers per profile', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-pool-dec-'));
+    dirs.push(dir);
+    const store = new ModelPoolStore(dir);
+    const { profile: pOfficial } = store.upsertProfile({
+      id: 'dec-official',
+      capability: 'decision',
+      baseUrl: DEFAULT_DECISION_BASE_URL,
+      model: 'gemini-decision-2',
+      apiKey: 'gm-key-1',
+    });
+    const { profile: pProxy } = store.upsertProfile({
+      id: 'dec-proxy',
+      capability: 'decision',
+      baseUrl: 'https://proxy.example.com/v1',
+      model: 'gemini-decision-2',
+      apiKey: 'px-key-2',
+    });
+    store.bindSlot('proactive.watch', pOfficial.id);
+    store.bindSlot('environment.visualAttach', pProxy.id);
+
+    const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    let failOfficial = false;
+    const usage: Array<{ slot: string; profileId: string; capability: string; promptTokens: number }> = [];
+    const client = new AuxiliaryModelClient({
+      store,
+      failureThreshold: 2,
+      onUsage: (u) => { usage.push({ slot: u.slot, profileId: u.profileId, capability: u.capability, promptTokens: u.promptTokens }); },
+      fetchImpl: async (url, init) => {
+        const u = String(url);
+        const h = (init?.headers ?? {}) as Record<string, string>;
+        const b = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        calls.push({ url: u, headers: h, body: b });
+        if (failOfficial && u.includes('generativelanguage.googleapis.com')) {
+          return new Response('boom', { status: 500 });
+        }
+        return new Response(JSON.stringify({
+          answers: {
+            speak_now: { type: 'noul', noul: 0.82, confidence: 0.91 },
+            moment_value: { type: 'score', score: 4.1, probabilities: { '4': 0.8 }, confidence: 0.85 },
+            visual_need: { type: 'choice', choice: 'recent_video', probabilities: { recent_video: 0.88 }, confidence: 0.9 },
+          },
+          usage: { inputTokens: 320, outputTokens: 0 },
+        }), { status: 200 });
+      },
+    });
+
+    const r1 = await client.decide({
+      slot: 'proactive.watch',
+      input: [
+        { type: 'text', text: 'context' },
+        { type: 'image', dataBase64: 'data:image/jpeg;base64,AAAA' },
+      ],
+      questions: {
+        speak_now: { type: 'noul', instructions: 'speak?' },
+        moment_value: { type: 'score', instructions: 'value?', criteria: ['1', '2', '3', '4', '5'] },
+      },
+      timeoutMs: 3_000,
+    });
+    expect(r1?.answers.speak_now).toEqual({ type: 'noul', probability: 0.82, confidence: 0.91 });
+    expect(r1?.answers.moment_value).toEqual({ type: 'score', score: 4.1, probabilities: { '4': 0.8 }, confidence: 0.85 });
+    expect(calls[0]!.url).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
+    expect(calls[0]!.headers['x-goog-api-key']).toBe('gm-key-1');
+    expect(calls[0]!.headers.Authorization).toBeUndefined();
+    expect((calls[0]!.body.input as Array<Record<string, unknown>>)[1]!.data).toBe('AAAA');
+    expect(usage[0]).toEqual({ slot: 'proactive.watch', profileId: 'dec-official', capability: 'decision', promptTokens: 320 });
+
+    const r2 = await client.decide({
+      slot: 'environment.visualAttach',
+      input: [{ type: 'text', text: 'what happened just now?' }],
+      questions: {
+        visual_need: { type: 'choice', instructions: 'need?', criteria: { none: 'n', screenshot: 's', recent_video: 'v' } },
+      },
+      timeoutMs: 3_000,
+    });
+    expect(r2?.answers.visual_need).toEqual({
+      type: 'choice',
+      choice: 'recent_video',
+      probabilities: { recent_video: 0.88 },
+      confidence: 0.9,
+    });
+    expect(calls[1]!.url).toBe('https://proxy.example.com/v1/decisions');
+    expect(calls[1]!.headers['x-goog-api-key']).toBe('px-key-2');
+    expect(calls[1]!.headers.Authorization).toBe('Bearer px-key-2');
+
+    // Tripping breaker on official profile does NOT trip proxy profile
+    failOfficial = true;
+    expect(await client.decide({ slot: 'proactive.watch', input: [{ type: 'text', text: 'x' }], questions: { speak_now: { type: 'noul', instructions: '?' } }, timeoutMs: 2_000 })).toBeNull();
+    expect(await client.decide({ slot: 'proactive.watch', input: [{ type: 'text', text: 'x' }], questions: { speak_now: { type: 'noul', instructions: '?' } }, timeoutMs: 2_000 })).toBeNull();
+    expect(client.hasSlot('proactive.watch')).toBe(false);
+    expect(client.hasSlot('environment.visualAttach')).toBe(true);
+
+    // Draft probe is isolated from live breaker
+    const probe = await client.testProfile({
+      capability: 'decision',
+      baseUrl: DEFAULT_DECISION_BASE_URL,
+      model: 'gemini-decision-2',
+      apiKey: 'gm-key-1',
+    });
+    expect(probe.ok).toBe(false);
+    expect(client.hasSlot('environment.visualAttach')).toBe(true);
+    await store.flush();
+  });
+});

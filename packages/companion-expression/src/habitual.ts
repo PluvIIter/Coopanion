@@ -286,7 +286,7 @@ export class HabitualPhraseStore {
 
     if (uncached.length > 0 && client && !signal?.aborted) {
       const parsed = await client.chatJson<{ verdicts?: Record<string, 'avoid' | 'keep'> }>({
-        tier: 'memory',
+        slot: 'expression.analysis',
         messages: [
           {
             role: 'system',

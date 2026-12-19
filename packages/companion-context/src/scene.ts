@@ -262,7 +262,7 @@ export async function classifyUnknownAppWithAi(
 ): Promise<Exclude<ActivityScene, 'away'> | null> {
   if (!info.processName && !info.title) return null;
   const parsed = await client.chatJson<{ scene?: string }>({
-    tier: 'recognition',
+    slot: 'proactive.scene',
     messages: [
       {
         role: 'system',

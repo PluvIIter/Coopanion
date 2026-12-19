@@ -159,7 +159,7 @@ export class BehaviorNotesStore {
     const parsed = await client.chatJson<{
       reminders?: Array<{ text?: string; evidenceQuotes?: unknown; evidenceCount?: number }>;
     }>({
-      tier: 'memory',
+      slot: 'expression.analysis',
       thinking: true,
       messages: [
         {

@@ -6,7 +6,7 @@ import { renderWorldEnvPrompt } from 'cortico/core/prefix.ts';
 import type { EventEnvelope } from 'cortico/core/types.ts';
 import { record, type ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { ExpressionGuard } from 'companion-expression';
-import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
+import { AuxiliaryModelClient, ModelPoolStore } from 'companion-runtime';
 import { CompanionGuardrails } from '../core/guardrails.ts';
 import { ExpressionWorld, wrapResponseClientForSlop } from '../core/plugins/expression-world.ts';
 import { MemoryWorld } from '../core/plugins/memory-world.ts';
@@ -37,31 +37,31 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
 
     let invokedPrimary = 0;
     const seenThinkingFlags: boolean[] = [];
-    const tierStore = new TierSettingsStore(dir, () => ({
+    const modelPool = new ModelPoolStore(dir, () => ({
       available: true,
       model: 'claude-3-7-sonnet',
       kind: 'anthropic',
       providerName: 'anthropic',
     }));
     const client = new AuxiliaryModelClient({
-      store: tierStore,
+      store: modelPool,
       primaryInvoker: async (req) => {
         invokedPrimary += 1;
         seenThinkingFlags.push(req.thinking);
         return { text: '记得喝口水歇会儿呀。', model: 'claude-3-7-sonnet', promptTokens: 20, completionTokens: 10 };
       },
     });
-    tierStore.update({ recognition: { thinking: true } });
+    modelPool.setPrimaryThinking(true);
 
-    const probe = await client.testConnectivity('recognition');
+    const probe = await client.testProfile('primary');
     expect(probe.ok).toBe(true);
     expect(probe.model).toBe('claude-3-7-sonnet');
     expect(seenThinkingFlags[0]).toBe(true);
-    tierStore.update({ recognition: { thinking: false } });
-    await client.testConnectivity('recognition');
+    modelPool.setPrimaryThinking(false);
+    await client.testProfile('primary');
     expect(seenThinkingFlags[1]).toBe(false);
-    tierStore.update({ recognition: { thinking: true } });
-    await client.chat({ tier: 'recognition', messages: [{ role: 'user', content: 'hi' }], maxCompletionTokens: 64, timeoutMs: 5_000 });
+    modelPool.setPrimaryThinking(true);
+    await client.chat({ slot: 'expression.analysis', messages: [{ role: 'user', content: 'hi' }], maxCompletionTokens: 64, timeoutMs: 5_000 });
     expect(seenThinkingFlags[2]).toBe(true);
     expect(invokedPrimary).toBe(3);
 
@@ -241,7 +241,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
   it('declares envPrompt template vars matching envPromptVars() for MemoryWorld, ExpressionWorld, and ProactiveWorld', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-atomic-vars-'));
     dirs.push(dir);
-    const tierStore = new TierSettingsStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
+    const tierStore = new ModelPoolStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
     const client = new AuxiliaryModelClient({ store: tierStore, primaryInvoker: async () => ({ text: '', model: '', promptTokens: 0, completionTokens: 0 }) });
     const memoryWorld = new MemoryWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
     const expressionWorld = new ExpressionWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
@@ -329,7 +329,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
   it('supports pull-based HabitDigestSource on MemoryWorld and leaves digest unconsumed when memory is disabled', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-habit-pull-'));
     dirs.push(dir);
-    const tierStore = new TierSettingsStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
+    const tierStore = new ModelPoolStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
     const client = new AuxiliaryModelClient({ store: tierStore, primaryInvoker: async () => ({ text: '', model: '', promptTokens: 0, completionTokens: 0 }) });
 
     let consumed = 0;
@@ -362,7 +362,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
   it('handles touch+proactive collision as mixed user turn, reloads prefix on partial gitRollback, and respects SlopFilter visibility', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-atomic-reg-'));
     dirs.push(dir);
-    const tierStore = new TierSettingsStore(dir, () => ({ available: true, model: 'm', kind: 'openai', providerName: 'openai' }));
+    const tierStore = new ModelPoolStore(dir, () => ({ available: true, model: 'm', kind: 'openai', providerName: 'openai' }));
     const client = new AuxiliaryModelClient({
       store: tierStore,
       primaryInvoker: async () => ({ text: '你好呀，摸摸头！', model: 'm', promptTokens: 10, completionTokens: 5 }),
@@ -459,7 +459,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     try {
       const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-tick-'));
       dirs.push(dir);
-      const tierStore = new TierSettingsStore(dir, () => ({ available: true, model: 'm', kind: 'openai', providerName: 'openai' }));
+      const tierStore = new ModelPoolStore(dir, () => ({ available: true, model: 'm', kind: 'openai', providerName: 'openai' }));
       const client = new AuxiliaryModelClient({
         store: tierStore,
         primaryInvoker: async () => ({ text: 'ok', model: 'm', promptTokens: 5, completionTokens: 5 }),
@@ -510,7 +510,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
   it('guards maybePullHabitDigest against empty/loadBlocked writes and marks duplicate dateKey consumed (P1-2)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-habit-p1-'));
     dirs.push(dir);
-    const tierStore = new TierSettingsStore(dir);
+    const tierStore = new ModelPoolStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
 
     // Empty summary must NOT consume
@@ -559,7 +559,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
   it('re-checks ProactiveWorld guardrails in deferred render() and post-await capture (P1-3)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-pro-p13-'));
     dirs.push(dir);
-    const tierStore = new TierSettingsStore(dir);
+    const tierStore = new ModelPoolStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
     const guardCfg = { privacyMode: false, quietStartHour: 0, quietEndHour: 0 };
     const guardrails = new CompanionGuardrails(guardCfg);

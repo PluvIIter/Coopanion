@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AuxiliaryModelClient, isWithinQuietHours, TierSettingsStore, type CompanionGuardrailsReader } from 'companion-runtime';
+import { AuxiliaryModelClient, isWithinQuietHours, ModelPoolStore, type CompanionGuardrailsReader } from 'companion-runtime';
 import {
   AntiRepeatLedger,
   classifyScene,
@@ -47,11 +47,9 @@ describe('companion-proactive gate chain', () => {
     dirs.push(dir);
     let now = startNowMs;
     let draftLlmCalls = 0;
-    const tierStore = new TierSettingsStore(dir);
-    tierStore.update({
-      memory: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'm', apiKey: 'k' },
-      recognition: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'r', apiKey: 'k' },
-    });
+    const tierStore = new ModelPoolStore(dir);
+    tierStore.upsertProfile({ id: 'pro-chat', capability: 'chat', baseUrl: 'https://mock.test/v1', model: 'r', apiKey: 'k' });
+    tierStore.bindSlot('proactive.scene', 'pro-chat');
     const fakeFetch = (async () => {
       draftLlmCalls += 1;
       return new Response(JSON.stringify({
@@ -163,7 +161,7 @@ describe('companion-proactive gate chain', () => {
     let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
     let fullscreen = true;
     let busy = false;
-    const tierStore = new TierSettingsStore(dir);
+    const tierStore = new ModelPoolStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
 
     const engine = new ProactiveEngine({
@@ -190,7 +188,7 @@ describe('companion-proactive gate chain', () => {
     dirs.push(dir);
     let now = new Date(2026, 11, 17, 14, 0, 0).getTime();
     let idleMs = 10_000;
-    const tierStore = new TierSettingsStore(dir, () => ({
+    const tierStore = new ModelPoolStore(dir, () => ({
       baseUrl: 'https://mock.local/v1',
       model: 'm',
       apiKey: 'k',
@@ -236,7 +234,7 @@ describe('companion-proactive gate chain', () => {
       '下午茶时间到了，稍微歇口气呀。',
       '忙到现在辛苦啦，喝杯水放松一下。',
     ];
-    const tierStore = new TierSettingsStore(dir, () => ({
+    const tierStore = new ModelPoolStore(dir, () => ({
       baseUrl: 'https://mock.local/v1',
       model: 'm',
       apiKey: 'k',
@@ -402,7 +400,7 @@ describe('companion-proactive gate chain', () => {
     let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
     let winState: ForegroundWindowInfo = baseWin({ processName: 'Code.exe', title: 'index.ts' });
     let inState: InputActivitySnapshot = baseInput({ idleMs: 10 * 60_000, intensity: 'idle' });
-    const tierStore = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const tierStore = new ModelPoolStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
     const client = new AuxiliaryModelClient({
       store: tierStore,
       fetchImpl: (async () => new Response(JSON.stringify({
@@ -479,7 +477,7 @@ describe('companion-proactive gate chain', () => {
     dirs.push(dir);
     let now = new Date(2026, 11, 17, 2, 0, 0).getTime(); // 02:00 AM (quiet hours 23..8)
     let llmCalls = 0;
-    const tierStore = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const tierStore = new ModelPoolStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
     const client = new AuxiliaryModelClient({
       store: tierStore,
       fetchImpl: (async () => {
@@ -569,7 +567,7 @@ describe('companion-proactive gate chain', () => {
     let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
     let releaseAi!: () => void;
     let curWin: ForegroundWindowInfo = { title: 'Mystery', processName: 'mystery.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
-    const tierStore = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const tierStore = new ModelPoolStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
     const client = new AuxiliaryModelClient({
       store: tierStore,
       fetchImpl: (async (_url: unknown, init?: { body?: string }) => {
@@ -659,7 +657,7 @@ describe('companion-proactive gate chain', () => {
     let rngIdx = 0;
     const rng = () => rngSeq[Math.min(rngIdx++, rngSeq.length - 1)]!;
 
-    const tierStore = new TierSettingsStore(dir);
+    const tierStore = new ModelPoolStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
     const bus = new FocusSignalBus();
 
@@ -743,7 +741,7 @@ describe('companion-proactive gate chain', () => {
     dirs.push(dir2);
     let now2 = new Date(2026, 11, 17, 14, 0, 0).getTime();
     let idleMs2 = 10 * 60_000; // starts away
-    const ts2 = new TierSettingsStore(dir2);
+    const ts2 = new ModelPoolStore(dir2);
     const cl2 = new AuxiliaryModelClient({ store: ts2 });
     const eng2 = new ProactiveEngine({
       dir: join(dir2, 'proactive'),
@@ -781,7 +779,7 @@ describe('companion-proactive gate chain', () => {
     dirs.push(dir);
     let now = new Date(2026, 11, 17, 14, 0, 0).getTime();
     let idleMs = 1_000;
-    const tierStore = new TierSettingsStore(dir);
+    const tierStore = new ModelPoolStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
 
     const makeEng = (randVal: number) => new ProactiveEngine({
@@ -941,7 +939,7 @@ describe('companion-proactive gate chain', () => {
       title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none',
     };
 
-    const tierStore = new TierSettingsStore(dir);
+    const tierStore = new ModelPoolStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
     const bus = new FocusSignalBus();
 
@@ -1105,7 +1103,7 @@ describe('companion-proactive gate chain', () => {
     const sensorCalls: Array<{ windowSec: number; intenseThresholdPct?: number }> = [];
     const delivered: Array<{ kind: string; contextHint: string }> = [];
 
-    const tierStore = new TierSettingsStore(dir);
+    const tierStore = new ModelPoolStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),

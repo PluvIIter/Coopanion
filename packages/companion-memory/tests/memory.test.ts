@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
+import { AuxiliaryModelClient, ModelPoolStore } from 'companion-runtime';
 import {
   applyDisputation,
   applyReinforcement,
@@ -101,8 +101,10 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
     const workspaceDir = join(root, 'workspace');
     const commits: string[] = [];
 
-    const tierStore = new TierSettingsStore(root);
-    tierStore.update({ memory: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'mock-m', apiKey: 'k' } });
+    const tierStore = new ModelPoolStore(root);
+    tierStore.upsertProfile({ id: 'mem-chat', capability: 'chat', baseUrl: 'https://mock.test/v1', model: 'mock-m', apiKey: 'k' });
+    tierStore.bindSlot('memory.synthesis', 'mem-chat');
+    tierStore.bindSlot('memory.check', 'mem-chat');
 
     let llmCalls = 0;
     const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
@@ -230,7 +232,7 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
       }), { status: 200 });
     }) as unknown as typeof fetch;
 
-    const tiers = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const tiers = new ModelPoolStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
     const client = new AuxiliaryModelClient({ store: tiers, fetchImpl: fakeFetch });
     const engine = new MemoryEngine({ engineDir: join(dir, 'engine'), client });
     engine.store.setConfig({ extractEveryUserTurns: 9999 });
@@ -303,8 +305,9 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
       return new Response(JSON.stringify({ choices: [{ message: { content: '{}' } }] }), { status: 200 });
     }) as unknown as typeof fetch;
 
-    const tiers = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
-    tiers.update({ embedding: { enabled: true, baseUrl: 'https://mock.local/v1', model: 'emb', apiKey: 'k' } });
+    const tiers = new ModelPoolStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    tiers.upsertProfile({ id: 'emb-1', capability: 'embedding', baseUrl: 'https://mock.local/v1', model: 'emb', apiKey: 'k' });
+    tiers.bindSlot('memory.embedding', 'emb-1');
     const client = new AuxiliaryModelClient({ store: tiers, fetchImpl: fakeFetch });
     const engine = new MemoryEngine({ engineDir: join(dir, 'engine'), client });
     engine.store.setConfig({ extractEveryUserTurns: 9999 });
@@ -410,10 +413,9 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
       data: [{ index: 0, embedding: [1, 0, 0] }],
     }), { status: 200 })) as unknown as typeof fetch;
 
-    const tiers = new TierSettingsStore(dir);
-    tiers.update({
-      embedding: { enabled: true, baseUrl: 'https://embed.mock/v1', model: 'emb', apiKey: 'k' },
-    });
+    const tiers = new ModelPoolStore(dir);
+    tiers.upsertProfile({ id: 'emb-1', capability: 'embedding', baseUrl: 'https://embed.mock/v1', model: 'emb', apiKey: 'k' });
+    tiers.bindSlot('memory.embedding', 'emb-1');
     const client = new AuxiliaryModelClient({ store: tiers, fetchImpl: fakeFetch });
     const engine = new MemoryEngine({
       engineDir: join(dir, 'engine'),
@@ -502,8 +504,9 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
     const fakeFetch = (async () => new Response(JSON.stringify({
       data: [{ index: 0, embedding: [1, 0, 0] }], // 3D query vector
     }), { status: 200 })) as unknown as typeof fetch;
-    const tiers = new TierSettingsStore(dir);
-    tiers.update({ embedding: { enabled: true, baseUrl: 'https://embed.mock/v1', model: 'emb-3d', apiKey: 'k' } });
+    const tiers = new ModelPoolStore(dir);
+    tiers.upsertProfile({ id: 'emb-3d', capability: 'embedding', baseUrl: 'https://embed.mock/v1', model: 'emb-3d', apiKey: 'k' });
+    tiers.bindSlot('memory.embedding', 'emb-3d');
     const client = new AuxiliaryModelClient({ store: tiers, fetchImpl: fakeFetch });
     const engine = new MemoryEngine({ engineDir: join(dir, 'engine'), client });
     engine.store.getFacts().push({
@@ -652,7 +655,7 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
     expect(nanStore.getCursors().pendingUserTurns).toBe(0);
 
     // 5. P1-1: Stage 1 drains >40-row backlog oldest-first incrementally without skipping rows
-    const tiers = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const tiers = new ModelPoolStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
     const seenBatchTranscripts: string[] = [];
     const batchFetch = (async (_url: unknown, init?: { body?: string }) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: string }> };
@@ -712,8 +715,9 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
         init?.signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
       });
     }) as typeof fetch;
-    const tiers = new TierSettingsStore(dir);
-    tiers.update({ embedding: { enabled: true, baseUrl: 'https://slow-emb.test/v1', model: 'emb', apiKey: 'k' } });
+    const tiers = new ModelPoolStore(dir);
+    tiers.upsertProfile({ id: 'slow-emb', capability: 'embedding', baseUrl: 'https://slow-emb.test/v1', model: 'emb', apiKey: 'k' });
+    tiers.bindSlot('memory.embedding', 'slow-emb');
     const slowClient = new AuxiliaryModelClient({ store: tiers, fetchImpl: slowFetch });
     const store = new MemoryStore({ engineDir: join(dir, 'backoff') });
     store.getFacts().push({
@@ -734,7 +738,7 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
     expect(embedCalls).toBe(2);
 
     // 3. P2-4 & P2-5: Reflection refine preserves confirmed status & introspection merge keeps src readable (not permanentlySuppressed)
-    const mergeTiers = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const mergeTiers = new ModelPoolStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
     const mergeFetch = (async (_url: unknown, init?: { body?: string }) => {
       const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: string }> };
       const sys = body.messages?.[0]?.content ?? '';

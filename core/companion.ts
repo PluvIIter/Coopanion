@@ -112,12 +112,11 @@ import {
   AuxiliaryModelClient,
   CompanionEnvStore,
   FlushRegistry,
-  TierSettingsStore,
-  type ChatTierDraftOverride,
-  type EmbeddingTierDraftOverride,
+  isModelSlotId,
+  ModelPoolStore,
+  type ModelProfileUpsertInput,
   type PrimaryChatProviderSnapshot,
   type PrimaryLlmInvoker,
-  type TierName,
 } from 'companion-runtime';
 import { DesktopContextEngine, FocusSignalBus, type DesktopContextConfig, type SceneAppRule } from 'companion-context';
 import { lookupSystemProxy, setManualProxy } from './system-proxy.ts';
@@ -235,7 +234,7 @@ function createPrimaryLlmInvoker(getCore: () => Core<CoreConfig> | null): Primar
       signal: req.signal,
       context,
       nativeSpec: spec,
-      role: `companion-aux.${req.tier}`,
+      role: `companion-aux.${req.slot}`,
       ...(req.diagnostic ? { diagnostic: true } : {}),
       onEvent: () => {},
     });
@@ -253,7 +252,7 @@ function createPrimaryLlmInvoker(getCore: () => Core<CoreConfig> | null): Primar
           ts: new Date().toISOString(),
           sessionId: 'companion-aux',
           role: 'companion-aux',
-          label: `辅助模型 (${req.tier})`,
+          label: `辅助模型 (${req.slot})`,
           model: resolvedModel,
           promptTokens: m.input ?? 0,
           completionTokens: m.output ?? 0,
@@ -575,9 +574,17 @@ export async function main(): Promise<void> {
   seed(home, isLanguage(system) ? system : 'zh');
   let resolvedMemoryDir: string | null = null;
   const envStore = new CompanionEnvStore(deployDir);
-  const tierStore = new TierSettingsStore(deployDir, () => readPrimaryProvider(config), envStore);
+  const modelPool = new ModelPoolStore(
+    deployDir,
+    () => readPrimaryProvider(config),
+    envStore,
+    () => {
+      const creds = readSearchProviderCreds(config, 'gemini');
+      return creds ? { baseUrl: creds.baseUrl, apiKey: creds.apiKey } : null;
+    },
+  );
   const auxClient = new AuxiliaryModelClient({
-    store: tierStore,
+    store: modelPool,
     primaryInvoker: createPrimaryLlmInvoker(() => core),
     onUsage: (u) => {
       if (u.diagnostic || !core) return;
@@ -586,7 +593,7 @@ export async function main(): Promise<void> {
           ts: new Date().toISOString(),
           sessionId: 'companion-aux',
           role: 'companion-aux',
-          label: `辅助模型 (${u.tier})`,
+          label: `辅助模型 (${u.slot})`,
           model: u.model,
           promptTokens: u.promptTokens,
           completionTokens: u.completionTokens,
@@ -598,21 +605,38 @@ export async function main(): Promise<void> {
     },
   });
   const tiersRpc = {
-    get: () => tierStore.getPublicView(),
-    save: async (patch: unknown) => {
-      const marks = tierStore.markSeq();
-      const view = tierStore.update((patch && typeof patch === 'object' ? patch : {}) as Parameters<TierSettingsStore['update']>[0]);
-      await tierStore.flushStrictSince(marks);
+    get: () => modelPool.getPublicView(),
+    savePrimaryThinking: async (thinking: unknown) => {
+      const marks = modelPool.markSeq();
+      const view = modelPool.setPrimaryThinking(Boolean(thinking));
+      await modelPool.flushStrictSince(marks);
       return view;
     },
-    test: (tier: unknown, draft: unknown) => {
-      if (tier !== 'memory' && tier !== 'recognition' && tier !== 'embedding') {
-        throw new Error(`未知的模型槽位: ${String(tier)}`);
-      }
-      const draftObj = draft && typeof draft === 'object'
-        ? (draft as ChatTierDraftOverride | EmbeddingTierDraftOverride)
-        : undefined;
-      return auxClient.testConnectivity(tier as TierName, { draft: draftObj });
+    upsertProfile: async (input: unknown) => {
+      if (!input || typeof input !== 'object') throw new Error('无效的模型档案参数');
+      const marks = modelPool.markSeq();
+      const { view, profile } = modelPool.upsertProfile(input as ModelProfileUpsertInput);
+      await modelPool.flushStrictSince(marks);
+      return { view, profile };
+    },
+    deleteProfile: async (id: unknown) => {
+      if (typeof id !== 'string' || !id.trim()) throw new Error('无效的模型档案 ID');
+      const marks = modelPool.markSeq();
+      const view = modelPool.deleteProfile(id);
+      await modelPool.flushStrictSince(marks);
+      return view;
+    },
+    bindSlot: async (slot: unknown, profileId: unknown) => {
+      if (!isModelSlotId(slot)) throw new Error(`未知的模型槽位: ${String(slot)}`);
+      const marks = modelPool.markSeq();
+      const view = modelPool.bindSlot(slot, typeof profileId === 'string' ? profileId : null);
+      await modelPool.flushStrictSince(marks);
+      return view;
+    },
+    testProfile: (target: unknown) => {
+      if (typeof target === 'string') return auxClient.testProfile(target);
+      if (target && typeof target === 'object') return auxClient.testProfile(target as ModelProfileUpsertInput);
+      throw new Error('无效的测试目标');
     },
   };
   const guardrails = new CompanionGuardrails();
@@ -813,7 +837,7 @@ export async function main(): Promise<void> {
     onConfigChange: () => (pet as DesktopPetWorld | null)?.refresh(),
   });
   const flushRegistry = new FlushRegistry();
-  flushRegistry.register('tiers', () => tierStore.flush());
+  flushRegistry.register('tiers', () => modelPool.flush());
   flushRegistry.register('environment-context', () => desktopContextEngine.flush());
   flushRegistry.register('environment-vision', () => screenVision.flush());
   flushRegistry.register('environment-snapshots', () => screenSnapshots.flush());

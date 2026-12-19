@@ -112,7 +112,7 @@ export async function runStage1Extraction(
       pin?: { category?: unknown; lifetimeDays?: unknown } | null;
     }>;
   }>({
-    tier: 'memory',
+    slot: 'memory.synthesis',
     messages: [
       { role: 'system', content: systemPrompt },
       { role: 'user', content: `当前日期：${nowIso.slice(0, 10)}\n\n对话记录：\n${transcript}` },
@@ -135,7 +135,7 @@ export async function runStage1Extraction(
   const rawTexts = parsed.facts
     .map((f) => (typeof f?.text === 'string' ? f.text.trim() : ''))
     .filter((t) => t.length >= 2);
-  const vecs = rawTexts.length > 0 && client.hasEmbedding()
+  const vecs = rawTexts.length > 0 && client.hasSlot('memory.embedding')
     ? await client.embed({ texts: rawTexts, timeoutMs: 8_000, signal })
     : null;
   if (signal?.aborted) return { addedFacts: [], pinnedChanged: false, stage2EvaluatedUserSeqs: [] };
@@ -277,7 +277,7 @@ async function arbitratePinnedFact(
     targetId?: string;
     newText?: string;
   }>({
-    tier: 'memory',
+    slot: 'memory.synthesis',
     messages: [
       {
         role: 'system',
@@ -401,7 +401,7 @@ async function runStage2EvidenceSignals(
   const parsed = await client.chatJson<{
     signals?: Array<{ id?: string; relation?: 'reinforce' | 'dispute' }>;
   }>({
-    tier: 'recognition',
+    slot: 'memory.check',
     messages: [
       {
         role: 'system',
@@ -489,7 +489,7 @@ export async function runReflectionSynthesis(
       based_on?: unknown;
     }>;
   }>({
-    tier: 'memory',
+    slot: 'memory.synthesis',
     messages: [
       {
         role: 'system',
@@ -519,7 +519,7 @@ export async function runReflectionSynthesis(
     .slice(0, 3)
     .map((r) => (typeof r?.text === 'string' ? truncateToTokens(r.text.trim(), 120) : ''))
     .filter((t) => t.length >= 4);
-  const vecs = candidateTexts.length > 0 && client.hasEmbedding()
+  const vecs = candidateTexts.length > 0 && client.hasSlot('memory.embedding')
     ? await client.embed({ texts: candidateTexts, timeoutMs: 8_000, signal })
     : null;
   if (signal?.aborted) return [];
@@ -671,7 +671,7 @@ export async function runPersonaPromotion(
       mergedText?: string;
       reason?: string;
     }>({
-      tier: 'memory',
+      slot: 'memory.synthesis',
       messages: [
         {
           role: 'system',
@@ -827,7 +827,7 @@ export async function runPeriodicRebuttalScan(
   }
 
   const cueText = cueTurns.map((t) => t.text).join(' ');
-  const cueVecs = client.hasEmbedding()
+  const cueVecs = client.hasSlot('memory.embedding')
     ? await client.embed({ texts: [truncateToTokens(cueText, 400)], timeoutMs: 6_000, signal }).catch(() => null)
     : null;
   if (signal?.aborted) return 0;
@@ -835,7 +835,7 @@ export async function runPeriodicRebuttalScan(
   const candidates = rankEvidenceCandidates(cueText, queryVecs, allCandidates, 15);
 
   const parsed = await client.chatJson<{ disputedIds?: string[] }>({
-    tier: 'recognition',
+    slot: 'memory.check',
     messages: [
       {
         role: 'system',
@@ -937,7 +937,7 @@ export async function runReflectionRefine(
     const pairKey = [older.id, newer.id].sort().join('|');
 
     const parsed = await client.chatJson<{ shouldMerge?: boolean; refinedText?: string }>({
-      tier: 'memory',
+      slot: 'memory.synthesis',
       messages: [
         {
           role: 'system',
@@ -1021,7 +1021,7 @@ export async function backfillEmbeddings(
   signal?: AbortSignal,
   maxBatch = 16,
 ): Promise<number> {
-  if (!client.hasEmbedding() || signal?.aborted) return 0;
+  if (!client.hasSlot('memory.embedding') || signal?.aborted) return 0;
 
   type Target = { kind: 'fact' | 'reflection' | 'persona'; text: string; setVec: (v: number[]) => void };
   const missing: Target[] = [];

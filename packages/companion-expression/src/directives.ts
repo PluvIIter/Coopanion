@@ -224,7 +224,7 @@ export class UserDirectivesStore {
       rule?: string;
       keywords?: string[];
     }>({
-      tier: 'recognition',
+      slot: 'expression.analysis',
       messages: [
         {
           role: 'system',

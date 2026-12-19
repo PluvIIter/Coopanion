@@ -7,20 +7,36 @@ export {
 } from './budget.ts';
 
 export {
-  defaultTierSettings,
-  TierSettingsStore,
-  type ChatTierDraftOverride,
-  type ChatTierName,
-  type ChatTierSettings,
-  type CompanionTiersSettings,
-  type EmbeddingTierDraftOverride,
-  type EmbeddingTierSettings,
+  DEFAULT_DECISION_BASE_URL,
+  DEFAULT_DECISION_MODEL,
+  defaultBindings,
+  defaultModelPoolSettings,
+  getModelSlotDecl,
+  isModelSlotId,
+  MODEL_SLOTS,
+  ModelPoolStore,
+  PRIMARY_CHAT_PROFILE_ID,
+  profileSecretEnvKey,
+  sanitizeBaseUrl,
+  type ChatSlotId,
+  type DecisionImageResolution,
+  type DecisionSlotId,
+  type EmbeddingSlotId,
+  type ModelCapability,
+  type ModelPoolPublicView,
+  type ModelPoolSettings,
+  type ModelProfile,
+  type ModelProfilePublicView,
+  type ModelProfileUpsertInput,
+  type ModelSlotDecl,
+  type ModelSlotId,
+  type PluginModelSlotsView,
   type PrimaryChatProviderSnapshot,
+  type PrimaryGeminiCredsSnapshot,
   type ResolvedChatEndpoint,
+  type ResolvedDecisionEndpoint,
   type ResolvedEmbeddingEndpoint,
-  type TierName,
-  type TierPublicView,
-} from './tiers.ts';
+} from './model-pool.ts';
 
 export {
   AuxiliaryModelClient,
@@ -33,10 +49,14 @@ export {
   type ChatCompletionResult,
   type ChatMessage,
   type ConnectivityResult,
+  type DecisionAnswer,
+  type DecisionInputBlock,
+  type DecisionOptions,
+  type DecisionQuestionSpec,
+  type DecisionResult,
   type EmbeddingOptions,
   type PrimaryChatRequest,
   type PrimaryLlmInvoker,
-  type TestConnectivityOptions,
 } from './client.ts';
 
 export {

@@ -69,7 +69,7 @@ function makeFakeClient(): AuxiliaryModelClient {
     chatJson: vi.fn(async () => ({ facts: [] })),
     chatText: vi.fn(async () => ''),
     embed: vi.fn(async () => null),
-    hasEmbedding: vi.fn(() => false),
+    hasSlot: vi.fn(() => false),
   } as unknown as AuxiliaryModelClient;
 }
 
@@ -707,7 +707,7 @@ describe('EnvironmentWorld integration', () => {
       ];
       for (let i = 0; i < 5; i++) engine.tick();
       expect(pushed).toHaveLength(0);
-      expect(engine.watches.listWatches().some((w) => w.id === wOnce.id)).toBe(true);
+      expect(engine.watches.listWatches(Date.parse('2026-12-19T14:01:00')).some((w) => w.id === wOnce.id)).toBe(true);
 
       // Once quiet hours end, closing & reopening eldenring fires and consumes it
       quiet = false;
@@ -721,7 +721,7 @@ describe('EnvironmentWorld integration', () => {
       ];
       for (let i = 0; i < 5; i++) engine.tick();
       expect(pushed).toHaveLength(1);
-      expect(engine.watches.listWatches().some((w) => w.id === wOnce.id)).toBe(false);
+      expect(engine.watches.listWatches(Date.parse('2026-12-19T14:02:00')).some((w) => w.id === wOnce.id)).toBe(false);
 
       // 2. P2-4 / Round-2 P1-1: switching to a sensitive window must NOT fire a user_requested scene_change watch,
       // record a fake "桌面" session, or emit long_focus_ended

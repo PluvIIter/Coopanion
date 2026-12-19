@@ -205,7 +205,7 @@ export async function runWeeklyMemoryIntrospection(
         reason?: string;
       }>;
     }>({
-      tier: 'memory',
+      slot: 'memory.synthesis',
       thinking: true,
       messages: [
         {

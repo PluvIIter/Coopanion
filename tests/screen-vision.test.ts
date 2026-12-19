@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import type { ToolDef, WorldHost } from 'cortico/core/types.ts';
-import { AuxiliaryModelClient, CompanionEnvStore, FileWriteQueue, TierSettingsStore } from 'companion-runtime';
+import { AuxiliaryModelClient, CompanionEnvStore, FileWriteQueue, ModelPoolStore } from 'companion-runtime';
 import { ExpressionGuard } from 'companion-expression';
 import { DesktopContextEngine, type DesktopSensorProvider, type ForegroundWindowInfo } from 'companion-context';
 import { FocusSignalBus, ProactiveEngine } from 'companion-proactive';
@@ -157,7 +157,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     dirs.push(dir);
     const { transport, recorderCalls } = makeTransport();
     const vision = new ScreenVisionController(join(dir, 'vision'), transport);
-    const tiers = new TierSettingsStore(dir);
+    const tiers = new ModelPoolStore(dir);
     const client = new AuxiliaryModelClient({ store: tiers });
 
     const gameWin: ForegroundWindowInfo = {
@@ -431,12 +431,21 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(badEnv.setMany({ TEST_RETRY_KEY: 'secret-1' })).toBe(true);
     await expect(badEnv.flushStrict()).rejects.toThrow();
 
-    // 4. TierSettingsStore preserves mode when patch omits/undefines mode
-    const tiers = new TierSettingsStore(dir, () => ({ available: true, model: 'test-model', kind: 'coo', providerName: 'test' }));
-    tiers.update({ memory: { mode: 'custom', model: 'gpt-4o-mini', baseUrl: 'https://example.com/v1', thinking: true } });
-    tiers.update({ memory: { mode: undefined, thinking: false } });
-    expect(tiers.getSettings().memory.mode).toBe('custom');
-    expect(tiers.getSettings().memory.thinking).toBe(false);
+    // 4. ModelPoolStore preserves existing profile fields when upsert omits optional flags
+    const tiers = new ModelPoolStore(dir, () => ({ available: true, model: 'test-model', kind: 'coo', providerName: 'test' }));
+    const { profile } = tiers.upsertProfile({
+      id: 'fast-chat',
+      name: 'Fast Chat',
+      capability: 'chat',
+      model: 'gpt-4o-mini',
+      baseUrl: 'https://example.com/v1',
+      thinking: true,
+    });
+    tiers.bindSlot('memory.synthesis', profile.id);
+    tiers.upsertProfile({ id: 'fast-chat', capability: 'chat', thinking: false });
+    expect(tiers.getProfile('fast-chat')?.thinking).toBe(false);
+    expect(tiers.getProfile('fast-chat')?.model).toBe('gpt-4o-mini');
+    expect(tiers.getBoundProfileId('memory.synthesis')).toBe('fast-chat');
     await tiers.flush();
 
     // 5. ProactiveEngine canDeliver pre-check + abortPendingDelivery backoff prevent LLM spin loops (real AuxiliaryModelClient, zero `as unknown as`)
@@ -576,7 +585,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     const vision = new ScreenVisionController(join(dir, 'v'), countedTransport);
     vision.updateConfig({ screenVisionEnabled: true });
 
-    const tierStore = new TierSettingsStore(dir);
+    const tierStore = new ModelPoolStore(dir);
     const auxClient = new AuxiliaryModelClient({ store: tierStore });
     const focusBus = new FocusSignalBus();
 

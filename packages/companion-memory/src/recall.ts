@@ -145,7 +145,7 @@ async function computeVectorScores(
   store?: MemoryStore,
 ): Promise<Map<string, number>> {
   const scores = new Map<string, number>();
-  if (!client || !client.hasEmbedding()) return scores;
+  if (!client || !client.hasSlot('memory.embedding')) return scores;
   const withVecs = docs.filter((d) => d.embedding && d.embedding.length > 0);
   if (withVecs.length === 0) return scores;
   const qVecs = await client.embed({ texts: [query], timeoutMs, signal });
@@ -323,7 +323,7 @@ export class PassiveRecallTracker {
     // cancel cleanly without tripping the global breaker or wasting billing on every turn.
     let vecMap = new Map<string, number>();
     const poolHasVecs = pool.some((d) => d.embedding && d.embedding.length > 0);
-    if (maxEmbeddingWaitMs > 0 && poolHasVecs && client?.hasEmbedding() && nowMs >= this.embedPausedUntilMs) {
+    if (maxEmbeddingWaitMs > 0 && poolHasVecs && client?.hasSlot('memory.embedding') && nowMs >= this.embedPausedUntilMs) {
       const ac = new AbortController();
       let timedOut = false;
       const timer = setTimeout(() => {
