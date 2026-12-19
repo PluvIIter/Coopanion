@@ -4,11 +4,15 @@ import { S } from './strings.ts';
 import type { PromptVar } from './view.ts';
 
 /** Names used in a template that cannot be resolved against its reported variables. */
-export function unknownTemplateVars(used: Iterable<string>, declared: readonly PromptVar[]): string[] {
+export function unknownTemplateVars(
+  used: Iterable<string>,
+  declared: readonly PromptVar[],
+  allowAllUnreported = true,
+): string[] {
   const anyValue = declared.some((v) => v.value !== undefined);
   return [...used].filter((name) => {
     const decl = declared.find((v) => v.name === name);
-    return !decl || (anyValue && decl.value === undefined);
+    return !decl || ((!allowAllUnreported || anyValue) && decl.value === undefined);
   });
 }
 

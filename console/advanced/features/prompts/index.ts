@@ -455,7 +455,8 @@ export async function mountPrompts(ctx: FeatureContext): Promise<void> {
     section.updateVariables = () => {
       const used = new Set(references(editor.text(doc.key)).map((r) => r.name));
       for (const [name, chip] of chips) chip.classList.toggle('varchip-unused', !used.has(name));
-      const unknown = unknownTemplateVars(used, doc.vars ?? []);
+      const isOmitted = Boolean(doc.role && !segments.some((s) => s.sourceKey === doc.key));
+      const unknown = unknownTemplateVars(used, doc.vars ?? [], isOmitted);
       warning.textContent = unknown.length ? S.warnUnknownVars(unknown.join(S.listSep)) : '';
     };
     return section;
