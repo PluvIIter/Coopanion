@@ -40,7 +40,6 @@ let createConsoleUi!: (deps: {
 }) => unknown;
 let coopanionBundle!: BundleLike;
 let auxModelsBundle!: BundleLike;
-let memoryBundle!: BundleLike;
 let expressionBundle!: BundleLike;
 let environmentBundle!: BundleLike;
 let proactiveBundle!: BundleLike;
@@ -54,7 +53,6 @@ beforeAll(async () => {
   createConsoleUi = uiMod.createConsoleUi;
   coopanionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/client.ts')).default;
   auxModelsBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/aux-models-client.ts')).default;
-  memoryBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/memory-client.ts')).default;
   expressionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/expression-client.ts')).default;
   environmentBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/environment-client.ts')).default;
   proactiveBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/proactive-client.ts')).default;
@@ -705,8 +703,7 @@ describe('tts-client', () => {
 });
 
 describe('web-search-client and atomic companion panel bundles', () => {
-  it('separates memory, expression, environment, proactive, coopanion (alarms), and aux-models (tiers)', () => {
-    expect(Object.keys(memoryBundle.panels)).toEqual(['memory']);
+  it('separates expression, environment, proactive, coopanion (alarms), and aux-models (tiers)', () => {
     expect(Object.keys(expressionBundle.panels)).toEqual(['expression']);
     expect(Object.keys(environmentBundle.panels)).toEqual(['environment']);
     expect(Object.keys(proactiveBundle.panels)).toEqual(['proactive']);

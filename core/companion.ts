@@ -86,11 +86,6 @@ import {
   type ExpressionWorld,
 } from './plugins/expression-world.ts';
 import {
-  MEMORY_WORLD_ID,
-  memoryWorldDefinition,
-  type MemoryWorld,
-} from './plugins/memory-world.ts';
-import {
   CompanionGuardrails,
   DEFAULT_PRIVACY_MODE,
   DEFAULT_QUIET_END_HOUR,
@@ -511,7 +506,6 @@ export async function main(): Promise<void> {
   let notice: NoticeWorld | null = null;
   let environmentWorld: EnvironmentWorld | null = null;
   let expressionWorld: ExpressionWorld | null = null;
-  let memoryWorld: MemoryWorld | null = null;
   let proactiveWorld: ProactiveWorld | null = null;
   let webdavWorld: WebdavSyncWorld | null = null;
   let requestRestartFn: (() => boolean) | null = null;
@@ -778,7 +772,7 @@ export async function main(): Promise<void> {
         && petSt?.onDesktop === true;
     },
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
-    modelSlots: createModelSlotsBridge(modelPool, ['environment.visualAttach']),
+    modelSlots: createModelSlotsBridge(modelPool, ['context-attach.visual']),
     client: auxClient,
     readRecentDialogue,
     language,
@@ -790,26 +784,8 @@ export async function main(): Promise<void> {
     client: auxClient,
     getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
-    modelSlots: createModelSlotsBridge(modelPool, ['expression.analysis']),
     language,
     onActiveChange: (world) => { expressionWorld = world; },
-  });
-  const MEMORY = memoryWorldDefinition({
-    deployDir,
-    getWorkspaceDir: () => resolvedMemoryDir,
-    client: auxClient,
-    getHabitDigest: (nowMs) => (
-      environmentWorld?.isRunning && (!core || core.isWorldVisible(ENVIRONMENT_WORLD_ID))
-        ? environmentWorld.readDailyHabitDigest(nowMs)
-        : null
-    ),
-    onSnapshotWritten: (msg) => coo?.commitProjection(msg),
-    listGitSnapshots: () => coo?.listGitSnapshots(30) ?? Promise.resolve({ available: false, commits: [], tags: [] }),
-    rollbackGitSnapshot: (rev) => coo?.rollbackGitSnapshot(rev) ?? Promise.resolve({ ok: false, error: '工作区尚未初始化' }),
-    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
-    modelSlots: createModelSlotsBridge(modelPool, ['memory.synthesis', 'memory.check', 'memory.embedding']),
-    language,
-    onActiveChange: (world) => { memoryWorld = world; },
   });
   const PROACTIVE = proactiveWorldDefinition({
     deployDir,
@@ -872,7 +848,6 @@ export async function main(): Promise<void> {
   flushRegistry.register('environment-vision', () => screenVision.flush());
   flushRegistry.register('environment-snapshots', () => screenSnapshots.flush());
   flushRegistry.register('env', () => envStore.flush());
-  flushRegistry.register('memory', () => memoryWorld?.memory.store.flush());
   flushRegistry.register('expression', () => expressionWorld?.expression.flush());
   flushRegistry.register('proactive', () => proactiveWorld?.proactive.flush());
   flushRegistry.register('workspace-git', () => coo?.flushCommits(3_000));
@@ -912,7 +887,7 @@ export async function main(): Promise<void> {
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig & { companion: CompanionAppConfig }> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, AUX_MODELS_WORLD_ID, ENVIRONMENT_WORLD_ID, EXPRESSION_WORLD_ID, MEMORY_WORLD_ID, PROACTIVE_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, AUX_MODELS_WORLD_ID, ENVIRONMENT_WORLD_ID, EXPRESSION_WORLD_ID, PROACTIVE_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],
@@ -1028,20 +1003,6 @@ export async function main(): Promise<void> {
           if (ctx.displayText.trim()) expressionWorld?.onAssistantSpeechDelivered(ctx.displayText);
         },
       });
-      persona.registerHook({
-        id: MEMORY_WORLD_ID,
-        priority: 50,
-        isActive: () => Boolean(memoryWorld?.isRunning && (!core || core.isWorldVisible(MEMORY_WORLD_ID))),
-        onDelivery: (events, inject) => memoryWorld?.handleDelivery(events, inject),
-        onAfterSpeak: (ctx) => {
-          if (ctx.displayText.trim()) memoryWorld?.onAssistantSpeechDelivered(ctx.displayText, ctx.tool, ctx.turnOrigin);
-        },
-        onBatchOrTurnEnd: (complete) => {
-          if (memoryWorld?.isRunning && (!core || core.isWorldVisible(MEMORY_WORLD_ID))) {
-            memoryWorld.onBatchOrTurnEnded(complete);
-          }
-        },
-      });
       coo = persona;
       const primaryLlm: ResponseClient = {
         bind: () => core!.providers.bind(core!.activeProviderEntry().name),
@@ -1079,7 +1040,7 @@ export async function main(): Promise<void> {
     language,
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
   });
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, AUX_MODELS, ENVIRONMENT, EXPRESSION, MEMORY, PROACTIVE, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, AUX_MODELS, ENVIRONMENT, EXPRESSION, PROACTIVE, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -1095,7 +1056,6 @@ export async function main(): Promise<void> {
   ...appWebUiAsset(AUX_MODELS_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'aux-models'), APP_VERSION),
   ...appWebUiAsset(ENVIRONMENT_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'environment'), APP_VERSION),
   ...appWebUiAsset(EXPRESSION_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'expression'), APP_VERSION),
-  ...appWebUiAsset(MEMORY_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'memory'), APP_VERSION),
   ...appWebUiAsset(PROACTIVE_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'proactive'), APP_VERSION),
   ...appWebUiAsset(TTS_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'tts'), APP_VERSION),
   ...appWebUiAsset(WEBDAV_SYNC_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'webdav-sync'), APP_VERSION));
@@ -1123,9 +1083,7 @@ export async function main(): Promise<void> {
   const bot = createBot(loaded, definition, { extensions });
   bus = bot.core.bus;
   core = bot.core;
-  const syncLivePrefix = () => {
-    memoryWorld?.syncRenderedPrefix(bot.core.isWorldVisible(MEMORY_WORLD_ID));
-  };
+  const syncLivePrefix = () => {};
   bot.core.session.onAppend((rec) => {
     if (rec.item.type === 'message' && rec.item.role === 'system') syncLivePrefix();
     const hasExternalEvent = Boolean(rec.context.frame?.events?.length);

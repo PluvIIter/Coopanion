@@ -380,7 +380,7 @@ export const environmentPanel: WebUiPanel = {
     });
     const smartVisualAttachRow = row(t.smartVisualAttachLabel, smartVisualAttachSw.el, t.smartVisualAttachHint);
     const visualAttachSlotRow = createModelSlotRow(ctx, {
-      slot: 'environment.visualAttach',
+      slot: 'context-attach.visual',
       capability: 'decision',
       label: isZh ? '对话附图决策模型' : 'Visual attach model',
       onBound: (next) => { lastSlotsView = next; slotSyncSeq += 1; },

@@ -254,36 +254,37 @@ export function classifyScene(params: ClassifySceneParams): SceneAssessment {
   return build('casual', 'fallback', procName ? `日常使用中（${procName}）` : '日常使用中');
 }
 
-/** Optional lightweight `recognition` LLM classification for unknown desktop apps (cached by caller). */
+/** Optional lightweight Decisions classification for unknown desktop apps (cached by caller). */
 export async function classifyUnknownAppWithAi(
   client: AuxiliaryModelClient,
   info: ForegroundWindowInfo,
   signal?: AbortSignal,
 ): Promise<Exclude<ActivityScene, 'away'> | null> {
   if (!info.processName && !info.title) return null;
-  const parsed = await client.chatJson<{ scene?: string }>({
+  const decided = await client.decide({
     slot: 'proactive.scene',
-    messages: [
+    input: [
       {
-        role: 'system',
-        content: [
-          '你是桌面场景分类器。根据前台进程名、窗口标题和是否全屏，判断用户当前属于哪一类场景：',
-          '- "entertainment_game": 玩游戏、看视频/直播/动漫/电影、听歌放松等娱乐场景',
-          '- "deep_work": 编程、写文档、设计建模、会议通话、严肃学习等需要免打扰的工作场景',
-          '- "casual": 聊天、逛网页、整理文件等普通日常场景',
-          '仅输出 JSON：{"scene":"entertainment_game|deep_work|casual"}',
-        ].join('\n'),
-      },
-      {
-        role: 'user',
-        content: `进程名：${info.processName ?? '未知'}\n窗口标题：${info.title ?? '未知'}\n全屏：${info.fullscreen ? '是' : '否'}`,
+        type: 'text',
+        text: `Process: ${info.processName ?? 'unknown'}\nWindow title: ${info.title ?? 'unknown'}\nFullscreen: ${info.fullscreen ? 'yes' : 'no'}`,
       },
     ],
-    maxCompletionTokens: 256,
-    timeoutMs: 8_000,
+    questions: {
+      scene: {
+        type: 'choice',
+        instructions: 'Classify the user\'s current desktop activity into one scene category.',
+        criteria: {
+          entertainment_game: 'Playing games, watching videos/streams/anime/movies, or relaxing entertainment.',
+          deep_work: 'Coding, writing docs, design/3D modeling, meetings/calls, or focused study.',
+          casual: 'Chatting, browsing general pages, file management, or routine desktop use.',
+        },
+      },
+    },
+    timeoutMs: 6_000,
     signal,
   });
-  const s = parsed?.scene;
+  const ans = decided?.answers.scene;
+  const s = ans?.type === 'choice' ? ans.choice : '';
   if (s === 'entertainment_game' || s === 'deep_work' || s === 'casual') return s;
   return null;
 }

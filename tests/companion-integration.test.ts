@@ -9,7 +9,6 @@ import { ExpressionGuard } from 'companion-expression';
 import { AuxiliaryModelClient, ModelPoolStore } from 'companion-runtime';
 import { CompanionGuardrails } from '../core/guardrails.ts';
 import { ExpressionWorld, wrapResponseClientForSlop } from '../core/plugins/expression-world.ts';
-import { MemoryWorld } from '../core/plugins/memory-world.ts';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
 import { createDesktopSensors } from '../core/desktop-sensors.ts';
 import type { PersonaSpeechContext } from '../core/persona.ts';
@@ -66,12 +65,6 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     expect(invokedPrimary).toBe(3);
 
     const workspaceDir = join(dir, 'custom-memory-dir');
-    const memoryWorld = new MemoryWorld({
-      deployDir: join(dir, 'deploy'),
-      getWorkspaceDir: () => workspaceDir,
-      client,
-      reloadPrefix: async () => {},
-    });
     const expressionWorld = new ExpressionWorld({
       deployDir: join(dir, 'deploy'),
       getWorkspaceDir: () => workspaceDir,
@@ -80,81 +73,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     });
     const guardrails = new CompanionGuardrails({ privacyMode: false, quietStartHour: 23, quietEndHour: 8 });
 
-    await memoryWorld.start({ pushDeferred: () => {} } as never);
     await expressionWorld.start({ pushDeferred: () => {} } as never);
-
-    // Seed pinned + active fact in MemoryWorld
-    await memoryWorld.memory.applyWorkshopAction({ type: 'addPinned', text: '明天上午九点评审会', category: 'plan', lifetimeDays: 3 });
-    memoryWorld.memory.store.getFacts().push({
-      id: 'f_seed_1',
-      text: '对方特别喜欢喝冰美式，但不喜欢香菜',
-      source: 'user',
-      importance: 4,
-      eventTime: '2026-12-10',
-      createdAt: '2026-12-10T10:00:00.000Z',
-      embedding: [1, 0, 0],
-    });
-    memoryWorld.memory.store.saveFacts();
-
-    const envRendered = await renderWorldEnvPrompt(memoryWorld);
-    expect(envRendered.text).toContain('长期记忆');
-    expect(envRendered.text).toContain('manage_memory');
-    expect(envRendered.text).toContain('明天上午九点评审会');
-    const pinId = memoryWorld.memory.store.getPinned()[0]!.id;
-    expect(envRendered.text).toContain(`[${pinId} |`);
-
-    // Main-model `manage_memory` edits/deletes/pins
-    const manageTool = memoryWorld.tools().find((t) => t.name === 'manage_memory')!;
-    expect(manageTool).toBeTruthy();
-    const editRes = await manageTool.handler({ action: 'edit', target: 'pinned', id: pinId, text: '明天上午十点评审会' }, {} as never);
-    expect(typeof editRes === 'string' && editRes.includes(pinId)).toBe(true);
-    expect(memoryWorld.memory.store.getPinned()[0]!.text).toBe('明天上午十点评审会');
-    const missRes = await manageTool.handler({ action: 'delete', target: 'fact', id: 'f_nonexistent' }, {} as never);
-    expect(typeof missRes === 'object' && missRes !== null && 'failed' in missRes && missRes.failed).toBe(true);
-    const delFactRes = await manageTool.handler({ action: 'delete', target: 'fact', id: 'f_seed_1' }, {} as never);
-    expect(typeof delFactRes === 'string').toBe(true);
-    expect(memoryWorld.memory.store.getFacts().some((f) => f.id === 'f_seed_1')).toBe(false);
-    memoryWorld.memory.store.getFacts().push({
-      id: 'f_seed_1',
-      text: '对方特别喜欢喝冰美式，但不喜欢香菜',
-      source: 'user',
-      importance: 4,
-      eventTime: '2026-12-10',
-      createdAt: '2026-12-10T10:00:00.000Z',
-      embedding: [1, 0, 0],
-    });
-    memoryWorld.memory.store.saveFacts();
-    await memoryWorld.memory.applyWorkshopAction({ type: 'editFact', id: 'f_seed_1', text: '对方特别喜欢喝冰美式，坚决不放香菜' });
-    expect(memoryWorld.memory.store.getFacts().find((f) => f.id === 'f_seed_1')?.embedding).toBeUndefined();
-
-    // Native `onDelivery`: ignores dismissed `pet_ask`, records real user turn, injects passive hint ONCE
-    const injected: Array<{ text: string; kind?: string }> = [];
-    const batchEvents: EventEnvelope[] = [
-      {
-        cursor: 10,
-        type: 'desktop-pet.answer',
-        ts: '2026-12-17T10:00:00+08:00',
-        source: 'desktop-pet',
-        origin: 'external',
-        text: '[10:00] [answer] 伙伴关掉了问题',
-        meta: { askId: 'a1', dismissed: true },
-      },
-      {
-        cursor: 11,
-        type: 'desktop-pet.message',
-        ts: '2026-12-17T10:00:01+08:00',
-        source: 'desktop-pet',
-        origin: 'external',
-        text: '[10:00] [typed] 伙伴:中午买了一杯冰美式，差点被放香菜',
-        meta: { text: '中午买了一杯冰美式，差点被放香菜' },
-      },
-    ];
-    await memoryWorld.handleDelivery(batchEvents, (text, kind) => injected.push({ text, kind }));
-    expect(memoryWorld.memory.store.getJournal()).toHaveLength(1);
-    expect(memoryWorld.memory.store.getJournal()[0]!.text).toBe('中午买了一杯冰美式，差点被放香菜');
-    expect(injected).toHaveLength(1);
-    expect(injected[0]!.kind).toBe('memory_hint');
-    expect(injected[0]!.text).toContain('冰美式');
 
     // SlopFilter defaults OFF; when enabled only rewrites assistant items
     expect(expressionWorld.expression.getConfig().slopFilterEnabled).toBe(false);
@@ -223,27 +142,21 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     expect(expressionWorld.validateSpeech('记得喝口水歇会儿呀。', makeSpeechCtx('autonomous'))).toBeNull();
     proactiveWorld.onAssistantSpeechDelivered('记得喝口水歇会儿呀。');
     expressionWorld.onAssistantSpeechDelivered('记得喝口水歇会儿呀。');
-    memoryWorld.onAssistantSpeechDelivered('记得喝口水歇会儿呀。', 'pet_say', 'autonomous');
     proactiveWorld.onBatchOrTurnEnded();
-    memoryWorld.onBatchOrTurnEnded();
     expect(proactiveWorld.proactive.getStatus().unansweredStreak).toBe(1);
     expect(proactiveWorld.proactive.getStatus().recentOutreach).toHaveLength(1);
-    expect(memoryWorld.memory.store.getJournal().at(-1)?.engaged).toBe(false);
-    // ExpressionWorld persisted assistant turn independently of MemoryWorld
     expect(expressionWorld.expression.getRecentAssistantTurns()).toHaveLength(1);
     expect(expressionWorld.expression.getRecentAssistantTurns()[0]!.text).toBe('记得喝口水歇会儿呀。');
 
     await proactiveWorld.stop();
     await expressionWorld.stop();
-    await memoryWorld.stop();
   });
 
-  it('declares envPrompt template vars matching envPromptVars() for MemoryWorld, ExpressionWorld, and ProactiveWorld', async () => {
+  it('declares envPrompt template vars matching envPromptVars() for ExpressionWorld and ProactiveWorld', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-atomic-vars-'));
     dirs.push(dir);
     const tierStore = new ModelPoolStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
     const client = new AuxiliaryModelClient({ store: tierStore, primaryInvoker: async () => ({ text: '', model: '', promptTokens: 0, completionTokens: 0 }) });
-    const memoryWorld = new MemoryWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
     const expressionWorld = new ExpressionWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
     const rawGuardrails: Record<string, unknown> = { privacyMode: false, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 };
     const guardrails = new CompanionGuardrails();
@@ -256,9 +169,6 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
       reloadPrefix: async () => { proactiveReloads += 1; },
     });
 
-    const memDoc = memoryWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
-    expect((memDoc?.vars ?? []).map((v) => v.name)).toEqual(['memory.entries']);
-    expect(memoryWorld.envPromptVars()).toBeNull();
     const expDoc = expressionWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
     expect((expDoc?.vars ?? []).map((v) => v.name)).toEqual([
       'expression.directives',
@@ -327,40 +237,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     expect(proactiveWorld.envPromptVars()).toBeNull();
   });
 
-  it('supports pull-based HabitDigestSource on MemoryWorld and leaves digest unconsumed when memory is disabled', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'companion-habit-pull-'));
-    dirs.push(dir);
-    const tierStore = new ModelPoolStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
-    const client = new AuxiliaryModelClient({ store: tierStore, primaryInvoker: async () => ({ text: '', model: '', promptTokens: 0, completionTokens: 0 }) });
-
-    let consumed = 0;
-    const memoryWorld = new MemoryWorld({
-      deployDir: dir,
-      getWorkspaceDir: () => join(dir, 'ws'),
-      client,
-      getHabitDigest: () => ({
-        dateKey: '2026-12-18',
-        summary: '[2026-12-18 桌面行为摘要] 专注 60 分钟',
-        markConsumed: () => { consumed += 1; },
-      }),
-      reloadPrefix: async () => {},
-    });
-    await memoryWorld.start({ pushDeferred: () => {} } as never);
-
-    // Disabled memory must NOT consume the pending digest
-    memoryWorld.memory.store.setConfig({ enabled: false });
-    expect(memoryWorld.maybePullHabitDigest()).toBe(false);
-    expect(consumed).toBe(0);
-
-    // Re-enabled memory ingests and consumes cleanly
-    memoryWorld.memory.store.setConfig({ enabled: true });
-    expect(memoryWorld.maybePullHabitDigest()).toBe(true);
-    expect(consumed).toBe(1);
-    expect(memoryWorld.memory.store.getJournal().some((r) => r.source === 'desktop-context.habit:2026-12-18')).toBe(true);
-    await memoryWorld.stop();
-  });
-
-  it('handles touch+proactive collision as mixed user turn, reloads prefix on partial gitRollback, and respects SlopFilter visibility', async () => {
+  it('handles touch+proactive collision as mixed user turn and respects SlopFilter visibility', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-atomic-reg-'));
     dirs.push(dir);
     const tierStore = new ModelPoolStore(dir, () => ({ available: true, model: 'm', kind: 'openai', providerName: 'openai' }));
@@ -368,38 +245,16 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
       store: tierStore,
       primaryInvoker: async () => ({ text: '你好呀，摸摸头！', model: 'm', promptTokens: 10, completionTokens: 5 }),
     });
-    let reloadCount = 0;
-    const memoryWorld = new MemoryWorld({
-      deployDir: join(dir, 'deploy'),
-      getWorkspaceDir: () => join(dir, 'workspace'),
-      client,
-      reloadPrefix: async () => { reloadCount += 1; },
-      rollbackGitSnapshot: async () => ({ ok: true, hash: 'abc1234' }),
-    });
     const expressionWorld = new ExpressionWorld({
       deployDir: join(dir, 'deploy'),
       getWorkspaceDir: () => join(dir, 'workspace'),
       client,
-      reloadPrefix: async () => { reloadCount += 1; },
+      reloadPrefix: async () => {},
     });
     const guardrails = new CompanionGuardrails();
 
-    const preSnap = await memoryWorld.webUi('en').invoke!('memory', 'snapshot', []) as { worldRunning?: boolean };
-    expect(preSnap.worldRunning).toBe(false);
-    expect(memoryWorld.webUi('en').label).toBe('Long-Term Memory');
     expect(expressionWorld.webUi('en').label).toBe('Expression Guard');
-
-    await memoryWorld.start({ pushDeferred: () => {} } as never);
     await expressionWorld.start({ pushDeferred: () => {} } as never);
-
-    const liveSnap = await memoryWorld.webUi('zh').invoke!('memory', 'snapshot', []) as { worldRunning?: boolean };
-    expect(liveSnap.worldRunning).toBe(true);
-
-    mkdirSync(join(dir, 'workspace', '.companion-state'), { recursive: true });
-    writeFileSync(join(dir, 'workspace', '.companion-state', 'memory-state.json'), '{broken-json', 'utf8');
-    const rb = await memoryWorld.webUi('zh').invoke!('memory', 'gitRollback', ['HEAD~1']) as { ok: boolean };
-    expect(rb.ok).toBe(false);
-    expect(reloadCount).toBeGreaterThanOrEqual(1);
 
     const proactiveWorld = new ProactiveWorld({
       deployDir: join(dir, 'deploy'),
@@ -418,13 +273,9 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
       { cursor: 2, type: 'desktop-pet.touch', ts: '2026-12-17T10:00:01+08:00', source: 'desktop-pet', origin: 'external' as const, text: '[10:00] [touch] poked' },
     ];
     await proactiveWorld.handleDelivery(mixedBatch, () => {});
-    await memoryWorld.handleDelivery(mixedBatch, () => {});
     expect(proactiveWorld.validateProactiveSpeech('你好呀，摸摸头！')).toBeNull();
     proactiveWorld.onAssistantSpeechDelivered('你好呀，摸摸头！');
-    memoryWorld.onAssistantSpeechDelivered('你好呀，摸摸头！', 'pet_say', 'user');
-    expect(memoryWorld.memory.store.getJournal().at(-1)?.engaged).toBe(true);
     proactiveWorld.onBatchOrTurnEnded();
-    memoryWorld.onBatchOrTurnEnded(false);
     await proactiveWorld.stop();
 
     expressionWorld.expression.updateConfig({ slopFilterEnabled: true });
@@ -452,7 +303,6 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     expect(JSON.parse((seenCtx![1]!.item as { arguments: string }).arguments).script).not.toContain('嘴角轻轻勾起一丝笑意');
 
     await expressionWorld.stop();
-    await memoryWorld.stop();
   });
 
   it('updates ProactiveWorld lastTick and nextTickInMs on 60s ticks and ignores stale ticks across stop/start', async () => {
@@ -506,55 +356,6 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     } finally {
       vi.useRealTimers();
     }
-  });
-
-  it('guards maybePullHabitDigest against empty/loadBlocked writes and marks duplicate dateKey consumed (P1-2)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'companion-habit-p1-'));
-    dirs.push(dir);
-    const tierStore = new ModelPoolStore(dir);
-    const client = new AuxiliaryModelClient({ store: tierStore });
-
-    // Empty summary must NOT consume
-    let consumed = 0;
-    let summary = '   ';
-    const w1 = new MemoryWorld({
-      deployDir: join(dir, 'd1'),
-      getWorkspaceDir: () => null,
-      client,
-      getHabitDigest: () => ({ dateKey: '2026-12-18', summary, markConsumed: () => { consumed += 1; } }),
-      reloadPrefix: async () => {},
-    });
-    await w1.start({ pushDeferred: () => {} } as never);
-    expect(w1.maybePullHabitDigest()).toBe(false);
-    expect(consumed).toBe(0);
-
-    // Valid summary ingests once and consumes
-    summary = '[2026-12-18 桌面行为摘要] 专注 30 分钟';
-    expect(w1.maybePullHabitDigest()).toBe(true);
-    expect(consumed).toBe(1);
-
-    // Duplicate dateKey already present in journal marks consumed cleanly without re-inserting
-    expect(w1.maybePullHabitDigest()).toBe(false);
-    expect(consumed).toBe(2);
-    await w1.stop();
-
-    // journal.ndjson readError (loadBlocked) must NOT consume
-    const d2 = join(dir, 'd2');
-    const memDir2 = join(d2, 'memory-engine');
-    const { mkdirSync } = await import('node:fs');
-    mkdirSync(join(memDir2, 'journal.ndjson'), { recursive: true });
-    let consumed2 = 0;
-    const w2 = new MemoryWorld({
-      deployDir: d2,
-      getWorkspaceDir: () => null,
-      client,
-      getHabitDigest: () => ({ dateKey: '2026-12-18', summary, markConsumed: () => { consumed2 += 1; } }),
-      reloadPrefix: async () => {},
-    });
-    await w2.start({ pushDeferred: () => {} } as never);
-    expect(w2.maybePullHabitDigest()).toBe(false);
-    expect(consumed2).toBe(0);
-    await w2.stop();
   });
 
   it('re-checks ProactiveWorld guardrails in deferred render() and post-await capture (P1-3)', async () => {

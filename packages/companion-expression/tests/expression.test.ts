@@ -77,32 +77,25 @@ describe('companion-expression anti-slop & persona protection', () => {
 
   it('extracts user directives, enforces zero-leak hard gate, and runs weekly behavior review', async () => {
     const dir = makeDir();
-    const tierStore = new ModelPoolStore(dir);
-    tierStore.upsertProfile({ id: 'expr-chat', capability: 'chat', baseUrl: 'https://mock.test/v1', model: 'm', apiKey: 'k' });
-    tierStore.bindSlot('expression.analysis', 'expr-chat');
-
-    const fakeFetch = (async (_url: string | URL | Request, init?: RequestInit) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ role: string; content: string }> };
-      const sys = body.messages?.[0]?.content ?? '';
-      let reply = '{}';
-      if (sys.includes('沟通禁令')) {
-        reply = JSON.stringify({ hasDirective: true, rule: '不要再提加班和 KPI', keywords: ['加班', 'KPI'] });
-      } else if (sys.includes('去 AI 味质检员')) {
-        reply = JSON.stringify({
-          reminders: [
-            { text: '回复太长像写工作报告，收回到一两句口语', evidenceQuotes: ['我们需要注意', '综上所述', '总结如下'] },
-            { text: '编造的不存在习惯（应被代码侧过滤）', evidenceQuotes: ['完全没出现过的词'] },
-          ],
-        });
-      }
-      return new Response(JSON.stringify({
-        model: 'm',
-        choices: [{ message: { content: reply } }],
-        usage: { prompt_tokens: 20, completion_tokens: 20 },
-      }), { status: 200 });
-    }) as typeof fetch;
-
-    const client = new AuxiliaryModelClient({ store: tierStore, fetchImpl: fakeFetch });
+    const tierStore = new ModelPoolStore(dir, () => ({ available: true, model: 'm', providerName: 'main', kind: 'coo' }));
+    const client = new AuxiliaryModelClient({
+      store: tierStore,
+      primaryInvoker: async (req) => {
+        const sys = req.messages[0]?.content ?? '';
+        let reply = '{}';
+        if (sys.includes('沟通禁令')) {
+          reply = JSON.stringify({ hasDirective: true, rule: '不要再提加班和 KPI', keywords: ['加班', 'KPI'] });
+        } else if (sys.includes('去 AI 味质检员')) {
+          reply = JSON.stringify({
+            reminders: [
+              { text: '回复太长像写工作报告，收回到一两句口语', evidenceQuotes: ['我们需要注意', '综上所述', '总结如下'] },
+              { text: '编造的不存在习惯（应被代码侧过滤）', evidenceQuotes: ['完全没出现过的词'] },
+            ],
+          });
+        }
+        return { text: reply, model: 'm', promptTokens: 20, completionTokens: 20 };
+      },
+    });
     const guard = new ExpressionGuard(dir);
 
     const extracted = await guard.observeUserMessage('以后别再提加班和 KPI 了，烦死了', client);
@@ -200,12 +193,10 @@ describe('companion-expression anti-slop & persona protection', () => {
   it('does not advance habitual updatedAt when LLM verdict classification fails (preserves retry)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-expr-r3-'));
     dirs.push(dir);
-    const tierStore = new ModelPoolStore(dir);
-    tierStore.upsertProfile({ id: 'expr-fail', capability: 'chat', baseUrl: 'https://fail.mock/v1', model: 'm', apiKey: 'k' });
-    tierStore.bindSlot('expression.analysis', 'expr-fail');
+    const tierStore = new ModelPoolStore(dir, () => ({ available: true, model: 'm', providerName: 'main', kind: 'coo' }));
     const failingClient = new AuxiliaryModelClient({
       store: tierStore,
-      fetchImpl: (async () => new Response('upstream 500', { status: 500 })) as unknown as typeof fetch,
+      primaryInvoker: async () => { throw new Error('upstream 500'); },
     });
     const guard = new ExpressionGuard(join(dir, 'expr'));
     const messages = [
@@ -290,14 +281,15 @@ describe('companion-expression anti-slop & persona protection', () => {
     expect(verifyBehaviorEvidence(['综上所述我建议...', '综上所述请检查...'], ['综上所述'])).toBe(2);
 
     // 6. HabitualPhraseStore treats empty `{ verdicts: {} }` as failure (does not advance updatedAt)
-    const tierStore = new ModelPoolStore(dir);
-    tierStore.upsertProfile({ id: 'expr-empty', capability: 'chat', baseUrl: 'https://empty.mock/v1', model: 'm', apiKey: 'k' });
-    tierStore.bindSlot('expression.analysis', 'expr-empty');
+    const tierStore = new ModelPoolStore(dir, () => ({ available: true, model: 'm', providerName: 'main', kind: 'coo' }));
     const emptyClient = new AuxiliaryModelClient({
       store: tierStore,
-      fetchImpl: (async () => new Response(JSON.stringify({
-        choices: [{ message: { content: JSON.stringify({ verdicts: {} }) } }],
-      }), { status: 200 })) as typeof fetch,
+      primaryInvoker: async () => ({
+        text: JSON.stringify({ verdicts: {} }),
+        model: 'm',
+        promptTokens: 5,
+        completionTokens: 5,
+      }),
     });
     const habGuard = new ExpressionGuard(join(dir, 'hab-empty'));
     await habGuard.habitual.recompute([

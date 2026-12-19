@@ -193,16 +193,9 @@ export function createModelSlotRow(
     el.hidden = false;
     hydrating = true;
     try {
-      const options: Array<{ value: string; label: string }> = [];
-      if (opts.capability === 'chat') {
-        const pLabel = opts.primaryOptionLabel
-          ?? (isZh
-            ? `跟随主模型${view.primary.model ? `（${view.primary.model}）` : ''}`
-            : `Follow primary${view.primary.model ? ` (${view.primary.model})` : ''}`);
-        options.push({ value: 'primary', label: pLabel });
-      } else {
-        options.push({ value: '__none__', label: opts.noneOptionLabel ?? (isZh ? '不使用（关闭）' : 'None (off)') });
-      }
+      const options: Array<{ value: string; label: string }> = [
+        { value: '__none__', label: opts.noneOptionLabel ?? (isZh ? '不使用（关闭）' : 'None (off)') },
+      ];
       for (const p of view.profiles) {
         if (p.capability !== opts.capability || !p.enabled) continue;
         options.push({ value: p.id, label: p.name === p.model ? p.model : `${p.name}（${p.model}）` });
@@ -215,10 +208,8 @@ export function createModelSlotRow(
         select.append(o);
       }
       const bound = view.bindings[opts.slot];
-      const targetVal = opts.capability === 'chat' ? (bound || 'primary') : (bound || '__none__');
-      select.value = options.some((o) => o.value === targetVal)
-        ? targetVal
-        : (opts.capability === 'chat' ? 'primary' : '__none__');
+      const targetVal = bound || '__none__';
+      select.value = options.some((o) => o.value === targetVal) ? targetVal : '__none__';
     } finally {
       hydrating = false;
     }

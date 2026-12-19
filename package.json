@@ -30,7 +30,6 @@
   "dependencies": {
     "companion-context": "workspace:*",
     "companion-expression": "workspace:*",
-    "companion-memory": "workspace:*",
     "companion-proactive": "workspace:*",
     "companion-runtime": "workspace:*",
     "cortico-provider-coo": "workspace:*",

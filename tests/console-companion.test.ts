@@ -2,13 +2,11 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Language } from 'cortico/core/language.ts';
 import type { WebUiPanelContext, WebUiStreamHandle } from 'cortico/web/shared/client-panel.ts';
-import type { MemoryWorkshopSnapshot } from 'companion-memory';
 import type { ExpressionSnapshot } from 'companion-expression';
 import { defaultBindings, MODEL_SLOTS, type ModelPoolPublicView } from 'companion-runtime';
 import { Lifecycle } from '../console/base/lifecycle.ts';
 import { unknownTemplateVars } from '../console/advanced/features/prompts/variables.ts';
 import { createConsoleUi } from '../console/base/ui/index.ts';
-import memoryBundle from '../core/webui/memory-client.ts';
 import expressionBundle from '../core/webui/expression-client.ts';
 import proactiveBundle from '../core/webui/proactive-client.ts';
 import coopanionBundle from '../core/webui/client.ts';
@@ -66,37 +64,6 @@ function makeProactiveStatus(overrides: Partial<ProactiveStatusView> = {}): Proa
   };
 }
 
-function makeMemorySnapshot(worldRunning = true): MemoryWorkshopSnapshot & { worldRunning: boolean } {
-  return {
-    config: {
-      enabled: true,
-      powerfulMemory: true,
-      passiveTurnRecall: true,
-      extractEveryUserTurns: 4,
-      synthesisMinFacts: 5,
-      passiveCooldownTurns: 3,
-    },
-    stats: {
-      journalCount: 10,
-      activeFacts: 2,
-      archivedFacts: 1,
-      livePinned: 0,
-      activeReflections: 0,
-      activePersona: 0,
-      openContradictions: 0,
-      lastSynthesisAt: null,
-      lastRebuttalScanAt: null,
-      lastIntrospectionAt: null,
-    },
-    pinned: [],
-    persona: [],
-    reflections: [],
-    facts: [],
-    contradictions: [],
-    worldRunning,
-  };
-}
-
 function makeExpressionSnapshot(worldRunning = true): ExpressionSnapshot & { worldRunning: boolean } {
   return {
     config: {
@@ -125,18 +92,19 @@ function makeTierView(overrides: Partial<ModelPoolPublicView> = {}): ModelPoolPu
     primaryThinking: false,
     profiles: [
       {
-        id: 'old-chat',
-        name: 'Old Chat',
-        capability: 'chat',
+        id: 'old-dec',
+        name: 'Old Dec',
+        capability: 'decision',
         enabled: true,
-        baseUrl: 'https://old.example.com/v1',
-        model: 'old-model',
-        thinking: false,
+        baseUrl: 'https://old.example.com/v1beta',
+        model: 'old-dec-model',
+        imageResolution: 'low',
+        reusePrimaryGeminiKey: false,
         hasApiKey: false,
-        usedBy: ['memory.synthesis'],
+        usedBy: ['proactive.watch'],
       },
     ],
-    bindings: { ...defaultBindings(), 'memory.synthesis': 'old-chat' },
+    bindings: { ...defaultBindings(), 'proactive.watch': 'old-dec' },
     slots: MODEL_SLOTS,
     ...overrides,
   };
@@ -225,9 +193,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('memory, expression, proactive, coopanion, and aux-models panel bundles', () => {
+describe('expression, proactive, coopanion, and aux-models panel bundles', () => {
   it('keeps each atomic World panel bundle separate', () => {
-    expect(Object.keys(memoryBundle.panels).sort()).toEqual(['memory']);
     expect(Object.keys(expressionBundle.panels).sort()).toEqual(['expression']);
     expect(Object.keys(proactiveBundle.panels).sort()).toEqual(['proactive']);
     expect(Object.keys(coopanionBundle.panels).sort()).toEqual(['alarms']);
@@ -870,21 +837,22 @@ describe('proactive panel', () => {
 });
 
 describe('tiers panel', () => {
-  it('renders model pool profiles with reverse refs, ignores stale poll after upsert, and tracks dirty leaveGuard', async () => {
+  it('renders decision model pool profiles with reverse refs, ignores stale poll after upsert, and tracks dirty leaveGuard', async () => {
     let getCount = 0;
     let resolveStaleSync!: (v: ModelPoolPublicView) => void;
     const savedView = makeTierView({
       profiles: [
         {
-          id: 'old-chat',
-          name: 'Old Chat',
-          capability: 'chat',
+          id: 'old-dec',
+          name: 'Old Dec',
+          capability: 'decision',
           enabled: true,
-          baseUrl: 'https://new.example.com/v1',
-          model: 'new-model',
-          thinking: false,
+          baseUrl: 'https://new.example.com/v1beta',
+          model: 'new-dec-model',
+          imageResolution: 'low',
+          reusePrimaryGeminiKey: false,
           hasApiKey: false,
-          usedBy: ['memory.synthesis'],
+          usedBy: ['proactive.watch'],
         },
       ],
     });
@@ -904,33 +872,33 @@ describe('tiers panel', () => {
     auxModelsBundle.panels.tiers!.mount(ctx);
 
     await vi.waitFor(() => {
-      expect(root.textContent).toContain('old-model');
+      expect(root.textContent).toContain('old-dec-model');
     });
-    expect(root.textContent).toContain(t.usedByLabel(t.slotNames['memory.synthesis']));
+    expect(root.textContent).toContain(t.usedByLabel(t.slotNames['proactive.watch']));
 
-    const chatSheet = root.querySelectorAll('.sheet')[1]!;
-    const editBtn = [...chatSheet.querySelectorAll('button')].find((b) => b.textContent === t.editBtn)!;
+    const decSheet = root.querySelectorAll('.sheet')[1]!;
+    const editBtn = [...decSheet.querySelectorAll('button')].find((b) => b.textContent === t.editBtn)!;
     editBtn.click();
 
-    const inputs = chatSheet.querySelectorAll<HTMLInputElement>('input:not([type="checkbox"])');
+    const inputs = decSheet.querySelectorAll<HTMLInputElement>('input:not([type="checkbox"])');
     const urlInput = inputs[1]!;
     const modelInput = inputs[2]!;
-    expect(urlInput.value).toBe('https://old.example.com/v1');
-    expect(modelInput.value).toBe('old-model');
+    expect(urlInput.value).toBe('https://old.example.com/v1beta');
+    expect(modelInput.value).toBe('old-dec-model');
 
-    urlInput.value = 'https://new.example.com/v1';
+    urlInput.value = 'https://new.example.com/v1beta';
     urlInput.dispatchEvent(new Event('input'));
-    modelInput.value = 'new-model';
+    modelInput.value = 'new-dec-model';
     modelInput.dispatchEvent(new Event('input'));
     expect([...guards].map((g) => g()).filter(Boolean)).toEqual([t.unsavedLeave]);
 
     vi.advanceTimersByTime(15_000);
     expect(getCount).toBe(2);
 
-    const saveBtn = [...chatSheet.querySelectorAll('button')].find((b) => b.textContent === t.saveBtn)!;
+    const saveBtn = [...decSheet.querySelectorAll('button')].find((b) => b.textContent === t.saveBtn)!;
     saveBtn.click();
     await vi.waitFor(() => {
-      expect(root.textContent).toContain('new-model');
+      expect(root.textContent).toContain('new-dec-model');
     });
     expect([...guards].map((g) => g()).filter(Boolean)).toEqual([]);
 
@@ -938,47 +906,12 @@ describe('tiers panel', () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(root.textContent).toContain('new-model');
-    expect(root.textContent).not.toContain('old-model');
+    expect(root.textContent).toContain('new-dec-model');
+    expect(root.textContent).not.toContain('old-dec-model');
   });
 });
 
-describe('memory and expression panels', () => {
-  it.each(['zh', 'en', 'ja'] as const)('memory panel renders cleanly in %s and respects worldRunning: false', async (lang) => {
-    const invoked: string[] = [];
-    const { ctx, root, lifecycle } = createPanelContext('memory', async (method) => {
-      invoked.push(method);
-      if (method === 'snapshot') return makeMemorySnapshot(false);
-      if (method === 'gitHistory') {
-        return {
-          available: true,
-          tags: [],
-          commits: [{ hash: 'abc1234', fullHash: 'abc1234567', author: 'Coo', date: '2026-12-01T10:00:00Z', message: 'snapshot 1' }],
-        };
-      }
-      return {};
-    }, lang);
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText(lang);
-    memoryBundle.panels.memory!.mount(ctx);
-
-    await vi.waitFor(() => {
-      expect(root.querySelector('.pill')?.textContent).toBe(t.worldDeactivated);
-    });
-    expect(root.textContent).toContain(t.memTitle);
-    const banner = root.querySelector<HTMLElement>('[data-companion-deactivated="true"]')!;
-    expect(banner.hidden).toBe(false);
-    expect(root.querySelectorAll('.pill.on').length).toBe(0);
-
-    // Open Git Snapshots drawer via ctx.ui.drawer + ctx.invoke('gitHistory')
-    const snapBtn = [...root.querySelectorAll('button')].find((b) => b.textContent === t.snapshotsBtn)!;
-    snapBtn.click();
-    await vi.waitFor(() => {
-      expect(document.body.textContent).toContain('snapshot 1');
-    });
-    expect(invoked).toContain('gitHistory');
-  });
+describe('expression panel', () => {
 
   it.each(['zh', 'en', 'ja'] as const)('expression panel renders cleanly in %s and respects worldRunning: false', async (lang) => {
     const { ctx, root, lifecycle } = createPanelContext('expression', async (method) => {
@@ -1018,9 +951,7 @@ describe('11-language i18n sanity', () => {
       }
       expect(comp.snapshotsBtn.trim().length, `snapshotsBtn missing for ${lang}`).toBeGreaterThan(0);
       expect(tiers.title.trim().length, `tiers title missing for ${lang}`).toBeGreaterThan(0);
-      expect(tiers.memoryTitle.trim().length, `tiers memoryTitle missing for ${lang}`).toBeGreaterThan(0);
-      expect(tiers.recognitionTitle.trim().length, `tiers recognitionTitle missing for ${lang}`).toBeGreaterThan(0);
-      expect(tiers.embTitle.trim().length, `tiers embTitle missing for ${lang}`).toBeGreaterThan(0);
+      expect(tiers.capDecisionTitle.trim().length, `tiers capDecisionTitle missing for ${lang}`).toBeGreaterThan(0);
     }
   });
 });

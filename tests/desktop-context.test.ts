@@ -17,7 +17,6 @@ import {
   DESKTOP_WATCH_EVENT_TYPE,
   EnvironmentWorld,
 } from '../core/plugins/environment-world.ts';
-import { MemoryWorld } from '../core/plugins/memory-world.ts';
 import { ScreenVisionController, type ScreenVisionTransport } from '../core/screen-vision.ts';
 import { ScreenSnapshotArchive } from '../core/screen-snapshot-archive.ts';
 
@@ -381,81 +380,6 @@ describe('EnvironmentWorld integration', () => {
       expect(injected).toHaveLength(0);
     } finally {
       await world.stop();
-    }
-  });
-
-  it('pulls yesterday habit digest from EnvironmentWorld into MemoryWorld once without inflating pendingUserTurns', async () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    const nowMs = Date.parse('2026-12-19T10:00:00');
-    const yesterdayKey = localDateKey(nowMs - 24 * 3600_000);
-    const contextDir = join(dir, 'context');
-    mkdirSync(contextDir, { recursive: true });
-    writeFileSync(join(contextDir, 'daily_stats.json'), JSON.stringify({
-      version: 1,
-      lastDigestDate: null,
-      days: {
-        [yesterdayKey]: {
-          dateKey: yesterdayKey,
-          totalTrackedSec: 3600,
-          sceneSec: { deep_work: 2400, entertainment_game: 600, casual: 600, away: 0 },
-          hourlyActiveMin: new Array<number>(24).fill(0).map((_, h) => (h === 14 ? 40 : 0)),
-          apps: {
-            'code.exe': { appLabel: 'code', processName: 'code.exe', scene: 'deep_work', durationSec: 2400, sessions: 3 },
-          },
-          firstActiveAt: nowMs - 24 * 3600_000 - 3600_000,
-          lastActiveAt: nowMs - 24 * 3600_000,
-        },
-      },
-    }), 'utf8');
-
-    const { guardrails } = makeTestGuardrails();
-    const sensors = makeFakeSensors({ fg: { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' } });
-    const engine = new DesktopContextEngine({
-      dir: contextDir,
-      sensors,
-      isPrivacyMode: () => guardrails.isPrivacyMode(),
-      now: () => nowMs,
-    });
-    const vision = new ScreenVisionController(join(dir, 'vision'), {
-      captureScreenshot: async () => ({ ok: false }),
-      configureRecorder: () => {},
-      captureClip: async () => ({ ok: false }),
-      dispose: () => {},
-    });
-    const envWorld = new EnvironmentWorld({
-      engine,
-      vision,
-      sensors,
-      guardrails,
-      reloadPrefix: async () => {},
-    });
-    const memWorld = new MemoryWorld({
-      deployDir: dir,
-      getWorkspaceDir: () => null,
-      client: makeFakeClient(),
-      getHabitDigest: (ms) => envWorld.readDailyHabitDigest(ms),
-      reloadPrefix: async () => {},
-    });
-    const { host } = makeFakeHost();
-    await envWorld.start(host);
-    await memWorld.start(host);
-    try {
-      const beforePending = memWorld.memory.store.getCursors().pendingUserTurns;
-      expect(memWorld.maybePullHabitDigest(nowMs)).toBe(true);
-      expect(memWorld.memory.store.getCursors().pendingUserTurns).toBe(beforePending);
-      const journal = memWorld.memory.store.getJournal();
-      const digestRow = journal.find((r) => r.source === `desktop-context.habit:${yesterdayKey}`);
-      expect(digestRow).toBeDefined();
-      expect(digestRow!.engaged).toBe(true);
-      expect(digestRow!.text).toContain('桌面行为摘要');
-      expect(digestRow!.text).toContain('专注 40 分钟');
-
-      // Second call is idempotent
-      expect(memWorld.maybePullHabitDigest(nowMs)).toBe(false);
-    } finally {
-      await memWorld.stop();
-      await envWorld.stop();
     }
   });
 
@@ -1763,7 +1687,7 @@ describe('EnvironmentWorld integration', () => {
     let flipPrivacyDuringDecide = false;
     const seenPromptTexts: string[] = [];
     const fakeClient = {
-      hasSlot: (slot: string) => slot === 'environment.visualAttach',
+      hasSlot: (slot: string) => slot === 'context-attach.visual',
       decide: vi.fn(async (opts: { input: Array<{ type: string; text?: string }> }) => {
         seenPromptTexts.push(opts.input.map((b) => b.text ?? '').join('\n'));
         if (flipPrivacyDuringDecide) gCfg.privacyMode = true;

@@ -1,14 +1,13 @@
 /**
- * `tiers` panel of `world:aux-models`: Unified Model Pool.
+ * `tiers` panel of `world:aux-models`: Decision Model Pool.
  *
- * Manages named connection profiles across `chat`, `decision`, and `embedding`,
- * shows live reverse references (`usedBy`) per profile, and tests connectivity
- * for saved or draft profiles.
+ * Manages named Gemini Decisions API connection profiles, shows live reverse
+ * references (`usedBy`) per profile, and tests connectivity for primary or
+ * saved/draft decision profiles.
  */
 import type {
   ConnectivityResult,
   DecisionImageResolution,
-  ModelCapability,
   ModelPoolPublicView,
   ModelProfilePublicView,
   ModelProfileUpsertInput,
@@ -48,7 +47,6 @@ export const tiersPanel: WebUiPanel = {
     let syncSeq = 0;
     let mutationSeq = 0;
     let inFlightOps = 0;
-    let editingCap: ModelCapability | null = null;
     let editingProfileId: string | null = null;
     let formDirty = false;
     let formGen = 0;
@@ -102,11 +100,8 @@ export const tiersPanel: WebUiPanel = {
       }
     };
 
-    const formatProbe = (cap: ModelCapability, res: ConnectivityResult): { ok: boolean; text: string } => {
+    const formatProbe = (res: ConnectivityResult): { ok: boolean; text: string } => {
       if (!res.ok) return { ok: false, text: t.testFailed(res.error || t.unknownError) };
-      if (cap === 'embedding') {
-        return { ok: true, text: t.testEmbOk(res.latencyMs, res.dimensions ?? '?', Boolean(res.dimensionsMismatch)) };
-      }
       return { ok: true, text: t.testOk(res.latencyMs, res.model) };
     };
 
@@ -114,67 +109,47 @@ export const tiersPanel: WebUiPanel = {
       target: string | ModelProfileUpsertInput,
       msgEl: HTMLElement,
       lockEls: Array<{ disabled: boolean }>,
-      cap: ModelCapability = 'chat',
       cacheKey?: string,
     ) => {
       msgEl.classList.remove('bad');
       msgEl.textContent = t.testing;
       try {
-        const res = await runLocked(ui, lockEls, () =>
-          ctx.invoke<ConnectivityResult>('testProfile', [target]),
-        );
+        const res = await runLocked(ui, lockEls, () => ctx.invoke<ConnectivityResult>('testProfile', [target]));
         if (signal.aborted) return;
-        const formatted = formatProbe(cap, res);
+        const formatted = formatProbe(res);
+        if (cacheKey) probeResults.set(cacheKey, formatted);
         msgEl.classList.toggle('bad', !formatted.ok);
         msgEl.textContent = formatted.text;
-        if (cacheKey) probeResults.set(cacheKey, formatted);
       } catch (e) {
-        if (!signal.aborted) {
-          const text = t.testFailed(errText(e));
-          msgEl.classList.add('bad');
-          msgEl.textContent = text;
-          if (cacheKey) probeResults.set(cacheKey, { ok: false, text });
-        }
+        if (signal.aborted) return;
+        const text = t.testFailed(errText(e));
+        if (cacheKey) probeResults.set(cacheKey, { ok: false, text });
+        msgEl.classList.add('bad');
+        msgEl.textContent = text;
       }
     };
 
-    /* ---------- 2. Capability Sections ---------- */
-    const sections: Record<ModelCapability, {
-      sheet: ReturnType<typeof ui.sheet>;
-      listEl: HTMLElement;
-      formHost: HTMLElement;
-      addBtn: HTMLButtonElement;
-    }> = {
-      chat: makeCapSection('chat', t.capChatTitle, t.capChatDesc),
-      decision: makeCapSection('decision', t.capDecisionTitle, t.capDecisionDesc),
-      embedding: makeCapSection('embedding', t.capEmbeddingTitle, t.capEmbeddingDesc),
-    };
-
-    function makeCapSection(cap: ModelCapability, title: string, desc: string) {
-      const sheet = ui.sheet({ title, desc });
-      const listEl = ui.h('div', 'companion-card-list');
-      const formHost = ui.h('div');
-      const addBtn = outlineButton(ui, `+ ${t.addProfileBtn}`, () => openForm(cap, null));
-      const bar = ui.rowbar();
-      bar.style.marginBottom = '0';
-      bar.append(addBtn);
-      sheet.body.append(listEl, formHost, bar);
-      return { sheet, listEl, formHost, addBtn };
-    }
+    /* ---------- 2. Decision Profile Pool ---------- */
+    const decisionSheet = ui.sheet({ title: t.capDecisionTitle, desc: t.capDecisionDesc });
+    const listEl = ui.h('div', 'companion-card-list');
+    const formHost = ui.h('div');
+    const addBtn = outlineButton(ui, `+ ${t.addProfileBtn}`, () => openForm(null));
+    const addBar = ui.rowbar();
+    addBar.style.marginBottom = '0';
+    addBar.append(addBtn);
+    decisionSheet.body.append(listEl, formHost, addBar);
 
     const closeForm = () => {
       formGen += 1;
-      editingCap = null;
       editingProfileId = null;
       formDirty = false;
-      for (const s of Object.values(sections)) s.formHost.replaceChildren();
+      formHost.replaceChildren();
     };
 
-    const openForm = (cap: ModelCapability, existing: ModelProfilePublicView | null) => {
+    const openForm = (existing: ModelProfilePublicView | null) => {
       if (formDirty && !doc.defaultView?.confirm(t.unsavedLeave)) return;
       closeForm();
       const myFormGen = formGen;
-      editingCap = cap;
       editingProfileId = existing?.id ?? null;
       formDirty = false;
 
@@ -185,50 +160,39 @@ export const tiersPanel: WebUiPanel = {
         onInput: () => { formDirty = true; },
       });
       const urlIn = ui.input({
-        value: existing?.baseUrl ?? (cap === 'decision' ? DEFAULT_DECISION_BASE_URL : ''),
-        placeholder: cap === 'decision' ? t.urlPlaceholderDecision : t.urlPlaceholderChat,
+        value: existing?.baseUrl ?? DEFAULT_DECISION_BASE_URL,
+        placeholder: t.urlPlaceholderDecision,
         onInput: () => { formDirty = true; },
       });
       const modelIn = ui.input({
-        value: existing?.model ?? (cap === 'decision' ? DEFAULT_DECISION_MODEL : ''),
-        placeholder: cap === 'decision' ? t.modelPlaceholderDecision : t.modelPlaceholderChat,
+        value: existing?.model ?? DEFAULT_DECISION_MODEL,
+        placeholder: t.modelPlaceholderDecision,
         onInput: () => { formDirty = true; },
       });
-      const hasSavedKey = Boolean(existing?.hasApiKey && !existing.reusePrimaryGeminiKey);
-      const defaultKeyPlaceholder = hasSavedKey ? t.apiKeySavedPlaceholder : t.apiKeyPlaceholder;
       const keyIn = ui.input({
         type: 'password',
-        placeholder: defaultKeyPlaceholder,
+        value: '',
+        placeholder: existing?.hasApiKey && !existing.reusePrimaryGeminiKey ? t.apiKeySavedPlaceholder : t.apiKeyPlaceholder,
         onInput: () => {
-          if (clearApiKey) {
-            clearApiKey = false;
-            keyIn.placeholder = defaultKeyPlaceholder;
-          }
           formDirty = true;
+          clearApiKey = false;
         },
       });
-      const clearKeyBtn = outlineButton(ui, t.clearKeyBtn, () => {
-        clearApiKey = true;
-        keyIn.value = '';
-        keyIn.placeholder = t.apiKeyClearedPlaceholder;
-        formDirty = true;
-      });
-      clearKeyBtn.hidden = !hasSavedKey;
       const keyBar = ui.rowbar();
       keyBar.style.marginBottom = '0';
       keyIn.style.flex = '1 1 200px';
-      keyBar.append(keyIn, clearKeyBtn);
+      keyBar.append(keyIn);
+      if (existing?.hasApiKey && !existing.reusePrimaryGeminiKey) {
+        const clearBtn = outlineButton(ui, t.clearKeyBtn, () => {
+          clearApiKey = true;
+          formDirty = true;
+          keyIn.value = '';
+          keyIn.placeholder = t.apiKeyClearedPlaceholder;
+        });
+        keyBar.append(clearBtn);
+      }
       const keyRow = row(t.apiKeyLabel, keyBar);
 
-      const thinkingSw = ui.checkbox(t.thinkingCheck, {
-        checked: Boolean(existing?.thinking),
-        onChange: () => { formDirty = true; },
-      });
-      const dimsIn = ui.input({
-        value: existing?.dimensions ? String(existing.dimensions) : '',
-        placeholder: t.dimsPlaceholder,
-        onInput: () => { formDirty = true; },
-      });
       const resSel = ui.select({
         value: existing?.imageResolution ?? 'low',
         options: [
@@ -237,7 +201,7 @@ export const tiersPanel: WebUiPanel = {
         ],
         onChange: () => { formDirty = true; },
       });
-      const canReuseGemini = cap === 'decision' && Boolean(latestView?.primary.hasGeminiKey);
+      const canReuseGemini = Boolean(latestView?.primary.hasGeminiKey);
       const reuseKeySw = ui.checkbox(t.reuseKeyCheck, {
         checked: Boolean(existing?.reusePrimaryGeminiKey),
         onChange: (on) => {
@@ -245,7 +209,7 @@ export const tiersPanel: WebUiPanel = {
           keyRow.hidden = on;
         },
       });
-      if (cap === 'decision' && reuseKeySw.checked) keyRow.hidden = true;
+      if (reuseKeySw.checked) keyRow.hidden = true;
 
       const msgLine = ui.msgline('');
       const saveBtn = ui.button(t.saveBtn, {
@@ -256,7 +220,7 @@ export const tiersPanel: WebUiPanel = {
       const testBtn = outlineButton(ui, t.testBtn, () => {
         const err = validate();
         if (err) { msgLine.classList.add('bad'); msgLine.textContent = err; return; }
-        void testTarget(buildDraft(), msgLine, [testBtn, saveBtn], cap);
+        void testTarget(buildDraft(), msgLine, [testBtn, saveBtn]);
       });
       const cancelBtn = outlineButton(ui, t.cancelBtn, () => closeForm());
       const actBar = ui.rowbar();
@@ -267,10 +231,6 @@ export const tiersPanel: WebUiPanel = {
         const urlErr = validateUrl(urlIn.value, t);
         if (urlErr) return urlErr;
         if (!modelIn.value.trim()) return t.modelRequired;
-        if (cap === 'embedding' && dimsIn.value.trim()) {
-          const n = Number(dimsIn.value.trim());
-          if (!Number.isInteger(n) || n <= 0 || n > 16384) return t.dimsInvalid;
-        }
         return null;
       };
 
@@ -279,19 +239,13 @@ export const tiersPanel: WebUiPanel = {
         const draft: ModelProfileUpsertInput = {
           ...(existing ? { id: existing.id } : {}),
           name: nameIn.value.trim() || modelIn.value.trim(),
-          capability: cap,
+          capability: 'decision',
           enabled: liveExisting?.enabled ?? true,
           baseUrl: urlIn.value.trim(),
           model: modelIn.value.trim(),
+          imageResolution: (resSel.value === 'medium' ? 'medium' : 'low') as DecisionImageResolution,
+          reusePrimaryGeminiKey: reuseKeySw.checked,
         };
-        if (cap === 'chat') {
-          draft.thinking = thinkingSw.checked;
-        } else if (cap === 'embedding') {
-          draft.dimensions = dimsIn.value.trim() ? Number(dimsIn.value.trim()) : null;
-        } else {
-          draft.imageResolution = (resSel.value === 'medium' ? 'medium' : 'low') as DecisionImageResolution;
-          draft.reusePrimaryGeminiKey = reuseKeySw.checked;
-        }
         if (clearApiKey) draft.clearApiKey = true;
         else if (keyIn.value.trim()) draft.apiKey = keyIn.value.trim();
         return draft;
@@ -332,12 +286,8 @@ export const tiersPanel: WebUiPanel = {
       if (canReuseGemini || existing?.reusePrimaryGeminiKey) {
         box.append(row(t.reuseKeyLabel, reuseKeySw.el, !canReuseGemini ? t.reuseKeyMissingHint : undefined));
       }
-      box.append(keyRow);
-      if (cap === 'chat') box.append(row(t.thinkingLabel, thinkingSw.el));
-      if (cap === 'embedding') box.append(row(t.dimsLabel, dimsIn));
-      if (cap === 'decision') box.append(row(t.resLabel, resSel));
-      box.append(actBar);
-      sections[cap].formHost.replaceChildren(box);
+      box.append(keyRow, row(t.resLabel, resSel), actBar);
+      formHost.replaceChildren(box);
     };
 
     const renderProfileCard = (p: ModelProfilePublicView): HTMLElement => {
@@ -365,14 +315,14 @@ export const tiersPanel: WebUiPanel = {
         msgLine.textContent = cached.text;
       }
 
-      const testBtn = outlineButton(ui, t.testBtn, () => void testTarget(p.id, msgLine, [testBtn], p.capability, p.id));
-      const editBtn = outlineButton(ui, t.editBtn, () => openForm(p.capability, p));
+      const testBtn = outlineButton(ui, t.testBtn, () => void testTarget(p.id, msgLine, [testBtn], p.id));
+      const editBtn = outlineButton(ui, t.editBtn, () => openForm(p));
       const toggleBtn = outlineButton(ui, p.enabled ? t.disableBtn : t.enableBtn, () => {
         inFlightOps += 1;
         syncSeq += 1;
         const myMutSeq = ++mutationSeq;
         void runLocked(ui, [toggleBtn], () =>
-          ctx.invoke<{ view: ModelPoolPublicView }>('upsertProfile', [{ id: p.id, capability: p.capability, enabled: !p.enabled }]),
+          ctx.invoke<{ view: ModelPoolPublicView }>('upsertProfile', [{ id: p.id, capability: 'decision', enabled: !p.enabled }]),
         ).then((res) => {
           if (signal.aborted) return;
           syncSeq += 1;
@@ -437,19 +387,15 @@ export const tiersPanel: WebUiPanel = {
         : t.primaryMissingNote;
       primaryThinkingSw.setChecked(view.primaryThinking);
 
-      for (const cap of ['chat', 'decision', 'embedding'] as const) {
-        const sec = sections[cap];
-        const items = view.profiles.filter((p) => p.capability === cap);
-        sec.listEl.replaceChildren();
-        if (items.length === 0) {
-          sec.listEl.append(ui.h('div', 'companion-empty-inline', t.emptyList));
-        } else {
-          for (const p of items) sec.listEl.append(renderProfileCard(p));
-        }
+      listEl.replaceChildren();
+      if (view.profiles.length === 0) {
+        listEl.append(ui.h('div', 'companion-empty-inline', t.emptyList));
+      } else {
+        for (const p of view.profiles) listEl.append(renderProfileCard(p));
       }
     };
 
-    wrap.append(overviewSheet.el, sections.chat.sheet.el, sections.decision.sheet.el, sections.embedding.sheet.el);
+    wrap.append(overviewSheet.el, decisionSheet.el);
     ctx.root.append(wrap);
 
     ctx.guardLeave(() => (formDirty ? t.unsavedLeave : null));
@@ -468,7 +414,6 @@ export const tiersPanel: WebUiPanel = {
       });
     };
 
-    void doc;
     sync();
     ctx.interval(() => { if (!doc.hidden) sync(); }, 15_000);
   },

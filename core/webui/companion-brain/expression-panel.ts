@@ -3,11 +3,9 @@
  * SlopFilter library, User Directives, Habitual Radar, and Weekly Behavior Review.
  */
 import type { ExpressionSnapshot, HabitualPhraseRecord } from 'companion-expression';
-import type { PluginModelSlotsView } from 'companion-runtime';
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import {
   createDeactivatedNotice,
-  createModelSlotRow,
   emptyInline,
   errText,
   fmtTime,
@@ -136,31 +134,12 @@ export const expressionPanel: WebUiPanel = {
     const habitBox = ui.h('div');
     habitBox.append(habitBar, habitList);
 
-    const isZh = language === 'zh' || language === 'zh-Hant';
-    const analysisSlotRow = createModelSlotRow(ctx, {
-      slot: 'expression.analysis',
-      capability: 'chat',
-      label: isZh ? '分析判定模型' : 'Analysis model',
-    });
-    let slotSyncSeq = 0;
-    const syncModelSlots = () => {
-      const mySeq = ++slotSyncSeq;
-      void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
-        if (signal.aborted || mySeq !== slotSyncSeq) return;
-        analysisSlotRow.refresh(view);
-      }).catch(() => {
-        if (signal.aborted || mySeq !== slotSyncSeq) return;
-        analysisSlotRow.refresh(null);
-      });
-    };
-
     mainSheet.body.append(
       syncMsg,
       row(t.exprSlopLabel, slopSw.el),
       row(t.exprHabitLabel, habitSw.el),
       row(t.exprBehavLabel, behavSw.el),
       row(t.exprDirLabel, dirSw.el),
-      analysisSlotRow.el,
       row(t.exprDirBoxLabel, dirBox, t.exprDirBoxHint),
       row(t.exprHabitBoxLabel, habitBox, t.exprHabitBoxHint),
     );
@@ -503,7 +482,6 @@ export const expressionPanel: WebUiPanel = {
     }
 
     void sync();
-    syncModelSlots();
-    ctx.interval(() => { if (!doc.hidden) { void sync(); syncModelSlots(); } }, 10_000);
+    ctx.interval(() => { if (!doc.hidden) void sync(); }, 10_000);
   },
 };

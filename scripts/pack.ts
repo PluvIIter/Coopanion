@@ -67,7 +67,6 @@ const WORKSPACE = [
   'cortico-provider-coo',
   'companion-runtime',
   'companion-context',
-  'companion-memory',
   'companion-expression',
   'companion-proactive',
 ];

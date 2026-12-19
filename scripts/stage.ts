@@ -90,7 +90,6 @@ const PANEL_BUNDLES = [
   { entry: join(ROOT, 'core', 'webui', 'aux-models-client.ts'), outDir: join(ROOT, 'build', 'panels', 'aux-models') },
   { entry: join(ROOT, 'core', 'webui', 'environment-client.ts'), outDir: join(ROOT, 'build', 'panels', 'environment') },
   { entry: join(ROOT, 'core', 'webui', 'expression-client.ts'), outDir: join(ROOT, 'build', 'panels', 'expression') },
-  { entry: join(ROOT, 'core', 'webui', 'memory-client.ts'), outDir: join(ROOT, 'build', 'panels', 'memory') },
   { entry: join(ROOT, 'core', 'webui', 'proactive-client.ts'), outDir: join(ROOT, 'build', 'panels', 'proactive') },
   { entry: join(ROOT, 'core', 'webui', 'tts-client.ts'), outDir: join(ROOT, 'build', 'panels', 'tts') },
   { entry: join(ROOT, 'core', 'webui', 'webdav-sync-client.ts'), outDir: join(ROOT, 'build', 'panels', 'webdav-sync') },

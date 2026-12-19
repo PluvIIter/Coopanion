@@ -14,9 +14,6 @@ importers:
       companion-expression:
         specifier: workspace:*
         version: link:packages/companion-expression
-      companion-memory:
-        specifier: workspace:*
-        version: link:packages/companion-memory
       companion-proactive:
         specifier: workspace:*
         version: link:packages/companion-proactive
@@ -134,12 +131,6 @@ importers:
         version: link:../companion-runtime
 
   packages/companion-expression:
-    dependencies:
-      companion-runtime:
-        specifier: workspace:*
-        version: link:../companion-runtime
-
-  packages/companion-memory:
     dependencies:
       companion-runtime:
         specifier: workspace:*

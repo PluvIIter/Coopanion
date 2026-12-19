@@ -48,14 +48,14 @@ describe('companion-proactive gate chain', () => {
     let now = startNowMs;
     let draftLlmCalls = 0;
     const tierStore = new ModelPoolStore(dir);
-    tierStore.upsertProfile({ id: 'pro-chat', capability: 'chat', baseUrl: 'https://mock.test/v1', model: 'r', apiKey: 'k' });
-    tierStore.bindSlot('proactive.scene', 'pro-chat');
+    tierStore.upsertProfile({ id: 'pro-dec', capability: 'decision', baseUrl: 'https://mock.test/v1beta', model: 'r', apiKey: 'k' });
+    tierStore.bindSlot('proactive.scene', 'pro-dec');
     const fakeFetch = (async () => {
       draftLlmCalls += 1;
       return new Response(JSON.stringify({
         model: 'r',
-        choices: [{ message: { content: 'unexpected' } }],
-        usage: { prompt_tokens: 10, completion_tokens: 10 },
+        answers: { scene: { type: 'choice', choice: 'casual', confidence: 0.9 } },
+        usage: { inputTokens: 10 },
       }), { status: 200 });
     }) as typeof fetch;
 
@@ -567,17 +567,21 @@ describe('companion-proactive gate chain', () => {
     let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
     let releaseAi!: () => void;
     let curWin: ForegroundWindowInfo = { title: 'Mystery', processName: 'mystery.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
-    const tierStore = new ModelPoolStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const tierStore = new ModelPoolStore(dir);
+    tierStore.upsertProfile({ id: 'scene-dec', capability: 'decision', baseUrl: 'https://mock.local/v1beta', model: 'gemini-decision-2', apiKey: 'k' });
+    tierStore.bindSlot('proactive.scene', 'scene-dec');
     const client = new AuxiliaryModelClient({
       store: tierStore,
       fetchImpl: (async (_url: unknown, init?: { body?: string }) => {
-        const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: string }> };
-        const sys = body.messages?.[0]?.content ?? '';
-        if (sys.includes('桌面场景分类器')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { questions?: Record<string, unknown> };
+        if (body.questions?.scene) {
           await new Promise<void>((r) => { releaseAi = r; });
-          return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ scene: 'casual' }) } }] }), { status: 200 });
+          return new Response(JSON.stringify({
+            answers: { scene: { type: 'choice', choice: 'casual', confidence: 0.9 } },
+            usage: { inputTokens: 10 },
+          }), { status: 200 });
         }
-        return new Response(JSON.stringify({ choices: [{ message: { content: '刚忙完一段吧，稍微喘口气呀。' } }] }), { status: 200 });
+        return new Response(JSON.stringify({ answers: { ping: { type: 'noul', noul: 0.5, confidence: 0.5 } } }), { status: 200 });
       }) as typeof fetch,
     });
     let engineRef!: ProactiveEngine;

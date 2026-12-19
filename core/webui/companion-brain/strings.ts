@@ -5,7 +5,7 @@ import type {
   ProactiveReasonCode,
   SceneRuleMode,
 } from 'companion-proactive';
-import type { PinnedCategory } from 'companion-memory';
+type PinnedCategory = 'explicit' | 'plan' | 'promise' | 'health_safety' | 'identity';
 import type { Language } from 'cortico/core/language.ts';
 import { pickText, type FullLanguageTable } from '../panel-helpers.ts';
 import { S as zhHant } from './strings.zh-Hant.ts';

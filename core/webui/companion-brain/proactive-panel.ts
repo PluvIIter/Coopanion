@@ -336,7 +336,7 @@ export const proactivePanel: WebUiPanel = {
     });
     const sceneSlotRow = createModelSlotRow(ctx, {
       slot: 'proactive.scene',
-      capability: 'chat',
+      capability: 'decision',
       label: isZh ? '场景分类模型' : 'Scene classifier model',
       onBound: (next) => { lastSlotsView = next; slotSyncSeq += 1; },
     });

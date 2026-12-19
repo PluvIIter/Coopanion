@@ -18,10 +18,8 @@ export {
   PRIMARY_CHAT_PROFILE_ID,
   profileSecretEnvKey,
   sanitizeBaseUrl,
-  type ChatSlotId,
   type DecisionImageResolution,
   type DecisionSlotId,
-  type EmbeddingSlotId,
   type ModelCapability,
   type ModelPoolPublicView,
   type ModelPoolSettings,
@@ -35,13 +33,10 @@ export {
   type PrimaryGeminiCredsSnapshot,
   type ResolvedChatEndpoint,
   type ResolvedDecisionEndpoint,
-  type ResolvedEmbeddingEndpoint,
 } from './model-pool.ts';
 
 export {
   AuxiliaryModelClient,
-  dotProduct,
-  l2Normalize,
   type AuxiliaryClientDeps,
   type AuxiliaryModelClientOptions,
   type AuxiliaryUsageEntry,
@@ -54,7 +49,6 @@ export {
   type DecisionOptions,
   type DecisionQuestionSpec,
   type DecisionResult,
-  type EmbeddingOptions,
   type PrimaryChatRequest,
   type PrimaryLlmInvoker,
 } from './client.ts';
@@ -88,8 +82,6 @@ export {
   isWithinQuietHours,
   type CompanionGuardrailsReader,
   type CompanionGuardrailsSnapshot,
-  type DailyHabitDigest,
-  type HabitDigestSource,
 } from './contracts.ts';
 
 export {

@@ -1,8 +1,8 @@
 /**
  * Independent Pluggable World Plugin: `world:aux-models` (辅助模型)
  *
- * Hosts the global auxiliary model pool (`chat`, `decision`, `embedding` profiles and slot bindings)
- * independently from `world:coopanion` (应用通知/闹钟), `world:memory`, and `world:expression`.
+ * Hosts the global auxiliary Decision model pool (`decision` profiles and slot bindings)
+ * independently from `world:coopanion` (应用通知/闹钟) and `world:expression`.
  */
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';

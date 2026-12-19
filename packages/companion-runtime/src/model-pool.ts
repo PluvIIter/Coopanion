@@ -1,49 +1,44 @@
 /**
- * Unified Model Pool & Capability Slot Binding store (`companion-tiers.json` v2).
+ * Unified Decision Model Pool & Slot Binding store (`companion-tiers.json` v3).
  *
- * Separates model connection profiles (`chat` | `embedding` | `decision`) from
- * per-plugin capability slots (`MODEL_SLOTS`), while keeping a single source of
- * truth for both the Auxiliary Models page and in-place plugin selectors.
+ * Manages Gemini Decisions API connection profiles (`capability: 'decision'`) and
+ * explicit slot bindings (`MODEL_SLOTS`). Expression analysis always delegates to
+ * Cortico's active primary model (controlled by `primaryThinking`).
  *
- * Legacy v1 `{ memory, recognition, embedding }` files migrate once automatically
- * on load without data loss. API keys live solely in `.env.companion`.
+ * Legacy v1/v2 files migrate cleanly on load: existing `decision` profiles and
+ * bindings (including `environment.visualAttach` -> `context-attach.visual`) are
+ * preserved while retired `memory.*`, `chat`, and `embedding` entries are dropped.
+ * API keys live solely in `.env.companion`.
  */
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { CompanionEnvStore } from './env-store.ts';
 import { FileWriteQueue, readFileSafe } from './fs-utils.ts';
 
-export type ModelCapability = 'chat' | 'embedding' | 'decision';
+export type ModelCapability = 'decision';
 export type DecisionImageResolution = 'low' | 'medium';
 
 export const PRIMARY_CHAT_PROFILE_ID = 'primary';
 export const DEFAULT_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const DEFAULT_DECISION_MODEL = 'gemini-decision-2';
 
-export type ChatSlotId =
-  | 'memory.synthesis'
-  | 'memory.check'
-  | 'expression.analysis'
-  | 'proactive.scene';
-export type EmbeddingSlotId = 'memory.embedding';
-export type DecisionSlotId = 'proactive.watch' | 'environment.visualAttach';
-export type ModelSlotId = ChatSlotId | EmbeddingSlotId | DecisionSlotId;
+export type DecisionSlotId =
+  | 'proactive.watch'
+  | 'proactive.scene'
+  | 'context-attach.visual';
+export type ModelSlotId = DecisionSlotId;
 
 export interface ModelSlotDecl {
   id: ModelSlotId;
   capability: ModelCapability;
-  owner: 'memory' | 'expression' | 'proactive' | 'environment';
-  defaultProfileId: string | null;
+  owner: 'proactive' | 'context-attach';
+  defaultProfileId: null;
 }
 
 export const MODEL_SLOTS: readonly ModelSlotDecl[] = [
-  { id: 'memory.synthesis', capability: 'chat', owner: 'memory', defaultProfileId: PRIMARY_CHAT_PROFILE_ID },
-  { id: 'memory.check', capability: 'chat', owner: 'memory', defaultProfileId: PRIMARY_CHAT_PROFILE_ID },
-  { id: 'memory.embedding', capability: 'embedding', owner: 'memory', defaultProfileId: null },
-  { id: 'expression.analysis', capability: 'chat', owner: 'expression', defaultProfileId: PRIMARY_CHAT_PROFILE_ID },
-  { id: 'proactive.scene', capability: 'chat', owner: 'proactive', defaultProfileId: PRIMARY_CHAT_PROFILE_ID },
   { id: 'proactive.watch', capability: 'decision', owner: 'proactive', defaultProfileId: null },
-  { id: 'environment.visualAttach', capability: 'decision', owner: 'environment', defaultProfileId: null },
+  { id: 'proactive.scene', capability: 'decision', owner: 'proactive', defaultProfileId: null },
+  { id: 'context-attach.visual', capability: 'decision', owner: 'context-attach', defaultProfileId: null },
 ];
 
 const SLOT_MAP = new Map<ModelSlotId, ModelSlotDecl>(MODEL_SLOTS.map((s) => [s.id, s]));
@@ -61,25 +56,21 @@ export function isModelSlotId(value: unknown): value is ModelSlotId {
 export interface ModelProfile {
   id: string;
   name: string;
-  capability: ModelCapability;
+  capability: 'decision';
   enabled: boolean;
   baseUrl: string;
   model: string;
-  thinking?: boolean;
-  dimensions?: number | null;
-  imageResolution?: DecisionImageResolution;
-  reusePrimaryGeminiKey?: boolean;
+  imageResolution: DecisionImageResolution;
+  reusePrimaryGeminiKey: boolean;
 }
 
 export interface ModelProfileUpsertInput {
   id?: string;
   name?: string;
-  capability: ModelCapability;
+  capability?: ModelCapability;
   enabled?: boolean;
   baseUrl?: string;
   model?: string;
-  thinking?: boolean;
-  dimensions?: number | null;
   imageResolution?: DecisionImageResolution;
   reusePrimaryGeminiKey?: boolean;
   apiKey?: string;
@@ -87,7 +78,7 @@ export interface ModelProfileUpsertInput {
 }
 
 export interface ModelPoolSettings {
-  version: 2;
+  version: 3;
   primaryThinking: boolean;
   profiles: ModelProfile[];
   bindings: Record<ModelSlotId, string | null>;
@@ -109,21 +100,13 @@ export interface PrimaryGeminiCredsSnapshot {
 
 export interface ResolvedChatEndpoint {
   profileId: string;
-  source: 'inherit' | 'custom';
+  source: 'inherit';
   model: string;
   thinking: boolean;
   baseUrl?: string;
   apiKey?: string;
   providerKind?: string;
   providerName?: string;
-}
-
-export interface ResolvedEmbeddingEndpoint {
-  profileId: string;
-  baseUrl: string;
-  model: string;
-  apiKey: string;
-  dimensions: number | null;
 }
 
 export interface ResolvedDecisionEndpoint {
@@ -167,12 +150,6 @@ export interface PluginModelSlotsView {
   }>;
 }
 
-const LEGACY_SECRET_KEYS = {
-  memory: 'COMPANION_MEMORY_API_KEY',
-  recognition: 'COMPANION_RECOGNITION_API_KEY',
-  embedding: 'COMPANION_EMBEDDING_API_KEY',
-} as const;
-
 export function profileSecretEnvKey(profileId: string): string {
   const token = profileId.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
   if (!token) throw new Error('无效的模型档案 ID');
@@ -181,19 +158,15 @@ export function profileSecretEnvKey(profileId: string): string {
 
 export function defaultBindings(): Record<ModelSlotId, string | null> {
   return {
-    'memory.synthesis': PRIMARY_CHAT_PROFILE_ID,
-    'memory.check': PRIMARY_CHAT_PROFILE_ID,
-    'memory.embedding': null,
-    'expression.analysis': PRIMARY_CHAT_PROFILE_ID,
-    'proactive.scene': PRIMARY_CHAT_PROFILE_ID,
     'proactive.watch': null,
-    'environment.visualAttach': null,
+    'proactive.scene': null,
+    'context-attach.visual': null,
   };
 }
 
 export function defaultModelPoolSettings(): ModelPoolSettings {
   return {
-    version: 2,
+    version: 3,
     primaryThinking: false,
     profiles: [],
     bindings: defaultBindings(),
@@ -210,33 +183,31 @@ export function sanitizeBaseUrl(url: unknown): string {
     const proto = u.protocol.toLowerCase();
     if (proto !== 'http:' && proto !== 'https:') return '';
     if (u.username || u.password) return '';
-    if (u.search || u.hash) return '';
-    return trimmed;
+    return u.toString().replace(/\/+$/, '');
   } catch {
     return '';
   }
 }
 
-function redactUrlForError(raw: string): string {
-  const trimmed = raw.trim();
+function redactUrlForError(raw: unknown): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (!s) return '(empty)';
   try {
-    const u = new URL(trimmed);
+    const u = new URL(s);
     if (u.username || u.password) {
-      u.username = 'REDACTED';
-      u.password = '';
+      u.username = '***';
+      u.password = '***';
     }
     return u.toString();
   } catch {
-    return trimmed.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@\s]+)@/g, '$1REDACTED@');
+    return s.replace(/\/\/[^/@\s]+@/, '//***@').slice(0, 120);
   }
 }
 
 function sanitizeSecret(raw: string): string {
-  const cleaned = raw.trim();
-  if (/[\r\n]/.test(cleaned)) {
-    throw new Error('API Key 不能包含换行符');
-  }
-  return cleaned;
+  const s = raw.trim();
+  if (/[\r\n]/.test(s)) throw new Error('密钥不能包含换行符');
+  return s;
 }
 
 function sanitizeProfileId(raw: unknown): string {
@@ -249,18 +220,6 @@ function sanitizeProfileId(raw: unknown): string {
   return cleaned;
 }
 
-function sanitizeCapability(raw: unknown): ModelCapability | null {
-  if (raw === 'chat' || raw === 'embedding' || raw === 'decision') return raw;
-  return null;
-}
-
-function sanitizeDimensions(raw: unknown, fallback: number | null = null): number | null {
-  if (raw === undefined) return fallback;
-  if (raw === null || raw === '') return null;
-  const n = typeof raw === 'number' ? raw : Number(raw);
-  return Number.isInteger(n) && n > 0 && n <= 16384 ? n : null;
-}
-
 function sanitizeImageResolution(raw: unknown, fallback: DecisionImageResolution = 'low'): DecisionImageResolution {
   return raw === 'medium' ? 'medium' : raw === 'low' ? 'low' : fallback;
 }
@@ -268,36 +227,37 @@ function sanitizeImageResolution(raw: unknown, fallback: DecisionImageResolution
 function sanitizeProfile(raw: unknown): ModelProfile | null {
   if (!raw || typeof raw !== 'object') return null;
   const rec = raw as Record<string, unknown>;
-  const cap = sanitizeCapability(rec.capability);
-  if (!cap) return null;
+  if (rec.capability !== 'decision') return null;
   let id: string;
   try {
     id = sanitizeProfileId(rec.id);
   } catch {
     return null;
   }
-  const model = typeof rec.model === 'string' ? rec.model.trim() : '';
-  const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim().slice(0, 64) : (model || id);
-  const baseUrl = rec.baseUrl !== undefined
-    ? sanitizeBaseUrl(rec.baseUrl)
-    : (cap === 'decision' ? DEFAULT_DECISION_BASE_URL : '');
-  const base: ModelProfile = {
+  const baseUrl = sanitizeBaseUrl(rec.baseUrl) || DEFAULT_DECISION_BASE_URL;
+  const model = typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : DEFAULT_DECISION_MODEL;
+  const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : model;
+  return {
     id,
     name,
-    capability: cap,
-    enabled: typeof rec.enabled === 'boolean' ? rec.enabled : true,
+    capability: 'decision',
+    enabled: rec.enabled !== false,
     baseUrl,
     model,
+    imageResolution: sanitizeImageResolution(rec.imageResolution, 'low'),
+    reusePrimaryGeminiKey: Boolean(rec.reusePrimaryGeminiKey),
   };
-  if (cap === 'chat') {
-    base.thinking = Boolean(rec.thinking);
-  } else if (cap === 'embedding') {
-    base.dimensions = sanitizeDimensions(rec.dimensions, null);
-  } else {
-    base.imageResolution = sanitizeImageResolution(rec.imageResolution, 'low');
-    base.reusePrimaryGeminiKey = Boolean(rec.reusePrimaryGeminiKey);
+}
+
+function lookupProfile(profileMap: Map<string, ModelProfile>, rawId: unknown): ModelProfile | undefined {
+  if (typeof rawId !== 'string' || !rawId.trim()) return undefined;
+  const direct = profileMap.get(rawId);
+  if (direct) return direct;
+  try {
+    return profileMap.get(sanitizeProfileId(rawId));
+  } catch {
+    return undefined;
   }
-  return base;
 }
 
 function sanitizeBindings(
@@ -308,53 +268,41 @@ function sanitizeBindings(
   const rec = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
   const profileMap = new Map(profiles.map((p) => [p.id, p]));
   for (const decl of MODEL_SLOTS) {
-    const val = rec[decl.id];
-    if (val === undefined) continue;
-    if (val === null || val === '') {
-      out[decl.id] = decl.capability === 'chat' ? decl.defaultProfileId : null;
-      continue;
+    let val = rec[decl.id];
+    // Preserve v2 `environment.visualAttach` binding seamlessly under `context-attach.visual`.
+    if (val === undefined && decl.id === 'context-attach.visual') {
+      val = rec['environment.visualAttach'];
     }
-    if (val === PRIMARY_CHAT_PROFILE_ID) {
-      out[decl.id] = decl.capability === 'chat' ? PRIMARY_CHAT_PROFILE_ID : decl.defaultProfileId;
-      continue;
-    }
-    if (typeof val === 'string') {
-      let p = profileMap.get(val);
-      if (!p) {
-        try {
-          p = profileMap.get(sanitizeProfileId(val));
-        } catch {
-          p = undefined;
-        }
-      }
-      if (p && p.enabled && p.capability === decl.capability) {
-        out[decl.id] = p.id;
-      } else {
-        out[decl.id] = decl.defaultProfileId;
-      }
+    if (val === undefined || val === null || val === '') continue;
+    const p = lookupProfile(profileMap, val);
+    if (p && p.enabled) {
+      out[decl.id] = p.id;
     }
   }
   return out;
 }
 
 /**
- * Manages named auxiliary model profiles (`chat` | `embedding` | `decision`) and
- * per-plugin capability slot bindings inside `<deployDir>/companion-tiers.json`.
+ * Manages Gemini Decisions API profiles and slot bindings inside `<deployDir>/companion-tiers.json`.
  */
 export class ModelPoolStore {
   private readonly configFile: string;
   private readonly envStore: CompanionEnvStore;
-  private settings: ModelPoolSettings;
   private readonly writer = new FileWriteQueue();
   private readonly listeners = new Set<(next: ModelPoolSettings) => void>();
+  private settings: ModelPoolSettings;
+  private readPrimary?: () => PrimaryChatProviderSnapshot | null;
+  private readPrimaryGeminiCreds?: () => PrimaryGeminiCredsSnapshot | null;
 
   constructor(
     dir: string,
-    private readonly readPrimary?: () => PrimaryChatProviderSnapshot | null,
+    readPrimary?: () => PrimaryChatProviderSnapshot | null,
     envStore?: CompanionEnvStore,
-    private readonly readPrimaryGeminiCreds?: () => PrimaryGeminiCredsSnapshot | null,
+    readPrimaryGeminiCreds?: () => PrimaryGeminiCredsSnapshot | null,
   ) {
     this.configFile = join(dir, 'companion-tiers.json');
+    this.readPrimary = readPrimary;
+    this.readPrimaryGeminiCreds = readPrimaryGeminiCreds;
     this.envStore = envStore ?? new CompanionEnvStore(dir);
     this.settings = this.load();
   }
@@ -369,7 +317,7 @@ export class ModelPoolStore {
     }
     try {
       const parsed = JSON.parse(res.content) as Record<string, unknown>;
-      if (parsed.version === 2) {
+      if (parsed.version === 3 || parsed.version === 2) {
         const seen = new Set<string>();
         const profiles: ModelProfile[] = [];
         if (Array.isArray(parsed.profiles)) {
@@ -380,114 +328,31 @@ export class ModelPoolStore {
             profiles.push(p);
           }
         }
-        return {
-          version: 2,
+        const loaded: ModelPoolSettings = {
+          version: 3,
           primaryThinking: Boolean(parsed.primaryThinking),
           profiles,
           bindings: sanitizeBindings(parsed.bindings, profiles),
         };
+        if (parsed.version === 2) {
+          void this.writer.writeAtomic(this.configFile, `${JSON.stringify(loaded, null, 2)}\n`);
+        }
+        return loaded;
       }
-      return this.migrateV1(parsed);
+      // v1 had no decision profiles; keep primaryThinking if set.
+      const mem = parsed.memory && typeof parsed.memory === 'object' ? parsed.memory as Record<string, unknown> : {};
+      const migrated: ModelPoolSettings = {
+        version: 3,
+        primaryThinking: Boolean(mem.thinking),
+        profiles: [],
+        bindings: defaultBindings(),
+      };
+      void this.writer.writeAtomic(this.configFile, `${JSON.stringify(migrated, null, 2)}\n`);
+      return migrated;
     } catch (err) {
       console.warn(`[companion-runtime] invalid JSON in ${this.configFile}, using defaults:`, err);
       return def;
     }
-  }
-
-  private migrateV1(raw: Record<string, unknown>): ModelPoolSettings {
-    const profiles: ModelProfile[] = [];
-    const bindings = defaultBindings();
-    const secretPatch: Record<string, string | null> = {};
-
-    const mem = raw.memory && typeof raw.memory === 'object' ? raw.memory as Record<string, unknown> : {};
-    const rec = raw.recognition && typeof raw.recognition === 'object' ? raw.recognition as Record<string, unknown> : {};
-    const emb = raw.embedding && typeof raw.embedding === 'object' ? raw.embedding as Record<string, unknown> : {};
-
-    const primaryThinking = Boolean(mem.thinking);
-
-    const memUrl = sanitizeBaseUrl(mem.baseUrl);
-    const memModel = typeof mem.model === 'string' ? mem.model.trim() : '';
-    const memKey = this.envStore.get(LEGACY_SECRET_KEYS.memory);
-    let memProfileId: string | null = null;
-    if (mem.mode === 'custom' && memUrl && memModel) {
-      memProfileId = 'legacy-memory';
-      profiles.push({
-        id: memProfileId,
-        name: memModel,
-        capability: 'chat',
-        enabled: true,
-        baseUrl: memUrl,
-        model: memModel,
-        thinking: Boolean(mem.thinking),
-      });
-      if (memKey) secretPatch[profileSecretEnvKey(memProfileId)] = memKey;
-      bindings['memory.synthesis'] = memProfileId;
-      bindings['expression.analysis'] = memProfileId;
-    }
-
-    const recUrl = sanitizeBaseUrl(rec.baseUrl);
-    const recModel = typeof rec.model === 'string' ? rec.model.trim() : '';
-    const recKey = this.envStore.get(LEGACY_SECRET_KEYS.recognition);
-    if (rec.mode === 'custom' && recUrl && recModel) {
-      const sameAsMem = memProfileId !== null
-        && recUrl === memUrl
-        && recModel === memModel
-        && recKey === memKey
-        && Boolean(rec.thinking) === Boolean(mem.thinking);
-      const recProfileId = sameAsMem ? memProfileId! : 'legacy-recognition';
-      if (!sameAsMem) {
-        profiles.push({
-          id: recProfileId,
-          name: recModel,
-          capability: 'chat',
-          enabled: true,
-          baseUrl: recUrl,
-          model: recModel,
-          thinking: Boolean(rec.thinking),
-        });
-        if (recKey) secretPatch[profileSecretEnvKey(recProfileId)] = recKey;
-      }
-      bindings['memory.check'] = recProfileId;
-      bindings['proactive.scene'] = recProfileId;
-    }
-
-    const embUrl = sanitizeBaseUrl(emb.baseUrl);
-    const embModel = typeof emb.model === 'string' ? emb.model.trim() : '';
-    const embKey = this.envStore.get(LEGACY_SECRET_KEYS.embedding);
-    if (emb.enabled === true && embUrl && embModel) {
-      const embId = 'legacy-embedding';
-      profiles.push({
-        id: embId,
-        name: embModel,
-        capability: 'embedding',
-        enabled: true,
-        baseUrl: embUrl,
-        model: embModel,
-        dimensions: sanitizeDimensions(emb.dimensions, null),
-      });
-      if (embKey) secretPatch[profileSecretEnvKey(embId)] = embKey;
-      bindings['memory.embedding'] = embId;
-    }
-
-    const migrated: ModelPoolSettings = {
-      version: 2,
-      primaryThinking,
-      profiles,
-      bindings,
-    };
-    let secretsOk = true;
-    if (Object.keys(secretPatch).length > 0) {
-      try {
-        this.envStore.setMany(secretPatch);
-      } catch (err) {
-        secretsOk = false;
-        console.warn('[companion-runtime] failed to migrate legacy secrets to .env.companion; keeping v1 file for retry:', err);
-      }
-    }
-    if (secretsOk) {
-      void this.writer.writeAtomic(this.configFile, `${JSON.stringify(migrated, null, 2)}\n`);
-    }
-    return migrated;
   }
 
   private notifyListeners(): void {
@@ -508,7 +373,7 @@ export class ModelPoolStore {
   }
 
   hasProfileSecret(profile: ModelProfile): boolean {
-    if (profile.capability === 'decision' && profile.reusePrimaryGeminiKey) {
+    if (profile.reusePrimaryGeminiKey) {
       return Boolean(this.readPrimaryGeminiCreds?.()?.apiKey);
     }
     return this.getProfileSecret(profile.id).length > 0;
@@ -533,49 +398,69 @@ export class ModelPoolStore {
     await Promise.all([this.writer.flushStrict(), this.envStore.flushStrict()]);
   }
 
+  setPrimaryReader(fn: () => PrimaryChatProviderSnapshot | null): void {
+    this.readPrimary = fn;
+  }
+
+  setPrimaryGeminiCredsReader(fn: () => PrimaryGeminiCredsSnapshot | null): void {
+    this.readPrimaryGeminiCreds = fn;
+  }
+
+  onChange(listener: (next: ModelPoolSettings) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
   getSettings(): ModelPoolSettings {
     return {
-      version: 2,
+      version: 3,
       primaryThinking: this.settings.primaryThinking,
       profiles: this.settings.profiles.map((p) => ({ ...p })),
       bindings: { ...this.settings.bindings },
     };
   }
 
-  getProfile(profileId: string): ModelProfile | null {
-    const p = this.settings.profiles.find((item) => item.id === profileId);
+  getPrimaryThinking(): boolean {
+    return this.settings.primaryThinking;
+  }
+
+  getProfile(id: string): ModelProfile | null {
+    const p = this.settings.profiles.find((item) => item.id === id);
     return p ? { ...p } : null;
   }
 
   getBoundProfileId(slot: ModelSlotId): string | null {
-    return this.settings.bindings[slot] ?? getModelSlotDecl(slot).defaultProfileId;
+    return this.settings.bindings[slot] ?? null;
+  }
+
+  private buildPrimaryPublic(): ModelPoolPublicView['primary'] {
+    const primary = this.readPrimary?.();
+    const gemini = this.readPrimaryGeminiCreds?.();
+    return {
+      available: Boolean(primary && primary.available !== false && primary.model?.trim()),
+      model: primary?.model?.trim() ?? '',
+      kind: primary?.kind ?? '',
+      providerName: primary?.providerName ?? '',
+      hasGeminiKey: Boolean(gemini?.apiKey),
+    };
   }
 
   getPublicView(): ModelPoolPublicView {
-    const p = this.readPrimary?.();
-    const available = !!p && p.available !== false && Boolean(p.model?.trim());
-    const hasGeminiKey = Boolean(this.readPrimaryGeminiCreds?.()?.apiKey);
-    const usedByMap = new Map<string, ModelSlotId[]>();
+    const usedMap = new Map<string, ModelSlotId[]>();
     for (const decl of MODEL_SLOTS) {
-      const bound = this.settings.bindings[decl.id];
-      if (!bound || bound === PRIMARY_CHAT_PROFILE_ID) continue;
-      const list = usedByMap.get(bound) ?? [];
+      const pid = this.settings.bindings[decl.id];
+      if (!pid) continue;
+      const list = usedMap.get(pid) ?? [];
       list.push(decl.id);
-      usedByMap.set(bound, list);
+      usedMap.set(pid, list);
     }
     return {
-      primary: {
-        available,
-        model: p?.model?.trim() ?? '',
-        kind: p?.kind ?? '',
-        providerName: p?.providerName ?? '',
-        hasGeminiKey,
-      },
+      primary: this.buildPrimaryPublic(),
       primaryThinking: this.settings.primaryThinking,
-      profiles: this.settings.profiles.map((item) => ({
-        ...item,
-        hasApiKey: this.hasProfileSecret(item),
-        usedBy: usedByMap.get(item.id) ?? [],
+      profiles: this.settings.profiles.map((p) => ({
+        ...p,
+        hasApiKey: this.hasProfileSecret(p),
+        usedBy: usedMap.get(p.id) ?? [],
       })),
       bindings: { ...this.settings.bindings },
       slots: MODEL_SLOTS,
@@ -583,28 +468,20 @@ export class ModelPoolStore {
   }
 
   getSlotsView(slotIds: readonly ModelSlotId[]): PluginModelSlotsView {
-    const pub = this.getPublicView();
-    const wantedCaps = new Set<ModelCapability>();
     const bindings: Partial<Record<ModelSlotId, string | null>> = {};
-    for (const id of slotIds) {
-      const decl = getModelSlotDecl(id);
-      wantedCaps.add(decl.capability);
-      bindings[id] = pub.bindings[id];
-    }
+    for (const id of slotIds) bindings[id] = this.settings.bindings[id] ?? null;
     return {
-      primary: pub.primary,
-      primaryThinking: pub.primaryThinking,
+      primary: this.buildPrimaryPublic(),
+      primaryThinking: this.settings.primaryThinking,
       bindings,
-      profiles: pub.profiles
-        .filter((p) => p.enabled && wantedCaps.has(p.capability))
-        .map((p) => ({
-          id: p.id,
-          name: p.name,
-          capability: p.capability,
-          model: p.model,
-          enabled: p.enabled,
-          hasApiKey: p.hasApiKey,
-        })),
+      profiles: this.settings.profiles.map((p) => ({
+        id: p.id,
+        name: p.name,
+        capability: p.capability,
+        model: p.model,
+        enabled: p.enabled,
+        hasApiKey: this.hasProfileSecret(p),
+      })),
     };
   }
 
@@ -616,72 +493,56 @@ export class ModelPoolStore {
     return this.getPublicView();
   }
 
-  upsertProfile(input: ModelProfileUpsertInput): { view: ModelPoolPublicView; profile: ModelProfile } {
-    const cap = sanitizeCapability(input.capability);
-    if (!cap) throw new Error('无效的模型能力类型');
-    const id = input.id ? sanitizeProfileId(input.id) : sanitizeProfileId(undefined);
-    const existingIdx = this.settings.profiles.findIndex((p) => p.id === id);
-    const existing = existingIdx >= 0 ? this.settings.profiles[existingIdx]! : null;
-
-    if (existing && existing.capability !== cap) {
-      throw new Error('不支持修改已有模型档案的能力类型，请删除后新建');
+  upsertProfile(input: ModelProfileUpsertInput): { view: ModelPoolPublicView; profile: ModelProfilePublicView } {
+    if (input.capability !== undefined && input.capability !== 'decision') {
+      throw new Error('模型档案池仅支持 decision 能力类型');
     }
+    const id = sanitizeProfileId(input.id);
+    const existing = this.settings.profiles.find((p) => p.id === id) ?? null;
 
     const rawUrl = input.baseUrl !== undefined
       ? input.baseUrl
-      : (existing?.baseUrl ?? (cap === 'decision' ? DEFAULT_DECISION_BASE_URL : ''));
+      : (existing?.baseUrl ?? DEFAULT_DECISION_BASE_URL);
     if (typeof rawUrl === 'string' && rawUrl.trim() && !sanitizeBaseUrl(rawUrl)) {
       throw new Error(`无效的接口地址：${redactUrlForError(rawUrl)}`);
     }
     const baseUrl = sanitizeBaseUrl(rawUrl);
     const model = input.model !== undefined
       ? input.model.trim()
-      : (existing?.model ?? (cap === 'decision' ? DEFAULT_DECISION_MODEL : ''));
+      : (existing?.model ?? DEFAULT_DECISION_MODEL);
     if (!baseUrl) throw new Error('请填写接口地址');
     if (!model) throw new Error('请填写模型名称');
-
     const name = input.name !== undefined && input.name.trim()
-      ? input.name.trim().slice(0, 64)
+      ? input.name.trim()
       : (existing?.name || model);
     const enabled = typeof input.enabled === 'boolean' ? input.enabled : (existing?.enabled ?? true);
 
-    if (typeof input.apiKey === 'string') sanitizeSecret(input.apiKey);
-
-    const profile: ModelProfile = {
+    const nextProfile: ModelProfile = {
       id,
       name,
-      capability: cap,
+      capability: 'decision',
       enabled,
       baseUrl,
       model,
-    };
-    if (cap === 'chat') {
-      profile.thinking = typeof input.thinking === 'boolean' ? input.thinking : Boolean(existing?.thinking);
-    } else if (cap === 'embedding') {
-      profile.dimensions = sanitizeDimensions(input.dimensions, existing?.dimensions ?? null);
-    } else {
-      profile.imageResolution = sanitizeImageResolution(input.imageResolution, existing?.imageResolution ?? 'low');
-      profile.reusePrimaryGeminiKey = typeof input.reusePrimaryGeminiKey === 'boolean'
+      imageResolution: sanitizeImageResolution(input.imageResolution, existing?.imageResolution ?? 'low'),
+      reusePrimaryGeminiKey: typeof input.reusePrimaryGeminiKey === 'boolean'
         ? input.reusePrimaryGeminiKey
-        : Boolean(existing?.reusePrimaryGeminiKey);
-    }
+        : Boolean(existing?.reusePrimaryGeminiKey),
+    };
 
-    // Persist secret first so a validation failure never leaves config partially committed.
-    const envKey = profileSecretEnvKey(id);
-    if (input.clearApiKey) {
-      this.envStore.set(envKey, null);
+    if (input.clearApiKey === true) {
+      this.envStore.set(profileSecretEnvKey(id), null);
     } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
-      this.envStore.set(envKey, sanitizeSecret(input.apiKey));
+      this.envStore.set(profileSecretEnvKey(id), sanitizeSecret(input.apiKey));
     }
 
-    const nextProfiles = [...this.settings.profiles];
-    if (existingIdx >= 0) nextProfiles[existingIdx] = profile;
-    else nextProfiles.push(profile);
-
+    const nextProfiles = existing
+      ? this.settings.profiles.map((p) => (p.id === id ? nextProfile : p))
+      : [...this.settings.profiles, nextProfile];
     const nextBindings = { ...this.settings.bindings };
     if (!enabled) {
       for (const decl of MODEL_SLOTS) {
-        if (nextBindings[decl.id] === id) nextBindings[decl.id] = decl.defaultProfileId;
+        if (nextBindings[decl.id] === id) nextBindings[decl.id] = null;
       }
     }
 
@@ -690,19 +551,21 @@ export class ModelPoolStore {
       profiles: nextProfiles,
       bindings: nextBindings,
     });
-    return { view: this.getPublicView(), profile };
+    const view = this.getPublicView();
+    const pub = view.profiles.find((p) => p.id === id)!;
+    return { view, profile: pub };
   }
 
-  deleteProfile(idRaw: string): ModelPoolPublicView {
-    const id = idRaw.trim();
-    const exists = this.settings.profiles.some((p) => p.id === id);
+  deleteProfile(id: string): ModelPoolPublicView {
+    const cleanId = id.trim();
+    const exists = this.settings.profiles.some((p) => p.id === cleanId);
     if (!exists) return this.getPublicView();
-    const nextProfiles = this.settings.profiles.filter((p) => p.id !== id);
+    this.envStore.set(profileSecretEnvKey(cleanId), null);
+    const nextProfiles = this.settings.profiles.filter((p) => p.id !== cleanId);
     const nextBindings = { ...this.settings.bindings };
     for (const decl of MODEL_SLOTS) {
-      if (nextBindings[decl.id] === id) nextBindings[decl.id] = decl.defaultProfileId;
+      if (nextBindings[decl.id] === cleanId) nextBindings[decl.id] = null;
     }
-    this.envStore.set(profileSecretEnvKey(id), null);
     this.persistSettings({
       ...this.settings,
       profiles: nextProfiles,
@@ -711,67 +574,41 @@ export class ModelPoolStore {
     return this.getPublicView();
   }
 
-  bindSlot(slot: ModelSlotId, profileIdRaw: string | null): ModelPoolPublicView {
-    const decl = getModelSlotDecl(slot);
-    const profileId = typeof profileIdRaw === 'string' && profileIdRaw.trim() ? profileIdRaw.trim() : null;
-    if (profileId === null) {
-      if (decl.capability === 'chat') {
-        throw new Error('对话槽位不能清空，请至少选择跟随主模型');
-      }
-    } else if (profileId === PRIMARY_CHAT_PROFILE_ID) {
-      if (decl.capability !== 'chat') {
-        throw new Error('仅对话槽位可跟随主模型');
-      }
-    } else {
+  bindSlot(slot: ModelSlotId, profileId: string | null): ModelPoolPublicView {
+    getModelSlotDecl(slot);
+    let nextBound: string | null = null;
+    if (profileId !== null && profileId !== '') {
       const target = this.settings.profiles.find((p) => p.id === profileId);
-      if (!target) throw new Error('目标模型档案不存在');
-      if (!target.enabled) throw new Error('目标模型档案已停用');
-      if (target.capability !== decl.capability) {
-        throw new Error(`模型能力不匹配：该槽位需要 ${decl.capability}，所选档案为 ${target.capability}`);
-      }
+      if (!target) throw new Error(`模型档案不存在: ${profileId}`);
+      if (!target.enabled) throw new Error(`模型档案已停用: ${target.name}`);
+      nextBound = target.id;
     }
-    const nextBindings = { ...this.settings.bindings, [slot]: profileId };
     this.persistSettings({
       ...this.settings,
-      bindings: nextBindings,
+      bindings: {
+        ...this.settings.bindings,
+        [slot]: nextBound,
+      },
     });
     return this.getPublicView();
-  }
-
-  onChange(listener: (next: ModelPoolSettings) => void): () => void {
-    this.listeners.add(listener);
-    return () => { this.listeners.delete(listener); };
   }
 
   private resolveSecretForProfile(profile: ModelProfile, draft?: ModelProfileUpsertInput): string {
-    if (draft?.clearApiKey) return '';
-    if (typeof draft?.apiKey === 'string' && draft.apiKey.trim()) {
-      return sanitizeSecret(draft.apiKey);
-    }
-    if (profile.capability === 'decision' && (draft?.reusePrimaryGeminiKey ?? profile.reusePrimaryGeminiKey)) {
+    if (profile.reusePrimaryGeminiKey) {
       return this.readPrimaryGeminiCreds?.()?.apiKey ?? '';
     }
-    if (this.settings.profiles.some((p) => p.id === profile.id)) {
+    if (draft) {
+      if (draft.clearApiKey === true) return '';
+      if (typeof draft.apiKey === 'string' && draft.apiKey.trim()) return sanitizeSecret(draft.apiKey);
+    }
+    if (profile.id && this.settings.profiles.some((p) => p.id === profile.id)) {
       return this.getProfileSecret(profile.id);
     }
     return '';
   }
 
-  resolveChat(slot: ChatSlotId): ResolvedChatEndpoint | null {
-    const bound = this.getBoundProfileId(slot);
-    if (bound && bound !== PRIMARY_CHAT_PROFILE_ID) {
-      const p = this.settings.profiles.find((item) => item.id === bound);
-      if (p && p.enabled && p.capability === 'chat' && p.baseUrl && p.model) {
-        return {
-          profileId: p.id,
-          source: 'custom',
-          baseUrl: p.baseUrl,
-          model: p.model,
-          apiKey: this.resolveSecretForProfile(p),
-          thinking: Boolean(p.thinking),
-        };
-      }
-    }
+  /** Always resolves to Cortico's active primary model (used by `world:expression`). */
+  resolvePrimaryChat(): ResolvedChatEndpoint | null {
     const primary = this.readPrimary?.();
     if (!primary || primary.available === false || !primary.model?.trim()) return null;
     const cleanUrl = primary.baseUrl ? sanitizeBaseUrl(primary.baseUrl) : undefined;
@@ -787,25 +624,11 @@ export class ModelPoolStore {
     };
   }
 
-  resolveEmbedding(slot: EmbeddingSlotId = 'memory.embedding'): ResolvedEmbeddingEndpoint | null {
-    const bound = this.getBoundProfileId(slot);
-    if (!bound) return null;
-    const p = this.settings.profiles.find((item) => item.id === bound);
-    if (!p || !p.enabled || p.capability !== 'embedding' || !p.baseUrl || !p.model) return null;
-    return {
-      profileId: p.id,
-      baseUrl: p.baseUrl,
-      model: p.model,
-      apiKey: this.resolveSecretForProfile(p),
-      dimensions: p.dimensions ?? null,
-    };
-  }
-
   resolveDecision(slot: DecisionSlotId): ResolvedDecisionEndpoint | null {
     const bound = this.getBoundProfileId(slot);
     if (!bound) return null;
     const p = this.settings.profiles.find((item) => item.id === bound);
-    if (!p || !p.enabled || p.capability !== 'decision' || !p.baseUrl || !p.model) return null;
+    if (!p || !p.enabled || !p.baseUrl || !p.model) return null;
     const apiKey = this.resolveSecretForProfile(p);
     if (!apiKey && p.reusePrimaryGeminiKey) return null;
     return {
@@ -813,7 +636,7 @@ export class ModelPoolStore {
       baseUrl: p.baseUrl,
       model: p.model,
       apiKey,
-      imageResolution: p.imageResolution ?? 'low',
+      imageResolution: p.imageResolution,
     };
   }
 
@@ -821,29 +644,13 @@ export class ModelPoolStore {
   resolveProfileForTest(
     target: string | ModelProfileUpsertInput,
   ):
-    | { capability: 'chat'; endpoint: ResolvedChatEndpoint }
-    | { capability: 'embedding'; endpoint: ResolvedEmbeddingEndpoint }
+    | { capability: 'primary'; endpoint: ResolvedChatEndpoint }
     | { capability: 'decision'; endpoint: ResolvedDecisionEndpoint }
     | { error: string } {
     if (target === PRIMARY_CHAT_PROFILE_ID) {
-      const primary = this.readPrimary?.();
-      if (!primary || primary.available === false || !primary.model?.trim()) {
-        return { error: '主模型未就绪，请先在首页配置主模型与密钥' };
-      }
-      const cleanUrl = primary.baseUrl ? sanitizeBaseUrl(primary.baseUrl) : undefined;
-      return {
-        capability: 'chat',
-        endpoint: {
-          profileId: PRIMARY_CHAT_PROFILE_ID,
-          source: 'inherit',
-          model: primary.model.trim(),
-          thinking: this.settings.primaryThinking,
-          ...(cleanUrl ? { baseUrl: cleanUrl } : {}),
-          ...(primary.apiKey !== undefined ? { apiKey: primary.apiKey } : {}),
-          ...(primary.kind ? { providerKind: primary.kind } : {}),
-          ...(primary.providerName ? { providerName: primary.providerName } : {}),
-        },
-      };
+      const ep = this.resolvePrimaryChat();
+      if (!ep) return { error: '主模型未就绪，请先在首页配置主模型与密钥' };
+      return { capability: 'primary', endpoint: ep };
     }
 
     let profile: ModelProfile | null = null;
@@ -853,8 +660,9 @@ export class ModelPoolStore {
       if (!profile) return { error: '模型档案不存在' };
     } else {
       draft = target;
-      const cap = sanitizeCapability(target.capability);
-      if (!cap) return { error: '无效的模型能力类型' };
+      if (target.capability !== undefined && target.capability !== 'decision') {
+        return { error: '模型档案池仅支持 decision 能力类型' };
+      }
       let existingRaw: ModelProfile | null = null;
       if (target.id) {
         try {
@@ -863,20 +671,16 @@ export class ModelPoolStore {
           return { error: err instanceof Error ? err.message : String(err) };
         }
       }
-      if (existingRaw && existingRaw.capability !== cap) {
-        return { error: '模型档案能力类型与当前表单不匹配' };
-      }
-      const existing = existingRaw;
       const rawUrl = target.baseUrl !== undefined
         ? target.baseUrl
-        : (existing?.baseUrl ?? (cap === 'decision' ? DEFAULT_DECISION_BASE_URL : ''));
+        : (existingRaw?.baseUrl ?? DEFAULT_DECISION_BASE_URL);
       if (typeof rawUrl === 'string' && rawUrl.trim() && !sanitizeBaseUrl(rawUrl)) {
         return { error: `无效的接口地址：${redactUrlForError(rawUrl)}` };
       }
       const baseUrl = sanitizeBaseUrl(rawUrl);
       const model = target.model !== undefined
         ? target.model.trim()
-        : (existing?.model ?? (cap === 'decision' ? DEFAULT_DECISION_MODEL : ''));
+        : (existingRaw?.model ?? DEFAULT_DECISION_MODEL);
       if (!baseUrl || !model) return { error: '接口地址或模型名称未填写完整' };
       if (typeof target.apiKey === 'string') {
         try {
@@ -886,20 +690,16 @@ export class ModelPoolStore {
         }
       }
       profile = {
-        id: existing?.id ?? '__draft__',
-        name: target.name?.trim() || existing?.name || model,
-        capability: cap,
+        id: existingRaw?.id ?? '__draft__',
+        name: target.name?.trim() || existingRaw?.name || model,
+        capability: 'decision',
         enabled: true,
         baseUrl,
         model,
-        ...(cap === 'chat' ? { thinking: typeof target.thinking === 'boolean' ? target.thinking : Boolean(existing?.thinking) } : {}),
-        ...(cap === 'embedding' ? { dimensions: sanitizeDimensions(target.dimensions, existing?.dimensions ?? null) } : {}),
-        ...(cap === 'decision' ? {
-          imageResolution: sanitizeImageResolution(target.imageResolution, existing?.imageResolution ?? 'low'),
-          reusePrimaryGeminiKey: typeof target.reusePrimaryGeminiKey === 'boolean'
-            ? target.reusePrimaryGeminiKey
-            : Boolean(existing?.reusePrimaryGeminiKey),
-        } : {}),
+        imageResolution: sanitizeImageResolution(target.imageResolution, existingRaw?.imageResolution ?? 'low'),
+        reusePrimaryGeminiKey: typeof target.reusePrimaryGeminiKey === 'boolean'
+          ? target.reusePrimaryGeminiKey
+          : Boolean(existingRaw?.reusePrimaryGeminiKey),
       };
     }
 
@@ -907,33 +707,8 @@ export class ModelPoolStore {
       return { error: '接口地址或模型名称未填写完整' };
     }
     const apiKey = this.resolveSecretForProfile(profile, draft);
-    if (profile.capability === 'chat') {
-      return {
-        capability: 'chat',
-        endpoint: {
-          profileId: profile.id,
-          source: 'custom',
-          baseUrl: profile.baseUrl,
-          model: profile.model,
-          apiKey,
-          thinking: Boolean(profile.thinking),
-        },
-      };
-    }
-    if (profile.capability === 'embedding') {
-      return {
-        capability: 'embedding',
-        endpoint: {
-          profileId: profile.id,
-          baseUrl: profile.baseUrl,
-          model: profile.model,
-          apiKey,
-          dimensions: profile.dimensions ?? null,
-        },
-      };
-    }
     if (!apiKey && profile.reusePrimaryGeminiKey) {
-      return { error: '主模型未配置可用的 Gemini 密钥，请取消复用并填写 API Key' };
+      return { error: '当前主模型未配置可用的 Gemini 密钥，请取消复用或填入独立密钥' };
     }
     return {
       capability: 'decision',
@@ -942,7 +717,7 @@ export class ModelPoolStore {
         baseUrl: profile.baseUrl,
         model: profile.model,
         apiKey,
-        imageResolution: profile.imageResolution ?? 'low',
+        imageResolution: profile.imageResolution,
       },
     };
   }

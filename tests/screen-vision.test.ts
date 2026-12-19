@@ -11,7 +11,6 @@ import { FocusSignalBus, ProactiveEngine } from 'companion-proactive';
 import { CompanionGuardrails } from '../core/guardrails.ts';
 import { EnvironmentWorld, environmentWorldDefinition } from '../core/plugins/environment-world.ts';
 import { ExpressionWorld } from '../core/plugins/expression-world.ts';
-import { MemoryWorld } from '../core/plugins/memory-world.ts';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
 import { TtsWorld, ttsWorldDefinition } from '../core/plugins/tts-world.ts';
 import {
@@ -177,12 +176,6 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       isPrivacyMode: () => guardrails.isPrivacyMode(),
     });
 
-    const memoryWorld = new MemoryWorld({
-      deployDir: dir,
-      getWorkspaceDir: () => join(dir, 'ws'),
-      client,
-      reloadPrefix: async () => {},
-    });
     const expressionWorld = new ExpressionWorld({
       deployDir: dir,
       getWorkspaceDir: () => join(dir, 'ws'),
@@ -198,8 +191,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       reloadPrefix: async () => {},
     });
 
-    // MemoryWorld owns ONLY memory tools; ExpressionWorld owns zero tools
-    expect(memoryWorld.tools().map((t) => t.name)).toEqual(['recall_memory', 'manage_memory']);
+    // ExpressionWorld owns zero tools
     expect(expressionWorld.tools()).toEqual([]);
     // Vision starts OFF -> no look_screen / look_recent_video tools yet
     expect(envWorld.tools().map((t) => t.name)).not.toContain('look_screen');
@@ -219,10 +211,8 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       'look_recent_video',
       'look_screen',
     ]);
-    expect(memoryWorld.tools().map((t) => t.name)).toEqual(['recall_memory', 'manage_memory']);
 
     const host = makeWorldHost((mime) => mime === 'video/webm' || mime.startsWith('image/'));
-    await memoryWorld.start(host);
     await expressionWorld.start(host);
     await envWorld.start(host);
 
@@ -252,7 +242,6 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     vision.setWorldEnabled(true);
     expect(vision.getStatus().pausedReason).toBeNull();
 
-    await memoryWorld.stop();
     await expressionWorld.stop();
     vision.stop();
     await vision.flush();
@@ -436,18 +425,18 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     // 4. ModelPoolStore preserves existing profile fields when upsert omits optional flags
     const tiers = new ModelPoolStore(dir, () => ({ available: true, model: 'test-model', kind: 'coo', providerName: 'test' }));
     const { profile } = tiers.upsertProfile({
-      id: 'fast-chat',
-      name: 'Fast Chat',
-      capability: 'chat',
-      model: 'gpt-4o-mini',
-      baseUrl: 'https://example.com/v1',
-      thinking: true,
+      id: 'fast-dec',
+      name: 'Fast Decision',
+      capability: 'decision',
+      model: 'gemini-decision-2',
+      baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+      imageResolution: 'medium',
     });
-    tiers.bindSlot('memory.synthesis', profile.id);
-    tiers.upsertProfile({ id: 'fast-chat', capability: 'chat', thinking: false });
-    expect(tiers.getProfile('fast-chat')?.thinking).toBe(false);
-    expect(tiers.getProfile('fast-chat')?.model).toBe('gpt-4o-mini');
-    expect(tiers.getBoundProfileId('memory.synthesis')).toBe('fast-chat');
+    tiers.bindSlot('proactive.watch', profile.id);
+    tiers.upsertProfile({ id: 'fast-dec', capability: 'decision', imageResolution: 'low' });
+    expect(tiers.getProfile('fast-dec')?.imageResolution).toBe('low');
+    expect(tiers.getProfile('fast-dec')?.model).toBe('gemini-decision-2');
+    expect(tiers.getBoundProfileId('proactive.watch')).toBe('fast-dec');
     await tiers.flush();
 
     // 5. ProactiveEngine canDeliver pre-check + abortPendingDelivery backoff prevent LLM spin loops (real AuxiliaryModelClient, zero `as unknown as`)

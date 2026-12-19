@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import type { AuxiliaryModelClient, CompanionGuardrailsReader, DailyHabitDigest, ModelSlotId } from 'companion-runtime';
+import type { AuxiliaryModelClient, CompanionGuardrailsReader, ModelSlotId } from 'companion-runtime';
 import type { PluginModelSlotsBridge } from './model-slots-bridge.ts';
 import {
   findSensitiveWindow,
@@ -471,24 +471,6 @@ export class EnvironmentWorld implements World {
     }
   }
 
-  /** Pull-based habit digest accessor injected into `world:memory` via Layer-0 `HabitDigestSource`. */
-  readDailyHabitDigest(nowMs = Date.now()): DailyHabitDigest | null {
-    if (!this.running) return null;
-    const cfg = this.a.engine.policy.getConfig();
-    if (!cfg.enabled || !cfg.habitSummaryEnabled || this.a.guardrails.isPrivacyMode()) return null;
-    const pendingDate = this.a.engine.timeline.getPendingHabitDigestDate(nowMs);
-    if (!pendingDate) return null;
-    const summary = this.a.engine.timeline.buildDailyHabitDigest(pendingDate);
-    if (!summary) return null;
-    return {
-      dateKey: pendingDate,
-      summary,
-      markConsumed: () => {
-        this.a.engine.timeline.markHabitDigestConsumed(pendingDate);
-      },
-    };
-  }
-
   /** Called by `core/companion.ts` whenever global Layer-0 guardrails change. */
   onGuardrailsChanged(): void {
     if (this.a.guardrails.isPrivacyMode()) {
@@ -699,7 +681,7 @@ export class EnvironmentWorld implements World {
   }
 
   private isSmartVisualSlotActive(): boolean {
-    return Boolean(this.a.client?.hasSlot('environment.visualAttach'));
+    return Boolean(this.a.client?.hasSlot('context-attach.visual'));
   }
 
   private currentPrefixPolicyKey(
@@ -1389,7 +1371,7 @@ export class EnvironmentWorld implements World {
           ].filter(Boolean).join('\n\n');
           if (promptText) {
             const decided = await this.a.client!.decide({
-              slot: 'environment.visualAttach',
+              slot: 'context-attach.visual',
               input: [{ type: 'text', text: promptText }],
               questions: {
                 visual_need: {
