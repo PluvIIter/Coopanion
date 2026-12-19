@@ -1611,7 +1611,64 @@ describe('EnvironmentWorld integration', () => {
       await videoTool.handler({}, {} as never);
       expect(capturedCalls[3]!.targetEndAt).toBeUndefined();
 
-      // 5. Privacy mode clears pending speech anchor & bookmark
+      // 5. Typed message after a cancelled voice trigger supersedes stale pendingSpeechStarts
+      const cancelledStart = Date.now() - 25_000;
+      world.markUserSpeechStart(cancelledStart);
+      const typedTs = Date.now() - 2_000;
+      await world.handleDelivery([{
+        cursor: 2,
+        type: 'desktop-pet.message',
+        ts: new Date(typedTs).toISOString(),
+        source: 'desktop-pet.chat',
+        origin: 'internal',
+        text: '你好呀',
+      }], () => {});
+      expect(Math.abs((bookmarkOps.at(-1)?.anchorAt ?? 0) - typedTs)).toBeLessThan(1_000);
+      // Subsequent speech delivery without markUserSpeechStart must NOT reuse cancelledStart
+      const nextSpeechTs = Date.now() - 1_000;
+      await world.handleDelivery([{
+        cursor: 3,
+        type: 'desktop-pet.speech',
+        ts: new Date(nextSpeechTs).toISOString(),
+        source: 'desktop-pet.voice',
+        origin: 'internal',
+        text: '看看画面',
+      }], () => {});
+      expect(Math.abs((bookmarkOps.at(-1)?.anchorAt ?? 0) - nextSpeechTs)).toBeLessThan(1_000);
+
+      // 6. Overlapping voice utterances pair FIFO
+      const utt1 = Date.now() - 20_000;
+      const utt2 = Date.now() - 10_000;
+      world.markUserSpeechStart(utt1);
+      world.markUserSpeechStart(utt2);
+      await world.handleDelivery([{
+        cursor: 4,
+        type: 'desktop-pet.speech',
+        ts: new Date().toISOString(),
+        source: 'desktop-pet.voice',
+        origin: 'internal',
+        text: '第一句',
+      }], () => {});
+      expect(bookmarkOps.at(-1)?.anchorAt).toBe(utt1);
+      await world.handleDelivery([{
+        cursor: 5,
+        type: 'desktop-pet.speech',
+        ts: new Date().toISOString(),
+        source: 'desktop-pet.voice',
+        origin: 'internal',
+        text: '第二句',
+      }], () => {});
+      expect(bookmarkOps.at(-1)?.anchorAt).toBe(utt2);
+
+      // 7. Sensing disabled blocks markUserSpeechStart
+      const opsBeforeOff = bookmarkOps.length;
+      await invoke('environment', 'savePolicy', [{ enabled: false }]);
+      world.markUserSpeechStart(Date.now());
+      expect(bookmarkOps.length).toBe(opsBeforeOff + 1); // only clear from savePolicy(enabled:false)
+      expect(bookmarkOps.at(-1)?.action).toBe('clear');
+      await invoke('environment', 'savePolicy', [{ enabled: true }]);
+
+      // 8. Privacy mode clears pending speech anchor & bookmark
       world.markUserSpeechStart(Date.now());
       gCfg.privacyMode = true;
       world.onGuardrailsChanged();

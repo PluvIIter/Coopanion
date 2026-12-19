@@ -986,7 +986,8 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     // Advance in 5s steps: rotate segments and capture frames across 70s
     await advanceTo(1_005_000); // stagger slot 1 starts
     await advanceTo(1_010_000); // slot 0 rotates -> saves clip@1_000_000 (0..10s)
-    const anchorAt = 1_008_000;
+    // Use anchorAt = 1_010_000 (boundary where 5th post-anchor clip arrives) to verify overlap-based eviction keeps pre-anchor clip!
+    const anchorAt = 1_010_000;
     onBookmarkCb!({ action: 'pin', id: 'speech_1', anchorAt, ttlMs: 180_000 });
     await flush();
     // Upgrade bookmark speech_1 -> turn_2 must carry over clip@1_000_000
@@ -998,9 +999,17 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       await advanceTo(t);
     }
 
-    // Historical capture using bookmarkId=turn_2 recovers clip@1_000_000 WITHOUT stopping any live recorder slot!
+    // Fast-path: retentionSec-only config update preserves stream, clipHistory, and activeBookmark
+    const stopsBeforeRetChange = recStopCount;
+    onConfigCb!({ enabled: true, sourceId: 'screen:0', durationSec: 10, retentionSec: 45, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 75, recordVideo: true, hostSeq: 1 });
+    await flush();
+    expect(recStopCount).toBe(stopsBeforeRetChange);
+
+    // Historical capture using bookmarkId=turn_2:
+    // - at anchorAt (1_010_000), clip@1_000_000 (10s overlap) survived overlap-based eviction WITHOUT stopping live slot
+    // - at anchorAt + 3_000 (1_013_000), clip@1_005_000 (8s vs 7s overlap) wins optimal overlap selection
     const stopsBefore = recStopCount;
-    onCaptureClipCb!({ id: 1, wantVideo: true, maxFrames: 4, targetEndAt: anchorAt + 3_000, bookmarkId: 'turn_2' });
+    onCaptureClipCb!({ id: 1, wantVideo: true, maxFrames: 4, targetEndAt: anchorAt, bookmarkId: 'turn_2' });
     await flush();
     expect(recStopCount).toBe(stopsBefore); // live recording untouched
     const histReply = replies.find((r) => r.id === 1)!.payload;
@@ -1010,6 +1019,20 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(histReply.clipEndAt).toBe(1_010_000);
     expect(Number(histReply.historySpanSec)).toBeGreaterThanOrEqual(50);
 
+    onCaptureClipCb!({ id: 8, wantVideo: true, maxFrames: 4, targetEndAt: anchorAt + 3_000, bookmarkId: 'turn_2' });
+    await flush();
+    expect(recStopCount).toBe(stopsBefore);
+    const shiftedReply = replies.find((r) => r.id === 8)!.payload;
+    expect(shiftedReply.ok).toBe(true);
+    expect(Buffer.from(String(shiftedReply.videoBase64), 'base64').toString()).toBe('clip@1005000');
+
+    // Explicit secondsAgo (no bookmarkId) does NOT merge activeBookmark into historySpanSec
+    onCaptureClipCb!({ id: 5, wantVideo: true, maxFrames: 3, targetEndAt: now - 15_000 });
+    await flush();
+    const explicitReply = replies.find((r) => r.id === 5)!.payload;
+    expect(explicitReply.ok).toBe(true);
+    expect(Number(explicitReply.historySpanSec)).toBeLessThanOrEqual(45);
+
     // Keyframe-only fallback filters around targetEndAt
     onCaptureClipCb!({ id: 2, wantVideo: false, maxFrames: 3, targetEndAt: anchorAt + 3_000, bookmarkId: 'turn_2' });
     await flush();
@@ -1017,6 +1040,26 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     const kfOffsets = (kfReply.frames as Array<{ offsetSec: number }>).map((f) => f.offsetSec);
     expect(kfOffsets.length).toBeGreaterThan(0);
     expect(Math.max(...kfOffsets)).toBeGreaterThanOrEqual(45);
+
+    // Historical capture far outside buffer does NOT stop live recording slot
+    const stopsBeforeFar = recStopCount;
+    onCaptureClipCb!({ id: 6, wantVideo: true, maxFrames: 3, targetEndAt: now - 150_000 });
+    await flush();
+    expect(recStopCount).toBe(stopsBeforeFar);
+
+    // blobToBase64 throw degrades gracefully to frames instead of returning ok: false
+    const origArrayBuffer = FakeBlob.prototype.arrayBuffer;
+    FakeBlob.prototype.arrayBuffer = async function boom() { throw new Error('OOM'); };
+    try {
+      onCaptureClipCb!({ id: 7, wantVideo: true, maxFrames: 3, targetEndAt: anchorAt + 3_000, bookmarkId: 'turn_2' });
+      await flush();
+      const degraded = replies.find((r) => r.id === 7)!.payload;
+      expect(degraded.ok).toBe(true);
+      expect(degraded.videoBase64).toBeUndefined();
+      expect((degraded.frames as unknown[]).length).toBeGreaterThan(0);
+    } finally {
+      FakeBlob.prototype.arrayBuffer = origArrayBuffer;
+    }
 
     // Live edge capture (no targetEndAt) still reads active slot
     onCaptureClipCb!({ id: 3, wantVideo: true, maxFrames: 4 });

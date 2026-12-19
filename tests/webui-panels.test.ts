@@ -1301,6 +1301,7 @@ describe('environment-client tabs, rules, and watches', () => {
         }
         if (method === 'saveVision') {
           const patch = (args[0] ?? {}) as Record<string, unknown>;
+          savedPatches.push(patch);
           current = { ...current, vision: { ...current.vision, config: { ...current.vision.config, ...patch } } };
           return current;
         }
@@ -1374,7 +1375,7 @@ describe('environment-client tabs, rules, and watches', () => {
     const retInput = findRow(t.videoRetentionLabel).querySelector<HTMLInputElement>('input')!;
     retInput.value = '90';
     retInput.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(retInput.value).toBe('90'));
+    await vi.waitFor(() => expect(savedPatches.some((p) => p.videoRetentionSec === 90)).toBe(true));
     testClipBtn.click();
     await vi.waitFor(() => expect(root.textContent).toContain(t.testClipFramesOk(5, 5)));
     videoCheck.checked = false;
