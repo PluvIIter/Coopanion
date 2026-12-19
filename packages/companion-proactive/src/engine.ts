@@ -55,6 +55,8 @@ export interface ProactiveConfig {
   breakReminder: boolean;
   /** Minutes of continuous activity before suggesting a short break. */
   breakMinutes: number;
+  /** Away duration (minutes) that resets the continuous-activity break counter (3–120). */
+  breakResetAwayMinutes: number;
   /** Enable 4-state scene awareness (distinguishing games/entertainment vs deep work vs casual vs away). */
   sceneAwareEnabled: boolean;
   /** Allow speaking during games/entertainment (including fullscreen games) with accelerated companion pacing. */
@@ -69,6 +71,8 @@ export interface ProactiveConfig {
   workQuietEnabled: boolean;
   /** Sliding window (seconds) used to gauge input activity intensity. */
   intensityWindowSeconds: number;
+  /** Active-slot percentage (35–95%) required inside `intensityWindowSeconds` to classify input as `intense`. */
+  intenseThresholdPct: number;
   /** Optional lightweight `recognition` AI classification + 6h cache for unknown desktop apps. */
   aiSceneClassifierEnabled: boolean;
   /** Allow desktop state transitions (focus ended, game ended, return from away, late night) to trigger natural check-ins. */
@@ -88,6 +92,7 @@ export function defaultProactiveConfig(): ProactiveConfig {
     startupGreeting: true,
     breakReminder: true,
     breakMinutes: 90,
+    breakResetAwayMinutes: 15,
     sceneAwareEnabled: true,
     gameCompanionEnabled: true,
     attachVisual: true,
@@ -95,6 +100,7 @@ export function defaultProactiveConfig(): ProactiveConfig {
     gameMinIntervalMinutes: 8,
     workQuietEnabled: true,
     intensityWindowSeconds: 30,
+    intenseThresholdPct: 75,
     aiSceneClassifierEnabled: false,
     transitionTriggersEnabled: true,
   };
@@ -202,7 +208,7 @@ export interface ProactiveEngineDeps {
   /** Optional structured foreground window sensor (respects `includeTitle = !privacyMode`). */
   readForegroundWindow?: (includeTitle: boolean) => ForegroundWindowInfo;
   /** Optional full input activity sensor (keyboard + mouse + gamepad + intensity). */
-  readInputActivity?: (windowSec: number) => InputActivitySnapshot;
+  readInputActivity?: (windowSec: number, intenseThresholdPct?: number) => InputActivitySnapshot;
   /** Optional check returning true when a fullscreen app/game is currently focused (fallback when `readForegroundWindow` is absent). */
   isFullscreenActive?: () => boolean;
   /** Optional OS keyboard/mouse idle duration in ms (fallback when `readInputActivity` is absent). */
@@ -343,9 +349,11 @@ export class ProactiveEngine {
       recoveryBufferMinSeconds: recMin,
       recoveryBufferMaxSeconds: recMax,
       breakMinutes: clampInt(patch.breakMinutes, 20, 360, base.breakMinutes),
+      breakResetAwayMinutes: clampInt(patch.breakResetAwayMinutes, 3, 120, base.breakResetAwayMinutes),
       gameCooldownMultiplier: clampFloat(patch.gameCooldownMultiplier, 0.15, 1, base.gameCooldownMultiplier),
       gameMinIntervalMinutes: clampInt(patch.gameMinIntervalMinutes, 2, 60, base.gameMinIntervalMinutes),
       intensityWindowSeconds: clampInt(patch.intensityWindowSeconds, 10, 120, base.intensityWindowSeconds),
+      intenseThresholdPct: clampInt(patch.intenseThresholdPct, 35, 95, base.intenseThresholdPct),
     };
   }
 
@@ -539,8 +547,8 @@ export class ProactiveEngine {
   /** Called whenever the user talks, types, or actively interacts: resets backoff, clears pending proactive queue, & preempts in-flight drafts. */
   noteUserEngagement(): void {
     const cur = this.now();
-    // If the user returned after >= 30 min idle, restart continuous-activity break counter
-    if (cur - this.lastUserActivityAt >= 30 * 60_000) {
+    // If the user returned after >= breakResetAwayMinutes idle, restart continuous-activity break counter
+    if (cur - this.lastUserActivityAt >= this.config.breakResetAwayMinutes * 60_000) {
       this.sessionStartAt = cur;
     }
     this.engagementSeq += 1;
@@ -583,7 +591,7 @@ export class ProactiveEngine {
 
   private readInputSnapshot(): InputActivitySnapshot {
     if (this.deps.readInputActivity) {
-      return this.deps.readInputActivity(this.config.intensityWindowSeconds);
+      return this.deps.readInputActivity(this.config.intensityWindowSeconds, this.config.intenseThresholdPct);
     }
     const idleMs = this.deps.getSystemIdleMs?.() ?? null;
     return {
@@ -683,7 +691,7 @@ export class ProactiveEngine {
       if (scene.scene === 'deep_work' && this.config.workQuietEnabled) {
         return { ...base, kind: 'deep_work_quiet', remainingMs: 0 };
       }
-      if (scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) {
+      if ((scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) || scene.scene === 'casual') {
         if (this.deps.isVoiceActive?.()) {
           return { ...base, kind: 'user_busy', remainingMs: 0 };
         }
@@ -840,7 +848,7 @@ export class ProactiveEngine {
           kind: 'startup_greeting',
           topicKey: greetKey,
           angle,
-          contextHint: `现在是${period}，刚打开应用不久。角度：${angle}。自然地打个简短招呼，不要说“好久不见”或客服腔。`,
+          contextHint: `现在是${period}，刚打开应用不久。角度：${angle}。`,
         };
       }
       if (this.ledger.isTopicOnCooldown(greetKey, undefined, nowMs)) {
@@ -857,7 +865,7 @@ export class ProactiveEngine {
           kind: 'break_reminder',
           topicKey: 'break:reminder',
           topicCooldownMs: breakCooldownMs,
-          contextHint: `对方已经在电脑前连续待了大约 ${Math.round(continuousMin)} 分钟。用自然、不唠叨的语气提醒活动一下或喝口水。`,
+          contextHint: `对方已在电脑前连续活动约 ${Math.round(continuousMin)} 分钟。`,
         };
       }
     }
@@ -885,14 +893,11 @@ export class ProactiveEngine {
         signals.push(`近期输入频率：${intensityLabel}`);
         const durMin = Math.max(0, Math.round((nowMs - this.sessionStartAt) / 60_000));
         if (durMin > 0) signals.push(`本次连续活动约 ${durMin} 分钟`);
-        const paceNote = scene.intensity === 'intense'
-          ? '说一句很短、轻快、不打断操作节奏的话。'
-          : '顺口搭一句简短轻松的话，不要说教、不要催休息。';
         return {
           kind: 'game_companion',
           topicKey: 'companion:game',
           topicCooldownMs: gameCooldownMs,
-          contextHint: `当前可观测状态：${signals.join('，')}。${paceNote}`,
+          contextHint: `当前可观测状态：${signals.join('，')}。`,
         };
       }
     }
@@ -911,8 +916,8 @@ export class ProactiveEngine {
         topicKey: 'checkin:gentle',
         topicCooldownMs: checkinCooldown,
         contextHint: ctxParts.length > 0
-          ? `${ctxParts.join('\n')}。轻轻搭一句自然的话，不打扰也不要查户口。`
-          : '空闲时间可以结合你已知的记忆轻轻问候一句，或找个轻松简短的小话题；若此刻不适合开口就调用 end_turn 保持安静。',
+          ? ctxParts.join('\n')
+          : '当前无前台桌面活动摘要。',
       };
     }
     return null;
@@ -1043,7 +1048,7 @@ export class ProactiveEngine {
       if (scene.scene === 'deep_work' && this.config.workQuietEnabled) {
         return { ok: false, reasonCode: 'deep_work_quiet', scene: 'deep_work' };
       }
-      if (scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) {
+      if ((scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) || scene.scene === 'casual') {
         if (this.deps.isVoiceActive?.()) {
           return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
         }
@@ -1083,7 +1088,6 @@ export class ProactiveEngine {
     const timeline = this.isPrivacyActive() ? null : (this.deps.readTimelineSummary?.() ?? null);
     const contextParts = [`状态转折：${ev.summary}`];
     if (timeline) contextParts.push(`近期轨迹：\n${timeline}`);
-    contextParts.push('顺着这个自然节点轻声搭一句 1~2 句，不查户口不说教；若此刻不适合打扰请直接调用 end_turn。');
 
     const candidate: ProactiveCandidate = {
       kind: 'desktop_transition',
@@ -1121,9 +1125,9 @@ export class ProactiveEngine {
     });
 
     if (!opts.force) {
-      // Sync AFK state: if the OS has been idle >= 15 min (away/overnight), reset continuous desk session timer
+      // Sync AFK state: if the OS has been idle >= breakResetAwayMinutes, reset continuous desk session timer
       const osIdleMs = inputSnap.idleMs;
-      if (osIdleMs !== null && osIdleMs >= 15 * 60_000) {
+      if (osIdleMs !== null && osIdleMs >= this.config.breakResetAwayMinutes * 60_000) {
         this.sessionStartAt = nowMs;
       }
 
@@ -1208,7 +1212,7 @@ export class ProactiveEngine {
           aiCache: this.aiSceneCache,
           nowMs,
         });
-        if (inputSnap.idleMs !== null && inputSnap.idleMs >= 15 * 60_000) {
+        if (inputSnap.idleMs !== null && inputSnap.idleMs >= this.config.breakResetAwayMinutes * 60_000) {
           this.sessionStartAt = nowMs;
         }
         if (freshAfk.afkDeferEnabled && scene.scene === 'away') {
@@ -1229,13 +1233,13 @@ export class ProactiveEngine {
           this.suppressedByScene = true;
           return { ok: false, reasonCode: 'deep_work_quiet', scene: 'deep_work' };
         }
-        if (scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) {
-          // In game companion mode, allow fullscreen & intense gameplay; ONLY pause if user is actively speaking into mic
+        if ((scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) || scene.scene === 'casual') {
+          // Both game companion and casual allow fullscreen & active kb/mouse/gamepad; pause only while speaking into mic.
           if (this.deps.isVoiceActive?.()) {
             return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
           }
         } else {
-          // Unknown fullscreen app (not recognized as a game) or gameCompanion disabled -> respect fullscreen
+          // Game companion disabled or uncategorized scene -> respect fullscreen & typing busy state
           if (windowInfo.fullscreen) {
             return { ok: false, reasonCode: 'fullscreen_active', scene: scene.scene };
           }

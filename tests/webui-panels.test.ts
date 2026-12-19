@@ -39,6 +39,7 @@ let createConsoleUi!: (deps: {
   memo: { get<T>(k: string, fallback: T): T; set(k: string, v: unknown): void };
 }) => unknown;
 let coopanionBundle!: BundleLike;
+let auxModelsBundle!: BundleLike;
 let memoryBundle!: BundleLike;
 let expressionBundle!: BundleLike;
 let environmentBundle!: BundleLike;
@@ -52,6 +53,7 @@ beforeAll(async () => {
   const uiMod = await loadBrowserModule<{ createConsoleUi: typeof createConsoleUi }>('../console/base/ui/index.ts');
   createConsoleUi = uiMod.createConsoleUi;
   coopanionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/client.ts')).default;
+  auxModelsBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/aux-models-client.ts')).default;
   memoryBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/memory-client.ts')).default;
   expressionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/expression-client.ts')).default;
   environmentBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/environment-client.ts')).default;
@@ -160,6 +162,7 @@ function sampleEnvironmentStatus(overrides: Record<string, unknown> = {}) {
   return {
     guardrails: {
       privacyMode: false,
+      quietHoursEnabled: true,
       quietStartHour: 23,
       quietEndHour: 8,
     },
@@ -381,7 +384,7 @@ describe('environment-client', () => {
       invoke: async (method) => {
         if (method === 'status') {
           return sampleEnvironmentStatus({
-            guardrails: { privacyMode: true, quietStartHour: 23, quietEndHour: 7 },
+            guardrails: { privacyMode: true, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 7 },
           });
         }
         throw new Error(`unexpected method ${method}`);
@@ -643,12 +646,13 @@ describe('tts-client', () => {
 });
 
 describe('web-search-client and atomic companion panel bundles', () => {
-  it('separates memory, expression, environment, proactive, and coopanion (alarms, tiers)', () => {
+  it('separates memory, expression, environment, proactive, coopanion (alarms), and aux-models (tiers)', () => {
     expect(Object.keys(memoryBundle.panels)).toEqual(['memory']);
     expect(Object.keys(expressionBundle.panels)).toEqual(['expression']);
     expect(Object.keys(environmentBundle.panels)).toEqual(['environment']);
     expect(Object.keys(proactiveBundle.panels)).toEqual(['proactive']);
-    expect(Object.keys(coopanionBundle.panels).sort()).toEqual(['alarms', 'tiers']);
+    expect(Object.keys(coopanionBundle.panels)).toEqual(['alarms']);
+    expect(Object.keys(auxModelsBundle.panels)).toEqual(['tiers']);
   });
 
   it('web-search disables both saveBtn and testBtn during save and guards unsaved edits', async () => {
@@ -703,7 +707,7 @@ describe('web-search-client and atomic companion panel bundles', () => {
       await vi.waitFor(() => expect(alarms.root.textContent).toContain(panelText(lang).empty));
       alarms.unmount();
 
-      const tiers = mountPanel(coopanionBundle.panels.tiers, {
+      const tiers = mountPanel(auxModelsBundle.panels.tiers, {
         language: lang,
         invoke: async () => ({
           primary: { available: false, model: '', providerName: '' },
@@ -730,6 +734,7 @@ describe('web-search-client and atomic companion panel bundles', () => {
             startupGreeting: true,
             breakReminder: true,
             breakMinutes: 90,
+            breakResetAwayMinutes: 15,
             sceneAwareEnabled: true,
             gameCompanionEnabled: true,
             attachVisual: true,
@@ -737,11 +742,13 @@ describe('web-search-client and atomic companion panel bundles', () => {
             aiSceneClassifierEnabled: false,
             transitionTriggersEnabled: true,
             intensityWindowSeconds: 30,
+            intenseThresholdPct: 75,
             gameCooldownMultiplier: 0.5,
             gameMinIntervalMinutes: 8,
           },
           guardrails: {
             privacyMode: false,
+            quietHoursEnabled: true,
             quietStartHour: 23,
             quietEndHour: 8,
           },

@@ -8,7 +8,8 @@ const ko: Translation<CoreText> = {
     language: { title: '언어', description: '인터페이스와 Coo가 이 언어를 사용합니다. 바로 적용됩니다.' },
     proxyUrl: { title: '네트워크 프록시', description: '비워 두면 시스템 프록시(HTTP/HTTPS/SOCKS5)를 따릅니다. socks5h://127.0.0.1:1080 또는 http://127.0.0.1:7890처럼 직접 입력할 수 있습니다.' },
     contextRing: { title: '컨텍스트 링', description: '대화 페이지 입력란에 이전 대화를 정리하기까지 얼마나 남았는지 원으로 표시합니다.' },
-    privacyMode: { title: '프라이버시 모드', description: '모든 확장에서 전면 창 읽기, 스크린샷 및 메모리 순환 녹화를 일괄 중지합니다.' },
+    privacyMode: { title: '프라이버시 모드', description: '모든 확장에서 전면 창 읽기, 스크린샷 및 메모리 순환 녹화를 일괄 중지합니다.' },    quietHoursEnabled: { title: 'Enable quiet hours', description: 'When off, quiet hours do not suppress proactive speech or watches.' },
+
     quietStartHour: { title: 'Quiet hours start', description: 'Hour (0–23) when autonomous proactive messages and self-initiated watches pause.' },
     quietEndHour: { title: 'Quiet hours end', description: 'Hour (0–23) when autonomous outreach resumes; equal to start disables quiet hours.' },
     roundsSoft: { title: '마무리 알림', suffix: '회', description: '한 번 깨어난 동안 모델 요청이 이만큼 쌓이면 Coo에게 하던 일을 마치고 턴을 끝내라고 알립니다.' },

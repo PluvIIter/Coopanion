@@ -8,7 +8,8 @@ const it: Translation<CoreText> = {
     language: { title: 'Lingua', description: "L'interfaccia e Coo usano questa lingua. Ha effetto subito." },
     proxyUrl: { title: 'Proxy di rete', description: 'Lascia vuoto per seguire il proxy di sistema (HTTP/HTTPS/SOCKS5) oppure inserisci un indirizzo come socks5h://127.0.0.1:1080 o http://127.0.0.1:7890.' },
     contextRing: { title: 'Anello del contesto', description: 'Mostra nella casella di testo della pagina Chat un anello con quanto manca al riordino della conversazione precedente.' },
-    privacyMode: { title: 'Modalità privacy', description: 'Sospende globalmente la lettura dei titoli finestra, gli screenshot e il video ciclico in tutte le estensioni.' },
+    privacyMode: { title: 'Modalità privacy', description: 'Sospende globalmente la lettura dei titoli finestra, gli screenshot e il video ciclico in tutte le estensioni.' },    quietHoursEnabled: { title: 'Enable quiet hours', description: 'When off, quiet hours do not suppress proactive speech or watches.' },
+
     quietStartHour: { title: 'Quiet hours start', description: 'Hour (0–23) when autonomous proactive messages and self-initiated watches pause.' },
     quietEndHour: { title: 'Quiet hours end', description: 'Hour (0–23) when autonomous outreach resumes; equal to start disables quiet hours.' },
     roundsSoft: { title: 'Promemoria di chiusura', suffix: 'richieste', description: 'Dopo questo numero di richieste al modello in un risveglio, Coo riceve un invito a finire ciò che sta facendo e chiudere il turno.' },

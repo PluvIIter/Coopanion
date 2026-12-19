@@ -8,7 +8,8 @@ const zhHant: Translation<CoreText> = {
     language: { title: '語言', description: '介面和 Coo 說話都使用這種語言，修改後立即生效。' },
     proxyUrl: { title: '網路代理', description: '留空自動跟隨系統代理（支援 HTTP/HTTPS/SOCKS5）；可手動填寫如 socks5h://127.0.0.1:1080 或 http://127.0.0.1:7890。' },
     contextRing: { title: '上下文圓環', description: '在對話頁輸入框顯示一個圓環，表示離整理之前的對話還有多遠。' },
-    privacyMode: { title: '隱私模式', description: '全域暫停前景視窗讀取、螢幕截圖與記憶體環形錄影，所有擴充功能統一生效。' },
+    privacyMode: { title: '隱私模式', description: '全域暫停前景視窗讀取、螢幕截圖與記憶體環形錄影，所有擴充功能統一生效。' },    quietHoursEnabled: { title: 'Enable quiet hours', description: 'When off, quiet hours do not suppress proactive speech or watches.' },
+
     quietStartHour: { title: '免打擾開始時間', description: '到達此整點後暫停所有主動發言與自主訂閱提醒（24 小時制，0–23）。' },
     quietEndHour: { title: '免打擾結束時間', description: '到達此整點後恢復主動發言與自主訂閱提醒；與開始時間相同時表示關閉。' },
     roundsSoft: { title: '收尾提醒', suffix: '次', description: '單次喚醒請求模型達到此次數時，提醒 Coo 完成目前任務後結束本輪。' },

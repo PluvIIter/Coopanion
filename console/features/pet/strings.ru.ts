@@ -185,7 +185,9 @@ export const S: Partial<typeof en> = {
   openWorldsEnable: 'Открыть World и включить',
   privacyModeLabel: 'Режим приватности',
   privacyMode: 'Глобально приостановить чтение заголовков окон и обзор экрана',
-  privacyModeHint: 'Сразу приостанавливает чтение заголовков окон, снимки по запросу, кольцевую запись и прикрепление экрана.',
+  privacyModeHint: 'Сразу приостанавливает чтение заголовков окон, снимки по запросу, кольцевую запись и прикрепление экрана.',  quietHoursEnabledLabel: 'Quiet hours',
+  quietHoursEnabled: 'Enable quiet hours',
+
   quietHoursLabel: 'Quiet hours',
   quietHoursTo: 'to',
   quietHoursStartAria: 'Quiet hours start',

@@ -8,7 +8,8 @@ const ja: Translation<CoreText> = {
     language: { title: '言語', description: '画面の表示と Coo の話す言葉にこの言語を使います。すぐに反映されます。' },
     proxyUrl: { title: 'ネットワークプロキシ', description: '空欄にするとシステムプロキシ（HTTP/HTTPS/SOCKS5）に従います。socks5h://127.0.0.1:1080 や http://127.0.0.1:7890 のように手動指定もできます。' },
     contextRing: { title: 'コンテキストリング', description: 'チャットページの入力欄に、以前の会話を整理するまでの残りを円で表示します。' },
-    privacyMode: { title: 'プライバシーモード', description: '前面ウィンドウ取得・スクリーンショット・メモリ内リング録画をすべての拡張機能で一括停止します。' },
+    privacyMode: { title: 'プライバシーモード', description: '前面ウィンドウ取得・スクリーンショット・メモリ内リング録画をすべての拡張機能で一括停止します。' },    quietHoursEnabled: { title: 'Enable quiet hours', description: 'When off, quiet hours do not suppress proactive speech or watches.' },
+
     quietStartHour: { title: 'Quiet hours start', description: 'Hour (0–23) when autonomous proactive messages and self-initiated watches pause.' },
     quietEndHour: { title: 'Quiet hours end', description: 'Hour (0–23) when autonomous outreach resumes; equal to start disables quiet hours.' },
     roundsSoft: { title: 'まとめのリマインド', suffix: '回', description: '1 回のウェイクでモデルへのリクエストがこの回数に達すると、今の作業を片付けてターンを終えるよう Coo に促します。' },

@@ -57,6 +57,7 @@ const SOUND_GROUP = 'world:desktop-pet:sound';
 const STATS_GROUP = 'companion';
 const PROXY_URL_KEY = 'companion.proxyUrl';
 const PRIVACY_MODE_KEY = 'companion.privacyMode';
+const QUIET_HOURS_ENABLED_KEY = 'companion.quietHoursEnabled';
 const QUIET_START_HOUR_KEY = 'companion.quietStartHour';
 const QUIET_END_HOUR_KEY = 'companion.quietEndHour';
 const TTS_PAGE = 'world:tts';
@@ -540,6 +541,12 @@ async function mount(ctx: PageContext): Promise<void> {
     sel.replaceChildren(...hourOptions.map((o) => Object.assign(ui.h('option', null, o.label), { value: o.value })));
     return sel;
   };
+  const quietHoursEnabled = ui.checkbox(S.quietHoursEnabled, {
+    onChange: (on) => {
+      quietHoursRow.hidden = !on;
+      void save(QUIET_HOURS_ENABLED_KEY, on, STATS_GROUP, quietHoursEnabled.el);
+    },
+  });
   const quietStartSel = makeHourSelect(S.quietHoursStartAria, QUIET_START_HOUR_KEY);
   const quietEndSel = makeHourSelect(S.quietHoursEndAria, QUIET_END_HOUR_KEY);
   quietStartSel.value = '23';
@@ -628,6 +635,7 @@ async function mount(ctx: PageContext): Promise<void> {
     return r;
   };
   // the World declares these settings on Windows only; elsewhere their values never arrive and the row stays hidden
+  const quietHoursRow = row(S.quietHoursLabel, quietHoursBox);
   const hideFullscreenRow = row(S.hideFullscreenLabel, fullscreenBox, [S.hideFullscreenHint, S.passFullscreenHint, S.fadeFullscreenHint]);
   hideFullscreenRow.hidden = true;
   const overTaskbarRow = row(S.overTaskbarLabel, overTaskbar.el, S.overTaskbarHint);
@@ -648,7 +656,8 @@ async function mount(ctx: PageContext): Promise<void> {
     row(S.botName, botName, S.botNameHint),
     launchAtLoginRow,
     row(S.privacyModeLabel, privacyMode.el, S.privacyModeHint),
-    row(S.quietHoursLabel, quietHoursBox, S.quietHoursHint),
+    row(S.quietHoursEnabledLabel, quietHoursEnabled.el),
+    quietHoursRow,
     row(S.proxyLabel, proxyUrl, S.proxyHint),
   );
   const behavior = ui.sheet({ title: S.groupBehavior });
@@ -995,6 +1004,11 @@ async function mount(ctx: PageContext): Promise<void> {
     }
     ring.setChecked(statsValues[RING_KEY] === true);
     privacyMode.setChecked(statsValues[PRIVACY_MODE_KEY] === true);
+    const qEnabled = typeof statsValues[QUIET_HOURS_ENABLED_KEY] === 'boolean'
+      ? statsValues[QUIET_HOURS_ENABLED_KEY]
+      : (statsValues[QUIET_START_HOUR_KEY] !== statsValues[QUIET_END_HOUR_KEY]);
+    quietHoursEnabled.setChecked(qEnabled);
+    quietHoursRow.hidden = !qEnabled;
     if (typeof statsValues[QUIET_START_HOUR_KEY] === 'number' && Number.isInteger(statsValues[QUIET_START_HOUR_KEY]) && root.ownerDocument.activeElement !== quietStartSel) {
       quietStartSel.value = String(statsValues[QUIET_START_HOUR_KEY]);
     }

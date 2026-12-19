@@ -11,6 +11,7 @@ import memoryBundle from '../core/webui/memory-client.ts';
 import expressionBundle from '../core/webui/expression-client.ts';
 import proactiveBundle from '../core/webui/proactive-client.ts';
 import coopanionBundle from '../core/webui/client.ts';
+import auxModelsBundle from '../core/webui/aux-models-client.ts';
 import type { ProactiveStatusView } from '../core/webui/companion-brain/proactive-panel.ts';
 import { COMPANION_STRINGS, companionText } from '../core/webui/companion-brain/strings.ts';
 import { TIERS_STRINGS, tiersText } from '../core/webui/companion-brain/tiers-strings.ts';
@@ -33,6 +34,7 @@ function makeProactiveStatus(overrides: Partial<ProactiveStatusView> = {}): Proa
       startupGreeting: true,
       breakReminder: true,
       breakMinutes: 90,
+      breakResetAwayMinutes: 15,
       sceneAwareEnabled: true,
       gameCompanionEnabled: true,
       attachVisual: true,
@@ -40,6 +42,7 @@ function makeProactiveStatus(overrides: Partial<ProactiveStatusView> = {}): Proa
       aiSceneClassifierEnabled: false,
       transitionTriggersEnabled: true,
       intensityWindowSeconds: 30,
+      intenseThresholdPct: 75,
       gameCooldownMultiplier: 0.5,
       gameMinIntervalMinutes: 8,
     },
@@ -47,7 +50,7 @@ function makeProactiveStatus(overrides: Partial<ProactiveStatusView> = {}): Proa
     effectiveCooldownMinutes: 30,
     recentOutreach: [],
     worldRunning: true,
-    guardrails: { privacyMode: false, quietStartHour: 23, quietEndHour: 8 },
+    guardrails: { privacyMode: false, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 },
     environmentAvailable: true,
     visionAvailable: true,
     effectiveAfk: { afkDeferEnabled: true, afkMinutes: 10 },
@@ -202,12 +205,13 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('memory, expression, proactive, and coopanion panel bundles', () => {
+describe('memory, expression, proactive, coopanion, and aux-models panel bundles', () => {
   it('keeps each atomic World panel bundle separate', () => {
     expect(Object.keys(memoryBundle.panels).sort()).toEqual(['memory']);
     expect(Object.keys(expressionBundle.panels).sort()).toEqual(['expression']);
     expect(Object.keys(proactiveBundle.panels).sort()).toEqual(['proactive']);
-    expect(Object.keys(coopanionBundle.panels).sort()).toEqual(['alarms', 'tiers']);
+    expect(Object.keys(coopanionBundle.panels).sort()).toEqual(['alarms']);
+    expect(Object.keys(auxModelsBundle.panels).sort()).toEqual(['tiers']);
   });
 });
 
@@ -279,7 +283,7 @@ describe('proactive panel', () => {
 
   it('hides attachVisual when visionAvailable is false or global privacyMode is active', async () => {
     const { ctx, root, lifecycle } = createPanelContext('proactive', async (method) => {
-      if (method === 'status') return makeProactiveStatus({ visionAvailable: true, guardrails: { privacyMode: true, quietStartHour: 23, quietEndHour: 8 } });
+      if (method === 'status') return makeProactiveStatus({ visionAvailable: true, guardrails: { privacyMode: true, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 } });
       return {};
     }, 'zh');
     activeLifecycles.push(lifecycle);
@@ -724,7 +728,7 @@ describe('tiers panel', () => {
     activeLifecycles.push(lifecycle);
 
     const t = tiersText('zh');
-    coopanionBundle.panels.tiers!.mount(ctx);
+    auxModelsBundle.panels.tiers!.mount(ctx);
 
     // sheets[0] is overviewSheet; sheets[1] is memorySheet
     const memorySheet = root.querySelectorAll('.sheet')[1]!;

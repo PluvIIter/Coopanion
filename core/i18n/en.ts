@@ -13,7 +13,8 @@ const en: CoreText = {
     language: { title: 'Language', description: 'The interface and Coo use this language. Takes effect at once.' },
     proxyUrl: { title: 'Network proxy', description: 'Leave empty to follow the system proxy (HTTP/HTTPS/SOCKS5), or enter an address such as socks5h://127.0.0.1:1080 or http://127.0.0.1:7890.' },
     contextRing: { title: 'Context ring', description: "Shows a ring in the Chat page's input box with how far the conversation is from being tidied up." },
-    privacyMode: { title: 'Privacy mode', description: 'Globally pauses foreground window title reading, screenshots, and rolling video across all extensions.' },
+    privacyMode: { title: 'Privacy mode', description: 'Globally pauses foreground window title reading, screenshots, and rolling video across all extensions.' },    quietHoursEnabled: { title: 'Enable quiet hours', description: 'When off, quiet hours do not suppress proactive speech or watches.' },
+
     quietStartHour: { title: 'Quiet hours start', description: 'Hour (0–23) when autonomous proactive messages and self-initiated watches pause.' },
     quietEndHour: { title: 'Quiet hours end', description: 'Hour (0–23) when autonomous outreach resumes; equal to start disables quiet hours.' },
     roundsSoft: { title: 'Wrap-up reminder', suffix: 'requests', description: 'After this many model requests in one wake-up, Coo is reminded to finish the current task and end the turn.' },

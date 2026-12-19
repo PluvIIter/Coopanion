@@ -36,7 +36,7 @@ import {
 import { S } from './strings.ts';
 
 const PET_PAGE = 'world:desktop-pet';
-const COOPANION_PAGE = 'world:coopanion';
+const AUX_MODELS_PAGE = 'world:aux-models';
 
 interface PetState { connected: boolean; onDesktop?: boolean; url: string | null }
 
@@ -153,17 +153,17 @@ async function mount(ctx: PageContext): Promise<void> {
     ],
     onChange: () => { protoDirty = true; syncResetVisibility(); syncGeminiVisibility(); },
   });
-  const reasoningSelect = ui.select({
+  const reasoningList = ui.h('datalist');
+  reasoningList.id = 'home-reasoning-presets';
+  reasoningList.replaceChildren(...['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((val) => Object.assign(ui.h('option'), { value: val })));
+  const reasoningSelect = ui.input({
     value: 'high',
-    options: [
-      { value: 'off', label: S.reasoningOff },
-      { value: 'low', label: S.reasoningLow },
-      { value: 'medium', label: S.reasoningMedium },
-      { value: 'high', label: S.reasoningHigh },
-      { value: 'max', label: S.reasoningMax },
-    ],
-    onChange: () => { reasoningDirty = true; },
+    placeholder: 'off / minimal / low / medium / high / xhigh',
+    onInput: () => { reasoningDirty = true; },
   });
+  reasoningSelect.autocomplete = 'off';
+  reasoningSelect.spellcheck = false;
+  reasoningSelect.setAttribute('list', reasoningList.id);
   const resetUrlBtn = ui.button(S.resetDefault, {
     size: 'sm',
     onClick: () => {
@@ -184,7 +184,7 @@ async function mount(ctx: PageContext): Promise<void> {
   reasoningField.classList.add('home-reasonfield');
   const urlRow = ui.rowbar();
   urlRow.classList.add('home-urlrow');
-  urlRow.append(urlField, protocolField, reasoningField, resetUrlBtn);
+  urlRow.append(urlField, protocolField, reasoningField, reasoningList, resetUrlBtn);
 
   // Gemini-specific native options row (shown when Gemini vendor or Gemini wire protocol is active)
   const safetySelect = ui.select({
@@ -539,11 +539,11 @@ async function mount(ctx: PageContext): Promise<void> {
   /* ---------- color scheme ---------- */
   root.append(schemesCard(ctx, S.schemeTitle));
 
-  /* ---------- auxiliary models (always-mounted world:coopanion tiers panel) ---------- */
+  /* ---------- auxiliary models (independent world:aux-models plugin) ---------- */
   const mountTiers = typeof ctx.mountPanel === 'function'
     ? (() => {
       root.append(tiersFold.el);
-      return ctx.mountPanel(COOPANION_PAGE, 'tiers', tiersBox).then((d) => ctx.lifecycle.own(d)).catch(() => {
+      return ctx.mountPanel(AUX_MODELS_PAGE, 'tiers', tiersBox).then((d) => ctx.lifecycle.own(d)).catch(() => {
         if (!signal.aborted) {
           tiersFold.el.remove();
           tiersLink.hidden = true;

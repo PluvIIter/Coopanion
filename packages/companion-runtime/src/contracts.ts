@@ -4,6 +4,7 @@
 
 export interface CompanionGuardrailsSnapshot {
   privacyMode: boolean;
+  quietHoursEnabled: boolean;
   quietStartHour: number;
   quietEndHour: number;
 }

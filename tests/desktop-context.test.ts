@@ -772,7 +772,7 @@ describe('EnvironmentWorld integration', () => {
     // B. Round-2 P1-3: persisted once idle_for watch fires on tick 1 inside world.start()
     const dirB = makeTempDir();
     dirs.push(dirB);
-    const nowB = Date.parse('2026-12-19T15:00:00');
+    const nowB = Date.now();
     const ctxDirB = join(dirB, 'context');
     mkdirSync(ctxDirB, { recursive: true });
     writeFileSync(join(ctxDirB, 'watches.json'), JSON.stringify({

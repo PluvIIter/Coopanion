@@ -462,7 +462,7 @@ export const environmentPanel: WebUiPanel = {
       const privacy = st.guardrails.privacyMode;
       guardPrivacyPill.textContent = privacy ? t.guardrailsPrivacyOn : t.guardrailsPrivacyOff;
       guardPrivacyPill.className = `pill ${privacy ? 'bad' : 'off'}`;
-      const quietDisabled = st.guardrails.quietStartHour === st.guardrails.quietEndHour;
+      const quietDisabled = !st.guardrails.quietHoursEnabled || st.guardrails.quietStartHour === st.guardrails.quietEndHour;
       guardQuietPill.textContent = quietDisabled
         ? t.guardrailsQuietOff
         : t.guardrailsQuietHours(st.guardrails.quietStartHour, st.guardrails.quietEndHour);

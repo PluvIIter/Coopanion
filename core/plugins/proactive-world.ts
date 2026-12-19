@@ -9,6 +9,7 @@
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { WorldDefinition, WorldDescribe, WorldSection } from 'cortico/world.ts';
@@ -26,6 +27,7 @@ import type { AuxiliaryModelClient, CompanionGuardrailsReader } from 'companion-
 export const PROACTIVE_WORLD_ID = 'proactive';
 export const PROACTIVE_EVENT_TYPE = 'proactive.outreach';
 const PROACTIVE_TICK_MS = 60_000;
+const ENV_PROMPT_PATH = fileURLToPath(new URL('./proactive-env.md', import.meta.url));
 
 function stripPetMarkup(raw: string): string {
   return raw.replace(/【[^】]*】|<[^>]*>|＜[^＞]*＞/g, ' ').replace(/\s+/g, ' ').trim();
@@ -43,7 +45,7 @@ export interface ProactiveWorldAssembly {
   readTimelineSummary?: () => string | null;
   readActivitySummary?: () => string | null;
   readForegroundWindow?: (includeTitle: boolean) => ForegroundWindowInfo;
-  readInputActivity?: (windowSec: number) => InputActivitySnapshot;
+  readInputActivity?: (windowSec: number, intenseThresholdPct?: number) => InputActivitySnapshot;
   isFullscreenActive?: () => boolean;
   getSystemIdleMs?: () => number | null;
   isVoiceActive?: () => boolean;
@@ -53,6 +55,7 @@ export interface ProactiveWorldAssembly {
   isVisionAvailable?: () => boolean;
   captureProactiveVisual?: () => Promise<{ text: string; blobs: BlobInput[] } | null>;
   legacyAttachVisual?: boolean;
+  reloadPrefix?: () => Promise<void>;
   language?: () => Language;
   onActiveChange?: (world: ProactiveWorld | null) => void;
 }
@@ -69,6 +72,7 @@ export class ProactiveWorld implements World {
   private tickSeq = 0;
   private nextTickAt: number | null = null;
   private lastTick: { at: string; ok: boolean; reasonCode: ProactiveReasonCode } | null = null;
+  private lastPrefixPolicyKey: string | null = null;
   private activeProactiveBatch: { spoken: boolean; mixedWithUser: boolean; kind: string | null; force: boolean } | null = null;
 
   constructor(private readonly a: ProactiveWorldAssembly) {
@@ -117,7 +121,7 @@ export class ProactiveWorld implements World {
               this.proactive.abortPendingDelivery(0);
               return null;
             }
-            return `[主动陪伴时机] ${payload.contextHint}\n请自行决定此刻是否开口：如果适合，用你自己的自然语气经 pet_say 说 1~2 句简短的话（遵守用户禁令并避免重复近期说过的话）；如果此刻不适合打扰，请直接调用 end_turn 保持安静。`;
+            return `[主动陪伴时机] ${payload.contextHint}`;
           },
         }, { trigger: 'flush' });
         return 'queued';
@@ -136,13 +140,67 @@ export class ProactiveWorld implements World {
     this.loopIdle = phase.state === 'idle';
   }
 
-  envPromptVars(): null { return null; }
+  private prefixPolicyKey(): string {
+    return `${this.proactive.getConfig().enabled}|${this.a.guardrails.isPrivacyMode()}`;
+  }
+
+  private triggerReloadAsync(): void {
+    if (!this.a.reloadPrefix) return;
+    void this.a.reloadPrefix().catch((err) => {
+      console.warn('[proactive] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
+    });
+  }
+
+  onGuardrailsChanged(): void {
+    const key = this.prefixPolicyKey();
+    if (this.lastPrefixPolicyKey !== null && key !== this.lastPrefixPolicyKey) {
+      this.lastPrefixPolicyKey = key;
+      this.triggerReloadAsync();
+    }
+  }
+
+  envPromptVars(): Record<string, string> {
+    const cfg = this.proactive.getConfig();
+    const privacy = this.a.guardrails.isPrivacyMode();
+    this.lastPrefixPolicyKey = `${cfg.enabled}|${privacy}`;
+    if (!cfg.enabled || privacy) {
+      return { 'proactive.section': '' };
+    }
+    return {
+      'proactive.section': [
+        '## Proactive Companion',
+        '',
+        '- Messages tagged `[主动陪伴时机]` come from the proactive companion scheduler after passing quiet-hours and scene gates.',
+        '- Decide on your own whether to speak: when it fits the moment, say 1–2 short, natural lines via `pet_say` grounded in verifiable context and memory; otherwise call `end_turn` silently.',
+        '- Match tone to the cue: keep startup greetings light (no canned greetings or customer-service tone), keep break reminders brief and gentle, keep game-time comments short and non-intrusive (especially during high input intensity), and follow natural transitions without lecturing or interrogating.',
+        '- When a `[当前屏幕画面]` or `[当前屏幕回放]` attachment accompanies the cue, comment briefly on what is actually visible or call `end_turn`.',
+        '- Respect all user directives and avoid repeating recent outreach.',
+      ].join('\n'),
+    };
+  }
+
   tools(): ToolDef[] { return []; }
 
   webUi(language: Language = 'zh'): WorldWebUiDecl {
     const ui = PROACTIVE_UI_TEXT[language] ?? PROACTIVE_UI_TEXT.en;
     return {
       label: ui.label,
+      promptDocs: [
+        {
+          key: 'proactive.envPrompt',
+          title: ui.envTitle,
+          description: ui.envDesc,
+          path: ENV_PROMPT_PATH,
+          role: 'envPrompt',
+          vars: [
+            {
+              name: 'proactive.section',
+              description: ui.varDesc,
+              multiline: true,
+            },
+          ],
+        },
+      ],
       panels: [
         { id: 'proactive', title: ui.title, getMethods: ['status'] },
       ],
@@ -161,7 +219,13 @@ export class ProactiveWorld implements World {
         });
         if (method === 'status') return statusView();
         if (method === 'save') {
+          const prevKey = this.prefixPolicyKey();
           await this.proactive.saveConfig((args[0] ?? {}) as Partial<ProactiveConfig>);
+          const nextKey = this.prefixPolicyKey();
+          if (nextKey !== prevKey) {
+            this.lastPrefixPolicyKey = nextKey;
+            this.triggerReloadAsync();
+          }
           return statusView();
         }
         if (method === 'triggerNow') return this.proactive.maybeTrigger({ force: true });
@@ -227,7 +291,7 @@ export class ProactiveWorld implements World {
             && captured
             && captured.blobs.length > 0
           ) {
-            injectInternal(`${captured.text} 请直接结合画面内容简短搭一句（1~2 句）；若此刻不适合打扰请直接调用 end_turn。`, 'proactive_visual', captured.blobs);
+            injectInternal(captured.text, 'proactive_visual', captured.blobs);
           }
         } catch (err) {
           console.warn('[proactive] direct visual capture failed:', err instanceof Error ? err.message : String(err));
@@ -325,18 +389,18 @@ export class ProactiveWorld implements World {
   }
 }
 
-const PROACTIVE_UI_TEXT: Readonly<Record<Language, { label: string; title: string }>> = {
-  zh: { label: '主动陪伴', title: '主动陪伴' },
-  'zh-Hant': { label: '主動陪伴', title: '主動陪伴' },
-  en: { label: 'Proactive Companion', title: 'Proactive Companion' },
-  ja: { label: '能動的な声かけ', title: '能動的な声かけ' },
-  ko: { label: '능동적 대화', title: '능동적 대화' },
-  fr: { label: 'Présence proactive', title: 'Présence proactive' },
-  de: { label: 'Proaktive Begleitung', title: 'Proaktive Begleitung' },
-  'es-419': { label: 'Acompañamiento proactivo', title: 'Acompañamiento proactivo' },
-  'pt-BR': { label: 'Companhia proativa', title: 'Companhia proativa' },
-  it: { label: 'Compagnia proattiva', title: 'Compagnia proattiva' },
-  ru: { label: 'Инициативное общение', title: 'Инициативное общение' },
+const PROACTIVE_UI_TEXT: Readonly<Record<Language, { label: string; title: string; envTitle: string; envDesc: string; varDesc: string }>> = {
+  zh: { label: '主动陪伴', title: '主动陪伴', envTitle: '主动陪伴提示词', envDesc: '注入系统前缀的主动陪伴行为准则，可按需修改。', varDesc: '随启用状态与隐私模式生成的主动陪伴规则段。' },
+  'zh-Hant': { label: '主動陪伴', title: '主動陪伴', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+  en: { label: 'Proactive Companion', title: 'Proactive Companion', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+  ja: { label: '能動的な声かけ', title: '能動的な声かけ', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+  ko: { label: '능동적 대화', title: '능동적 대화', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+  fr: { label: 'Présence proactive', title: 'Présence proactive', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+  de: { label: 'Proaktive Begleitung', title: 'Proaktive Begleitung', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+  'es-419': { label: 'Acompañamiento proactivo', title: 'Acompañamiento proactivo', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+  'pt-BR': { label: 'Companhia proativa', title: 'Companhia proativa', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+  it: { label: 'Compagnia proattiva', title: 'Compagnia proattiva', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
+  ru: { label: 'Инициативное общение', title: 'Инициативное общение', envTitle: 'Proactive prompt', envDesc: 'Proactive companion instructions injected into the system prefix.', varDesc: 'Proactive companion rules section.' },
 };
 
 const DESCRIBE: WorldDescribe = {

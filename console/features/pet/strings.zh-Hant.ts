@@ -185,7 +185,9 @@ export const S: Partial<typeof en> = {
   openWorldsEnable: '前往「World」啟用擴充',
   privacyModeLabel: '隱私模式',
   privacyMode: '全域暫停視窗標題感知與螢幕視覺',
-  privacyModeHint: '開啟後立即暫停前景視窗標題讀取、按需截圖、環形錄影與畫面附帶。',
+  privacyModeHint: '開啟後立即暫停前景視窗標題讀取、按需截圖、環形錄影與畫面附帶。',  quietHoursEnabledLabel: 'Quiet hours',
+  quietHoursEnabled: 'Enable quiet hours',
+
   quietHoursLabel: 'Quiet hours',
   quietHoursTo: 'to',
   quietHoursStartAria: 'Quiet hours start',

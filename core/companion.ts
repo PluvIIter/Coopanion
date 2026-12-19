@@ -70,6 +70,10 @@ import { followPetLook, refreshFigureSchemes } from './console-theme.ts';
 import { askForKey, guideDone, runGuide, type GuideDeps } from './guide.ts';
 import { NOTICE_ID, noticeDefinition, type NoticeWorld } from './notice.ts';
 import {
+  AUX_MODELS_WORLD_ID,
+  auxModelsWorldDefinition,
+} from './plugins/aux-models-world.ts';
+import {
   ENVIRONMENT_WORLD_ID,
   environmentWorldDefinition,
   type EnvironmentWorld,
@@ -89,9 +93,11 @@ import {
   CompanionGuardrails,
   DEFAULT_PRIVACY_MODE,
   DEFAULT_QUIET_END_HOUR,
+  DEFAULT_QUIET_HOURS_ENABLED,
   DEFAULT_QUIET_START_HOUR,
   PRIVACY_MODE_KEY,
   QUIET_END_HOUR_KEY,
+  QUIET_HOURS_ENABLED_KEY,
   QUIET_START_HOUR_KEY,
 } from './guardrails.ts';
 import { coreText } from './i18n/index.ts';
@@ -305,6 +311,7 @@ interface CompanionAppConfig {
   proxyUrl?: string;
   contextRing?: boolean;
   privacyMode?: boolean;
+  quietHoursEnabled?: boolean;
   quietStartHour?: number;
   quietEndHour?: number;
 }
@@ -329,6 +336,7 @@ function companionGroup(language: Language): ConfigGroup {
           'x-hot': true,
         },
         [PRIVACY_MODE_KEY]: { type: 'boolean', title: s.privacyMode.title, description: s.privacyMode.description, 'x-hot': true },
+        [QUIET_HOURS_ENABLED_KEY]: { type: 'boolean', title: s.quietHoursEnabled.title, description: s.quietHoursEnabled.description, 'x-hot': true },
         [QUIET_START_HOUR_KEY]: { type: 'integer', title: s.quietStartHour.title, description: s.quietStartHour.description, minimum: 0, maximum: 23, 'x-hot': true },
         [QUIET_END_HOUR_KEY]: { type: 'integer', title: s.quietEndHour.title, description: s.quietEndHour.description, minimum: 0, maximum: 23, 'x-hot': true },
         [CONTEXT_RING_KEY]: { type: 'boolean', title: s.contextRing.title, description: s.contextRing.description, 'x-hot': true },
@@ -693,6 +701,7 @@ export async function main(): Promise<void> {
   const isEnvVisible = () => Boolean(environmentWorld?.isRunning && (!core || core.isWorldVisible(ENVIRONMENT_WORLD_ID)));
   guardrails.onChange(() => {
     environmentWorld?.onGuardrailsChanged();
+    proactiveWorld?.onGuardrailsChanged();
   });
   desktopContextEngine.policy.onChange(() => {
     environmentWorld?.syncRecorder();
@@ -759,7 +768,7 @@ export async function main(): Promise<void> {
         ? environmentWorld!.service.readSanitizedForegroundWindow(includeTitle)
         : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' }
     ),
-    readInputActivity: (windowSec) => desktopSensors.readInputActivity(windowSec),
+    readInputActivity: (windowSec, intenseThresholdPct) => desktopSensors.readInputActivity(windowSec, intenseThresholdPct),
     isFullscreenActive: () => desktopSensors.isFullscreenActive(),
     getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
     isVoiceActive,
@@ -781,8 +790,13 @@ export async function main(): Promise<void> {
       isEnvVisible() ? environmentWorld!.captureDirectProactiveVisual() : null
     ),
     legacyAttachVisual: legacyContext.legacyProactiveAttachVisual,
+    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     language,
     onActiveChange: (world) => { proactiveWorld = world; },
+  });
+  const AUX_MODELS = auxModelsWorldDefinition({
+    rpc: tiersRpc,
+    language,
   });
   const TTS = ttsWorldDefinition({
     tts: ttsEngine,
@@ -830,14 +844,13 @@ export async function main(): Promise<void> {
     refreshTools: async () => { if (core?.loop.modulePrefixDrift().length) await core.loop.reloadSystemPrefix(); },
     onCreate: (world) => { notice = world; },
     label: () => coreText(language()).noticeLabel,
-    tiers: tiersRpc,
   });
   /** Coopanion's config group; the console reads this object, retitled in place when the app language changes. */
   const settingsGroup = companionGroup('zh');
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig & { companion: CompanionAppConfig }> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, ENVIRONMENT_WORLD_ID, EXPRESSION_WORLD_ID, MEMORY_WORLD_ID, PROACTIVE_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, AUX_MODELS_WORLD_ID, ENVIRONMENT_WORLD_ID, EXPRESSION_WORLD_ID, MEMORY_WORLD_ID, PROACTIVE_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],
@@ -860,6 +873,7 @@ export async function main(): Promise<void> {
         proxyUrl: '',
         contextRing: false,
         privacyMode: DEFAULT_PRIVACY_MODE,
+        quietHoursEnabled: DEFAULT_QUIET_HOURS_ENABLED,
         quietStartHour: DEFAULT_QUIET_START_HOUR,
         quietEndHour: DEFAULT_QUIET_END_HOUR,
       },
@@ -993,7 +1007,7 @@ export async function main(): Promise<void> {
     language,
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
   });
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, ENVIRONMENT, EXPRESSION, MEMORY, PROACTIVE, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, AUX_MODELS, ENVIRONMENT, EXPRESSION, MEMORY, PROACTIVE, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -1006,6 +1020,7 @@ export async function main(): Promise<void> {
     { id: WEB_SEARCH_WORLD_ID, packageName: 'cortico-world-web-search' },
     { id: POMODORO_WORLD_ID, packageName: 'cortico-world-pomodoro' },
   ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION),
+  ...appWebUiAsset(AUX_MODELS_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'aux-models'), APP_VERSION),
   ...appWebUiAsset(ENVIRONMENT_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'environment'), APP_VERSION),
   ...appWebUiAsset(EXPRESSION_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'expression'), APP_VERSION),
   ...appWebUiAsset(MEMORY_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'memory'), APP_VERSION),

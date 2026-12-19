@@ -92,9 +92,6 @@ export const proactivePanel: WebUiPanel = {
     );
     wrap.append(guardrailsBar);
 
-    const independentScopeNote = ui.h('p', 'home-note', t.proIndependentScopeNote);
-    wrap.append(independentScopeNote);
-
     const sheet = ui.sheet({
       title: t.proTitle,
       desc: t.proDesc,
@@ -298,7 +295,9 @@ export const proactivePanel: WebUiPanel = {
     const recoveryRangeRow = row(t.proRecoveryBufferRangeLabel, recBox, t.proRecoveryBufferRangeHint);
 
     const breakRow = makeUnitRow(t.proBreakMinLabel, 'breakMinutes', 20, 360, t.proIntervalUnit);
+    const breakResetAwayRow = makeUnitRow(t.proBreakResetAwayLabel, 'breakResetAwayMinutes', 3, 120, t.proIntervalUnit, t.proBreakResetAwayHint);
     const intensityWinRow = makeUnitRow(t.proIntensityWinLabel, 'intensityWindowSeconds', 10, 120, t.proSecUnit);
+    const intenseThresholdRow = makeUnitRow(t.proIntenseThresholdLabel, 'intenseThresholdPct', 35, 95, '%', t.proIntenseThresholdHint);
     const gameMultRow = makeUnitRow(t.proGameMultLabel, 'gameCooldownMultiplier', 0.15, 1, t.proGameMultUnit, t.proGameMultHint, true);
     const gameMinRow = makeUnitRow(t.proGameMinLabel, 'gameMinIntervalMinutes', 2, 60, t.proIntervalUnit);
 
@@ -356,7 +355,9 @@ export const proactivePanel: WebUiPanel = {
       row(t.proGreetLabel, greetSw.el),
       row(t.proBreakLabel, breakSw.el),
       breakRow.el,
+      breakResetAwayRow.el,
       intensityWinRow.el,
+      intenseThresholdRow.el,
       gameMultRow.el,
       gameMinRow.el,
       unifiedPolicyRow,
@@ -512,7 +513,7 @@ export const proactivePanel: WebUiPanel = {
       guardPrivacyPill.textContent = effectivePrivacy ? t.proGuardPrivacyOn : t.proGuardPrivacyOff;
       guardPrivacyPill.className = `pill ${effectivePrivacy ? 'bad' : 'off'}`;
       if (g) {
-        const quietDisabled = g.quietStartHour === g.quietEndHour;
+        const quietDisabled = !g.quietHoursEnabled || g.quietStartHour === g.quietEndHour;
         guardQuietPill.textContent = quietDisabled
           ? t.proGuardQuietOff
           : t.proGuardQuietHours(g.quietStartHour, g.quietEndHour);
@@ -548,7 +549,9 @@ export const proactivePanel: WebUiPanel = {
       recoveryRangeRow.hidden = !c.recoveryBufferEnabled;
       aiSceneRow.hidden = !sceneOn;
       breakRow.el.hidden = !c.breakReminder;
+      breakResetAwayRow.el.hidden = !c.breakReminder;
       intensityWinRow.el.hidden = !sceneOn;
+      intenseThresholdRow.el.hidden = !sceneOn;
       gameMultRow.el.hidden = !gameOn;
       gameMinRow.el.hidden = !gameOn;
 
@@ -569,7 +572,9 @@ export const proactivePanel: WebUiPanel = {
       setNum(recMinIn, c.recoveryBufferMinSeconds);
       setNum(recMaxIn, c.recoveryBufferMaxSeconds);
       setNum(breakRow.inp, c.breakMinutes);
+      setNum(breakResetAwayRow.inp, c.breakResetAwayMinutes);
       setNum(intensityWinRow.inp, c.intensityWindowSeconds);
+      setNum(intenseThresholdRow.inp, c.intenseThresholdPct);
       setNum(gameMultRow.inp, c.gameCooldownMultiplier);
       setNum(gameMinRow.inp, c.gameMinIntervalMinutes);
 

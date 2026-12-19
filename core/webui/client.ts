@@ -9,8 +9,6 @@ import type { Alarm } from '../alarms.ts';
 import type { AlarmsState } from '../notice.ts';
 import { panelText } from './strings.ts';
 import './style.css';
-import './companion-brain/styles.css';
-import { tiersPanel } from './companion-brain/tiers-panel.ts';
 
 /** `MM-DD HH:MM` in `timezone`, as Coo reads its alarms (`localLabel` in alarms.ts). */
 function clock(timezone: string): { format(ms: number): string } {
@@ -134,5 +132,5 @@ const alarmsPanel: WebUiPanel = {
   },
 };
 
-const bundle: WebUiClientBundle = { panels: { alarms: alarmsPanel, tiers: tiersPanel } };
+const bundle: WebUiClientBundle = { panels: { alarms: alarmsPanel } };
 export default bundle;

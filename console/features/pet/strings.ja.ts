@@ -185,7 +185,9 @@ export const S: Partial<typeof en> = {
   openWorldsEnable: 'World で拡張を有効にする',
   privacyModeLabel: 'プライバシーモード',
   privacyMode: '前面ウィンドウタイトル取得と画面視覚を一括停止',
-  privacyModeHint: 'オンにすると、前面ウィンドウタイトル取得・オンデマンド撮影・リング録画・画面添付を即座に一時停止します。',
+  privacyModeHint: 'オンにすると、前面ウィンドウタイトル取得・オンデマンド撮影・リング録画・画面添付を即座に一時停止します。',  quietHoursEnabledLabel: 'Quiet hours',
+  quietHoursEnabled: 'Enable quiet hours',
+
   quietHoursLabel: 'Quiet hours',
   quietHoursTo: 'to',
   quietHoursStartAria: 'Quiet hours start',

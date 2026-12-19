@@ -238,18 +238,50 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     await memoryWorld.stop();
   });
 
-  it('declares envPrompt template vars matching envPromptVars() for both MemoryWorld and ExpressionWorld', () => {
+  it('declares envPrompt template vars matching envPromptVars() for MemoryWorld, ExpressionWorld, and ProactiveWorld', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-atomic-vars-'));
     dirs.push(dir);
     const tierStore = new TierSettingsStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
     const client = new AuxiliaryModelClient({ store: tierStore, primaryInvoker: async () => ({ text: '', model: '', promptTokens: 0, completionTokens: 0 }) });
     const memoryWorld = new MemoryWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
     const expressionWorld = new ExpressionWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
+    const rawGuardrails: Record<string, unknown> = { privacyMode: false, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 };
+    const guardrails = new CompanionGuardrails();
+    guardrails.attachConfig(rawGuardrails);
+    let proactiveReloads = 0;
+    const proactiveWorld = new ProactiveWorld({
+      deployDir: dir,
+      client,
+      guardrails,
+      reloadPrefix: async () => { proactiveReloads += 1; },
+    });
 
     const memDoc = memoryWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
     expect((memDoc?.vars ?? []).map((v) => v.name)).toEqual(Object.keys(memoryWorld.envPromptVars()));
     const expDoc = expressionWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
     expect((expDoc?.vars ?? []).map((v) => v.name)).toEqual(Object.keys(expressionWorld.envPromptVars()));
+    const proDoc = proactiveWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
+    expect(proDoc?.key).toBe('proactive.envPrompt');
+    expect((proDoc?.vars ?? []).map((v) => v.name)).toEqual(Object.keys(proactiveWorld.envPromptVars()));
+
+    const enabledVars = proactiveWorld.envPromptVars();
+    expect(enabledVars['proactive.section']).toContain('Proactive Companion');
+    const proRendered = await renderWorldEnvPrompt(proactiveWorld);
+    expect(proRendered.text).toContain('Proactive Companion');
+
+    rawGuardrails.privacyMode = true;
+    proactiveWorld.onGuardrailsChanged();
+    expect(proactiveReloads).toBe(1);
+    expect(proactiveWorld.envPromptVars()['proactive.section']).toBe('');
+
+    rawGuardrails.privacyMode = false;
+    proactiveWorld.onGuardrailsChanged();
+    expect(proactiveReloads).toBe(2);
+    expect(proactiveWorld.envPromptVars()['proactive.section']).toContain('Proactive Companion');
+
+    await proactiveWorld.webUi().invoke!('proactive', 'save', [{ enabled: false }]);
+    expect(proactiveReloads).toBe(3);
+    expect(proactiveWorld.envPromptVars()['proactive.section']).toBe('');
   });
 
   it('supports pull-based HabitDigestSource on MemoryWorld and leaves digest unconsumed when memory is disabled', async () => {

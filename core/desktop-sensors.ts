@@ -5,7 +5,7 @@
  *   (zero process spawn):
  *   - Keyboard & mouse idle via `GetLastInputInfo` + `GetTickCount`
  *   - Gamepad activity via `XInputGetState` (controllers 0–3) with `joyGetPosEx` DirectInput fallback
- *   - Sliding-window input intensity (`idle` | `low` | `medium` | `intense`) via a 1 Hz in-memory ring buffer
+ *   - Sliding-window input intensity (`idle` | `low` | `medium` | `intense`) via a 250 ms in-memory ring buffer
  *   - Exact fullscreen kind (`d3d_game` | `presentation` | `borderless` | `none`) via `SHQueryUserNotificationState` + monitor bounds
  *   - Foreground window title + executable name/path via `QueryFullProcessImageNameW` (ONLY when `includeTitle === true`)
  * - macOS (`darwin`) & Linux (`linux`): non-blocking background cached refresh (never blocks event loop).
@@ -27,7 +27,7 @@ import type {
 const require = createRequire(import.meta.url);
 
 export interface DesktopSensors {
-  /** Starts lightweight 1 Hz background input/gamepad intensity sampler (idempotent). */
+  /** Starts lightweight 250 ms background input/gamepad intensity sampler (idempotent). */
   start(): void;
   /** Stops background sampler cleanly on shutdown. */
   stop(): void;
@@ -44,7 +44,7 @@ export interface DesktopSensors {
   /** Returns combined milliseconds since the last keyboard/mouse/gamepad input, or null if unavailable. */
   getSystemIdleMs(): number | null;
   /** Returns combined input activity snapshot (keyboard + mouse + gamepad + intensity within `windowSec`). */
-  readInputActivity(windowSec?: number): InputActivitySnapshot;
+  readInputActivity(windowSec?: number, intenseThresholdPct?: number): InputActivitySnapshot;
 }
 
 const DESKTOP_CLASSES = new Set([
@@ -193,11 +193,25 @@ function sanitizeTitle(raw: string | null): string | null {
   return title.length > 80 ? `${title.slice(0, 77)}...` : title;
 }
 
-function computeIntensity(activeTicks: number, windowSec: number): InputIntensityLevel {
-  const ratio = activeTicks / Math.max(1, windowSec);
-  if (activeTicks === 0) return 'idle';
-  if (ratio >= 0.65) return 'intense';
-  if (ratio >= 0.25) return 'medium';
+const SAMPLE_INTERVAL_MS = 250;
+const SLOTS_PER_SECOND = 1000 / SAMPLE_INTERVAL_MS;
+const ACTIVE_WINDOW_MS = 300;
+const INTENSE_THRESHOLD_MIN_PCT = 35;
+const INTENSE_THRESHOLD_MAX_PCT = 95;
+const DEFAULT_INTENSE_THRESHOLD_PCT = 75;
+const MEDIUM_INTENSITY_RATIO = 0.15;
+
+function clampIntenseThresholdRatio(pct = DEFAULT_INTENSE_THRESHOLD_PCT): number {
+  const safe = Number.isFinite(pct) ? pct : DEFAULT_INTENSE_THRESHOLD_PCT;
+  const clamped = Math.max(INTENSE_THRESHOLD_MIN_PCT, Math.min(INTENSE_THRESHOLD_MAX_PCT, safe));
+  return clamped / 100;
+}
+
+function computeIntensity(activeSlots: number, totalSlots: number, intenseThresholdPct = DEFAULT_INTENSE_THRESHOLD_PCT): InputIntensityLevel {
+  if (activeSlots <= 0) return 'idle';
+  const ratio = activeSlots / Math.max(1, totalSlots);
+  if (ratio >= clampIntenseThresholdRatio(intenseThresholdPct)) return 'intense';
+  if (ratio >= MEDIUM_INTENSITY_RATIO) return 'medium';
   return 'low';
 }
 
@@ -349,7 +363,7 @@ function createUnixSensors(): DesktopSensors {
       refreshIdle();
       return cachedIdleMs;
     },
-    readInputActivity(windowSec = 30): InputActivitySnapshot {
+    readInputActivity(windowSec = 30, intenseThresholdPct = DEFAULT_INTENSE_THRESHOLD_PCT): InputActivitySnapshot {
       refreshIdle();
       const clampedSec = Math.max(10, Math.min(120, Math.round(windowSec)));
       const cutoff = Date.now() - clampedSec * 1000;
@@ -360,7 +374,7 @@ function createUnixSensors(): DesktopSensors {
         keyboardMouseIdleMs: cachedIdleMs,
         gamepadIdleMs: null,
         gamepadActive: false,
-        intensity: computeIntensity(activeSec, clampedSec),
+        intensity: computeIntensity(activeSec, clampedSec, intenseThresholdPct),
         activeTicksInWindow: activeSec,
         windowSec: clampedSec,
       };
@@ -389,9 +403,9 @@ export function createDesktopSensors(): DesktopSensors {
   const joyRetryAt = [0, 0, 0, 0];
   let lastGamepadActivityAt = 0;
 
-  // 1 Hz sliding activity bucket timestamps (epoch ms, kept up to 120s)
-  const activeSeconds: number[] = [];
-  let lastSampledBucket = 0;
+  // 250 ms sliding activity slot timestamps (epoch ms, kept up to 120s / 480 slots)
+  const activeSlots: number[] = [];
+  let lastSampledSlot = 0;
   let samplerTimer: ReturnType<typeof setInterval> | null = null;
 
   const readKbMouseIdleMs = (api: Win32Api): number | null => {
@@ -408,13 +422,14 @@ export function createDesktopSensors(): DesktopSensors {
     }
   };
 
-  const recordActiveSecond = (nowMs: number) => {
-    const bucket = Math.floor(nowMs / 1000);
-    if (bucket === lastSampledBucket) return;
-    lastSampledBucket = bucket;
-    activeSeconds.push(nowMs);
-    while (activeSeconds.length > 0 && nowMs - activeSeconds[0]! > 120_000) {
-      activeSeconds.shift();
+  const recordActiveSlot = (nowMs: number) => {
+    const slot = Math.floor(nowMs / SAMPLE_INTERVAL_MS);
+    if (slot === lastSampledSlot) return;
+    lastSampledSlot = slot;
+    activeSlots.push(nowMs);
+    const maxSlots = 120 * SLOTS_PER_SECOND;
+    while (activeSlots.length > 0 && (nowMs - activeSlots[0]! > 120_000 || activeSlots.length > maxSlots)) {
+      activeSlots.shift();
     }
   };
 
@@ -484,7 +499,7 @@ export function createDesktopSensors(): DesktopSensors {
 
     if (sawChange) {
       lastGamepadActivityAt = nowMs;
-      recordActiveSecond(nowMs);
+      recordActiveSlot(nowMs);
     }
     return sawChange;
   };
@@ -495,9 +510,9 @@ export function createDesktopSensors(): DesktopSensors {
     const nowMs = Date.now();
     const kbIdle = readKbMouseIdleMs(api);
     const padMoved = pollGamepads(api, nowMs);
-    const padRecent = lastGamepadActivityAt > 0 && nowMs - lastGamepadActivityAt < 1200;
-    if ((kbIdle !== null && kbIdle < 1200) || padMoved || padRecent) {
-      recordActiveSecond(nowMs);
+    const padRecent = lastGamepadActivityAt > 0 && nowMs - lastGamepadActivityAt < ACTIVE_WINDOW_MS;
+    if ((kbIdle !== null && kbIdle < ACTIVE_WINDOW_MS) || padMoved || padRecent) {
+      recordActiveSlot(nowMs);
     }
   };
 
@@ -570,7 +585,7 @@ export function createDesktopSensors(): DesktopSensors {
     }
   };
 
-  const readInputActivity = (windowSec = 30): InputActivitySnapshot => {
+  const readInputActivity = (windowSec = 30, intenseThresholdPct = DEFAULT_INTENSE_THRESHOLD_PCT): InputActivitySnapshot => {
     const api = loadWin32();
     const clampedSec = Math.max(10, Math.min(120, Math.round(windowSec)));
     if (!api) {
@@ -586,7 +601,7 @@ export function createDesktopSensors(): DesktopSensors {
     }
     const nowMs = Date.now();
     const kbIdle = readKbMouseIdleMs(api);
-    // Use 1 Hz cached gamepad state when sampler is running; poll on demand only when start() was not called
+    // Use cached gamepad state when sampler is running; poll on demand only when start() was not called
     if (!samplerTimer) {
       pollGamepads(api, nowMs);
     }
@@ -596,14 +611,16 @@ export function createDesktopSensors(): DesktopSensors {
       ? gamepadIdleMs
       : (gamepadIdleMs === null ? kbIdle : Math.min(kbIdle, gamepadIdleMs));
     const cutoff = nowMs - clampedSec * 1000;
-    const ticks = activeSeconds.filter((t) => t >= cutoff).length;
+    const totalSlots = Math.round(clampedSec * SLOTS_PER_SECOND);
+    const hitSlots = activeSlots.filter((t) => t >= cutoff).length;
+    const activeSecEquivalent = hitSlots === 0 ? 0 : Math.max(1, Math.round(hitSlots / SLOTS_PER_SECOND));
     return {
       idleMs,
       keyboardMouseIdleMs: kbIdle,
       gamepadIdleMs,
       gamepadActive,
-      intensity: computeIntensity(ticks, clampedSec),
-      activeTicksInWindow: ticks,
+      intensity: computeIntensity(hitSlots, totalSlots, intenseThresholdPct),
+      activeTicksInWindow: activeSecEquivalent,
       windowSec: clampedSec,
     };
   };
@@ -693,7 +710,7 @@ export function createDesktopSensors(): DesktopSensors {
     start() {
       if (samplerTimer) return;
       sampleOnce();
-      samplerTimer = setInterval(sampleOnce, 1_000);
+      samplerTimer = setInterval(sampleOnce, SAMPLE_INTERVAL_MS);
       samplerTimer.unref();
     },
     stop() {

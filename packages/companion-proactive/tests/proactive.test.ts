@@ -12,18 +12,20 @@ import {
   type InputActivitySnapshot,
 } from '../src/index.ts';
 
-function makeGuardrails(opts: { privacyMode?: boolean; quietStartHour?: number; quietEndHour?: number } = {}): {
+function makeGuardrails(opts: { privacyMode?: boolean; quietHoursEnabled?: boolean; quietStartHour?: number; quietEndHour?: number } = {}): {
   reader: CompanionGuardrailsReader;
-  state: { privacyMode: boolean; quietStartHour: number; quietEndHour: number };
+  state: { privacyMode: boolean; quietHoursEnabled: boolean; quietStartHour: number; quietEndHour: number };
 } {
   const state = {
     privacyMode: opts.privacyMode ?? false,
+    quietHoursEnabled: opts.quietHoursEnabled ?? true,
     quietStartHour: opts.quietStartHour ?? 23,
     quietEndHour: opts.quietEndHour ?? 8,
   };
   const reader: CompanionGuardrailsReader = {
     isPrivacyMode: () => state.privacyMode,
-    isQuietHours: (hour = new Date().getHours()) => isWithinQuietHours(hour, state.quietStartHour, state.quietEndHour),
+    isQuietHours: (hour = new Date().getHours()) =>
+      state.quietHoursEnabled && isWithinQuietHours(hour, state.quietStartHour, state.quietEndHour),
     getSnapshot: () => ({ ...state }),
   };
   return { reader, state };
@@ -173,6 +175,7 @@ describe('companion-proactive gate chain', () => {
       isUserBusy: () => busy,
       now: () => now,
     });
+    engine.updateConfig({ sceneAwareEnabled: false });
     now += 60 * 60_000;
 
     expect((await engine.maybeTrigger()).reasonCode).toBe('fullscreen_active');
@@ -1017,8 +1020,13 @@ describe('companion-proactive gate chain', () => {
     curWin = { title: 'app.ts', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
     expect(engine.getStatus().countdown.kind).toBe('deep_work_quiet');
 
+    // Casual mode aligns with game companion: allows fullscreen & typing busy, pauses only for active mic voice
     curWin = { title: 'Unknown', processName: 'mystery.exe', processPath: null, fullscreen: true, fullscreenKind: 'borderless' };
-    expect(engine.getStatus().countdown.kind).toBe('fullscreen_active');
+    busy = true;
+    expect(engine.getStatus().countdown.kind).toBe('cooldown');
+    voiceActive = true;
+    expect(engine.getStatus().countdown.kind).toBe('user_busy');
+    voiceActive = false;
 
     // Game companion mode allows fullscreen & typing busy, but still pauses for active mic voice
     curWin = { title: 'ELDEN RING', processName: 'eldenring.exe', processPath: 'C:\\SteamLibrary\\steamapps\\common\\ELDEN RING\\eldenring.exe', fullscreen: true, fullscreenKind: 'borderless' };
@@ -1082,6 +1090,103 @@ describe('companion-proactive gate chain', () => {
     expect(cd.kind).toBe('backoff');
     expect(cd.remainingMs).toBe(5 * 60_000);
     expect(cd.backoffRemainingMs).toBe(5 * 60_000);
+
+    engine.dispose();
+    await engine.flush();
+    await tierStore.flush();
+  });
+
+  it('aligns casual with game mode, honors custom breakResetAwayMinutes, and forwards clamped intenseThresholdPct', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-tuning-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
+    let idleMs = 1_000;
+    let voiceActive = false;
+    const sensorCalls: Array<{ windowSec: number; intenseThresholdPct?: number }> = [];
+    const delivered: Array<{ kind: string; contextHint: string }> = [];
+
+    const tierStore = new TierSettingsStore(dir);
+    const client = new AuxiliaryModelClient({ store: tierStore });
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      guardrails: makeGuardrails({ quietStartHour: 23, quietEndHour: 8 }).reader,
+      client,
+      deliver: (payload) => {
+        delivered.push({ kind: payload.kind, contextHint: payload.contextHint });
+        return true;
+      },
+      isUserBusy: () => true,
+      isVoiceActive: () => voiceActive,
+      readForegroundWindow: () => ({
+        title: 'Browser Tab',
+        processName: 'chrome.exe',
+        processPath: null,
+        fullscreen: true,
+        fullscreenKind: 'borderless',
+      }),
+      readInputActivity: (windowSec, intenseThresholdPct) => {
+        sensorCalls.push({ windowSec, intenseThresholdPct });
+        return {
+          idleMs,
+          keyboardMouseIdleMs: idleMs,
+          gamepadIdleMs: null,
+          gamepadActive: false,
+          intensity: 'medium',
+          activeTicksInWindow: 10,
+          windowSec,
+        };
+      },
+      now: () => now,
+      random: () => 0.5,
+    });
+
+    // Clamps intenseThresholdPct to [35, 95] and forwards it to readInputActivity
+    engine.updateConfig({
+      naturalRhythm: false,
+      startupGreeting: false,
+      breakReminder: true,
+      breakMinutes: 60,
+      breakResetAwayMinutes: 5,
+      intervalMinutes: 10,
+      intenseThresholdPct: 120,
+    });
+    expect(engine.getConfig().intenseThresholdPct).toBe(95);
+    engine.getStatus();
+    expect(sensorCalls.at(-1)).toEqual({ windowSec: 30, intenseThresholdPct: 95 });
+
+    engine.updateConfig({ intenseThresholdPct: 10 });
+    expect(engine.getConfig().intenseThresholdPct).toBe(35);
+    engine.getStatus();
+    expect(sensorCalls.at(-1)).toEqual({ windowSec: 30, intenseThresholdPct: 35 });
+
+    // Casual fullscreen + active kb/mouse (isUserBusy=true) triggers normally; voice pauses it
+    now += 11 * 60_000;
+    voiceActive = true;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('user_busy');
+    voiceActive = false;
+    const out = await engine.maybeTrigger();
+    expect(out.ok).toBe(true);
+    expect(out.scene).toBe('casual');
+
+    // Custom breakResetAwayMinutes (5m): idle >= 5m resets continuous desk session timer
+    // Advance past 60m breakMinutes while keeping idle=6m (>= 5m configured threshold, < old hardcoded 15m)
+    now += 55 * 60_000; // 66m since launch (> 60m breakMinutes)
+    idleMs = 6 * 60_000;
+    const afterReset = await engine.maybeTrigger();
+    expect(afterReset.reasonCode).toBe('no_candidate'); // break timer reset, checkin:gentle still on 2h cooldown
+    expect(delivered.filter((d) => d.kind === 'break_reminder')).toHaveLength(0);
+
+    // Stay active (idle=1s) for 50m (< 60m breakMinutes since reset) -> still no break reminder
+    idleMs = 1_000;
+    now += 50 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('no_candidate');
+    expect(delivered.filter((d) => d.kind === 'break_reminder')).toHaveLength(0);
+
+    // Advance 15m more (65m since reset >= 60m breakMinutes) -> break_reminder now fires
+    now += 15 * 60_000;
+    const breakOut = await engine.maybeTrigger();
+    expect(breakOut.ok).toBe(true);
+    expect(delivered.at(-1)?.kind).toBe('break_reminder');
 
     engine.dispose();
     await engine.flush();

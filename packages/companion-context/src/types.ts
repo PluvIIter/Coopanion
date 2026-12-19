@@ -73,7 +73,7 @@ export interface DesktopSensorProvider {
   readVisibleWindows?(includeTitle: boolean): ForegroundWindowInfo[];
   isFullscreenActive(): boolean;
   getSystemIdleMs(): number | null;
-  readInputActivity(windowSec?: number): InputActivitySnapshot;
+  readInputActivity(windowSec?: number, intenseThresholdPct?: number): InputActivitySnapshot;
 }
 
 export interface ParsedBrowserTitle {

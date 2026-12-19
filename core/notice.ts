@@ -79,12 +79,6 @@ export interface NoticeAssembly {
   onCreate?: (world: NoticeWorld) => void;
   /** Its name when Core assembles the Worlds, in the app language of that moment (core/i18n `noticeLabel`). */
   label: () => string;
-  /** Optional global auxiliary model tier RPC handler (get/save/test), hosted on `world:coopanion` so it stays available even when `world:memory` and `world:expression` are off. */
-  tiers?: {
-    get(): unknown;
-    save(patch: unknown): Promise<unknown>;
-    test(tier: unknown, draft?: unknown): Promise<unknown>;
-  };
 }
 
 type Version = [number, number, number];
@@ -458,19 +452,12 @@ export class NoticeWorld implements World {
       label: coreText(language).noticeLabel,
       panels: [
         { id: 'alarms', title: panelText(language).title, getMethods: ['list'] },
-        ...(this.a.tiers ? [{ id: 'tiers', title: TIERS_PANEL_TITLE[language] ?? TIERS_PANEL_TITLE.en, getMethods: ['get'] }] : []),
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
     };
   }
 
   private async invoke(panel: string, method: string, args: unknown[]): Promise<unknown> {
-    if (panel === 'tiers' && this.a.tiers) {
-      if (method === 'get') return this.a.tiers.get();
-      if (method === 'save') return this.a.tiers.save(args[0]);
-      if (method === 'test') return this.a.tiers.test(args[0], args[1]);
-      throw new Error(`no method ${method}`);
-    }
     if (panel !== 'alarms') throw new Error(`no panel ${panel}`);
     if (method === 'cancel') {
       const alarm = this.alarms.cancel(args[0]);
@@ -607,20 +594,6 @@ export class NoticeWorld implements World {
     }, { trigger: 'debounce' });
   }
 }
-
-const TIERS_PANEL_TITLE: Readonly<Record<Language, string>> = {
-  zh: '辅助模型',
-  'zh-Hant': '輔助模型',
-  en: 'Auxiliary Models',
-  ja: '補助モデル',
-  ko: '보조 모델',
-  fr: 'Modèles auxiliaires',
-  de: 'Hilfsmodelle',
-  'es-419': 'Modelos auxiliares',
-  'pt-BR': 'Modelos auxiliares',
-  it: 'Modelli ausiliari',
-  ru: 'Вспомогательные модели',
-};
 
 const DESCRIBE: WorldDescribe = {
   tools: describeTools(ALARM_TOOL_DECLS, {

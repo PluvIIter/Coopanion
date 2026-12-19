@@ -13,15 +13,18 @@ import {
 } from 'companion-runtime';
 
 export const DEFAULT_PRIVACY_MODE = false;
+export const DEFAULT_QUIET_HOURS_ENABLED = true;
 export const DEFAULT_QUIET_START_HOUR = 23;
 export const DEFAULT_QUIET_END_HOUR = 8;
 
 export const PRIVACY_MODE_KEY = 'companion.privacyMode';
+export const QUIET_HOURS_ENABLED_KEY = 'companion.quietHoursEnabled';
 export const QUIET_START_HOUR_KEY = 'companion.quietStartHour';
 export const QUIET_END_HOUR_KEY = 'companion.quietEndHour';
 
 export interface CompanionGuardrailsConfigSlice {
   privacyMode?: unknown;
+  quietHoursEnabled?: unknown;
   quietStartHour?: unknown;
   quietEndHour?: unknown;
 }
@@ -41,6 +44,7 @@ export function parseStrictHour(raw: unknown, fallback: number): number {
 
 export class CompanionGuardrails implements CompanionGuardrailsReader {
   private privacyMode: boolean;
+  private quietHoursEnabled: boolean;
   private quietStartHour: number;
   private quietEndHour: number;
   private readonly listeners = new Set<(snap: CompanionGuardrailsSnapshot) => void>();
@@ -49,6 +53,9 @@ export class CompanionGuardrails implements CompanionGuardrailsReader {
     this.privacyMode = parseStrictPrivacyMode(initial?.privacyMode);
     this.quietStartHour = parseStrictHour(initial?.quietStartHour, DEFAULT_QUIET_START_HOUR);
     this.quietEndHour = parseStrictHour(initial?.quietEndHour, DEFAULT_QUIET_END_HOUR);
+    this.quietHoursEnabled = typeof initial?.quietHoursEnabled === 'boolean'
+      ? initial.quietHoursEnabled
+      : this.quietStartHour !== this.quietEndHour;
   }
 
   isPrivacyMode(): boolean {
@@ -56,12 +63,14 @@ export class CompanionGuardrails implements CompanionGuardrailsReader {
   }
 
   isQuietHours(hour = new Date().getHours()): boolean {
+    if (!this.quietHoursEnabled) return false;
     return isWithinQuietHours(hour, this.quietStartHour, this.quietEndHour);
   }
 
   getSnapshot(): CompanionGuardrailsSnapshot {
     return {
       privacyMode: this.privacyMode,
+      quietHoursEnabled: this.quietHoursEnabled,
       quietStartHour: this.quietStartHour,
       quietEndHour: this.quietEndHour,
     };
@@ -77,6 +86,7 @@ export class CompanionGuardrails implements CompanionGuardrailsReader {
   private emitIfChanged(prev: CompanionGuardrailsSnapshot): void {
     if (
       prev.privacyMode === this.privacyMode
+      && prev.quietHoursEnabled === this.quietHoursEnabled
       && prev.quietStartHour === this.quietStartHour
       && prev.quietEndHour === this.quietEndHour
     ) {
@@ -100,6 +110,9 @@ export class CompanionGuardrails implements CompanionGuardrailsReader {
     this.privacyMode = parseStrictPrivacyMode(companion.privacyMode);
     this.quietStartHour = parseStrictHour(companion.quietStartHour, DEFAULT_QUIET_START_HOUR);
     this.quietEndHour = parseStrictHour(companion.quietEndHour, DEFAULT_QUIET_END_HOUR);
+    this.quietHoursEnabled = typeof companion.quietHoursEnabled === 'boolean'
+      ? companion.quietHoursEnabled
+      : this.quietStartHour !== this.quietEndHour;
 
     Object.defineProperty(companion, 'privacyMode', {
       enumerable: true,
@@ -112,6 +125,21 @@ export class CompanionGuardrails implements CompanionGuardrailsReader {
           return;
         }
         this.privacyMode = parseStrictPrivacyMode(next);
+        this.emitIfChanged(prev);
+      },
+    });
+
+    Object.defineProperty(companion, 'quietHoursEnabled', {
+      enumerable: true,
+      configurable: true,
+      get: () => this.quietHoursEnabled,
+      set: (next: unknown) => {
+        const prev = this.getSnapshot();
+        if (next !== undefined && typeof next !== 'boolean') {
+          console.warn(`[guardrails] 忽略非布尔 quietHoursEnabled 值：${String(next)}`);
+          return;
+        }
+        this.quietHoursEnabled = typeof next === 'boolean' ? next : DEFAULT_QUIET_HOURS_ENABLED;
         this.emitIfChanged(prev);
       },
     });

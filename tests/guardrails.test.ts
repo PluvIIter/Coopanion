@@ -3,6 +3,7 @@ import {
   CompanionGuardrails,
   DEFAULT_PRIVACY_MODE,
   DEFAULT_QUIET_END_HOUR,
+  DEFAULT_QUIET_HOURS_ENABLED,
   DEFAULT_QUIET_START_HOUR,
   parseStrictHour,
   parseStrictPrivacyMode,
@@ -39,32 +40,46 @@ describe('CompanionGuardrails', () => {
 
   it('attaches reactive accessors and rejects invalid runtime mutations', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
-    const raw: Record<string, unknown> = { privacyMode: false, quietStartHour: 22, quietEndHour: 7 };
+    const raw: Record<string, unknown> = { privacyMode: false, quietHoursEnabled: true, quietStartHour: 22, quietEndHour: 7 };
     const guardrails = new CompanionGuardrails();
     guardrails.attachConfig(raw);
 
-    const events: Array<{ privacyMode: boolean; quietStartHour: number; quietEndHour: number }> = [];
+    const events: Array<{ privacyMode: boolean; quietHoursEnabled: boolean; quietStartHour: number; quietEndHour: number }> = [];
     guardrails.onChange((snap) => events.push(snap));
 
     raw.privacyMode = true;
     expect(guardrails.isPrivacyMode()).toBe(true);
     expect(events).toHaveLength(1);
-    expect(events[0]).toEqual({ privacyMode: true, quietStartHour: 22, quietEndHour: 7 });
+    expect(events[0]).toEqual({ privacyMode: true, quietHoursEnabled: true, quietStartHour: 22, quietEndHour: 7 });
+    expect(guardrails.isQuietHours(23)).toBe(true);
+
+    raw.quietHoursEnabled = false;
+    expect(guardrails.isQuietHours(23)).toBe(false);
+    expect(events).toHaveLength(2);
+    expect(events[1]).toEqual({ privacyMode: true, quietHoursEnabled: false, quietStartHour: 22, quietEndHour: 7 });
 
     // Invalid types are ignored without corrupting state or notifying listeners.
     raw.privacyMode = 'yes';
+    raw.quietHoursEnabled = 'no';
     raw.quietStartHour = null;
     raw.quietEndHour = 25;
-    expect(guardrails.getSnapshot()).toEqual({ privacyMode: true, quietStartHour: 22, quietEndHour: 7 });
-    expect(events).toHaveLength(1);
+    expect(guardrails.getSnapshot()).toEqual({ privacyMode: true, quietHoursEnabled: false, quietStartHour: 22, quietEndHour: 7 });
+    expect(events).toHaveLength(2);
 
     // Defaults when initial values absent.
     const empty = new CompanionGuardrails();
     expect(empty.getSnapshot()).toEqual({
       privacyMode: DEFAULT_PRIVACY_MODE,
+      quietHoursEnabled: DEFAULT_QUIET_HOURS_ENABLED,
       quietStartHour: DEFAULT_QUIET_START_HOUR,
       quietEndHour: DEFAULT_QUIET_END_HOUR,
     });
+
+    // Backward-compatibility default: equal start/end implies disabled when quietHoursEnabled is omitted.
+    const equalHours = new CompanionGuardrails({ quietStartHour: 5, quietEndHour: 5 });
+    expect(equalHours.getSnapshot().quietHoursEnabled).toBe(false);
+    expect(equalHours.isQuietHours(5)).toBe(false);
+
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
   });

@@ -185,7 +185,9 @@ export const S: Partial<typeof en> = {
   openWorldsEnable: 'World에서 확장 활성화',
   privacyModeLabel: '프라이버시 모드',
   privacyMode: '창 제목 인식 및 화면 시각을 전역 일시 중지',
-  privacyModeHint: '켜면 활성 창 제목 읽기, 요청 시 캡처, 링 녹화 및 화면 첨부가 즉시 일시 중지됩니다.',
+  privacyModeHint: '켜면 활성 창 제목 읽기, 요청 시 캡처, 링 녹화 및 화면 첨부가 즉시 일시 중지됩니다.',  quietHoursEnabledLabel: 'Quiet hours',
+  quietHoursEnabled: 'Enable quiet hours',
+
   quietHoursLabel: 'Quiet hours',
   quietHoursTo: 'to',
   quietHoursStartAria: 'Quiet hours start',

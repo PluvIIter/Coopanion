@@ -185,7 +185,9 @@ export const S: Partial<typeof en> = {
   openWorldsEnable: 'Ouvrir World pour activer',
   privacyModeLabel: 'Mode privé',
   privacyMode: 'Mettre en pause la lecture des titres de fenêtre et la vision d’écran',
-  privacyModeHint: 'Suspend immédiatement la lecture des titres de fenêtre, les captures à la demande, l’enregistrement circulaire et les pièces jointes visuelles.',
+  privacyModeHint: 'Suspend immédiatement la lecture des titres de fenêtre, les captures à la demande, l’enregistrement circulaire et les pièces jointes visuelles.',  quietHoursEnabledLabel: 'Quiet hours',
+  quietHoursEnabled: 'Enable quiet hours',
+
   quietHoursLabel: 'Quiet hours',
   quietHoursTo: 'to',
   quietHoursStartAria: 'Quiet hours start',

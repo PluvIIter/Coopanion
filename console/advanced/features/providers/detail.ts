@@ -193,9 +193,29 @@ export async function mountDetail(options: Options): Promise<DetailController> {
         const tier = tiers.find(tier => tier.id === value)!; spec.thinking = tier.thinking;
         if (tier.effort) spec.reasoningEffort = tier.effort; else delete spec.reasoningEffort; change();
       } }); select.setAttribute('aria-label', S.reasoning); body.append(ui.field(S.reasoning, select));
-    } else field(body, 'reasoning', S.reasoning, !spec.thinking ? 'none' : spec.reasoningEffort ?? '', value => {
-      spec.thinking = value !== 'none'; if (value && value !== 'none') spec.reasoningEffort = value; else delete spec.reasoningEffort;
-    });
+    } else {
+      const reasoningInput = field(body, 'reasoning', S.reasoning, !spec.thinking ? 'none' : spec.reasoningEffort ?? '', value => {
+        const trimmed = value.trim();
+        const lower = trimmed.toLowerCase();
+        if (lower === 'none' || lower === 'off') {
+          spec.thinking = false;
+          delete spec.reasoningEffort;
+        } else if (trimmed) {
+          spec.thinking = true;
+          spec.reasoningEffort = trimmed;
+        } else {
+          spec.thinking = true;
+          delete spec.reasoningEffort;
+        }
+      });
+      if (module.effortSuggestions?.length) {
+        const list = ui.h('datalist');
+        list.id = `reasoning-presets-${Math.random().toString(36).slice(2, 8)}`;
+        list.replaceChildren(...module.effortSuggestions.map((v) => Object.assign(ui.h('option'), { value: v })));
+        reasoningInput.setAttribute('list', list.id);
+        body.append(list);
+      }
+    }
     for (const [name, label] of [['temperature', S.temperature], ['maxTokens', S.maxTokens], ['contextWindow', S.context]] as const) {
       const input = field(body, name, label, editing.raw[name] ?? String(spec[name] ?? ''), value => {
         editing.raw[name] = value; if (!value) delete spec[name]; else spec[name] = Number(value);

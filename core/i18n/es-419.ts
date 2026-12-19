@@ -8,7 +8,8 @@ const es419: Translation<CoreText> = {
     language: { title: 'Idioma', description: 'La interfaz y Coo usan este idioma. Se aplica al instante.' },
     proxyUrl: { title: 'Proxy de red', description: 'Déjalo vacío para seguir el proxy del sistema (HTTP/HTTPS/SOCKS5), o ingresa una dirección como socks5h://127.0.0.1:1080 o http://127.0.0.1:7890.' },
     contextRing: { title: 'Anillo de contexto', description: 'Muestra en el cuadro de texto de la página Chat un anillo con cuánto falta para ordenar la conversación anterior.' },
-    privacyMode: { title: 'Modo privacidad', description: 'Detiene globalmente la lectura de títulos de ventana, capturas y video en búfer en todas las extensiones.' },
+    privacyMode: { title: 'Modo privacidad', description: 'Detiene globalmente la lectura de títulos de ventana, capturas y video en búfer en todas las extensiones.' },    quietHoursEnabled: { title: 'Enable quiet hours', description: 'When off, quiet hours do not suppress proactive speech or watches.' },
+
     quietStartHour: { title: 'Quiet hours start', description: 'Hour (0–23) when autonomous proactive messages and self-initiated watches pause.' },
     quietEndHour: { title: 'Quiet hours end', description: 'Hour (0–23) when autonomous outreach resumes; equal to start disables quiet hours.' },
     roundsSoft: { title: 'Recordatorio para cerrar', suffix: 'solicitudes', description: 'Tras esta cantidad de solicitudes al modelo en un mismo despertar, se recuerda a Coo que termine lo que está haciendo y cierre el turno.' },
