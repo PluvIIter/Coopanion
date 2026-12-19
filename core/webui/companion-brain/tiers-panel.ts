@@ -85,8 +85,11 @@ export const tiersPanel: WebUiPanel = {
         );
         if (signal.aborted) return;
         syncSeq += 1;
-        primaryMsg.textContent = t.saved;
-        if (myMutSeq === mutationSeq) applyView(next);
+        if (myMutSeq === mutationSeq) {
+          primaryMsg.classList.remove('bad');
+          primaryMsg.textContent = t.saved;
+          applyView(next);
+        }
       } catch (e) {
         if (!signal.aborted) {
           primaryMsg.classList.add('bad');

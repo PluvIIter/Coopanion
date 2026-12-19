@@ -228,6 +228,21 @@ describe('ModelPoolStore & AuxiliaryModelClient Decisions', () => {
       model: 'gemini-decision-2',
     });
     expect('error' in capMismatch).toBe(true);
+    // Reserved/invalid draft ids return { ok: false, error } instead of throwing
+    const reservedProbe = await client.testProfile({
+      id: 'primary',
+      capability: 'chat',
+      baseUrl: 'https://a.test/v1',
+      model: 'm1',
+    });
+    expect(reservedProbe.ok).toBe(false);
+    const invalidProbe = await client.testProfile({
+      id: '!!!',
+      capability: 'chat',
+      baseUrl: 'https://a.test/v1',
+      model: 'm1',
+    });
+    expect(invalidProbe.ok).toBe(false);
     await store.flush();
   });
 });

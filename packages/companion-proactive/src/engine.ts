@@ -946,7 +946,15 @@ export class ProactiveEngine {
         if (opts.signal?.aborted || this.engagementSeq !== expectedSeq) {
           return record({ at, triggered: false, reason: 'preempted_or_blocked', visualDelta: 0 });
         }
-        if (!this.config.enabled || !this.config.decisionWatchEnabled || this.isPrivacyActive() || this.isQuietHoursNow(this.now()) || this.deps.isVoiceActive?.()) {
+        if (
+          !this.config.enabled
+          || !this.config.decisionWatchEnabled
+          || this.isPrivacyActive()
+          || this.isQuietHoursNow(this.now())
+          || this.deps.isVoiceActive?.()
+          || !this.isVisualWatchVisionOk()
+          || (this.deps.canDeliver && !this.deps.canDeliver())
+        ) {
           return record({ at, triggered: false, reason: 'preempted_or_blocked', visualDelta: 0 });
         }
       }
@@ -1056,6 +1064,7 @@ export class ProactiveEngine {
           || !this.config.decisionWatchEnabled
           || this.isQuietHoursNow(this.now())
           || this.deps.isVoiceActive?.()
+          || !this.isVisualWatchVisionOk()
           || (this.deps.canDeliver && !this.deps.canDeliver())
         ))
       ) {

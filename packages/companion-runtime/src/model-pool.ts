@@ -848,7 +848,14 @@ export class ModelPoolStore {
       draft = target;
       const cap = sanitizeCapability(target.capability);
       if (!cap) return { error: '无效的模型能力类型' };
-      const existingRaw = target.id ? this.getProfile(sanitizeProfileId(target.id)) : null;
+      let existingRaw: ModelProfile | null = null;
+      if (target.id) {
+        try {
+          existingRaw = this.getProfile(sanitizeProfileId(target.id));
+        } catch (err) {
+          return { error: err instanceof Error ? err.message : String(err) };
+        }
+      }
       if (existingRaw && existingRaw.capability !== cap) {
         return { error: '模型档案能力类型与当前表单不匹配' };
       }

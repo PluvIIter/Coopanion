@@ -846,7 +846,11 @@ export class EnvironmentWorld implements World {
     } else if (visCfg.rollingVideoEnabled) {
       vision = `\n- Use \`look_recent_video\` when you want to see recent screen replay (retains up to ${visCfg.videoRetentionSec}s; on user turns it defaults to when the user started speaking/typing, or pass \`secondsAgo\` to inspect another offset).`;
     }
-    if (cfg.smartVisualAttachEnabled && smartActive && (visCfg.screenVisionEnabled || visCfg.rollingVideoEnabled)) {
+    const mainAcceptsImage = this.host?.modelFacts?.accepts?.('image/jpeg') !== false;
+    const mainAcceptsVideo = this.host?.modelFacts?.accepts?.('video/webm') === true;
+    const canSmartVisual = (visCfg.screenVisionEnabled && mainAcceptsImage)
+      || (visCfg.rollingVideoEnabled && (mainAcceptsVideo || mainAcceptsImage));
+    if (cfg.smartVisualAttachEnabled && smartActive && canSmartVisual) {
       vision += '\n- User messages referencing the screen may already include a `[当前屏幕画面]` or `[近期屏幕回放]` attachment; use it directly instead of calling `look_screen` again unless you need a fresh view.';
     }
 
@@ -1351,11 +1355,13 @@ export class EnvironmentWorld implements World {
       }
       const mainAcceptsImage = this.host?.modelFacts?.accepts?.('image/jpeg') !== false;
       const mainAcceptsVideo = this.host?.modelFacts?.accepts?.('video/webm') === true;
+      const visCfgForAttach = this.a.vision.getConfig();
+      const canSmartAttach = (this.isScreenshotAvailable() && mainAcceptsImage)
+        || (this.running && this.a.vision.isWorldEnabled() && cfg.enabled && visCfgForAttach.rollingVideoEnabled && (mainAcceptsVideo || mainAcceptsImage));
       if (
         sawUserInput
         && cfg.smartVisualAttachEnabled
-        && (mainAcceptsImage || mainAcceptsVideo)
-        && this.isAnyVisualAvailable()
+        && canSmartAttach
         && this.isSmartVisualSlotActive()
       ) {
         try {
@@ -1400,13 +1406,13 @@ export class EnvironmentWorld implements World {
               let attachment: { text: string; blobs: BlobInput[] } | null = null;
               if (ans.choice === 'recent_video') {
                 attachment = await this.captureRecentReplayAttachment('[近期屏幕回放] 已随本次对话自动附带');
-                if (!attachment && this.isScreenshotAvailable()) {
+                if (!attachment && mainAcceptsImage && this.isScreenshotAvailable()) {
                   attachment = await this.captureDirectScreenshot('[当前屏幕画面] 已随本次对话自动附带当前屏幕截图');
                 }
               } else if (ans.choice === 'screenshot') {
-                if (this.isScreenshotAvailable()) {
+                if (mainAcceptsImage && this.isScreenshotAvailable()) {
                   attachment = await this.captureDirectScreenshot('[当前屏幕画面] 已随本次对话自动附带当前屏幕截图');
-                } else if (this.a.vision.getConfig().rollingVideoEnabled) {
+                } else if (this.a.vision.getConfig().rollingVideoEnabled && (mainAcceptsVideo || mainAcceptsImage)) {
                   attachment = await this.captureRecentReplayAttachment('[近期屏幕回放] 已随本次对话自动附带');
                 }
               }

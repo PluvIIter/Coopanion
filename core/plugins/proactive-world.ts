@@ -189,7 +189,7 @@ export class ProactiveWorld implements World {
         const curCfg = this.proactive.getConfig();
         if (!isForce && (
           !curCfg.enabled
-          || (payload.kind === 'visual_watch' && !curCfg.decisionWatchEnabled)
+          || (payload.kind === 'visual_watch' && (!curCfg.decisionWatchEnabled || (this.a.isScreenshotAvailable && !this.a.isScreenshotAvailable())))
           || this.a.guardrails.isQuietHours()
           || this.a.isVoiceActive?.()
         )) return false;
@@ -213,7 +213,7 @@ export class ProactiveWorld implements World {
               || this.a.guardrails.isPrivacyMode()
               || (!isForce && (
                 !freshCfg.enabled
-                || (payload.kind === 'visual_watch' && !freshCfg.decisionWatchEnabled)
+                || (payload.kind === 'visual_watch' && (!freshCfg.decisionWatchEnabled || (this.a.isScreenshotAvailable && !this.a.isScreenshotAvailable())))
                 || this.a.guardrails.isQuietHours()
                 || this.a.isVoiceActive?.()
               ))
@@ -260,6 +260,10 @@ export class ProactiveWorld implements World {
   }
 
   onGuardrailsChanged(): void {
+    if (this.a.guardrails.isPrivacyMode()) {
+      this.pendingVisualAttachment = null;
+      this.proactive.abortPendingDelivery(0);
+    }
     const key = this.prefixPolicyKey();
     if (this.lastPrefixPolicyKey !== null && key !== this.lastPrefixPolicyKey) {
       this.lastPrefixPolicyKey = key;
@@ -393,7 +397,13 @@ export class ProactiveWorld implements World {
         this.pendingVisualAttachment = null;
         if (
           !privacy
-          && (proactiveForced || (cfg.enabled && cfg.decisionWatchEnabled && !this.a.guardrails.isQuietHours() && !this.a.isVoiceActive?.()))
+          && (proactiveForced || (
+            cfg.enabled
+            && cfg.decisionWatchEnabled
+            && !this.a.guardrails.isQuietHours()
+            && !this.a.isVoiceActive?.()
+            && (!this.a.isScreenshotAvailable || this.a.isScreenshotAvailable())
+          ))
           && handoff.blobs.length > 0
           && (!this.a.canDeliverProactive || this.a.canDeliverProactive())
         ) {
@@ -407,7 +417,7 @@ export class ProactiveWorld implements World {
             this.running
             && afterCfg.attachVisual
             && !this.a.guardrails.isPrivacyMode()
-            && (proactiveForced || (afterCfg.enabled && !this.a.guardrails.isQuietHours()))
+            && (proactiveForced || (afterCfg.enabled && !this.a.guardrails.isQuietHours() && !this.a.isVoiceActive?.()))
             && (!this.a.canDeliverProactive || this.a.canDeliverProactive())
             && this.activeProactiveBatch
             && !this.activeProactiveBatch.mixedWithUser

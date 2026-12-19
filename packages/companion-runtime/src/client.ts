@@ -231,7 +231,7 @@ function parseDecisionAnswers(
   for (const [key, spec] of Object.entries(specs)) {
     const ans = rec[key];
     if (!ans || typeof ans !== 'object') continue;
-    const confidence = finiteNumber(ans.confidence) ?? 0;
+    const confidence = Math.max(0, Math.min(1, finiteNumber(ans.confidence) ?? 0));
     if (spec.type === 'noul') {
       const prob = finiteNumber(ans.noul) ?? finiteNumber(ans.noid) ?? finiteNumber(ans.probability) ?? finiteNumber(ans.value);
       if (prob === null) continue;
