@@ -1761,9 +1761,11 @@ describe('EnvironmentWorld integration', () => {
 
     let nextDecision: { choice: string; confidence: number } = { choice: 'screenshot', confidence: 0.9 };
     let flipPrivacyDuringDecide = false;
+    const seenPromptTexts: string[] = [];
     const fakeClient = {
       hasSlot: (slot: string) => slot === 'environment.visualAttach',
-      decide: vi.fn(async () => {
+      decide: vi.fn(async (opts: { input: Array<{ type: string; text?: string }> }) => {
+        seenPromptTexts.push(opts.input.map((b) => b.text ?? '').join('\n'));
         if (flipPrivacyDuringDecide) gCfg.privacyMode = true;
         return {
           model: 'gemini-decision-2',
@@ -1833,6 +1835,12 @@ describe('EnvironmentWorld integration', () => {
 
       // 5. Prefix notes smart visual attach when active
       expect(world.envPromptVars()?.['environment.vision']).toContain('already include');
+
+      // 6. Sensitive window title & browser title (when trackBrowserTitles=false) are never sent to decide()
+      sensorState.fg = { title: 'SecretBank Vault - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      engine.policy.update({ trackBrowserTitles: false });
+      await world.handleDelivery([makeMsg('看一下网页')], () => {});
+      expect(seenPromptTexts.at(-1)).not.toContain('SecretBank');
     } finally {
       await world.stop();
     }

@@ -465,6 +465,7 @@ export const proactivePanel: WebUiPanel = {
       },
     });
     const deltaRow = makeUnitRow(isZh ? '画面变化阈值' : 'Visual delta threshold', 'decisionVisualDeltaThreshold', 0.01, 0.3, '', isZh ? '值越小越灵敏（默认 0.06）。' : 'Lower = more sensitive (default 0.06).', true);
+    deltaRow.inp.step = '0.01';
     watchSheet.body.append(
       minSilenceRow.el,
       pollSecRow.el,

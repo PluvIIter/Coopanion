@@ -190,6 +190,7 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
         jpegBase64: typeof msg.jpegBase64 === 'string' ? msg.jpegBase64 : undefined,
         width: typeof msg.width === 'number' ? msg.width : undefined,
         height: typeof msg.height === 'number' ? msg.height : undefined,
+        lumaGridBase64: typeof msg.lumaGridBase64 === 'string' ? msg.lumaGridBase64 : undefined,
         error: typeof msg.error === 'string' ? msg.error : undefined,
       });
     } else if (msg.type === 'companion:vision-clip' && pendingClip.has(id)) {
@@ -382,6 +383,7 @@ export class ScreenVisionController {
       this.recorderError = null;
       this.consecutiveErrors = 0;
       this.retryAfterMs = 0;
+      this.clearVisualPulse();
       this.transport.configureRecorder({
         enabled: false,
         durationSec: this.config.videoDurationSec,
@@ -541,11 +543,16 @@ export class ScreenVisionController {
       reason = null;
     } else if (opts.privacyMode) {
       reason = '隐私模式已开启，已自动暂停后台录屏';
+      this.clearVisualPulse();
     } else if (opts.isAway) {
       reason = '检测到已离席，已自动暂停后台录屏省电';
+      this.clearVisualPulse();
     } else {
       const sensitive = findSensitiveWindow(opts.windowInfo, this.resolveSensitivePatterns(), opts.visibleWindows);
-      if (sensitive) reason = `检测到敏感窗口（${sensitive}），已自动暂停后台录屏`;
+      if (sensitive) {
+        reason = `检测到敏感窗口（${sensitive}），已自动暂停后台录屏`;
+        this.clearVisualPulse();
+      }
     }
     this.pausedReason = reason;
     const shouldRun = this.config.rollingVideoEnabled && reason === null;
@@ -641,11 +648,12 @@ export class ScreenVisionController {
     visibleWindows?: readonly ForegroundWindowInfo[];
     nowMs?: number;
   }): Promise<{ ok: true; frames: VisualPulseFrame[]; visualDelta: number } | { ok: false; error: string }> {
-    if (!this.worldEnabled) return { ok: false, error: WORLD_DISABLED_REASON };
-    if (!this.config.screenVisionEnabled) return { ok: false, error: '屏幕视觉感知开关未开启' };
-    if (opts.privacyMode) return { ok: false, error: '隐私模式已开启，已拒绝采样' };
+    if (!this.worldEnabled) { this.clearVisualPulse(); return { ok: false, error: WORLD_DISABLED_REASON }; }
+    if (!this.config.screenVisionEnabled) { this.clearVisualPulse(); return { ok: false, error: '屏幕视觉感知开关未开启' }; }
+    if (opts.privacyMode) { this.clearVisualPulse(); return { ok: false, error: '隐私模式已开启，已拒绝采样' }; }
     const sensitive = findSensitiveWindow(opts.windowInfo, this.resolveSensitivePatterns(), opts.visibleWindows);
     if (sensitive) {
+      this.clearVisualPulse();
       return { ok: false, error: `当前检测到敏感窗口（命中「${sensitive}」）` };
     }
     const res = await this.transport.captureScreenshot({
@@ -654,6 +662,10 @@ export class ScreenVisionController {
       quality: 65,
       includeLumaGrid: true,
     });
+    if (!this.worldEnabled || !this.config.screenVisionEnabled) {
+      this.clearVisualPulse();
+      return { ok: false, error: '采样期间屏幕视觉已关闭' };
+    }
     if (!res.ok || !res.jpegBase64) {
       return { ok: false, error: res.error ?? '采样截屏失败' };
     }

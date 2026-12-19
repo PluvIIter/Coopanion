@@ -164,6 +164,7 @@ export const tiersPanel: WebUiPanel = {
     };
 
     const openForm = (cap: ModelCapability, existing: ModelProfilePublicView | null) => {
+      if (formDirty && !doc.defaultView?.confirm(t.unsavedLeave)) return;
       closeForm();
       editingCap = cap;
       editingProfileId = existing?.id ?? null;
@@ -266,11 +267,12 @@ export const tiersPanel: WebUiPanel = {
       };
 
       const buildDraft = (): ModelProfileUpsertInput => {
+        const liveExisting = existing ? latestView?.profiles.find((item) => item.id === existing.id) ?? existing : null;
         const draft: ModelProfileUpsertInput = {
           ...(existing ? { id: existing.id } : {}),
           name: nameIn.value.trim() || modelIn.value.trim(),
           capability: cap,
-          enabled: existing?.enabled ?? true,
+          enabled: liveExisting?.enabled ?? true,
           baseUrl: urlIn.value.trim(),
           model: modelIn.value.trim(),
         };
@@ -358,15 +360,14 @@ export const tiersPanel: WebUiPanel = {
       const editBtn = outlineButton(ui, t.editBtn, () => openForm(p.capability, p));
       const toggleBtn = outlineButton(ui, p.enabled ? t.disableBtn : t.enableBtn, () => {
         inFlightOps += 1;
-        syncSeq += 1;
+        const mySeq = ++syncSeq;
         void runLocked(ui, [toggleBtn], () =>
           ctx.invoke<{ view: ModelPoolPublicView }>('upsertProfile', [{ id: p.id, capability: p.capability, enabled: !p.enabled }]),
         ).then((res) => {
-          if (signal.aborted) return;
-          syncSeq += 1;
+          if (signal.aborted || mySeq !== syncSeq) return;
           applyView(res.view);
         }).catch((e) => {
-          if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
+          if (!signal.aborted && mySeq === syncSeq) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
         }).finally(() => { inFlightOps = Math.max(0, inFlightOps - 1); });
       });
 
@@ -379,18 +380,17 @@ export const tiersPanel: WebUiPanel = {
           variant: 'danger',
           onClick: () => {
             inFlightOps += 1;
-            syncSeq += 1;
+            const mySeq = ++syncSeq;
             void runLocked(ui, [yesBtn], () =>
               ctx.invoke<ModelPoolPublicView>('deleteProfile', [p.id]),
             ).then((view) => {
-              if (signal.aborted) return;
-              syncSeq += 1;
+              if (signal.aborted || mySeq !== syncSeq) return;
               confirmDeleteId = null;
               probeResults.delete(p.id);
               if (editingProfileId === p.id) closeForm();
               applyView(view);
             }).catch((e) => {
-              if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
+              if (!signal.aborted && mySeq === syncSeq) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
             }).finally(() => { inFlightOps = Math.max(0, inFlightOps - 1); });
           },
         });

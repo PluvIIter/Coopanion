@@ -205,6 +205,21 @@ describe('ModelPoolStore & AuxiliaryModelClient Decisions', () => {
     });
     expect(probe.ok).toBe(false);
     expect(client.hasSlot('environment.visualAttach')).toBe(true);
+
+    // Profile IDs normalize '_' to '-' so env keys cannot collide
+    const { profile: normA } = store.upsertProfile({ id: 'Foo_Bar', capability: 'chat', baseUrl: 'https://a.test/v1', model: 'm1', apiKey: 'ka' });
+    expect(normA.id).toBe('foo-bar');
+    // Unrelated profile save does NOT reset tripped breaker on dec-official
+    expect(client.isCircuitOpen('dec-official')).toBe(true);
+    // Draft probe with newline API key returns ok:false instead of throwing
+    const badKeyProbe = await client.testProfile({
+      capability: 'chat',
+      baseUrl: 'https://a.test/v1',
+      model: 'm1',
+      apiKey: 'sk-bad\nkey',
+    });
+    expect(badKeyProbe.ok).toBe(false);
+    expect(badKeyProbe.error).toContain('换行符');
     await store.flush();
   });
 });

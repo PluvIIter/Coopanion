@@ -116,7 +116,6 @@ export async function runLocked<T>(
 export interface ModelSlotRowHandle {
   el: HTMLElement;
   refresh(view: PluginModelSlotsView | null): void;
-  setDisabled(disabled: boolean): void;
 }
 
 /** Navigates the settings window to the Auxiliary Models pool page. */
@@ -146,6 +145,13 @@ export function createModelSlotRow(
   const doc = ctx.root.ownerDocument;
   const isZh = language === 'zh' || language === 'zh-Hant';
   const row = makeRowBuilder(ui);
+  let hydrating = false;
+  let lastView: PluginModelSlotsView | null = null;
+  let inFlightBinds = 0;
+  let bindSeq = 0;
+  let lastCompletedBindAt = 0;
+  let refreshSeq = 0;
+
   const select = ui.select({
     value: '',
     options: [],
@@ -154,17 +160,22 @@ export function createModelSlotRow(
       const profileId = val === '__none__' ? null : val;
       msg.classList.remove('bad');
       msg.textContent = '';
+      inFlightBinds += 1;
+      const mySeq = ++bindSeq;
       void runLocked(ui, [select], () =>
         ctx.invoke<PluginModelSlotsView>('bindModelSlot', [{ slot: opts.slot, profileId }]),
       ).then((next) => {
-        if (signal.aborted) return;
-        refresh(next);
+        if (signal.aborted || mySeq !== bindSeq) return;
+        lastCompletedBindAt = Date.now();
+        applyOptions(next);
         opts.onBound?.(next);
       }).catch((e) => {
-        if (signal.aborted) return;
+        if (signal.aborted || mySeq !== bindSeq) return;
         msg.classList.add('bad');
         msg.textContent = errText(e);
-        if (lastView) refresh(lastView);
+        if (lastView) applyOptions(lastView);
+      }).finally(() => {
+        inFlightBinds = Math.max(0, inFlightBinds - 1);
       });
     },
   });
@@ -176,10 +187,7 @@ export function createModelSlotRow(
   const el = row(opts.label, bar, opts.hint);
   el.hidden = true;
 
-  let hydrating = false;
-  let lastView: PluginModelSlotsView | null = null;
-
-  const refresh = (view: PluginModelSlotsView | null) => {
+  const applyOptions = (view: PluginModelSlotsView | null) => {
     lastView = view;
     if (!view) { el.hidden = true; return; }
     el.hidden = false;
@@ -216,9 +224,13 @@ export function createModelSlotRow(
     }
   };
 
-  return {
-    el,
-    refresh,
-    setDisabled: (disabled: boolean) => { select.disabled = disabled; },
+  const refresh = (view: PluginModelSlotsView | null) => {
+    // Ignore background poll refreshes while a bind is in flight or immediately after one completed
+    if (inFlightBinds > 0) return;
+    if (lastCompletedBindAt > 0 && Date.now() - lastCompletedBindAt < 1_500 && refreshSeq > 0) return;
+    refreshSeq += 1;
+    applyOptions(view);
   };
+
+  return { el, refresh };
 }

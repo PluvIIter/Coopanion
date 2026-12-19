@@ -242,7 +242,7 @@ function sanitizeSecret(raw: string): string {
 function sanitizeProfileId(raw: unknown): string {
   const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
   if (!s) return `p_${randomUUID().slice(0, 8)}`;
-  const cleaned = s.replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  const cleaned = s.replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
   if (!cleaned || cleaned === PRIMARY_CHAT_PROFILE_ID) {
     throw new Error('无效或保留的模型档案 ID');
   }
@@ -840,7 +840,11 @@ export class ModelPoolStore {
       draft = target;
       const cap = sanitizeCapability(target.capability);
       if (!cap) return { error: '无效的模型能力类型' };
-      const existing = target.id ? this.getProfile(target.id) : null;
+      const existingRaw = target.id ? this.getProfile(target.id) : null;
+      if (existingRaw && existingRaw.capability !== cap) {
+        return { error: '模型档案能力类型与当前表单不匹配' };
+      }
+      const existing = existingRaw;
       const rawUrl = target.baseUrl !== undefined
         ? target.baseUrl
         : (existing?.baseUrl ?? (cap === 'decision' ? DEFAULT_DECISION_BASE_URL : ''));
@@ -852,6 +856,13 @@ export class ModelPoolStore {
         ? target.model.trim()
         : (existing?.model ?? (cap === 'decision' ? DEFAULT_DECISION_MODEL : ''));
       if (!baseUrl || !model) return { error: '接口地址或模型名称未填写完整' };
+      if (typeof target.apiKey === 'string') {
+        try {
+          sanitizeSecret(target.apiKey);
+        } catch (err) {
+          return { error: err instanceof Error ? err.message : String(err) };
+        }
+      }
       profile = {
         id: existing?.id ?? '__draft__',
         name: target.name?.trim() || existing?.name || model,

@@ -703,16 +703,41 @@ export class EnvironmentWorld implements World {
     return Boolean(this.a.client?.hasSlot('environment.visualAttach'));
   }
 
+  /** Recomputes `prefixPolicyKey` and triggers `reloadPrefix` when a bound model slot changes externally. */
+  syncPrefixPolicy(): void {
+    if (!this.running) return;
+    const nextKey = prefixPolicyKey(
+      this.a.engine.policy.getConfig(),
+      this.a.vision.getConfig(),
+      this.a.guardrails.isPrivacyMode(),
+      this.isSmartVisualSlotActive(),
+    );
+    if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
+      this.lastPrefixPolicyKey = nextKey;
+      void this.a.reloadPrefix().catch((err) => {
+        console.warn('[environment] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
+      });
+    } else {
+      this.lastPrefixPolicyKey = nextKey;
+    }
+  }
+
   /**
    * Captures a RAM-only low-res pulse frame for `world:proactive` visual watch.
    * Returns `null` when disabled, in privacy mode, or on a sensitive window.
    */
   async sampleProactivePulseFrames(nowMs = Date.now()): Promise<{ frames: VisualPulseFrame[]; visualDelta: number } | null> {
     if (!this.running || !this.a.vision.isWorldEnabled() || !this.a.engine.policy.getConfig().enabled) return null;
-    if (this.a.guardrails.isPrivacyMode() || !this.a.vision.getConfig().screenVisionEnabled) return null;
+    if (this.a.guardrails.isPrivacyMode() || !this.a.vision.getConfig().screenVisionEnabled) {
+      this.a.vision.clearVisualPulse();
+      return null;
+    }
     try {
       const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
-      if (this.captureBlockedReason()) return null;
+      if (this.captureBlockedReason()) {
+        this.a.vision.clearVisualPulse();
+        return null;
+      }
       const res = await this.a.vision.sampleVisualPulse({
         windowInfo: winInfo,
         visibleWindows,
@@ -720,6 +745,19 @@ export class EnvironmentWorld implements World {
         nowMs,
       });
       if (!res.ok) return null;
+      if (this.captureBlockedReason() || !this.a.vision.getConfig().screenVisionEnabled) {
+        this.a.vision.clearVisualPulse();
+        return null;
+      }
+      const after = await this.readCaptureWindows(false);
+      if (this.captureBlockedReason() || !this.a.vision.getConfig().screenVisionEnabled) {
+        this.a.vision.clearVisualPulse();
+        return null;
+      }
+      if (findSensitiveWindow(after.winInfo, this.a.engine.policy.getConfig().sensitivePatterns, after.visibleWindows)) {
+        this.a.vision.clearVisualPulse();
+        return null;
+      }
       return { frames: res.frames, visualDelta: res.visualDelta };
     } catch {
       return null;
@@ -1314,7 +1352,7 @@ export class EnvironmentWorld implements World {
             .map((ev) => (typeof ev.text === 'string' ? ev.text.trim() : ''))
             .filter(Boolean);
           const recent = this.a.readRecentDialogue?.(4) ?? [];
-          const fg = this.a.engine.policy.getConfig().trackWindows ? this.a.sensors.readForegroundWindow(true) : null;
+          const fg = this.a.engine.policy.getConfig().trackWindows ? this.a.engine.readSanitizedForegroundWindow(true) : null;
           const promptText = [
             recent.length > 0 ? `Recent dialogue:\n${recent.join('\n')}` : '',
             fg?.processName || fg?.title ? `Foreground: ${fg.processName ?? ''} ${fg.title ?? ''}`.trim() : '',
@@ -1507,6 +1545,9 @@ export class EnvironmentWorld implements World {
           }
           if (!nextVis.rollingVideoEnabled) {
             this.clearReplayAnchor(true);
+          }
+          if (!nextVis.screenVisionEnabled) {
+            this.a.vision.clearVisualPulse();
           }
           this.syncRecorder();
           const nextKey = prefixPolicyKey(

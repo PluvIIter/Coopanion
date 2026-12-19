@@ -378,7 +378,12 @@ export class ProactiveWorld implements World {
       if (kind === 'visual_watch' && this.pendingVisualAttachment) {
         const handoff = this.pendingVisualAttachment;
         this.pendingVisualAttachment = null;
-        if (!privacy && handoff.blobs.length > 0 && (!this.a.canDeliverProactive || this.a.canDeliverProactive())) {
+        if (
+          !privacy
+          && (proactiveForced || (cfg.enabled && !this.a.guardrails.isQuietHours()))
+          && handoff.blobs.length > 0
+          && (!this.a.canDeliverProactive || this.a.canDeliverProactive())
+        ) {
           injectInternal(handoff.text, 'proactive_visual', handoff.blobs);
         }
       } else if (kind === 'game_companion' && cfg.attachVisual && !privacy && this.a.captureProactiveVisual) {

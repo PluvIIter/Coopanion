@@ -1314,6 +1314,14 @@ describe('companion-proactive gate chain', () => {
     now += 61 * 60_000;
     expect(engine.getDecisionBudgetStatus(now).usedLastHour).toBe(0);
 
+    // 7. Unlimited budget (0) permits calls & dryRun does not burn budget or overwrite lastDecisionEval
+    engine.updateConfig({ decisionHourlyBudget: 0 });
+    const prevEval = engine.getStatus().lastDecisionEval;
+    const dry = await engine.evaluateVisualWatchPulse({ dryRun: true });
+    expect(dry.dryRun).toBe(true);
+    expect(engine.getDecisionBudgetStatus(now).usedLastHour).toBe(0);
+    expect(engine.getStatus().lastDecisionEval).toEqual(prevEval);
+
     engine.dispose();
     await engine.flush();
     await store.flush();

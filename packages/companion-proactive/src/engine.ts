@@ -867,7 +867,7 @@ export class ProactiveEngine {
     const force = opts.force === true;
     const dryRun = opts.dryRun === true;
     const record = (snap: VisualWatchEvalSnapshot): VisualWatchEvalSnapshot => {
-      this.lastDecisionEval = snap;
+      if (!dryRun) this.lastDecisionEval = snap;
       return snap;
     };
     const nowMs = this.now();
@@ -928,18 +928,28 @@ export class ProactiveEngine {
       return record({ at, triggered: false, reason: 'user_away', visualDelta: 0 });
     }
 
-    this.visualWatchInFlight = true;
+    if (!dryRun) this.visualWatchInFlight = true;
     const expectedSeq = this.engagementSeq;
     try {
       const sampled = await this.deps.sampleVisualPulse(nowMs);
       if (!sampled || sampled.frames.length === 0) {
         return record({ at, triggered: false, reason: 'sample_unavailable', visualDelta: 0, dryRun });
       }
+      if (!force && !dryRun) {
+        if (opts.signal?.aborted || this.engagementSeq !== expectedSeq) {
+          return record({ at, triggered: false, reason: 'preempted_or_blocked', visualDelta: 0 });
+        }
+        if (!this.config.enabled || !this.config.decisionWatchEnabled || this.isPrivacyActive() || this.isQuietHoursNow(this.now()) || this.deps.isVoiceActive?.()) {
+          return record({ at, triggered: false, reason: 'preempted_or_blocked', visualDelta: 0 });
+        }
+      }
       const winKey = `${windowInfo.processName ?? ''}|${windowInfo.title ?? ''}`;
       const winChanged = this.lastWatchWindowKey !== '' && winKey !== this.lastWatchWindowKey;
       const intensityDropped = this.lastWatchIntensity === 'intense' && inputSnap.intensity !== 'intense';
-      this.lastWatchWindowKey = winKey;
-      this.lastWatchIntensity = inputSnap.intensity;
+      if (!dryRun) {
+        this.lastWatchWindowKey = winKey;
+        this.lastWatchIntensity = inputSnap.intensity;
+      }
 
       const deltaHit = sampled.visualDelta >= this.config.decisionVisualDeltaThreshold;
       const sparseHit = this.staticPollsSinceDecision >= 2;
@@ -947,9 +957,10 @@ export class ProactiveEngine {
         this.staticPollsSinceDecision += 1;
         return record({ at, triggered: false, reason: 'static_screen', visualDelta: Math.round(sampled.visualDelta * 1000) / 1000 });
       }
-      this.staticPollsSinceDecision = 0;
-
-      if (!dryRun) this.decisionCallTimestamps.push(this.now());
+      if (!dryRun) {
+        this.staticPollsSinceDecision = 0;
+        this.decisionCallTimestamps.push(this.now());
+      }
 
       const sinceLastSec = Math.max(0, Math.round((nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt)) / 1000));
       const recent = this.deps.readRecentDialogue?.(5) ?? [];
@@ -1062,7 +1073,7 @@ export class ProactiveEngine {
       }
       return snap;
     } finally {
-      this.visualWatchInFlight = false;
+      if (!dryRun) this.visualWatchInFlight = false;
     }
   }
 

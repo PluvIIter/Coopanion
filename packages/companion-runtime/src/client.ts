@@ -15,6 +15,7 @@
  */
 import { createHash } from 'node:crypto';
 import { extractJson, stripThinkingBlocks, truncateToTokens } from './budget.ts';
+import { PRIMARY_CHAT_PROFILE_ID } from './model-pool.ts';
 import type {
   ChatSlotId,
   DecisionImageResolution,
@@ -277,9 +278,33 @@ export class AuxiliaryModelClient {
     this.now = deps.now ?? Date.now;
     this.failureThreshold = deps.failureThreshold ?? DEFAULT_FAILURE_THRESHOLD;
     this.cooldownMs = deps.cooldownMs ?? DEFAULT_COOLDOWN_MS;
-    deps.store.onChange(() => {
-      this.breakers.clear();
-      this.breakerEpoch += 1;
+    deps.store.onChange((next) => {
+      const byId = new Map(next.profiles.map((p) => [p.id, p]));
+      const tracked = new Set([...this.breakers.keys(), ...this.lastEndpointKey.keys()]);
+      for (const id of tracked) {
+        if (id !== PRIMARY_CHAT_PROFILE_ID) {
+          const profile = byId.get(id);
+          if (!profile || !profile.enabled) {
+            this.breakers.delete(id);
+            this.lastEndpointKey.delete(id);
+            this.profileEpoch.set(id, (this.profileEpoch.get(id) ?? 0) + 1);
+            continue;
+          }
+        }
+        const resolved = this.deps.store.resolveProfileForTest(id);
+        if ('error' in resolved) {
+          this.breakers.delete(id);
+          this.lastEndpointKey.delete(id);
+          this.profileEpoch.set(id, (this.profileEpoch.get(id) ?? 0) + 1);
+          continue;
+        }
+        const key = resolved.capability === 'chat'
+          ? `chat|${resolved.endpoint.source}|${resolved.endpoint.providerName ?? ''}|${resolved.endpoint.baseUrl ?? ''}|${resolved.endpoint.model}|${hashApiKey(resolved.endpoint.apiKey)}`
+          : resolved.capability === 'embedding'
+            ? `embed|${resolved.endpoint.baseUrl}|${resolved.endpoint.model}|${resolved.endpoint.dimensions ?? ''}|${hashApiKey(resolved.endpoint.apiKey)}`
+            : `decision|${resolved.endpoint.baseUrl}|${resolved.endpoint.model}|${resolved.endpoint.imageResolution}|${hashApiKey(resolved.endpoint.apiKey)}`;
+        this.syncEndpointKey(id, key);
+      }
     });
   }
 
@@ -706,6 +731,7 @@ export class AuxiliaryModelClient {
           model: resolved.endpoint.model,
           dimensions: dims,
           dimensionsMismatch: mismatch,
+          ...(dims === 0 ? { error: '向量接口未返回有效向量数据' } : {}),
         };
       }
       if (resolved.capability === 'decision') {

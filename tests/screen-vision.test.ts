@@ -16,6 +16,7 @@ import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-
 import { TtsWorld, ttsWorldDefinition } from '../core/plugins/tts-world.ts';
 import {
   computeLumaDelta,
+  createElectronVisionTransport,
   isSensitiveWindow,
   ScreenVisionController,
   VIDEO_FPS_MAX,
@@ -1151,5 +1152,41 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     const s5 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 5000 });
     expect(s5.ok && s5.frames).toHaveLength(1);
     expect(s5.ok && s5.visualDelta).toBe(1);
+
+    // setWorldEnabled(false) clears pulse ring
+    vision.setWorldEnabled(false);
+    expect((await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 6000 })).ok).toBe(false);
+    vision.setWorldEnabled(true);
+    const s6 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 7000 });
+    expect(s6.ok && s6.frames).toHaveLength(1);
+
+    // createElectronVisionTransport forwards lumaGridBase64 from IPC reply
+    const origSend = process.send;
+    let sentId = -1;
+    (process as { send?: (msg: unknown) => boolean }).send = (msg: unknown) => {
+      const m = msg as { type?: string; id?: number };
+      if (m.type === 'companion:vision-screenshot' && typeof m.id === 'number') {
+        sentId = m.id;
+        queueMicrotask(() => (process as unknown as { emit: (ev: string, msg: unknown) => boolean }).emit('message', {
+          type: 'companion:vision-screenshot',
+          id: sentId,
+          ok: true,
+          jpegBase64: 'AAAA',
+          width: 640,
+          height: 360,
+          lumaGridBase64: gridC,
+        }));
+      }
+      return true;
+    };
+    const transport = createElectronVisionTransport();
+    try {
+      const ipcShot = await transport.captureScreenshot({ maxWidth: 640, maxHeight: 360, quality: 65, includeLumaGrid: true });
+      expect(ipcShot.ok).toBe(true);
+      expect(ipcShot.lumaGridBase64).toBe(gridC);
+    } finally {
+      transport.dispose();
+      (process as { send?: typeof origSend }).send = origSend;
+    }
   });
 });
