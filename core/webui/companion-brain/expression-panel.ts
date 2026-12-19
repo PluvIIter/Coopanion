@@ -1,5 +1,5 @@
 /**
- * `expression` panel of `world:companion-brain`: Expression Guard,
+ * `expression` panel of `world:expression`: Expression Guard,
  * SlopFilter library, User Directives, Habitual Radar, and Weekly Behavior Review.
  */
 import type { ExpressionSnapshot, HabitualPhraseRecord } from 'companion-expression';

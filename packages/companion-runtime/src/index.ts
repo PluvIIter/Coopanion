@@ -71,3 +71,14 @@ export {
   type DailyHabitDigest,
   type HabitDigestSource,
 } from './contracts.ts';
+
+export {
+  CJK_SEQ_RE,
+  CJK_STOP_CHARS,
+  scoreBm25,
+  splitCjkNonStopRuns,
+  TEXT_STOP_WORDS,
+  tokenizeText,
+  type Bm25Document,
+  type RankedItem,
+} from './bm25.ts';

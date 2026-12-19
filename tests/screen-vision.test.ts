@@ -5,18 +5,53 @@ import { join } from 'node:path';
 import type { ToolDef, WorldHost } from 'cortico/core/types.ts';
 import { AuxiliaryModelClient, CompanionEnvStore, FileWriteQueue, TierSettingsStore } from 'companion-runtime';
 import { ExpressionGuard } from 'companion-expression';
-import { MemoryEngine } from 'companion-memory';
+import { DesktopContextEngine, type DesktopSensorProvider, type ForegroundWindowInfo } from 'companion-context';
 import { FocusSignalBus, ProactiveEngine } from 'companion-proactive';
-import { CompanionBrainWorld } from '../core/companion-world.ts';
+import { CompanionGuardrails } from '../core/guardrails.ts';
+import { EnvironmentWorld, environmentWorldDefinition } from '../core/plugins/environment-world.ts';
+import { ExpressionWorld } from '../core/plugins/expression-world.ts';
+import { MemoryWorld } from '../core/plugins/memory-world.ts';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
-import { ScreenVisionWorld, screenVisionWorldDefinition } from '../core/plugins/screen-vision-world.ts';
 import { TtsWorld, ttsWorldDefinition } from '../core/plugins/tts-world.ts';
 import { isSensitiveWindow, ScreenVisionController, VIDEO_FPS_MAX, type ScreenVisionTransport } from '../core/screen-vision.ts';
 import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { TtsEngine, type TtsPlaybackTransport } from '../core/tts-engine.ts';
 
-type DeliveredEvent = Parameters<CompanionBrainWorld['handleDelivery']>[0][number];
+function makeTestGuardrails(opts: { privacyMode?: boolean; quietStartHour?: number; quietEndHour?: number } = {}) {
+  const cfg = {
+    privacyMode: opts.privacyMode ?? false,
+    quietStartHour: opts.quietStartHour ?? 0,
+    quietEndHour: opts.quietEndHour ?? 0,
+  };
+  const guardrails = new CompanionGuardrails(cfg);
+  guardrails.attachConfig(cfg);
+  return { guardrails, cfg };
+}
+
+function makeSensors(
+  getFg: () => ForegroundWindowInfo,
+  getVisible?: () => ForegroundWindowInfo[],
+): DesktopSensorProvider {
+  return {
+    start() {},
+    stop() {},
+    readForegroundWindow: () => getFg(),
+    readForegroundWindowFresh: async () => getFg(),
+    readVisibleWindows: () => (getVisible ? getVisible() : [getFg()]),
+    isFullscreenActive: () => getFg().fullscreen,
+    getSystemIdleMs: () => 1000,
+    readInputActivity: () => ({
+      idleMs: 1000,
+      keyboardMouseIdleMs: 1000,
+      gamepadIdleMs: null,
+      gamepadActive: false,
+      intensity: 'medium',
+      activeTicksInWindow: 5,
+      windowSec: 30,
+    }),
+  };
+}
 
 function makeWorldHost(accepts: (mime: string) => boolean): WorldHost {
   return {
@@ -31,7 +66,7 @@ function makeToolCtx(): ToolCtx {
   return {} as Partial<NonNullable<ToolCtx>> as ToolCtx;
 }
 
-describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & CompanionBrainWorld', () => {
+describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () => {
   const dirs: string[] = [];
   afterEach(() => {
     for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
@@ -108,82 +143,108 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     await ctrl.flush();
   });
 
-  it('isolates look_screen & look_recent_video in ScreenVisionWorld, stops recorder on disable, and keeps CompanionBrainWorld pure', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'companion-vision-world-'));
+  it('isolates look_screen & look_recent_video in EnvironmentWorld, stops recorder on disable, and keeps MemoryWorld/ExpressionWorld pure', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-env-world-'));
     dirs.push(dir);
     const { transport, recorderCalls } = makeTransport();
     const vision = new ScreenVisionController(join(dir, 'vision'), transport);
     const tiers = new TierSettingsStore(dir);
     const client = new AuxiliaryModelClient({ store: tiers });
 
-    const gameWin = {
+    const gameWin: ForegroundWindowInfo = {
       title: 'ELDEN RING',
       processName: 'eldenring.exe',
       processPath: 'D:\\Steam\\steamapps\\common\\ELDEN RING\\eldenring.exe',
       fullscreen: true,
-      fullscreenKind: 'd3d_game' as const,
+      fullscreenKind: 'd3d_game',
     };
+    const { guardrails } = makeTestGuardrails();
+    const sensors = makeSensors(() => gameWin);
+    const engine = new DesktopContextEngine({
+      dir: join(dir, 'context'),
+      sensors,
+      isPrivacyMode: () => guardrails.isPrivacyMode(),
+    });
 
-    const brain = new CompanionBrainWorld({
+    const memoryWorld = new MemoryWorld({
+      deployDir: dir,
+      getWorkspaceDir: () => join(dir, 'ws'),
+      client,
+      reloadPrefix: async () => {},
+    });
+    const expressionWorld = new ExpressionWorld({
       deployDir: dir,
       getWorkspaceDir: () => join(dir, 'ws'),
       client,
       reloadPrefix: async () => {},
     });
 
-    const visionWorld = new ScreenVisionWorld({
+    const envWorld = new EnvironmentWorld({
+      engine,
       vision,
+      sensors,
+      guardrails,
       reloadPrefix: async () => {},
-      readForegroundWindow: () => gameWin,
-      isPrivacyMode: () => false,
-      getAfkThresholdMs: () => 180_000,
     });
 
-    // CompanionBrainWorld owns ONLY memory tools (zero vision/tts/proactive coupling)
-    expect(brain.tools().map((t) => t.name)).toEqual(['recall_memory', 'manage_memory']);
-    // ScreenVisionWorld starts OFF -> zero visual tools
-    expect(visionWorld.tools()).toEqual([]);
+    // MemoryWorld owns ONLY memory tools; ExpressionWorld owns zero tools
+    expect(memoryWorld.tools().map((t) => t.name)).toEqual(['recall_memory', 'manage_memory']);
+    expect(expressionWorld.tools()).toEqual([]);
+    // Vision starts OFF -> no look_screen / look_recent_video tools yet
+    expect(envWorld.tools().map((t) => t.name)).not.toContain('look_screen');
+    expect(envWorld.tools().map((t) => t.name)).not.toContain('look_recent_video');
+    expect(envWorld.tools().map((t) => t.name)).toContain('desktop_get_timeline');
 
-    // Enable both vision toggles -> tools appear exclusively on ScreenVisionWorld
+    // Enable both vision toggles -> visual tools appear exclusively on EnvironmentWorld
     vision.updateConfig({ screenVisionEnabled: true, rollingVideoEnabled: true, videoFps: 15 });
     expect(vision.getConfig().videoFps).toBe(VIDEO_FPS_MAX);
     vision.updateConfig({ videoFps: 99 });
     expect(vision.getConfig().videoFps).toBe(VIDEO_FPS_MAX);
-    expect(visionWorld.tools().map((t) => t.name)).toEqual(['look_screen', 'look_recent_video']);
-    expect(brain.tools().map((t) => t.name)).toEqual(['recall_memory', 'manage_memory']);
+    expect(envWorld.tools().map((t) => t.name).sort()).toEqual([
+      'desktop_get_timeline',
+      'desktop_watch_add',
+      'desktop_watch_cancel',
+      'desktop_watch_list',
+      'look_recent_video',
+      'look_screen',
+    ]);
+    expect(memoryWorld.tools().map((t) => t.name)).toEqual(['recall_memory', 'manage_memory']);
 
     const host = makeWorldHost((mime) => mime === 'video/webm' || mime.startsWith('image/'));
-    await brain.start(host);
-    await visionWorld.start(host);
+    await memoryWorld.start(host);
+    await expressionWorld.start(host);
+    await envWorld.start(host);
 
-    const lookTool = visionWorld.tools().find((t) => t.name === 'look_screen')!;
+    const lookTool = envWorld.tools().find((t) => t.name === 'look_screen')!;
     const shotOut = await lookTool.handler({}, makeToolCtx()) as { text: string; blobs?: Array<{ mime: string }> };
     expect(shotOut.text).toContain('ELDEN RING');
     expect(shotOut.blobs?.[0]?.mime).toBe('image/jpeg');
 
-    const videoTool = visionWorld.tools().find((t) => t.name === 'look_recent_video')!;
+    const videoTool = envWorld.tools().find((t) => t.name === 'look_recent_video')!;
     const vidOut = await videoTool.handler({}, makeToolCtx()) as { text: string; blobs?: Array<{ mime: string }> };
     expect(vidOut.blobs?.[0]?.mime).toBe('video/webm');
 
     // Panel RPC testShot & testClip work end-to-end
-    const shotRpc = await visionWorld.webUi().invoke!('vision', 'testShot', []) as { ok: boolean };
+    const shotRpc = await envWorld.webUi().invoke!('environment', 'testShot', []) as { ok: boolean };
     expect(shotRpc.ok).toBe(true);
-    const clipRpc = await visionWorld.webUi().invoke!('vision', 'testClip', []) as { ok: boolean; mode?: string };
+    const clipRpc = await envWorld.webUi().invoke!('environment', 'testClip', []) as { ok: boolean; mode?: string };
     expect(clipRpc.ok).toBe(true);
     expect(clipRpc.mode).toBe('video');
 
-    // Stopping ScreenVisionWorld immediately tears down Electron's recorder (`enabled: false`)
-    await visionWorld.stop();
+    // Stopping EnvironmentWorld immediately tears down Electron's recorder (`enabled: false`)
+    await envWorld.stop();
     expect(vision.isWorldEnabled()).toBe(false);
-    expect((await visionWorld.webUi().invoke!('vision', 'status', []) as { worldRunning?: boolean }).worldRunning).toBe(false);
+    expect((await envWorld.webUi().invoke!('environment', 'status', []) as { worldRunning?: boolean }).worldRunning).toBe(false);
     expect(recorderCalls.at(-1)?.enabled).toBe(false);
     // Re-enabling after syncRecorderState while disabled clears pausedReason cleanly
     vision.syncRecorderState({ privacyMode: false, isAway: false, windowInfo: gameWin });
     vision.setWorldEnabled(true);
     expect(vision.getStatus().pausedReason).toBeNull();
 
-    await brain.stop();
+    await memoryWorld.stop();
+    await expressionWorld.stop();
     vision.stop();
+    await vision.flush();
     await tiers.flush();
   });
 
@@ -242,12 +303,15 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
       fullscreenKind: 'none' as const,
     };
     expect(isSensitiveWindow(sensitiveWin, privVision.getConfig().sensitivePatterns)).toBeTruthy();
-    const privWorld = new ScreenVisionWorld({
+    const { guardrails: privG } = makeTestGuardrails();
+    const privSensors = makeSensors(() => sensitiveWin);
+    const privEngine = new DesktopContextEngine({ dir: join(dir, 'ctx-priv'), sensors: privSensors, isPrivacyMode: () => privG.isPrivacyMode() });
+    const privWorld = new EnvironmentWorld({
+      engine: privEngine,
       vision: privVision,
+      sensors: privSensors,
+      guardrails: privG,
       reloadPrefix: async () => {},
-      readForegroundWindow: () => sensitiveWin,
-      isPrivacyMode: () => false,
-      getAfkThresholdMs: () => 180_000,
     });
     await privWorld.start(makeWorldHost((m) => m.startsWith('image/')));
     expect(await privWorld.captureDirectScreenshot('test')).toBeNull();
@@ -310,16 +374,19 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     });
     tts.setWorldEnabled(true);
 
-    const visionDef = screenVisionWorldDefinition({
+    const { guardrails: defG } = makeTestGuardrails();
+    const defSensors = makeSensors(() => ({ title: '', processName: '', processPath: null, fullscreen: false, fullscreenKind: 'none' }));
+    const defEngine = new DesktopContextEngine({ dir: join(dir, 'ctx-def'), sensors: defSensors, isPrivacyMode: () => defG.isPrivacyMode() });
+    const envDef = environmentWorldDefinition({
+      engine: defEngine,
       vision,
-      isPrivacyMode: () => false,
-      getAfkThresholdMs: () => 3 * 60_000,
-      readForegroundWindow: () => ({ title: '', processName: '', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
+      sensors: defSensors,
+      guardrails: defG,
       reloadPrefix: async () => {},
     });
     const ttsDef = ttsWorldDefinition({ tts });
     // Even if Cortico calls create() inside deactivateNow() while ctx.cfg.enabled is still true, controllers stay disabled until start()
-    visionDef.create({ cfg: { enabled: true } } as Parameters<typeof visionDef.create>[0]);
+    envDef.create({ cfg: { enabled: true } } as Parameters<typeof envDef.create>[0]);
     ttsDef.create({ cfg: { enabled: true } } as Parameters<typeof ttsDef.create>[0]);
     expect(vision.isWorldEnabled()).toBe(false);
     expect(tts.isWorldEnabled()).toBe(false);
@@ -372,20 +439,18 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
         return { text: '你好呀，今天怎么样？', model: 'test-model', promptTokens: 10, completionTokens: 10 };
       },
     });
-    const mem = new MemoryEngine({ engineDir: join(dir, 'mem'), workspaceDir: join(dir, 'ws'), client: realClient });
     const expr = new ExpressionGuard(join(dir, 'expr'));
     let deliverable = false;
     let fakeNow = Date.now();
     const proactive = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory: mem,
-      expression: expr,
+      guardrails: makeTestGuardrails({ quietStartHour: 0, quietEndHour: 0 }).guardrails,
       client: realClient,
       canDeliver: () => deliverable,
       deliver: () => 'queued',
       now: () => fakeNow,
     });
-    proactive.updateConfig({ enabled: true, quietStartHour: 0, quietEndHour: 0 });
+    proactive.updateConfig({ enabled: true });
     const blocked = await proactive.maybeTrigger({ force: true });
     expect(blocked.ok).toBe(false);
     expect(blocked.reasonCode).toBe('delivery_failed');
@@ -406,7 +471,6 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
 
     proactive.dispose();
     await proactive.flush();
-    await mem.store.flush();
     await expr.flush();
     vision.stop();
     await vision.flush();
@@ -423,26 +487,29 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
 
     const safeWin = { title: 'VS Code', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
     const hiddenSensitive = { title: '1Password - Vault', processName: '1Password.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
-    let visibleList = [safeWin];
+    let visibleList: ForegroundWindowInfo[] = [safeWin];
     let freshCalls = 0;
-
-    const visionWorld = new ScreenVisionWorld({
-      vision,
-      isPrivacyMode: () => false,
-      getAfkThresholdMs: () => 180_000,
-      readForegroundWindow: () => safeWin,
+    const { guardrails: g2 } = makeTestGuardrails();
+    const sensors2: DesktopSensorProvider = {
+      ...makeSensors(() => safeWin, () => visibleList),
       readForegroundWindowFresh: async () => { freshCalls += 1; return safeWin; },
-      readVisibleWindows: () => visibleList,
+    };
+    const eng2 = new DesktopContextEngine({ dir: join(dir, 'ctx-priv2'), sensors: sensors2, isPrivacyMode: () => g2.isPrivacyMode() });
+    const envWorld = new EnvironmentWorld({
+      engine: eng2,
+      vision,
+      sensors: sensors2,
+      guardrails: g2,
       reloadPrefix: async () => {},
     });
 
     // Image-only model: syncRecorder sends recordVideo: false so dual MediaRecorders stay off
-    await visionWorld.start(makeWorldHost((mime) => mime === 'image/jpeg'));
+    await envWorld.start(makeWorldHost((mime) => mime === 'image/jpeg'));
     expect(recorderCalls.at(-1)?.enabled).toBe(true);
     expect(recorderCalls.at(-1)?.recordVideo).toBe(false);
 
     // Keyframe fallback computes actual keyframe span (12s for offsets [12, 6, 0]) instead of videoDurationSec (20s)
-    const clipOk = await visionWorld.webUi().invoke!('vision', 'testClip', []) as { ok: boolean; mode?: string; durationSec?: number };
+    const clipOk = await envWorld.webUi().invoke!('environment', 'testClip', []) as { ok: boolean; mode?: string; durationSec?: number };
     expect(clipOk.ok).toBe(true);
     expect(clipOk.mode).toBe('keyframes');
     expect(clipOk.durationSec).toBe(12);
@@ -450,27 +517,27 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
 
     // Sensitive window visible behind pet / on another monitor blocks look_screen, testShot, testClip & pauses recorder
     visibleList = [safeWin, hiddenSensitive];
-    visionWorld.syncRecorder();
+    envWorld.syncRecorder();
     expect(recorderCalls.at(-1)?.enabled).toBe(false);
     expect(vision.getStatus().pausedReason).toContain('敏感窗口');
 
-    const lookTool = visionWorld.tools().find((t) => t.name === 'look_screen')!;
+    const lookTool = envWorld.tools().find((t) => t.name === 'look_screen')!;
     const blockedLook = await lookTool.handler({}, makeToolCtx()) as { failed?: boolean; text: string };
     expect(blockedLook.failed).toBe(true);
     expect(blockedLook.text).toContain('敏感窗口');
 
-    const blockedShot = await visionWorld.webUi().invoke!('vision', 'testShot', []) as { ok: boolean; error?: string };
+    const blockedShot = await envWorld.webUi().invoke!('environment', 'testShot', []) as { ok: boolean; error?: string };
     expect(blockedShot.ok).toBe(false);
     expect(blockedShot.error).toContain('敏感窗口');
 
-    const blockedClip = await visionWorld.webUi().invoke!('vision', 'testClip', []) as { ok: boolean; error?: string };
+    const blockedClip = await envWorld.webUi().invoke!('environment', 'testClip', []) as { ok: boolean; error?: string };
     expect(blockedClip.ok).toBe(false);
     expect(blockedClip.error).toContain('敏感窗口');
     expect(freshCalls).toBe(4);
 
-    // Localized webUi labels for ScreenVisionWorld & TtsWorld
-    expect(visionWorld.webUi('en').label).toBe('Screen Vision');
-    expect(visionWorld.webUi('ja').label).toBe('画面認識');
+    // Localized webUi labels for EnvironmentWorld & TtsWorld
+    expect(envWorld.webUi('zh').label).toBe('环境感知');
+    expect(envWorld.webUi('en').label).toBe('Environment');
 
     const envStore = new CompanionEnvStore(dir);
     const tts = new TtsEngine({ deployDir: dir, envStore, transport: { enqueueChunk: () => {}, stop: () => {}, dispose: () => {} } });
@@ -478,7 +545,7 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     expect(ttsWorld.webUi('en').label).toBe('Voice Output');
     expect(ttsWorld.webUi('ko').label).toBe('음성 출력');
 
-    await visionWorld.stop();
+    await envWorld.stop();
     vision.stop();
     await vision.flush();
     await tts.stop();
@@ -504,57 +571,55 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     const auxClient = new AuxiliaryModelClient({ store: tierStore });
     const focusBus = new FocusSignalBus();
 
-    const gameWin = { title: 'Elden Ring', processName: 'eldenring.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' as 'd3d_game' | 'none' };
-    const sensitiveWin = { title: '1Password - Vault', processName: '1Password.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' as 'd3d_game' | 'none' };
-    let visibleList = [gameWin];
+    const gameWin: ForegroundWindowInfo = { title: 'Elden Ring', processName: 'eldenring.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' };
+    const sensitiveWin: ForegroundWindowInfo = { title: '1Password - Vault', processName: '1Password.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    let visibleList: ForegroundWindowInfo[] = [gameWin];
     let acceptsImage = true;
-    let privacy = false;
+    const { guardrails, cfg: guardCfg } = makeTestGuardrails();
+    const envSensors = makeSensors(() => gameWin, () => visibleList);
+    const envEngine = new DesktopContextEngine({ dir: join(dir, 'ctx-touch'), sensors: envSensors, isPrivacyMode: () => guardrails.isPrivacyMode() });
 
-    const visionWorld = new ScreenVisionWorld({
+    const envWorld = new EnvironmentWorld({
+      engine: envEngine,
       vision,
+      sensors: envSensors,
+      guardrails,
       reloadPrefix: async () => {},
-      readForegroundWindow: () => gameWin,
-      readForegroundWindowFresh: async () => gameWin,
-      readVisibleWindows: () => visibleList,
-      isPrivacyMode: () => privacy,
-      getAfkThresholdMs: () => 180_000,
     });
-    await visionWorld.start(makeWorldHost((mime) => (mime === 'image/jpeg' ? acceptsImage : false)));
+    await envWorld.start(makeWorldHost((mime) => (mime === 'image/jpeg' ? acceptsImage : false)));
 
-    // 1. Direct screenshot succeeds when ScreenVisionWorld is active and model accepts images
-    const shot1 = await visionWorld.captureDirectScreenshot('[当前屏幕画面]');
+    // 1. Direct screenshot succeeds when EnvironmentWorld is active and model accepts images
+    const shot1 = await envWorld.captureDirectScreenshot('[当前屏幕画面]');
     expect(shotCount).toBe(1);
     const firstBlob = shot1?.blobs[0];
     expect(firstBlob && 'mime' in firstBlob ? firstBlob.mime : null).toBe('image/jpeg');
 
     // 2. Sensitive window visible on screen blocks direct capture cleanly
     visibleList = [gameWin, sensitiveWin];
-    expect(await visionWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
+    expect(await envWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
     expect(shotCount).toBe(1);
 
     // 3. Text-only model skips direct capture cleanly
     visibleList = [gameWin];
     acceptsImage = false;
-    expect(await visionWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
+    expect(await envWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
     expect(shotCount).toBe(1);
 
     // 4. Privacy mode suppresses direct capture cleanly
     acceptsImage = true;
-    privacy = true;
-    expect(await visionWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
+    guardCfg.privacyMode = true;
+    expect(await envWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
     expect(shotCount).toBe(1);
-    privacy = false;
+    guardCfg.privacyMode = false;
 
-    // 5. Independent ProactiveWorld runs cleanly WITHOUT CompanionBrainWorld and attaches direct visual on game_companion
+    // 5. Independent ProactiveWorld runs cleanly WITHOUT MemoryWorld/ExpressionWorld and attaches direct visual on game_companion
     const proactiveWorld = new ProactiveWorld({
       deployDir: dir,
       client: auxClient,
+      guardrails,
       focusBus,
-      getMemory: () => null,
-      getExpression: () => null,
-      isPrivacyMode: () => privacy,
-      isVisionAvailable: () => visionWorld.isAnyVisualAvailable(),
-      captureProactiveVisual: () => visionWorld.captureDirectProactiveVisual(),
+      isVisionAvailable: () => envWorld.isAnyVisualAvailable(),
+      captureProactiveVisual: () => envWorld.captureDirectProactiveVisual(),
       readForegroundWindow: () => gameWin,
       readInputActivity: () => ({
         idleMs: 100,
@@ -609,6 +674,7 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     const migWorld = new ProactiveWorld({
       deployDir: migDir,
       client: auxClient,
+      guardrails,
       legacyAttachVisual: false,
     });
     expect(migWorld.proactive.getConfig().attachVisual).toBe(false);
@@ -619,11 +685,12 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     const migWorld2 = new ProactiveWorld({
       deployDir: migDir,
       client: auxClient,
+      guardrails,
       legacyAttachVisual: false,
     });
     expect(migWorld2.proactive.getConfig().attachVisual).toBe(true);
 
-    await visionWorld.stop();
+    await envWorld.stop();
     vision.stop();
     await vision.flush();
     await tierStore.flush();

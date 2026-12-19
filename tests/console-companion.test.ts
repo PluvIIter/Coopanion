@@ -7,7 +7,8 @@ import type { ExpressionSnapshot } from 'companion-expression';
 import type { TierPublicView } from 'companion-runtime';
 import { Lifecycle } from '../console/base/lifecycle.ts';
 import { createConsoleUi } from '../console/base/ui/index.ts';
-import bundle from '../core/webui/companion-brain-client.ts';
+import memoryBundle from '../core/webui/memory-client.ts';
+import expressionBundle from '../core/webui/expression-client.ts';
 import proactiveBundle from '../core/webui/proactive-client.ts';
 import coopanionBundle from '../core/webui/client.ts';
 import type { ProactiveStatusView } from '../core/webui/companion-brain/proactive-panel.ts';
@@ -29,9 +30,6 @@ function makeProactiveStatus(overrides: Partial<ProactiveStatusView> = {}): Proa
       recoveryBufferEnabled: true,
       recoveryBufferMinSeconds: 30,
       recoveryBufferMaxSeconds: 150,
-      quietStartHour: 23,
-      quietEndHour: 8,
-      privacyMode: false,
       startupGreeting: true,
       breakReminder: true,
       breakMinutes: 90,
@@ -39,21 +37,21 @@ function makeProactiveStatus(overrides: Partial<ProactiveStatusView> = {}): Proa
       gameCompanionEnabled: true,
       attachVisual: true,
       workQuietEnabled: true,
-      afkDeferEnabled: true,
       aiSceneClassifierEnabled: false,
       transitionTriggersEnabled: true,
-      afkMinutes: 10,
       intensityWindowSeconds: 30,
       gameCooldownMultiplier: 0.5,
       gameMinIntervalMinutes: 8,
-      sceneRules: [{ id: 'r1', pattern: 'existing.exe', mode: 'entertainment_game' }],
     },
     unansweredStreak: 0,
     effectiveCooldownMinutes: 30,
     recentOutreach: [],
     worldRunning: true,
+    guardrails: { privacyMode: false, quietStartHour: 23, quietEndHour: 8 },
+    environmentAvailable: true,
     visionAvailable: true,
-    privacyMode: false,
+    effectiveAfk: { afkDeferEnabled: true, afkMinutes: 10 },
+    effectiveSceneRuleCount: 1,
     ...overrides,
   };
 }
@@ -204,19 +202,19 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-describe('companion-brain, proactive, and coopanion panel bundles', () => {
-  it('separates memory+expression, proactive, and coopanion alarms+tiers cleanly', () => {
-    expect(Object.keys(bundle.panels).sort()).toEqual(['expression', 'memory']);
+describe('memory, expression, proactive, and coopanion panel bundles', () => {
+  it('keeps each atomic World panel bundle separate', () => {
+    expect(Object.keys(memoryBundle.panels).sort()).toEqual(['memory']);
+    expect(Object.keys(expressionBundle.panels).sort()).toEqual(['expression']);
     expect(Object.keys(proactiveBundle.panels).sort()).toEqual(['proactive']);
     expect(Object.keys(coopanionBundle.panels).sort()).toEqual(['alarms', 'tiers']);
   });
 });
 
 describe('proactive panel', () => {
-  it('shows unified AFK/scene policy summary, toggles transitionTriggersEnabled, and links to desktop-context', async () => {
+  it('shows unified AFK/scene policy summary, toggles transitionTriggersEnabled, and links to environment', async () => {
     const savePatches: Array<Record<string, unknown>> = [];
     let state = makeProactiveStatus({
-      policyManagedExternally: true,
       effectiveAfk: { afkDeferEnabled: true, afkMinutes: 12 },
       effectiveSceneRuleCount: 2,
     });
@@ -242,7 +240,7 @@ describe('proactive panel', () => {
     const jumpBtn = [...root.querySelectorAll<HTMLButtonElement>('button')]
       .find((b) => b.textContent === t.openDesktopContextBtn)!;
     jumpBtn.click();
-    expect(window.location.hash).toBe('#/provider/world%3Adesktop-context');
+    expect(window.location.hash).toBe('#/provider/world%3Aenvironment');
 
     const transRow = [...root.querySelectorAll<HTMLElement>('.companion-row')]
       .find((r) => r.textContent?.includes(t.proTransitionLabel))!;
@@ -263,11 +261,11 @@ describe('proactive panel', () => {
     proactiveBundle.panels.proactive!.mount(ctx);
 
     await vi.waitFor(() => {
-      const pill = root.querySelector('.pill');
+      const pill = root.querySelector('h3 .pill');
       expect(pill?.textContent).toBe(t.worldDeactivated);
     });
 
-    const pill = root.querySelector('.pill')!;
+    const pill = root.querySelector('h3 .pill')!;
     expect(pill.className).toContain('off');
     expect(pill.className).not.toContain('on');
 
@@ -281,7 +279,7 @@ describe('proactive panel', () => {
 
   it('hides attachVisual when visionAvailable is false or global privacyMode is active', async () => {
     const { ctx, root, lifecycle } = createPanelContext('proactive', async (method) => {
-      if (method === 'status') return makeProactiveStatus({ visionAvailable: true, privacyMode: true });
+      if (method === 'status') return makeProactiveStatus({ visionAvailable: true, guardrails: { privacyMode: true, quietStartHour: 23, quietEndHour: 8 } });
       return {};
     }, 'zh');
     activeLifecycles.push(lifecycle);
@@ -606,14 +604,14 @@ describe('proactive panel', () => {
       await vi.advanceTimersByTimeAsync(6_000); // hits 10s poll -> fails
       expect(getCountdownVal()).toBe('—');
       expect(getDetailNote()).toBeNull();
-      expect(root.querySelector('.pill')?.textContent).toBe(t.statusReadFailed);
+      expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed);
       expect(root.textContent).toContain(t.proLoadFailed('offline'));
       failSave = true;
       enabledCheck.checked = false;
       enabledCheck.dispatchEvent(new Event('change'));
       await vi.advanceTimersByTimeAsync(0);
       expect(enabledCheck.checked).toBe(true); // control rolled back
-      expect(root.querySelector('.pill')?.textContent).toBe(t.statusReadFailed); // error pill preserved
+      expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed); // error pill preserved
       expect(root.textContent).toContain(t.proLoadFailed('offline')); // load error preserved
       expect(getCountdownVal()).toBe('—'); // countdown stays cleared
       failSave = false;
@@ -789,7 +787,7 @@ describe('memory and expression panels', () => {
     activeLifecycles.push(lifecycle);
 
     const t = companionText(lang);
-    bundle.panels.memory!.mount(ctx);
+    memoryBundle.panels.memory!.mount(ctx);
 
     await vi.waitFor(() => {
       expect(root.querySelector('.pill')?.textContent).toBe(t.worldDeactivated);
@@ -816,7 +814,7 @@ describe('memory and expression panels', () => {
     activeLifecycles.push(lifecycle);
 
     const t = companionText(lang);
-    bundle.panels.expression!.mount(ctx);
+    expressionBundle.panels.expression!.mount(ctx);
 
     await vi.waitFor(() => {
       expect(root.querySelector('.pill')?.textContent).toBe(t.worldDeactivated);

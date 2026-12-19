@@ -4,7 +4,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { FileWriteQueue, estimateTokens, readFileSafe, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
+import { SerializedJsonStore, estimateTokens, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
 
 export interface UserDirective {
   id: string;
@@ -53,36 +53,34 @@ function keywordMatchesText(draftLower: string, rawKw: string): boolean {
 }
 
 export class UserDirectivesStore {
-  private readonly file: string;
-  private readonly writer = new FileWriteQueue();
-  private loadBlocked = false;
-  private items: UserDirective[];
+  private readonly store: SerializedJsonStore<UserDirective[]>;
+  private get items(): UserDirective[] {
+    return this.store.get();
+  }
+  private set items(next: UserDirective[]) {
+    this.store.set(next);
+  }
 
   constructor(dir: string) {
-    this.file = join(dir, 'user_directives.json');
-    this.items = this.load();
+    this.store = new SerializedJsonStore<UserDirective[]>({
+      file: join(dir, 'user_directives.json'),
+      label: 'companion-expression',
+      allowNonObject: true,
+      createDefault: () => [],
+      parse: (raw) => {
+        if (!Array.isArray(raw)) return { ok: false, error: 'expected array in user_directives.json' };
+        const nowMs = Date.now();
+        return {
+          ok: true,
+          value: (raw as UserDirective[]).filter((d) => d && (!d.expiresAt || Date.parse(d.expiresAt) > nowMs)),
+        };
+      },
+      serialize: (items) => `${JSON.stringify(items, null, 2)}\n`,
+    });
   }
 
   isLoadBlocked(): boolean {
-    return this.loadBlocked;
-  }
-
-  private load(): UserDirective[] {
-    try {
-      const res = readFileSafe(this.file);
-      if (res.readError) {
-        this.loadBlocked = true;
-        console.error('[companion-expression] startup read error for user_directives.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
-        return [];
-      }
-      if (!res.exists || res.content === null) return [];
-      const nowMs = Date.now();
-      const raw = JSON.parse(res.content) as unknown;
-      return Array.isArray(raw) ? (raw as UserDirective[]).filter((d) => !d.expiresAt || Date.parse(d.expiresAt) > nowMs) : [];
-    } catch (err) {
-      console.warn('[companion-expression] failed to load user_directives.json:', err instanceof Error ? err.message : String(err));
-      return [];
-    }
+    return this.store.isLoadBlocked();
   }
 
   private save(nowMs = Date.now()): void {
@@ -95,27 +93,27 @@ export class UserDirectivesStore {
       const keepAuto = auto.slice(-Math.max(0, MAX_DIRECTIVES - keepManual.length));
       this.items = [...keepManual, ...keepAuto];
     }
-    if (this.loadBlocked) {
+    if (this.store.isLoadBlocked()) {
       console.error('[companion-expression] refused to overwrite user_directives.json because startup read failed');
       return;
     }
-    void this.writer.writeAtomic(this.file, `${JSON.stringify(this.items, null, 2)}\n`);
+    void this.store.enqueueSave().catch(() => {});
   }
 
   markSeq(): number {
-    return this.writer.markSeq();
+    return this.store.markSeq();
   }
 
   flush(): Promise<void> {
-    return this.writer.flush();
+    return this.store.flush();
   }
 
   flushStrict(): Promise<void> {
-    return this.writer.flushStrict();
+    return this.store.flushStrict();
   }
 
   flushStrictSince(sinceSeq: number): Promise<void> {
-    return this.writer.flushStrictSince(sinceSeq);
+    return this.store.flushStrictSince(sinceSeq);
   }
 
   listActive(nowMs = Date.now()): UserDirective[] {

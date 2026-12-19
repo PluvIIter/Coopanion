@@ -8,7 +8,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, readFileSafe, type AuxiliaryModelClient } from 'companion-runtime';
+import { SerializedJsonStore, type AuxiliaryModelClient } from 'companion-runtime';
 import { UserDirectivesStore, type UserDirective } from './directives.ts';
 import { HabitualPhraseStore, type HabitualOverride, type HabitualPhraseRecord, type HabitualTurn } from './habitual.ts';
 import { BehaviorNotesStore, type BehaviorNote } from './introspection.ts';
@@ -58,11 +58,17 @@ export interface ExpressionSnapshot {
   slopRules: SlopRuleStatus[];
 }
 
+const MAX_RECENT_TURNS = 120;
+
 export class ExpressionGuard {
-  private readonly cfgFile: string;
-  private readonly writer = new FileWriteQueue();
-  private configLoadBlocked = false;
-  private config: ExpressionConfig;
+  private readonly cfgStore: SerializedJsonStore<ExpressionConfig>;
+  private readonly turnsStore: SerializedJsonStore<HabitualTurn[]>;
+  private get config(): ExpressionConfig {
+    return this.cfgStore.get();
+  }
+  private set config(next: ExpressionConfig) {
+    this.cfgStore.set(next);
+  }
   private slopFilter: SlopFilter;
   readonly habitual: HabitualPhraseStore;
   readonly directives: UserDirectivesStore;
@@ -70,37 +76,64 @@ export class ExpressionGuard {
 
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true });
-    this.cfgFile = join(dir, 'expression_config.json');
-    this.config = this.loadConfig();
+    const def = defaultExpressionConfig();
+    this.cfgStore = new SerializedJsonStore<ExpressionConfig>({
+      file: join(dir, 'expression_config.json'),
+      label: 'companion-expression',
+      createDefault: () => defaultExpressionConfig(),
+      parse: (raw) => {
+        const parsed = raw as Partial<ExpressionConfig>;
+        return {
+          ok: true,
+          value: {
+            slopFilterEnabled: typeof parsed.slopFilterEnabled === 'boolean' ? parsed.slopFilterEnabled : def.slopFilterEnabled,
+            habitualRadarEnabled: typeof parsed.habitualRadarEnabled === 'boolean' ? parsed.habitualRadarEnabled : def.habitualRadarEnabled,
+            behaviorNotesEnabled: typeof parsed.behaviorNotesEnabled === 'boolean' ? parsed.behaviorNotesEnabled : def.behaviorNotesEnabled,
+            directivesEnabled: typeof parsed.directivesEnabled === 'boolean' ? parsed.directivesEnabled : def.directivesEnabled,
+            disabledSlopRuleIds: Array.isArray(parsed.disabledSlopRuleIds) ? parsed.disabledSlopRuleIds.map(String) : [],
+            customSlopRules: Array.isArray(parsed.customSlopRules) ? parsed.customSlopRules : [],
+          },
+        };
+      },
+      serialize: (cfg) => `${JSON.stringify(cfg, null, 2)}\n`,
+    });
+    this.turnsStore = new SerializedJsonStore<HabitualTurn[]>({
+      file: join(dir, 'recent_turns.json'),
+      label: 'companion-expression',
+      allowNonObject: true,
+      createDefault: () => [],
+      parse: (raw) => {
+        if (!Array.isArray(raw)) return { ok: false, error: 'expected array in recent_turns.json' };
+        const turns = raw
+          .filter((t): t is HabitualTurn => Boolean(t) && typeof t === 'object' && typeof (t as HabitualTurn).ts === 'string' && typeof (t as HabitualTurn).text === 'string')
+          .slice(-MAX_RECENT_TURNS);
+        return { ok: true, value: turns };
+      },
+      serialize: (items) => `${JSON.stringify(items, null, 2)}\n`,
+    });
     this.slopFilter = new SlopFilter(this.config.customSlopRules, true, this.config.disabledSlopRuleIds);
     this.habitual = new HabitualPhraseStore(dir);
     this.directives = new UserDirectivesStore(dir);
     this.behavior = new BehaviorNotesStore(dir);
   }
 
-  private loadConfig(): ExpressionConfig {
-    const def = defaultExpressionConfig();
-    try {
-      const res = readFileSafe(this.cfgFile);
-      if (res.readError) {
-        this.configLoadBlocked = true;
-        console.error('[companion-expression] startup read error for expression_config.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
-        return def;
-      }
-      if (!res.exists || res.content === null) return def;
-      const parsed = JSON.parse(res.content) as Partial<ExpressionConfig>;
-      return {
-        slopFilterEnabled: typeof parsed.slopFilterEnabled === 'boolean' ? parsed.slopFilterEnabled : def.slopFilterEnabled,
-        habitualRadarEnabled: typeof parsed.habitualRadarEnabled === 'boolean' ? parsed.habitualRadarEnabled : def.habitualRadarEnabled,
-        behaviorNotesEnabled: typeof parsed.behaviorNotesEnabled === 'boolean' ? parsed.behaviorNotesEnabled : def.behaviorNotesEnabled,
-        directivesEnabled: typeof parsed.directivesEnabled === 'boolean' ? parsed.directivesEnabled : def.directivesEnabled,
-        disabledSlopRuleIds: Array.isArray(parsed.disabledSlopRuleIds) ? parsed.disabledSlopRuleIds.map(String) : [],
-        customSlopRules: Array.isArray(parsed.customSlopRules) ? parsed.customSlopRules : [],
-      };
-    } catch (err) {
-      console.warn('[companion-expression] failed to load expression_config.json; using defaults:', err instanceof Error ? err.message : String(err));
-      return def;
+  /** Appends a delivered assistant turn to the bounded local ring buffer used by habitual & behavior reviews. */
+  recordAssistantTurn(text: string, ts = new Date().toISOString()): void {
+    const clean = text.trim();
+    if (!clean) return;
+    const list = this.turnsStore.get();
+    list.push({ ts, text: clean });
+    if (list.length > MAX_RECENT_TURNS) {
+      list.splice(0, list.length - MAX_RECENT_TURNS);
     }
+    if (!this.turnsStore.isLoadBlocked()) {
+      void this.turnsStore.enqueueSave().catch(() => {});
+    }
+  }
+
+  /** Returns persisted recent assistant turns (at most 120) without depending on `world:memory`. */
+  getRecentAssistantTurns(): HabitualTurn[] {
+    return this.turnsStore.get().map((t) => ({ ts: t.ts, text: t.text }));
   }
 
   private rebuildSlopFilter(): void {
@@ -108,16 +141,17 @@ export class ExpressionGuard {
   }
 
   private saveConfig(): void {
-    if (this.configLoadBlocked) {
+    if (this.cfgStore.isLoadBlocked()) {
       console.error('[companion-expression] refused to overwrite expression_config.json because startup read failed');
       return;
     }
-    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(this.config, null, 2)}\n`);
+    void this.cfgStore.enqueueSave().catch(() => {});
   }
 
   async flush(): Promise<void> {
     await Promise.all([
-      this.writer.flush(),
+      this.cfgStore.flush(),
+      this.turnsStore.flush(),
       this.habitual.flush(),
       this.directives.flush(),
       this.behavior.flush(),
@@ -126,7 +160,8 @@ export class ExpressionGuard {
 
   async flushStrict(): Promise<void> {
     await Promise.all([
-      this.writer.flushStrict(),
+      this.cfgStore.flushStrict(),
+      this.turnsStore.flushStrict(),
       this.habitual.flushStrict(),
       this.directives.flushStrict(),
       this.behavior.flushStrict(),
@@ -141,7 +176,24 @@ export class ExpressionGuard {
     };
   }
 
+  /** Throws if any expression store was blocked on startup read so RPC writes fail loudly instead of silently dropping. */
+  assertWritable(target: 'config' | 'directives' | 'habitual' | 'behavior' | 'all' = 'all'): void {
+    if ((target === 'config' || target === 'all') && this.cfgStore.isLoadBlocked()) {
+      throw new Error('表达守则配置文件启动读取失败，已阻止覆盖以保护原有数据');
+    }
+    if ((target === 'directives' || target === 'all') && this.directives.isLoadBlocked()) {
+      throw new Error('用户禁令文件启动读取失败，已阻止覆盖以保护原有数据');
+    }
+    if ((target === 'habitual' || target === 'all') && this.habitual.isLoadBlocked()) {
+      throw new Error('口头禅记录文件启动读取失败，已阻止覆盖以保护原有数据');
+    }
+    if ((target === 'behavior' || target === 'all') && this.behavior.isLoadBlocked()) {
+      throw new Error('行为自省记录文件启动读取失败，已阻止覆盖以保护原有数据');
+    }
+  }
+
   updateConfig(patch: Partial<ExpressionConfig>): ExpressionConfig {
+    this.assertWritable('config');
     const next: ExpressionConfig = {
       ...this.config,
       ...(typeof patch.slopFilterEnabled === 'boolean' ? { slopFilterEnabled: patch.slopFilterEnabled } : {}),

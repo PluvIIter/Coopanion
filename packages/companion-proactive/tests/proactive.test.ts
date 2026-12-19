@@ -2,18 +2,32 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
-import { ExpressionGuard } from 'companion-expression';
-import { MemoryEngine } from 'companion-memory';
+import { AuxiliaryModelClient, isWithinQuietHours, TierSettingsStore, type CompanionGuardrailsReader } from 'companion-runtime';
 import {
   AntiRepeatLedger,
   classifyScene,
   FocusSignalBus,
-  isWithinQuietHours,
   ProactiveEngine,
   type ForegroundWindowInfo,
   type InputActivitySnapshot,
 } from '../src/index.ts';
+
+function makeGuardrails(opts: { privacyMode?: boolean; quietStartHour?: number; quietEndHour?: number } = {}): {
+  reader: CompanionGuardrailsReader;
+  state: { privacyMode: boolean; quietStartHour: number; quietEndHour: number };
+} {
+  const state = {
+    privacyMode: opts.privacyMode ?? false,
+    quietStartHour: opts.quietStartHour ?? 23,
+    quietEndHour: opts.quietEndHour ?? 8,
+  };
+  const reader: CompanionGuardrailsReader = {
+    isPrivacyMode: () => state.privacyMode,
+    isQuietHours: (hour = new Date().getHours()) => isWithinQuietHours(hour, state.quietStartHour, state.quietEndHour),
+    getSnapshot: () => ({ ...state }),
+  };
+  return { reader, state };
+}
 
 describe('companion-proactive gate chain', () => {
   const dirs: string[] = [];
@@ -46,15 +60,14 @@ describe('companion-proactive gate chain', () => {
     }) as typeof fetch;
 
     const client = new AuxiliaryModelClient({ store: tierStore, fetchImpl: fakeFetch });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
+    const guardrails = makeGuardrails();
     const delivered: Array<{ contextHint: string; kind: string; topicKey: string }> = [];
     let activityReads = 0;
 
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory,
-      expression,
+      guardrails: guardrails.reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
       client,
       deliver: (p) => {
         if (opts.deliver) return opts.deliver(p);
@@ -69,7 +82,7 @@ describe('companion-proactive gate chain', () => {
     });
 
     return {
-      engine, memory, expression, delivered,
+      engine, guardrails, delivered,
       getActivityReads: () => activityReads,
       getDraftLlmCalls: () => draftLlmCalls,
       advanceMinutes: (m: number) => { now += m * 60_000; },
@@ -85,39 +98,21 @@ describe('companion-proactive gate chain', () => {
     expect(isWithinQuietHours(14, 13, 15)).toBe(true);
   });
 
-  it('hands objective cues directly to the main model (zero small-model drafting), enforces directive & anti-repeat gates, respects privacyMode, and backs off when ignored', async () => {
-    let activity = '正在加班赶方案';
+  it('hands objective cues directly to the main model (zero small-model drafting), enforces anti-repeat, respects privacyMode, and backs off when ignored', async () => {
+    let activity = '正在看文档';
     const ctx = setup({ readActivitySummary: () => activity });
     ctx.engine.updateConfig({ startupGreeting: false, naturalRhythm: false });
-    ctx.expression.directives.addManual('不要再提加班', ['加班']);
 
     // Still in initial cooldown -> blocked
     expect((await ctx.engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
 
-    // Advance past 45 min cooldown -> topic cue itself hits directive hard gate before waking main model
+    // Advance past 45 min cooldown -> queues for main model with zero small-model drafting calls
     ctx.advanceMinutes(50);
-    const blocked = await ctx.engine.maybeTrigger();
-    expect(blocked.ok).toBe(false);
-    expect(blocked.reasonCode).toBe('blocked_directive');
-    expect(blocked.directiveHitCount).toBe(1);
-    expect(ctx.getDraftLlmCalls()).toBe(0);
-    expect(ctx.engine.ledger.getRecent()).toHaveLength(0);
-    expect(ctx.delivered).toHaveLength(0);
-
-    // Backoff prevents immediate re-trigger right after directive rejection
-    expect((await ctx.engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
-
-    // After 2h topic rejection backoff expires with clean activity, cue queues for the main model with ZERO small-model drafting calls
-    ctx.advanceMinutes(125);
-    activity = '正在看文档';
     const ok1 = await ctx.engine.maybeTrigger();
     expect(ok1.ok).toBe(true);
     expect(ok1.reasonCode).toBe('queued');
     expect(ctx.getDraftLlmCalls()).toBe(0);
     expect(ctx.delivered).toHaveLength(1);
-    // Outbound validation still blocks directive violations from the main model
-    expect(ctx.engine.validateOutboundSpeech('晚上还在加班吗？')).toEqual({ ok: false, reason: 'blocked_directive' });
-    // Safe main-model speech passes validation and commits cooldown + streak
     const spoken = '下午好呀，刚刚有没有顺手喝口水？';
     expect(ctx.engine.validateOutboundSpeech(spoken)).toEqual({ ok: true });
     ctx.engine.confirmPendingDelivery(spoken);
@@ -133,10 +128,11 @@ describe('companion-proactive gate chain', () => {
     expect(ctx.engine.validateOutboundSpeech(spoken)).toEqual({ ok: false, reason: 'blocked_anti_repeat' });
     ctx.engine.abortPendingDelivery(0);
 
-    // Privacy mode prevents reading desktop activity summary
-    ctx.engine.updateConfig({ privacyMode: true });
+    // Global Layer-0 privacy mode prevents reading desktop activity summary while still allowing a generic check-in
+    ctx.guardrails.state.privacyMode = true;
     const readsBefore = ctx.getActivityReads();
-    await ctx.engine.maybeTrigger({ force: true });
+    const privRes = await ctx.engine.maybeTrigger({ force: true });
+    expect(privRes.ok).toBe(true);
     expect(ctx.getActivityReads()).toBe(readsBefore);
   });
 
@@ -167,13 +163,10 @@ describe('companion-proactive gate chain', () => {
     let busy = false;
     const tierStore = new TierSettingsStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
 
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory,
-      expression,
+      guardrails: makeGuardrails().reader,
       client,
       deliver: () => true,
       isFullscreenActive: () => fullscreen,
@@ -205,13 +198,10 @@ describe('companion-proactive gate chain', () => {
         choices: [{ message: { content: '下午好呀，刚忙完一阵吗？' } }],
       }), { status: 200 })) as unknown as typeof fetch,
     });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
-
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory,
-      expression,
+      guardrails: makeGuardrails().reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
       client,
       deliver: () => true,
       getSystemIdleMs: () => idleMs,
@@ -234,7 +224,7 @@ describe('companion-proactive gate chain', () => {
     await engine.flush();
   });
 
-  it('aligns gentle_checkin 2h topic cooldown with OutreachLedger (no 12h spin loop) and backs off after directive rejection', async () => {
+  it('aligns gentle_checkin 2h topic cooldown with OutreachLedger (no 12h spin loop)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-r3-'));
     dirs.push(dir);
     let now = new Date(2026, 11, 17, 14, 0, 0).getTime();
@@ -242,7 +232,6 @@ describe('companion-proactive gate chain', () => {
     const replies = [
       '下午茶时间到了，稍微歇口气呀。',
       '忙到现在辛苦啦，喝杯水放松一下。',
-      '记得别熬夜太晚哦。',
     ];
     const tierStore = new TierSettingsStore(dir, () => ({
       baseUrl: 'https://mock.local/v1',
@@ -257,20 +246,18 @@ describe('companion-proactive gate chain', () => {
         return new Response(JSON.stringify({ choices: [{ message: { content: text } }] }), { status: 200 });
       }) as unknown as typeof fetch,
     });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
 
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory,
-      expression,
+      guardrails: makeGuardrails().reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
       client,
       deliver: () => true,
       readActivitySummary: () => '正在浏览网页',
       getSystemIdleMs: () => 15_000, // active user (< AFK threshold)
       now: () => now,
     });
-    engine.updateConfig({ startupGreeting: false, breakReminder: false, privacyMode: false, intervalMinutes: 45, naturalRhythm: false });
+    engine.updateConfig({ startupGreeting: false, breakReminder: false, intervalMinutes: 45, naturalRhythm: false });
 
     // First gentle_checkin after 50m -> succeeds
     now += 50 * 60_000;
@@ -284,27 +271,8 @@ describe('companion-proactive gate chain', () => {
     const r2 = await engine.maybeTrigger();
     expect(r2.ok).toBe(true);
     expect(r2.topicKey).toBe('checkin:gentle');
-    engine.noteUserEngagement();
-
-    // Now add a directive matching the activity cue -> must trigger rejection backoff with zero LLM calls
-    expression.directives.addManual('不要提网页', ['网页']);
-    now += 130 * 60_000;
-    const callsBefore = llmCalls;
-    const r3 = await engine.maybeTrigger();
-    expect(r3.ok).toBe(false);
-    expect(r3.reasonCode).toBe('blocked_directive');
-    expect(llmCalls).toBe(callsBefore);
-
-    // 1 minute later: MUST back off (`cooldown_active`) with zero extra LLM calls!
-    now += 60_000;
-    const r4 = await engine.maybeTrigger();
-    expect(r4.ok).toBe(false);
-    expect(r4.reasonCode).toBe('cooldown_active');
-    expect(llmCalls).toBe(callsBefore);
 
     await engine.flush();
-    await memory.stop();
-    await expression.flush();
     await tierStore.flush();
   });
 
@@ -438,12 +406,10 @@ describe('companion-proactive gate chain', () => {
         choices: [{ message: { content: '这波走位太极限啦，稳住稳住！' } }],
       }), { status: 200 })) as unknown as typeof fetch,
     });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory,
-      expression,
+      guardrails: makeGuardrails().reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
       client,
       focusBus: bus,
       deliver: () => true,
@@ -453,7 +419,7 @@ describe('companion-proactive gate chain', () => {
       isVoiceActive: () => false,
       now: () => now,
     });
-    engine.updateConfig({ startupGreeting: false, intervalMinutes: 45, afkMinutes: 3, gameCooldownMultiplier: 0.4, gameMinIntervalMinutes: 8, naturalRhythm: false });
+    engine.updateConfig({ startupGreeting: false, intervalMinutes: 45, gameCooldownMultiplier: 0.4, gameMinIntervalMinutes: 8, naturalRhythm: false });
 
     // 5a. AFK (10 min idle) -> indefinitely deferred (`user_away`) even after 2 hours
     now += 120 * 60_000;
@@ -474,8 +440,6 @@ describe('companion-proactive gate chain', () => {
     expect(gameRes.topicKey).toBe('companion:game');
 
     await engine.flush();
-    await memory.stop();
-    await expression.flush();
     await tierStore.flush();
   });
 
@@ -520,19 +484,19 @@ describe('companion-proactive gate chain', () => {
         return new Response(JSON.stringify({ choices: [{ message: { content: '稳住这波操作！' } }] }), { status: 200 });
       }) as unknown as typeof fetch,
     });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
     let curWin = baseWin({ processName: 'mysteryapp.exe', title: 'Mystery' });
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory, expression, client,
+      guardrails: makeGuardrails({ quietStartHour: 23, quietEndHour: 8 }).reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
+      client,
       deliver: () => true,
       readForegroundWindow: () => curWin,
       readInputActivity: () => ({ ...baseInput, gamepadActive: curWin.processName === 'eldenring.exe', intensity: 'intense' }),
       now: () => now,
     });
     engine.updateConfig({
-      startupGreeting: false, aiSceneClassifierEnabled: true, quietStartHour: 23, quietEndHour: 8,
+      startupGreeting: false, aiSceneClassifierEnabled: true,
       intervalMinutes: 10, gameCooldownMultiplier: 0.4, gameMinIntervalMinutes: 4, naturalRhythm: false,
     });
 
@@ -551,8 +515,6 @@ describe('companion-proactive gate chain', () => {
     expect(res.topicKey).toBe('companion:game');
 
     await engine.flush();
-    await memory.stop();
-    await expression.flush();
     await tierStore.flush();
   });
 
@@ -617,13 +579,11 @@ describe('companion-proactive gate chain', () => {
         return new Response(JSON.stringify({ choices: [{ message: { content: '刚忙完一段吧，稍微喘口气呀。' } }] }), { status: 200 });
       }) as typeof fetch,
     });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
     let engineRef!: ProactiveEngine;
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory,
-      expression,
+      guardrails: makeGuardrails({ quietStartHour: 0, quietEndHour: 0 }).reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
       client,
       deliver: (p) => {
         // Simulate a host that synchronously confirms delivery AND returns true
@@ -635,7 +595,7 @@ describe('companion-proactive gate chain', () => {
       now: () => now,
     });
     engineRef = engine;
-    engine.updateConfig({ startupGreeting: false, aiSceneClassifierEnabled: true, intervalMinutes: 30, quietStartHour: 0, quietEndHour: 0, naturalRhythm: false });
+    engine.updateConfig({ startupGreeting: false, aiSceneClassifierEnabled: true, intervalMinutes: 30, naturalRhythm: false });
 
     // P2-1: clampInt/Float reject null/empty/boolean
     const cfgBefore = engine.getConfig();
@@ -685,8 +645,6 @@ describe('companion-proactive gate chain', () => {
 
     engine.dispose();
     await engine.flush();
-    await memory.stop();
-    await expression.flush();
     await tierStore.flush();
   });
 
@@ -700,8 +658,6 @@ describe('companion-proactive gate chain', () => {
 
     const tierStore = new TierSettingsStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
     const bus = new FocusSignalBus();
 
     let curWin: ForegroundWindowInfo = {
@@ -714,7 +670,9 @@ describe('companion-proactive gate chain', () => {
 
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory, expression, client, focusBus: bus,
+      guardrails: makeGuardrails({ quietStartHour: 0, quietEndHour: 0 }).reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
+      client, focusBus: bus,
       deliver: () => true,
       readActivitySummary: () => '正在浏览网页',
       readForegroundWindow: () => curWin,
@@ -725,7 +683,7 @@ describe('companion-proactive gate chain', () => {
 
     // Enabled by default
     expect(engine.getConfig().naturalRhythm).toBe(true);
-    engine.updateConfig({ startupGreeting: false, breakReminder: false, intervalMinutes: 45, quietStartHour: 0, quietEndHour: 0 });
+    engine.updateConfig({ startupGreeting: false, breakReminder: false, intervalMinutes: 45 });
 
     // Cycle 1: rng=0 -> 0.75x * 45 = 34 min
     expect(engine.getStatus().effectiveCooldownMinutes).toBe(34);
@@ -784,11 +742,11 @@ describe('companion-proactive gate chain', () => {
     let idleMs2 = 10 * 60_000; // starts away
     const ts2 = new TierSettingsStore(dir2);
     const cl2 = new AuxiliaryModelClient({ store: ts2 });
-    const mem2 = new MemoryEngine({ engineDir: join(dir2, 'mem'), client: cl2 });
-    const exp2 = new ExpressionGuard(join(dir2, 'expr'));
     const eng2 = new ProactiveEngine({
       dir: join(dir2, 'proactive'),
-      memory: mem2, expression: exp2, client: cl2,
+      guardrails: makeGuardrails().reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
+      client: cl2,
       deliver: () => true,
       readForegroundWindow: () => ({ title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
       readInputActivity: () => ({
@@ -808,14 +766,10 @@ describe('companion-proactive gate chain', () => {
     expect(greetRes.topicKey).toMatch(/^greeting:/);
     eng2.dispose();
     await eng2.flush();
-    await mem2.stop();
-    await exp2.flush();
     await ts2.flush();
 
     engine.dispose();
     await engine.flush();
-    await memory.stop();
-    await expression.flush();
     await tierStore.flush();
   });
 
@@ -826,12 +780,12 @@ describe('companion-proactive gate chain', () => {
     let idleMs = 1_000;
     const tierStore = new TierSettingsStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
 
     const makeEng = (randVal: number) => new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory, expression, client,
+      guardrails: makeGuardrails({ quietStartHour: 0, quietEndHour: 0 }).reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
+      client,
       deliver: () => true,
       readActivitySummary: () => '正在浏览网页',
       readForegroundWindow: () => ({ title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
@@ -848,8 +802,6 @@ describe('companion-proactive gate chain', () => {
     const c1 = engine.updateConfig({
       startupGreeting: false,
       breakReminder: false,
-      quietStartHour: 0,
-      quietEndHour: 0,
       intervalMinutes: 40,
       naturalRhythm: true,
       naturalRhythmMinMultiplier: 1.5, // > old max 1.3 -> raises max to 1.5
@@ -970,8 +922,6 @@ describe('companion-proactive gate chain', () => {
     expect(rebooted.getStatus().effectiveCooldownMinutes).toBe(20); // 40 * 0.5 immediately on startup
     rebooted.dispose();
     await rebooted.flush();
-    await memory.stop();
-    await expression.flush();
     await tierStore.flush();
   });
 
@@ -990,13 +940,13 @@ describe('companion-proactive gate chain', () => {
 
     const tierStore = new TierSettingsStore(dir);
     const client = new AuxiliaryModelClient({ store: tierStore });
-    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
-    const expression = new ExpressionGuard(join(dir, 'expr'));
     const bus = new FocusSignalBus();
 
     const engine = new ProactiveEngine({
       dir: join(dir, 'proactive'),
-      memory, expression, client, focusBus: bus,
+      guardrails: makeGuardrails({ quietStartHour: 23, quietEndHour: 8 }).reader,
+      getAfkPolicy: () => ({ afkDeferEnabled: true, afkMinutes: 3 }),
+      client, focusBus: bus,
       deliver: () => deliverMode,
       canDeliver: () => deliverable,
       isUserBusy: () => busy,
@@ -1011,7 +961,7 @@ describe('companion-proactive gate chain', () => {
       random: () => 0.5, // 90s recovery buffer in [30, 150]
     });
 
-    engine.updateConfig({ naturalRhythm: false, intervalMinutes: 30, quietStartHour: 23, quietEndHour: 8 });
+    engine.updateConfig({ naturalRhythm: false, intervalMinutes: 30 });
 
     // 1. Startup greeting warmup (first 15s after launch) & backoff precedence over warmup
     now += 5_000;
@@ -1135,8 +1085,6 @@ describe('companion-proactive gate chain', () => {
 
     engine.dispose();
     await engine.flush();
-    await memory.stop();
-    await expression.flush();
     await tierStore.flush();
   });
 });

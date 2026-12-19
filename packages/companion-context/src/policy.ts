@@ -1,12 +1,10 @@
 /**
- * Unified privacy, sensitivity, AFK, and desktop-context policy store (SSOT).
- *
- * Single source of truth consumed by `companion-context`, `screen-vision`, and `proactive`
- * so sensitive-window rules, privacyMode, and AFK thresholds never drift across modules.
+ * Unified sensitivity, AFK, and desktop-context policy store (SSOT for `world:environment`).
+ * Global `privacyMode` is owned by Layer-0 `CompanionGuardrails`.
  */
 import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, readFileSafe } from 'companion-runtime';
+import { SerializedJsonStore } from 'companion-runtime';
 import { sanitizeSceneRules } from './scene.ts';
 import type { DesktopContextConfig, ForegroundWindowInfo } from './types.ts';
 
@@ -59,7 +57,6 @@ export function findSensitiveWindow(
 export function defaultDesktopContextConfig(): DesktopContextConfig {
   return {
     enabled: true,
-    privacyMode: false,
     trackWindows: true,
     trackBrowserTitles: true,
     foregroundInjection: true,
@@ -99,7 +96,6 @@ export function sanitizeDesktopContextConfig(
 ): DesktopContextConfig {
   return {
     enabled: strictBool(raw.enabled, base.enabled),
-    privacyMode: strictBool(raw.privacyMode, base.privacyMode),
     trackWindows: strictBool(raw.trackWindows, base.trackWindows),
     trackBrowserTitles: strictBool(raw.trackBrowserTitles, base.trackBrowserTitles),
     foregroundInjection: strictBool(raw.foregroundInjection, base.foregroundInjection),
@@ -125,60 +121,42 @@ export function sanitizeDesktopContextConfig(
   };
 }
 
+function cloneConfig(cfg: DesktopContextConfig): DesktopContextConfig {
+  return {
+    ...cfg,
+    sensitivePatterns: [...cfg.sensitivePatterns],
+    sceneRules: cfg.sceneRules.map((r) => ({ ...r })),
+  };
+}
+
 export class DesktopContextPolicyStore {
-  private readonly cfgFile: string;
-  private readonly writer = new FileWriteQueue();
+  private readonly store: SerializedJsonStore<DesktopContextConfig>;
   private readonly listeners = new Set<(next: DesktopContextConfig) => void>();
-  private config: DesktopContextConfig;
-  private loadBlocked = false;
-  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(dir: string, legacySeed?: Partial<DesktopContextConfig>) {
     mkdirSync(dir, { recursive: true });
-    this.cfgFile = join(dir, 'context_config.json');
-    const defaults = defaultDesktopContextConfig();
-    if (existsSync(this.cfgFile)) {
-      const read = readFileSafe(this.cfgFile);
-      if (read.readError) {
-        this.loadBlocked = true;
-        console.warn(`[companion-context] refused to overwrite ${this.cfgFile} because startup read failed`);
-        this.config = defaults;
-      } else if (read.content !== null) {
-        try {
-          const parsed = JSON.parse(read.content) as Partial<DesktopContextConfig>;
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-            this.config = sanitizeDesktopContextConfig(parsed, defaults);
-          } else {
-            this.loadBlocked = true;
-            console.warn(`[companion-context] refused to overwrite ${this.cfgFile} because top-level JSON is not an object`);
-            this.config = defaults;
-          }
-        } catch {
-          this.loadBlocked = true;
-          console.warn(`[companion-context] refused to overwrite ${this.cfgFile} because JSON parse failed`);
-          this.config = defaults;
-        }
-      } else {
-        this.config = defaults;
-      }
-    } else if (legacySeed) {
-      this.config = sanitizeDesktopContextConfig(legacySeed, defaults);
-      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(this.config, null, 2)}\n`).catch(() => {});
-    } else {
-      this.config = defaults;
+    const file = join(dir, 'context_config.json');
+    const hadFile = existsSync(file);
+    this.store = new SerializedJsonStore<DesktopContextConfig>({
+      file,
+      label: 'companion-context',
+      createDefault: () => defaultDesktopContextConfig(),
+      parse: (raw) => sanitizeDesktopContextConfig(raw as Partial<DesktopContextConfig>, defaultDesktopContextConfig()),
+      serialize: (cfg) => `${JSON.stringify(cfg, null, 2)}\n`,
+    });
+    if (!hadFile && legacySeed) {
+      const seeded = sanitizeDesktopContextConfig(legacySeed, defaultDesktopContextConfig());
+      this.store.set(seeded);
+      void this.store.enqueueSave(cloneConfig(seeded)).catch(() => {});
     }
   }
 
   getConfig(): DesktopContextConfig {
-    return {
-      ...this.config,
-      sensitivePatterns: [...this.config.sensitivePatterns],
-      sceneRules: this.config.sceneRules.map((r) => ({ ...r })),
-    };
+    return cloneConfig(this.store.get());
   }
 
   isLoadBlocked(): boolean {
-    return this.loadBlocked;
+    return this.store.isLoadBlocked();
   }
 
   onChange(listener: (next: DesktopContextConfig) => void): () => void {
@@ -194,45 +172,43 @@ export class DesktopContextPolicyStore {
   }
 
   update(patch: Partial<DesktopContextConfig>): DesktopContextConfig {
-    const next = sanitizeDesktopContextConfig(patch, this.config);
-    this.config = next;
-    if (!this.loadBlocked) {
-      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
+    const next = sanitizeDesktopContextConfig(patch, this.store.get());
+    this.store.set(next);
+    if (!this.store.isLoadBlocked()) {
+      void this.store.enqueueSave(cloneConfig(next)).catch(() => {});
     }
     this.notify();
     return this.getConfig();
   }
 
-  /** Serialized, rollback-safe persistence for RPC saves. */
+  /** Serialized, targeted rollback-safe persistence for RPC saves. */
   save(patch: Partial<DesktopContextConfig>): Promise<DesktopContextConfig> {
-    const run = this.saveChain.then(async () => {
-      if (this.loadBlocked) {
-        throw new Error('桌面感知配置文件启动读取失败，已阻止覆盖以保护原有数据');
-      }
-      const prev = this.getConfig();
-      const mark = this.writer.markSeq();
-      const next = this.update(patch);
-      try {
-        await this.writer.flushStrictSince(mark);
-        return next;
-      } catch (err) {
-        this.config = prev;
-        const rbMark = this.writer.markSeq();
-        void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
-        await this.writer.flushStrictSince(rbMark).catch(() => {});
-        this.notify();
-        throw err;
-      }
+    const patchKeys = Object.keys(patch) as Array<keyof DesktopContextConfig>;
+    return this.store.transact((cur) => {
+      const prev = cloneConfig(cur);
+      const next = sanitizeDesktopContextConfig(patch, cur);
+      Object.assign(cur, next);
+      this.notify();
+      return {
+        result: cloneConfig(cur),
+        snapshot: (live) => cloneConfig(live),
+        rollback: (live) => {
+          const mutable = live as unknown as Record<string, unknown>;
+          const prevRec = prev as unknown as Record<string, unknown>;
+          for (const key of patchKeys) {
+            if (key in prevRec) mutable[key] = prevRec[key];
+          }
+          this.notify();
+        },
+      };
     });
-    this.saveChain = run.then(() => undefined, () => undefined);
-    return run;
   }
 
   flush(): Promise<void> {
-    return this.writer.flush();
+    return this.store.flush();
   }
 
   flushStrict(): Promise<void> {
-    return this.writer.flushStrict();
+    return this.store.flushStrict();
   }
 }

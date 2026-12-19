@@ -6,7 +6,7 @@
  * (`keep`) from unintentional AI verbal tics (`avoid`), and respects user allow/ban overrides.
  */
 import { join } from 'node:path';
-import { FileWriteQueue, readFileSafe, type AuxiliaryModelClient } from 'companion-runtime';
+import { SerializedJsonStore, type AuxiliaryModelClient } from 'companion-runtime';
 
 export const SESSION_GAP_MS = 30 * 60_000;
 const MIN_SESSIONS = 3;
@@ -136,61 +136,50 @@ export function mineHabitualCandidates(turns: readonly HabitualTurn[], minSessio
 }
 
 export class HabitualPhraseStore {
-  private readonly dataFile: string;
-  private readonly overrideFile: string;
-  private readonly writer = new FileWriteQueue();
-  private dataLoadBlocked = false;
-  private overrideLoadBlocked = false;
-  private state: StoredHabitual;
-  private overrides: HabitualOverride[];
+  private readonly dataStore: SerializedJsonStore<StoredHabitual>;
+  private readonly overrideStore: SerializedJsonStore<HabitualOverride[]>;
+  private get state(): StoredHabitual {
+    return this.dataStore.get();
+  }
+  private get overrides(): HabitualOverride[] {
+    return this.overrideStore.get();
+  }
+  private set overrides(next: HabitualOverride[]) {
+    this.overrideStore.set(next);
+  }
 
   constructor(dir: string) {
-    this.dataFile = join(dir, 'habitual_phrases.json');
-    this.overrideFile = join(dir, 'habitual_overrides.json');
-    this.state = this.loadState();
-    this.overrides = this.loadOverrides();
+    this.dataStore = new SerializedJsonStore<StoredHabitual>({
+      file: join(dir, 'habitual_phrases.json'),
+      label: 'companion-expression',
+      createDefault: () => ({ updatedAt: null, phrases: [], verdictCache: {} }),
+      parse: (raw) => {
+        const parsed = raw as Partial<StoredHabitual>;
+        return {
+          ok: true,
+          value: {
+            updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+            phrases: Array.isArray(parsed.phrases) ? parsed.phrases : [],
+            verdictCache: parsed.verdictCache && typeof parsed.verdictCache === 'object' && !Array.isArray(parsed.verdictCache)
+              ? parsed.verdictCache
+              : {},
+          },
+        };
+      },
+      serialize: (s) => `${JSON.stringify(s, null, 2)}\n`,
+    });
+    this.overrideStore = new SerializedJsonStore<HabitualOverride[]>({
+      file: join(dir, 'habitual_overrides.json'),
+      label: 'companion-expression',
+      allowNonObject: true,
+      createDefault: () => [],
+      parse: (raw) => (Array.isArray(raw) ? { ok: true, value: raw as HabitualOverride[] } : { ok: false, error: 'expected array in habitual_overrides.json' }),
+      serialize: (items) => `${JSON.stringify(items, null, 2)}\n`,
+    });
   }
 
   isLoadBlocked(): boolean {
-    return this.dataLoadBlocked || this.overrideLoadBlocked;
-  }
-
-  private loadState(): StoredHabitual {
-    try {
-      const res = readFileSafe(this.dataFile);
-      if (res.readError) {
-        this.dataLoadBlocked = true;
-        console.error('[companion-expression] startup read error for habitual_phrases.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
-        return { updatedAt: null, phrases: [], verdictCache: {} };
-      }
-      if (!res.exists || res.content === null) return { updatedAt: null, phrases: [], verdictCache: {} };
-      const parsed = JSON.parse(res.content) as Partial<StoredHabitual>;
-      return {
-        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
-        phrases: Array.isArray(parsed.phrases) ? parsed.phrases : [],
-        verdictCache: parsed.verdictCache && typeof parsed.verdictCache === 'object' ? parsed.verdictCache : {},
-      };
-    } catch (err) {
-      console.warn('[companion-expression] failed to load habitual_phrases.json:', err instanceof Error ? err.message : String(err));
-      return { updatedAt: null, phrases: [], verdictCache: {} };
-    }
-  }
-
-  private loadOverrides(): HabitualOverride[] {
-    try {
-      const res = readFileSafe(this.overrideFile);
-      if (res.readError) {
-        this.overrideLoadBlocked = true;
-        console.error('[companion-expression] startup read error for habitual_overrides.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
-        return [];
-      }
-      if (!res.exists || res.content === null) return [];
-      const parsed = JSON.parse(res.content) as unknown;
-      return Array.isArray(parsed) ? (parsed as HabitualOverride[]) : [];
-    } catch (err) {
-      console.warn('[companion-expression] failed to load habitual_overrides.json:', err instanceof Error ? err.message : String(err));
-      return [];
-    }
+    return this.dataStore.isLoadBlocked() || this.overrideStore.isLoadBlocked();
   }
 
   private saveState(): void {
@@ -198,35 +187,35 @@ export class HabitualPhraseStore {
     if (keys.length > MAX_VERDICT_CACHE) {
       for (const k of keys.slice(0, keys.length - MAX_VERDICT_CACHE)) delete this.state.verdictCache[k];
     }
-    if (this.dataLoadBlocked) {
+    if (this.dataStore.isLoadBlocked()) {
       console.error('[companion-expression] refused to overwrite habitual_phrases.json because startup read failed');
       return;
     }
-    void this.writer.writeAtomic(this.dataFile, `${JSON.stringify(this.state, null, 2)}\n`);
+    void this.dataStore.enqueueSave().catch(() => {});
   }
 
   private saveOverrides(): void {
-    if (this.overrideLoadBlocked) {
+    if (this.overrideStore.isLoadBlocked()) {
       console.error('[companion-expression] refused to overwrite habitual_overrides.json because startup read failed');
       return;
     }
-    void this.writer.writeAtomic(this.overrideFile, `${JSON.stringify(this.overrides, null, 2)}\n`);
+    void this.overrideStore.enqueueSave().catch(() => {});
   }
 
   markSeq(): number {
-    return this.writer.markSeq();
+    return this.dataStore.markSeq();
   }
 
   flush(): Promise<void> {
-    return this.writer.flush();
+    return Promise.all([this.dataStore.flush(), this.overrideStore.flush()]).then(() => undefined);
   }
 
   flushStrict(): Promise<void> {
-    return this.writer.flushStrict();
+    return Promise.all([this.dataStore.flushStrict(), this.overrideStore.flushStrict()]).then(() => undefined);
   }
 
   flushStrictSince(sinceSeq: number): Promise<void> {
-    return this.writer.flushStrictSince(sinceSeq);
+    return this.dataStore.flushStrictSince(sinceSeq);
   }
 
   setOverride(phrase: string, action: 'allow' | 'ban' | 'clear'): void {

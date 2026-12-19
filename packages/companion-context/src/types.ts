@@ -210,10 +210,9 @@ export interface DesktopWatchTrigger {
   scene: ActivityScene;
 }
 
-/** Unified policy & privacy configuration (SSOT for context, vision, and proactive). */
+/** Unified desktop-context policy configuration (privacyMode lives in Layer-0 `CompanionGuardrails`). */
 export interface DesktopContextConfig {
   enabled: boolean;
-  privacyMode: boolean;
   trackWindows: boolean;
   trackBrowserTitles: boolean;
   foregroundInjection: boolean;
@@ -236,6 +235,7 @@ export interface DesktopContextConfig {
 
 export interface DesktopContextSnapshot {
   policy: DesktopContextConfig;
+  privacyMode: boolean;
   scene: SceneAssessment;
   browser: ParsedBrowserTitle;
   input: InputActivitySnapshot;
@@ -243,4 +243,19 @@ export interface DesktopContextSnapshot {
   timelineText: string | null;
   watches: DesktopWatch[];
   todayStats: DailyHabitStats | null;
+}
+
+/** Single sanitized read-only egress exposed by `world:environment` to consumer Worlds. */
+export interface EnvironmentService {
+  isRunning(): boolean;
+  readSanitizedForegroundWindow(includeTitle: boolean): ForegroundWindowInfo;
+  readSanitizedActivitySummary(): string | null;
+  readSanitizedTimelineSummary(maxEntries?: number): string | null;
+  getAfkPolicy(): { afkDeferEnabled: boolean; afkMinutes: number };
+  getSceneRules(): SceneAppRule[];
+  isVisionAvailable(): boolean;
+  isScreenshotAvailable(): boolean;
+  captureScreenshot(captionPrefix: string): Promise<{ text: string; blobs: Array<{ data: Buffer; mime: string }> } | null>;
+  captureProactiveVisual(): Promise<{ text: string; blobs: Array<{ data: Buffer; mime: string }> } | null>;
+  onTransition(listener: (ev: DesktopTransitionEvent) => void): () => void;
 }

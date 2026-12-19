@@ -47,6 +47,7 @@ export type {
   DesktopWatchMatch,
   DesktopWatchOrigin,
   DesktopWatchTrigger,
+  EnvironmentService,
   FocusSignal,
   ForegroundWindowInfo,
   FullscreenKind,

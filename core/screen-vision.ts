@@ -13,7 +13,7 @@
  */
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, readFileSafe } from 'companion-runtime';
+import { SerializedJsonStore } from 'companion-runtime';
 import {
   findSensitiveWindow,
   isSensitiveWindow,
@@ -232,11 +232,13 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
 const WORLD_DISABLED_REASON = '屏幕视觉扩展已停用';
 
 export class ScreenVisionController {
-  private readonly cfgFile: string;
-  private readonly writer = new FileWriteQueue();
-  private config: ScreenVisionConfig;
-  private configLoadBlocked = false;
-  private saveChain: Promise<void> = Promise.resolve();
+  private readonly cfgStore: SerializedJsonStore<ScreenVisionConfig>;
+  private get config(): ScreenVisionConfig {
+    return this.cfgStore.get();
+  }
+  private set config(next: ScreenVisionConfig) {
+    this.cfgStore.set(next);
+  }
   private legacyPolicyFlags: LegacyVisionPolicyFlags = {};
   private lastRecorderKey = '';
   private pausedReason: string | null = null;
@@ -256,8 +258,31 @@ export class ScreenVisionController {
   ) {
     mkdirSync(dir, { recursive: true });
     this.getExternalSensitivePatterns = opts?.getSensitivePatterns;
-    this.cfgFile = join(dir, 'vision_config.json');
-    this.config = this.loadConfig();
+    const def = defaultScreenVisionConfig();
+    this.cfgStore = new SerializedJsonStore<ScreenVisionConfig>({
+      file: join(dir, 'vision_config.json'),
+      label: 'screen-vision',
+      createDefault: () => defaultScreenVisionConfig(),
+      parse: (raw) => {
+        const parsed = raw as Partial<ScreenVisionConfig & LegacyVisionPolicyFlags>;
+        this.legacyPolicyFlags = {
+          ...(typeof parsed.foregroundContextEnabled === 'boolean' ? { foregroundContextEnabled: parsed.foregroundContextEnabled } : {}),
+          ...(typeof parsed.touchAttachVisual === 'boolean' ? { touchAttachVisual: parsed.touchAttachVisual } : {}),
+          ...(typeof parsed.proactiveAttachVisual === 'boolean' ? { proactiveAttachVisual: parsed.proactiveAttachVisual } : {}),
+        };
+        return {
+          screenVisionEnabled: typeof parsed.screenVisionEnabled === 'boolean' ? parsed.screenVisionEnabled : def.screenVisionEnabled,
+          rollingVideoEnabled: typeof parsed.rollingVideoEnabled === 'boolean' ? parsed.rollingVideoEnabled : def.rollingVideoEnabled,
+          videoDurationSec: clampInt(parsed.videoDurationSec, 10, 30, def.videoDurationSec),
+          videoFps: clampInt(parsed.videoFps, VIDEO_FPS_MIN, VIDEO_FPS_MAX, def.videoFps),
+          maxWidth: clampInt(parsed.maxWidth, 640, 1920, def.maxWidth),
+          maxHeight: clampInt(parsed.maxHeight, 360, 1080, def.maxHeight),
+          jpegQuality: clampInt(parsed.jpegQuality, 40, 95, def.jpegQuality),
+          sensitivePatterns: sanitizePatterns(parsed.sensitivePatterns),
+        };
+      },
+      serialize: (cfg) => `${JSON.stringify(cfg, null, 2)}\n`,
+    });
     this.unsubState = transport.onStateChange?.((st) => {
       this.recorderRunning = st.running;
       this.recorderError = st.error;
@@ -273,44 +298,11 @@ export class ScreenVisionController {
     }) ?? null;
   }
 
-  private loadConfig(): ScreenVisionConfig {
-    const def = defaultScreenVisionConfig();
-    const res = readFileSafe(this.cfgFile);
-    if (!res.exists) return def;
-    if (res.readError || res.content === null) {
-      this.configLoadBlocked = true;
-      console.error(`[screen-vision] failed to read ${this.cfgFile}; blocking overwrite:`, res.readError);
-      return def;
-    }
-    try {
-      const parsed = JSON.parse(res.content) as Partial<ScreenVisionConfig & LegacyVisionPolicyFlags>;
-      this.legacyPolicyFlags = {
-        ...(typeof parsed.foregroundContextEnabled === 'boolean' ? { foregroundContextEnabled: parsed.foregroundContextEnabled } : {}),
-        ...(typeof parsed.touchAttachVisual === 'boolean' ? { touchAttachVisual: parsed.touchAttachVisual } : {}),
-        ...(typeof parsed.proactiveAttachVisual === 'boolean' ? { proactiveAttachVisual: parsed.proactiveAttachVisual } : {}),
-      };
-      return {
-        screenVisionEnabled: typeof parsed.screenVisionEnabled === 'boolean' ? parsed.screenVisionEnabled : def.screenVisionEnabled,
-        rollingVideoEnabled: typeof parsed.rollingVideoEnabled === 'boolean' ? parsed.rollingVideoEnabled : def.rollingVideoEnabled,
-        videoDurationSec: clampInt(parsed.videoDurationSec, 10, 30, def.videoDurationSec),
-        videoFps: clampInt(parsed.videoFps, VIDEO_FPS_MIN, VIDEO_FPS_MAX, def.videoFps),
-        maxWidth: clampInt(parsed.maxWidth, 640, 1920, def.maxWidth),
-        maxHeight: clampInt(parsed.maxHeight, 360, 1080, def.maxHeight),
-        jpegQuality: clampInt(parsed.jpegQuality, 40, 95, def.jpegQuality),
-        sensitivePatterns: sanitizePatterns(parsed.sensitivePatterns),
-      };
-    } catch (err) {
-      this.configLoadBlocked = true;
-      console.error(`[screen-vision] invalid JSON in ${this.cfgFile}; blocking overwrite:`, err);
-      return def;
-    }
-  }
-
   isConfigLoadBlocked(): boolean {
-    return this.configLoadBlocked;
+    return this.cfgStore.isLoadBlocked();
   }
 
-  /** Tracks whether the owning `world:screen-vision` plugin is active; disabling immediately destroys the recorder. */
+  /** Tracks whether the owning `world:environment` plugin is active; disabling immediately destroys the recorder. */
   setWorldEnabled(enabled: boolean): void {
     this.worldEnabled = enabled;
     if (!enabled) {
@@ -381,11 +373,18 @@ export class ScreenVisionController {
   }
 
   updateConfig(patch: Partial<ScreenVisionConfig>): { config: ScreenVisionConfig; toolsChanged: boolean } {
-    if (this.configLoadBlocked) {
+    if (this.cfgStore.isLoadBlocked()) {
       console.error('[screen-vision] refused to overwrite vision_config.json because startup read failed');
       return { config: this.getConfig(), toolsChanged: false };
     }
     const prevTools = `${this.config.screenVisionEnabled}|${this.config.rollingVideoEnabled}`;
+    const next = this.applyNormalizedConfig(patch);
+    void this.cfgStore.enqueueSave(next).catch(() => {});
+    const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}`;
+    return { config: this.getConfig(), toolsChanged: prevTools !== nextTools };
+  }
+
+  private applyNormalizedConfig(patch: Partial<ScreenVisionConfig>): ScreenVisionConfig {
     const next: ScreenVisionConfig = {
       ...this.config,
       ...(typeof patch.screenVisionEnabled === 'boolean' ? { screenVisionEnabled: patch.screenVisionEnabled } : {}),
@@ -398,7 +397,6 @@ export class ScreenVisionController {
       sensitivePatterns: patch.sensitivePatterns !== undefined ? sanitizePatterns(patch.sensitivePatterns) : this.config.sensitivePatterns,
     };
     this.config = next;
-    // Explicit user config change resets error backoff & forces re-sync if recorder wasn't actually running
     const shouldForceResync = !this.recorderRunning || this.recorderError !== null;
     this.consecutiveErrors = 0;
     this.retryAfterMs = 0;
@@ -406,41 +404,32 @@ export class ScreenVisionController {
     if (shouldForceResync && next.rollingVideoEnabled) {
       this.lastRecorderKey = '';
     }
-    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
-    const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}`;
-    return { config: this.getConfig(), toolsChanged: prevTools !== nextTools };
+    return next;
   }
 
-  /** Serialized, rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
+  /** Serialized, targeted rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
   saveConfig(patch: Partial<ScreenVisionConfig>): Promise<{ config: ScreenVisionConfig; toolsChanged: boolean }> {
-    const run = this.saveChain.then(async () => {
-      if (this.configLoadBlocked) {
-        throw new Error('屏幕视觉配置文件启动读取失败，已阻止覆盖以保护原有数据');
-      }
-      const prev = this.config;
+    return this.cfgStore.transact((cur) => {
+      const prev = { ...cur, sensitivePatterns: [...cur.sensitivePatterns] };
+      const prevTools = `${cur.screenVisionEnabled}|${cur.rollingVideoEnabled}`;
       const prevRecorderKey = this.lastRecorderKey;
       const prevConsecutiveErrors = this.consecutiveErrors;
       const prevRetryAfterMs = this.retryAfterMs;
       const prevRecorderError = this.recorderError;
-      const mark = this.writer.markSeq();
-      const res = this.updateConfig(patch);
-      try {
-        await this.writer.flushStrictSince(mark);
-        return res;
-      } catch (err) {
-        this.config = prev;
-        this.lastRecorderKey = prevRecorderKey;
-        this.consecutiveErrors = prevConsecutiveErrors;
-        this.retryAfterMs = prevRetryAfterMs;
-        this.recorderError = prevRecorderError;
-        const rbMark = this.writer.markSeq();
-        void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
-        await this.writer.flushStrictSince(rbMark).catch(() => {});
-        throw err;
-      }
+      const next = this.applyNormalizedConfig(patch);
+      const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}`;
+      return {
+        result: { config: this.getConfig(), toolsChanged: prevTools !== nextTools },
+        snapshot: () => next,
+        rollback: () => {
+          this.config = prev;
+          this.lastRecorderKey = prevRecorderKey;
+          this.consecutiveErrors = prevConsecutiveErrors;
+          this.retryAfterMs = prevRetryAfterMs;
+          this.recorderError = prevRecorderError;
+        },
+      };
     });
-    this.saveChain = run.then(() => undefined, () => undefined);
-    return run;
   }
 
   /** Synchronizes background rolling recorder with AFK, privacy, and sensitive-window state. */
@@ -647,10 +636,10 @@ export class ScreenVisionController {
   }
 
   flush(): Promise<void> {
-    return this.writer.flush();
+    return this.cfgStore.flush();
   }
 
   flushStrict(): Promise<void> {
-    return this.writer.flushStrict();
+    return this.cfgStore.flushStrict();
   }
 }

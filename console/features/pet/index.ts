@@ -56,6 +56,9 @@ const GROUP = 'world:desktop-pet';
 const SOUND_GROUP = 'world:desktop-pet:sound';
 const STATS_GROUP = 'companion';
 const PROXY_URL_KEY = 'companion.proxyUrl';
+const PRIVACY_MODE_KEY = 'companion.privacyMode';
+const QUIET_START_HOUR_KEY = 'companion.quietStartHour';
+const QUIET_END_HOUR_KEY = 'companion.quietEndHour';
 const TTS_PAGE = 'world:tts';
 /** Whether the Chat page shows its context ring (features/chat/context.ts), in the `companion` group; off by default. */
 const RING_KEY = 'companion.contextRing';
@@ -522,6 +525,30 @@ async function mount(ctx: PageContext): Promise<void> {
   const typeKey = keyRow('setTypeKey', { on: S.typeKey, hint: S.typeKeyHint, capture: S.typeKeyCapture, presses: S.typeKeyPresses });
   const throughPauseKey = keyRow('setThroughPauseKey', { on: S.throughPauseKey, hint: S.throughPauseKeyHint, capture: S.throughPauseKeyCapture, presses: S.throughPauseKeyPresses });
   const proxyUrl = ui.input({ placeholder: S.proxyPlaceholder });
+  const privacyMode = ui.checkbox(S.privacyMode, {
+    onChange: (on) => void save(PRIVACY_MODE_KEY, on, STATS_GROUP, privacyMode.el),
+  });
+  const hourOptions = Array.from({ length: 24 }, (_, h) => ({ value: String(h), label: `${String(h).padStart(2, '0')}:00` }));
+  const makeHourSelect = (aria: string, key: string) => {
+    const sel = ui.select({
+      onChange: (v) => {
+        const n = Number(v);
+        if (Number.isInteger(n) && n >= 0 && n <= 23) void save(key, n, STATS_GROUP, sel);
+      },
+    });
+    sel.setAttribute('aria-label', aria);
+    sel.replaceChildren(...hourOptions.map((o) => Object.assign(ui.h('option', null, o.label), { value: o.value })));
+    return sel;
+  };
+  const quietStartSel = makeHourSelect(S.quietHoursStartAria, QUIET_START_HOUR_KEY);
+  const quietEndSel = makeHourSelect(S.quietHoursEndAria, QUIET_END_HOUR_KEY);
+  quietStartSel.value = '23';
+  quietEndSel.value = '8';
+  const quietHoursBox = ui.h('div', 'companion-inline-pair');
+  quietHoursBox.style.display = 'inline-flex';
+  quietHoursBox.style.alignItems = 'center';
+  quietHoursBox.style.gap = '8px';
+  quietHoursBox.append(quietStartSel, ui.h('span', null, S.quietHoursTo), quietEndSel);
   let proxyErrorOpen = false;
   const validateProxyInput = (val: string): string | null => {
     if (!val) return null;
@@ -620,6 +647,8 @@ async function mount(ctx: PageContext): Promise<void> {
     row(S.user, user, S.userHint),
     row(S.botName, botName, S.botNameHint),
     launchAtLoginRow,
+    row(S.privacyModeLabel, privacyMode.el, S.privacyModeHint),
+    row(S.quietHoursLabel, quietHoursBox, S.quietHoursHint),
     row(S.proxyLabel, proxyUrl, S.proxyHint),
   );
   const behavior = ui.sheet({ title: S.groupBehavior });
@@ -965,6 +994,13 @@ async function mount(ctx: PageContext): Promise<void> {
       proxyUrl.dataset.saved = proxyUrl.value;
     }
     ring.setChecked(statsValues[RING_KEY] === true);
+    privacyMode.setChecked(statsValues[PRIVACY_MODE_KEY] === true);
+    if (typeof statsValues[QUIET_START_HOUR_KEY] === 'number' && Number.isInteger(statsValues[QUIET_START_HOUR_KEY]) && root.ownerDocument.activeElement !== quietStartSel) {
+      quietStartSel.value = String(statsValues[QUIET_START_HOUR_KEY]);
+    }
+    if (typeof statsValues[QUIET_END_HOUR_KEY] === 'number' && Number.isInteger(statsValues[QUIET_END_HOUR_KEY]) && root.ownerDocument.activeElement !== quietEndSel) {
+      quietEndSel.value = String(statsValues[QUIET_END_HOUR_KEY]);
+    }
     if (typeof statsValues[LANGUAGE_KEY] === 'string' && document.activeElement !== language) {
       // before the choices arrive the select keeps the value as a lone option
       if (![...language.options].some((o) => o.value === statsValues[LANGUAGE_KEY])) language.append(Object.assign(ui.h('option', null, statsValues[LANGUAGE_KEY] as string), { value: statsValues[LANGUAGE_KEY] as string }));

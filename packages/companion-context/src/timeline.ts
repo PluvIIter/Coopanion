@@ -7,9 +7,9 @@
  *   never raw window title logs.
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, readFileSafe } from 'companion-runtime';
+import { SerializedJsonStore } from 'companion-runtime';
 import { parseBrowserTitle } from './browser.ts';
 import { isSensitiveWindow } from './policy.ts';
 import type {
@@ -76,11 +76,11 @@ function sessionKeyOf(proc: string | null, title: string | null, scene: Activity
 }
 
 export class ActivityTimeline {
-  private readonly statsFile: string;
-  private readonly writer = new FileWriteQueue();
+  private readonly store: SerializedJsonStore<PersistedDailyStatsFile>;
   private readonly sessions: ActivitySession[] = [];
-  private persisted: PersistedDailyStatsFile = { version: 1, lastDigestDate: null, days: {} };
-  private loadBlocked = false;
+  private get persisted(): PersistedDailyStatsFile {
+    return this.store.get();
+  }
   private dirty = false;
   private lastPersistAt = 0;
 
@@ -112,31 +112,26 @@ export class ActivityTimeline {
 
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true });
-    this.statsFile = join(dir, 'daily_stats.json');
-    if (existsSync(this.statsFile)) {
-      const read = readFileSafe(this.statsFile);
-      if (read.readError) {
-        this.loadBlocked = true;
-        console.warn(`[companion-context] refused to overwrite ${this.statsFile} because startup read failed`);
-      } else if (read.content !== null) {
-        try {
-          const parsed = JSON.parse(read.content) as Partial<PersistedDailyStatsFile>;
-          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.days && typeof parsed.days === 'object' && !Array.isArray(parsed.days)) {
-            this.persisted = {
-              version: 1,
-              lastDigestDate: typeof parsed.lastDigestDate === 'string' ? parsed.lastDigestDate : null,
-              days: { ...parsed.days },
-            };
-          } else {
-            this.loadBlocked = true;
-            console.warn(`[companion-context] refused to overwrite ${this.statsFile} because top-level schema is invalid`);
-          }
-        } catch {
-          this.loadBlocked = true;
-          console.warn(`[companion-context] refused to overwrite ${this.statsFile} because JSON parse failed`);
+    this.store = new SerializedJsonStore<PersistedDailyStatsFile>({
+      file: join(dir, 'daily_stats.json'),
+      label: 'companion-context',
+      createDefault: () => ({ version: 1, lastDigestDate: null, days: {} }),
+      parse: (raw) => {
+        const parsed = raw as Partial<PersistedDailyStatsFile>;
+        if (!parsed.days || typeof parsed.days !== 'object' || Array.isArray(parsed.days)) {
+          return { ok: false, error: 'top-level days map is missing or invalid' };
         }
-      }
-    }
+        return {
+          ok: true,
+          value: {
+            version: 1,
+            lastDigestDate: typeof parsed.lastDigestDate === 'string' ? parsed.lastDigestDate : null,
+            days: { ...parsed.days },
+          },
+        };
+      },
+      serialize: (s) => `${JSON.stringify(s, null, 2)}\n`,
+    });
   }
 
   observe(sample: {
@@ -145,11 +140,13 @@ export class ActivityTimeline {
     scene: ActivityScene;
     intensity: InputIntensityLevel;
     policy: DesktopContextConfig;
+    /** Global Layer-0 privacy mode flag. */
+    privacyMode?: boolean;
     /** Explicit upstream sensitivity flag (set when `windowInfo` was already scrubbed by caller). */
     sensitive?: boolean;
   }): void {
     const { nowMs, windowInfo, scene, intensity, policy } = sample;
-    if (!policy.enabled || !policy.trackWindows || policy.privacyMode || sample.sensitive) {
+    if (!policy.enabled || !policy.trackWindows || sample.privacyMode === true || sample.sensitive) {
       this.closeActive(nowMs);
       this.pending = null;
       return;
@@ -341,16 +338,16 @@ export class ActivityTimeline {
   }
 
   private maybePersist(nowMs: number): void {
-    if (!this.dirty || this.loadBlocked) return;
+    if (!this.dirty || this.store.isLoadBlocked()) return;
     if (nowMs - this.lastPersistAt < PERSIST_DEBOUNCE_MS) return;
     this.persistNow(nowMs);
   }
 
   private persistNow(nowMs = Date.now()): void {
-    if (!this.dirty || this.loadBlocked) return;
+    if (!this.dirty || this.store.isLoadBlocked()) return;
     this.dirty = false;
     this.lastPersistAt = nowMs;
-    void this.writer.writeAtomic(this.statsFile, `${JSON.stringify(this.persisted, null, 2)}\n`).catch(() => {});
+    void this.store.enqueueSave().catch(() => {});
   }
 
   getRecentSessions(
@@ -482,6 +479,6 @@ export class ActivityTimeline {
 
   async flush(): Promise<void> {
     this.persistNow();
-    await this.writer.flush();
+    await this.store.flush();
   }
 }

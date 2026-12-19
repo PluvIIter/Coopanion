@@ -2,6 +2,7 @@
  * `proactive` panel of `world:proactive`: Proactive Companion Engine,
  * 4-state scene rules, AFK deferral, and live gate test.
  */
+import type { CompanionGuardrailsSnapshot } from 'companion-runtime';
 import type {
   OutreachRecord,
   ProactiveConfig,
@@ -35,11 +36,10 @@ export interface ProactiveStatusView {
   currentScene?: SceneAssessment;
   recentOutreach: OutreachRecord[];
   worldRunning?: boolean;
-  /** True when `world:screen-vision` is active with screenshot or rolling video enabled. */
+  guardrails?: CompanionGuardrailsSnapshot;
+  environmentAvailable?: boolean;
+  /** True when `world:environment` is active with screenshot or rolling video enabled. */
   visionAvailable?: boolean;
-  /** Effective global privacy mode state. */
-  privacyMode?: boolean;
-  policyManagedExternally?: boolean;
   effectiveAfk?: { afkDeferEnabled: boolean; afkMinutes: number };
   effectiveSceneRuleCount?: number;
 }
@@ -64,14 +64,36 @@ export const proactivePanel: WebUiPanel = {
     const row = makeRowBuilder(ui);
     const problem = actionProblem(ui, doc, signal, language);
 
-    const openDesktopContext = () => {
+    const openEnvironment = () => {
       const win = doc.defaultView;
-      if (win) win.location.hash = '#/provider/world%3Adesktop-context';
+      if (win) win.location.hash = '#/provider/world%3Aenvironment';
+    };
+    const openHabits = () => {
+      const win = doc.defaultView;
+      if (win) win.location.hash = '#/pet';
     };
 
     const wrap = ui.h('div', 'companion-section-group companion-wide-inputs');
     const deactivatedNotice = createDeactivatedNotice(ui, t, () => openWorldsPage(doc), t.proWorldDeactivatedDesc);
     wrap.append(deactivatedNotice);
+
+    /* ---------- Compact Global Guardrails Status Bar ---------- */
+    const guardrailsBar = ui.rowbar();
+    guardrailsBar.classList.add('companion-guardrails-bar');
+    const guardPrivacyPill = ui.pill(t.proGuardPrivacyOff, 'off');
+    const guardQuietPill = ui.pill(t.proGuardQuietOff, 'off');
+    const goHabitsBtn = outlineButton(ui, t.proOpenHabitsBtn, openHabits);
+    guardrailsBar.append(
+      ui.h('span', 'companion-label', t.proGuardTitle),
+      guardPrivacyPill,
+      guardQuietPill,
+      ui.h('span', 'grow'),
+      goHabitsBtn,
+    );
+    wrap.append(guardrailsBar);
+
+    const independentScopeNote = ui.h('p', 'home-note', t.proIndependentScopeNote);
+    wrap.append(independentScopeNote);
 
     const sheet = ui.sheet({
       title: t.proTitle,
@@ -212,11 +234,6 @@ export const proactivePanel: WebUiPanel = {
 
     const intervalRow = makeUnitRow(t.proIntervalLabel, 'intervalMinutes', 5, 480, t.proIntervalUnit, t.proIntervalHint);
 
-    const quietStartIn = makeNumField(t.proQuietStartLabel, 'quietStartHour', 0, 23, '1', false);
-    const quietEndIn = makeNumField(t.proQuietEndLabel, 'quietEndHour', 0, 23, '1', false);
-    const quietBox = ui.h('div', 'companion-rangebox');
-    quietBox.append(quietStartIn, ui.h('span', 'companion-rangeval', t.proQuietFromUnit), quietEndIn, ui.h('span', 'companion-rangeval', t.proQuietToUnit));
-
     const sceneAwareRow = row(t.proSceneAwareLabel, sceneAwareSw.el);
     const gameCompRow = row(t.proGameCompLabel, gameCompSw.el);
     const attachVisualRow = row(t.proAttachVisualLabel, attachVisualSw.el);
@@ -225,7 +242,6 @@ export const proactivePanel: WebUiPanel = {
     const transitionTriggersRow = row(t.proTransitionLabel, transitionTriggersSw.el);
     const naturalRhythmRow = row(t.proNaturalRhythmLabel, naturalRhythmSw.el);
     const recoveryBufferRow = row(t.proRecoveryBufferLabel, recoveryBufferSw.el);
-    const quietRow = row(t.proQuietLabel, quietBox, t.proQuietHint);
 
     sheet.body.append(
       statGrid,
@@ -241,7 +257,6 @@ export const proactivePanel: WebUiPanel = {
       intervalRow.el,
       naturalRhythmRow,
       recoveryBufferRow,
-      quietRow,
     );
 
     /* ---------- Advanced Folded Sheet: Pacing, App Rules, Gate Test & Ledger ---------- */
@@ -287,9 +302,9 @@ export const proactivePanel: WebUiPanel = {
     const gameMultRow = makeUnitRow(t.proGameMultLabel, 'gameCooldownMultiplier', 0.15, 1, t.proGameMultUnit, t.proGameMultHint, true);
     const gameMinRow = makeUnitRow(t.proGameMinLabel, 'gameMinIntervalMinutes', 2, 60, t.proIntervalUnit);
 
-    /* Unified policy summary (SSOT lives in world:desktop-context) */
+    /* Environment policy summary (SSOT lives in world:environment) */
     const unifiedPolicyText = ui.h('span', 'home-note');
-    const unifiedPolicyBtn = outlineButton(ui, t.openDesktopContextBtn, openDesktopContext);
+    const unifiedPolicyBtn = outlineButton(ui, t.openDesktopContextBtn, openEnvironment);
     const unifiedPolicyBar = ui.rowbar();
     unifiedPolicyBar.style.marginBottom = '0';
     unifiedPolicyBar.append(unifiedPolicyText, unifiedPolicyBtn);
@@ -492,7 +507,17 @@ export const proactivePanel: WebUiPanel = {
       deactivatedNotice.hidden = !worldStopped;
 
       const c = st.config;
-      const effectivePrivacy = typeof st.privacyMode === 'boolean' ? st.privacyMode : c.privacyMode;
+      const g = st.guardrails;
+      const effectivePrivacy = g?.privacyMode === true;
+      guardPrivacyPill.textContent = effectivePrivacy ? t.proGuardPrivacyOn : t.proGuardPrivacyOff;
+      guardPrivacyPill.className = `pill ${effectivePrivacy ? 'bad' : 'off'}`;
+      if (g) {
+        const quietDisabled = g.quietStartHour === g.quietEndHour;
+        guardQuietPill.textContent = quietDisabled
+          ? t.proGuardQuietOff
+          : t.proGuardQuietHours(g.quietStartHour, g.quietEndHour);
+        guardQuietPill.className = `pill ${quietDisabled ? 'off' : 'ok'}`;
+      }
       enabledSw.setChecked(c.enabled);
       sceneAwareSw.setChecked(c.sceneAwareEnabled);
       gameCompSw.setChecked(c.gameCompanionEnabled);
@@ -518,7 +543,6 @@ export const proactivePanel: WebUiPanel = {
       intervalRow.el.hidden = !on;
       naturalRhythmRow.hidden = !on;
       recoveryBufferRow.hidden = !on;
-      quietRow.hidden = !on;
       advSheet.el.hidden = !on;
       rhythmRangeRow.hidden = !c.naturalRhythm;
       recoveryRangeRow.hidden = !c.recoveryBufferEnabled;
@@ -528,11 +552,11 @@ export const proactivePanel: WebUiPanel = {
       gameMultRow.el.hidden = !gameOn;
       gameMinRow.el.hidden = !gameOn;
 
-      const effAfk = st.effectiveAfk ?? { afkDeferEnabled: c.afkDeferEnabled, afkMinutes: c.afkMinutes };
-      const effRuleCount = typeof st.effectiveSceneRuleCount === 'number'
-        ? st.effectiveSceneRuleCount
-        : (c.sceneRules ?? []).length;
-      unifiedPolicyText.textContent = t.proUnifiedPolicySummary(effAfk.afkDeferEnabled, effAfk.afkMinutes, effRuleCount);
+      const effAfk = st.effectiveAfk ?? { afkDeferEnabled: false, afkMinutes: 10 };
+      const effRuleCount = typeof st.effectiveSceneRuleCount === 'number' ? st.effectiveSceneRuleCount : 0;
+      unifiedPolicyText.textContent = st.environmentAvailable === false
+        ? t.proEnvDisabledSummary
+        : t.proUnifiedPolicySummary(effAfk.afkDeferEnabled, effAfk.afkMinutes, effRuleCount);
 
       const active = doc.activeElement;
       const setNum = (inp: HTMLInputElement, val: number) => {
@@ -544,8 +568,6 @@ export const proactivePanel: WebUiPanel = {
       setNum(rhythmMaxIn, c.naturalRhythmMaxMultiplier);
       setNum(recMinIn, c.recoveryBufferMinSeconds);
       setNum(recMaxIn, c.recoveryBufferMaxSeconds);
-      setNum(quietStartIn, c.quietStartHour);
-      setNum(quietEndIn, c.quietEndHour);
       setNum(breakRow.inp, c.breakMinutes);
       setNum(intensityWinRow.inp, c.intensityWindowSeconds);
       setNum(gameMultRow.inp, c.gameCooldownMultiplier);

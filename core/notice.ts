@@ -79,7 +79,7 @@ export interface NoticeAssembly {
   onCreate?: (world: NoticeWorld) => void;
   /** Its name when Core assembles the Worlds, in the app language of that moment (core/i18n `noticeLabel`). */
   label: () => string;
-  /** Optional global auxiliary model tier RPC handler (get/save/test), hosted on `world:coopanion` so it stays available even when `world:companion-brain` is off. */
+  /** Optional global auxiliary model tier RPC handler (get/save/test), hosted on `world:coopanion` so it stays available even when `world:memory` and `world:expression` are off. */
   tiers?: {
     get(): unknown;
     save(patch: unknown): Promise<unknown>;

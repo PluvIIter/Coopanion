@@ -7,8 +7,7 @@
  * Invariant: entries are recorded ONLY after `finishDelivery` confirms the outreach actually reached the user.
  */
 import { join } from 'node:path';
-import { FileWriteQueue, readFileSafe } from 'companion-runtime';
-import { scoreBm25 } from 'companion-memory';
+import { scoreBm25, SerializedJsonStore } from 'companion-runtime';
 
 export interface OutreachRecord {
   text: string;
@@ -26,51 +25,43 @@ function normalizeText(s: string): string {
 }
 
 export class AntiRepeatLedger {
-  private readonly file: string;
-  private readonly writer = new FileWriteQueue();
-  private loadBlocked = false;
-  private records: OutreachRecord[];
+  private readonly store: SerializedJsonStore<OutreachRecord[]>;
+  private get records(): OutreachRecord[] {
+    return this.store.get();
+  }
+  private set records(next: OutreachRecord[]) {
+    this.store.set(next);
+  }
 
   constructor(dir: string) {
-    this.file = join(dir, 'proactive_history.json');
-    this.records = this.load();
+    this.store = new SerializedJsonStore<OutreachRecord[]>({
+      file: join(dir, 'proactive_history.json'),
+      label: 'companion-proactive',
+      allowNonObject: true,
+      createDefault: () => [],
+      parse: (raw) => (Array.isArray(raw) ? { ok: true, value: raw as OutreachRecord[] } : { ok: false, error: 'expected array in proactive_history.json' }),
+      serialize: (items) => `${JSON.stringify(items.slice(-MAX_HISTORY), null, 2)}\n`,
+    });
   }
 
   isLoadBlocked(): boolean {
-    return this.loadBlocked;
-  }
-
-  private load(): OutreachRecord[] {
-    try {
-      const res = readFileSafe(this.file);
-      if (res.readError) {
-        this.loadBlocked = true;
-        console.error('[companion-proactive] startup read error for proactive_history.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
-        return [];
-      }
-      if (!res.exists || res.content === null) return [];
-      const parsed = JSON.parse(res.content) as unknown;
-      return Array.isArray(parsed) ? (parsed as OutreachRecord[]) : [];
-    } catch (err) {
-      console.warn('[companion-proactive] failed to load proactive_history.json:', err instanceof Error ? err.message : String(err));
-      return [];
-    }
+    return this.store.isLoadBlocked();
   }
 
   private save(): void {
-    if (this.loadBlocked) {
+    if (this.store.isLoadBlocked()) {
       console.error('[companion-proactive] refused to overwrite proactive_history.json because startup read failed');
       return;
     }
-    void this.writer.writeAtomic(this.file, `${JSON.stringify(this.records.slice(-MAX_HISTORY), null, 2)}\n`);
+    void this.store.enqueueSave().catch(() => {});
   }
 
   flush(): Promise<void> {
-    return this.writer.flush();
+    return this.store.flush();
   }
 
   flushStrict(): Promise<void> {
-    return this.writer.flushStrict();
+    return this.store.flushStrict();
   }
 
   /** Lightweight topic-cooldown check (zero BM25 overhead; only enforces when `topicCooldownMs > 0`). */

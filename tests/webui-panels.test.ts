@@ -5,8 +5,7 @@ import { panelText } from '../core/webui/strings.ts';
 import { COMPANION_STRINGS } from '../core/webui/companion-brain/strings.ts';
 import { TIERS_STRINGS } from '../core/webui/companion-brain/tiers-strings.ts';
 import { POMODORO_TEXT } from '../packages/cortico-world-pomodoro/src/webui/strings.ts';
-import { SCREEN_VISION_TEXT } from '../core/webui/screen-vision-strings.ts';
-import { DESKTOP_CONTEXT_TEXT } from '../core/webui/desktop-context-strings.ts';
+import { ENVIRONMENT_TEXT } from '../core/webui/environment-strings.ts';
 import { TTS_TEXT } from '../core/webui/tts-strings.ts';
 import { WEBDAV_SYNC_TEXT } from '../core/webui/webdav-sync-strings.ts';
 import { WEB_SEARCH_TEXT } from '../packages/cortico-world-web-search/src/webui/strings.ts';
@@ -40,11 +39,11 @@ let createConsoleUi!: (deps: {
   memo: { get<T>(k: string, fallback: T): T; set(k: string, v: unknown): void };
 }) => unknown;
 let coopanionBundle!: BundleLike;
-let brainBundle!: BundleLike;
-let desktopContextBundle!: BundleLike;
+let memoryBundle!: BundleLike;
+let expressionBundle!: BundleLike;
+let environmentBundle!: BundleLike;
 let proactiveBundle!: BundleLike;
 let pomodoroBundle!: BundleLike;
-let visionBundle!: BundleLike;
 let ttsBundle!: BundleLike;
 let webdavBundle!: BundleLike;
 let searchBundle!: BundleLike;
@@ -53,11 +52,11 @@ beforeAll(async () => {
   const uiMod = await loadBrowserModule<{ createConsoleUi: typeof createConsoleUi }>('../console/base/ui/index.ts');
   createConsoleUi = uiMod.createConsoleUi;
   coopanionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/client.ts')).default;
-  brainBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/companion-brain-client.ts')).default;
-  desktopContextBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/desktop-context-client.ts')).default;
+  memoryBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/memory-client.ts')).default;
+  expressionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/expression-client.ts')).default;
+  environmentBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/environment-client.ts')).default;
   proactiveBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/proactive-client.ts')).default;
   pomodoroBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-pomodoro/src/webui/client.ts')).default;
-  visionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/screen-vision-client.ts')).default;
   ttsBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/tts-client.ts')).default;
   webdavBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/webdav-sync-client.ts')).default;
   searchBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-web-search/src/webui/client.ts')).default;
@@ -156,28 +155,133 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function sampleVisionStatus(
-  patterns = ['secret-bank', 'salary'],
-  overrides?: Partial<{ screenVisionEnabled: boolean; rollingVideoEnabled: boolean }>,
-) {
+function sampleEnvironmentStatus(overrides: Record<string, unknown> = {}) {
+  const now = Date.now();
   return {
-    config: {
-      screenVisionEnabled: overrides?.screenVisionEnabled ?? true,
-      rollingVideoEnabled: overrides?.rollingVideoEnabled ?? false,
-      videoDurationSec: 15,
-      videoFps: 2,
-      maxWidth: 1280,
-      maxHeight: 720,
-      jpegQuality: 75,
-      sensitivePatterns: patterns,
+    guardrails: {
+      privacyMode: false,
+      quietStartHour: 23,
+      quietEndHour: 8,
+    },
+    policy: {
+      enabled: true,
+      trackWindows: true,
+      trackBrowserTitles: true,
+      foregroundInjection: true,
+      touchAttachVisual: false,
+      minDwellSec: 5,
+      timelineWindowMinutes: 30,
+      maxTimelineEntries: 12,
+      habitSummaryEnabled: true,
+      watchesEnabled: true,
+      allowSelfInitiatedWatches: true,
+      maxActiveWatches: 6,
+      defaultWatchTtlHours: 6,
+      watchAttachScreenshot: true,
+      watchCooldownSec: 120,
+      afkDeferEnabled: true,
+      afkMinutes: 10,
+      sensitivePatterns: ['secret-bank'],
+      sceneRules: [{ id: 'r1', pattern: 'existing.exe', mode: 'entertainment_game' as const }],
+    },
+    vision: {
+      config: {
+        screenVisionEnabled: true,
+        rollingVideoEnabled: false,
+        videoDurationSec: 15,
+        videoFps: 2,
+        maxWidth: 1280,
+        maxHeight: 720,
+        jpegQuality: 75,
+        sensitivePatterns: ['secret-bank'],
+      },
+      recorderActive: false,
+      recorderRunning: false,
+      recorderError: null,
+      pausedReason: null,
+      sensitivePatternCount: 1,
+      policyManagedExternally: true,
+      modelAcceptsVideo: false,
+    },
+    scene: {
+      scene: 'deep_work' as const,
+      reason: 'editor',
+      source: 'builtin_rule' as const,
+      processName: 'code.exe',
+      title: 'main.ts - VS Code',
+      fullscreen: false,
+      gamepadActive: false,
+      intensity: 'medium' as const,
+      idleMs: 1000,
+    },
+    browser: { isBrowser: false, browserName: null, pageTitle: null },
+    input: {
+      idleMs: 1000,
+      keyboardMouseIdleMs: 1000,
+      gamepadIdleMs: null,
+      gamepadActive: false,
+      intensity: 'medium' as const,
+      activeTicksInWindow: 5,
+      windowSec: 30,
+    },
+    recentSessions: [
+      {
+        id: 's1',
+        startedAt: now - 300_000,
+        endedAt: now,
+        durationSec: 300,
+        processName: 'chrome.exe',
+        appLabel: 'Chrome',
+        title: 'Docs - Chrome',
+        browserPageTitle: 'TypeScript Handbook',
+        scene: 'casual' as const,
+        intensity: 'low' as const,
+      },
+    ],
+    timelineText: '- 10:00–现在 Chrome · 网页「TypeScript Handbook」（日常，5分钟）',
+    watches: [
+      {
+        id: 'w_self',
+        kind: 'app_opened' as const,
+        origin: 'self_initiated' as const,
+        match: { processPattern: 'steam' },
+        reason: 'Check in when gaming starts',
+        once: true,
+        attachScreenshot: true,
+        cooldownSec: 120,
+        createdAt: now - 60_000,
+        expiresAt: now + 3_600_000,
+        triggeredCount: 0,
+        lastTriggeredAt: null,
+      },
+      {
+        id: 'w_user',
+        kind: 'window_dwell' as const,
+        origin: 'user_requested' as const,
+        match: { processPattern: 'code', dwellSeconds: 1800 },
+        reason: 'Remind me to stretch',
+        once: true,
+        attachScreenshot: false,
+        cooldownSec: 120,
+        createdAt: now - 60_000,
+        expiresAt: now + 3_600_000,
+        triggeredCount: 0,
+        lastTriggeredAt: null,
+      },
+    ],
+    todayStats: {
+      dateKey: '2026-12-19',
+      totalTrackedSec: 1800,
+      sceneSec: { deep_work: 1200, entertainment_game: 300, casual: 300, away: 0 },
+      hourlyActiveMin: new Array<number>(24).fill(0),
+      apps: {},
+      firstActiveAt: now - 1800_000,
+      lastActiveAt: now,
     },
     worldRunning: true,
-    recorderActive: false,
-    recorderRunning: false,
-    recorderError: null,
-    pausedReason: null,
-    modelAcceptsVideo: false,
-    privacyMode: false,
+    pendingHabitDate: null,
+    lastDigestDate: '2026-12-18',
+    ...overrides,
   };
 }
 
@@ -270,72 +374,71 @@ function sampleWebSearchStatus(enabled = true) {
   };
 }
 
-describe('screen-vision-client', () => {
-  it('displays unified sensitive-window summary count and jumps to desktop-context settings', async () => {
-    const { root } = mountPanel(visionBundle.panels.vision, {
+describe('environment-client', () => {
+  it('displays read-only global guardrails bar and jumps to #/pet', async () => {
+    const { root } = mountPanel(environmentBundle.panels.environment, {
       language: 'zh',
       invoke: async (method) => {
         if (method === 'status') {
-          return {
-            ...sampleVisionStatus(['secret-bank', 'salary']),
-            sensitivePatternCount: 3,
-            policyManagedExternally: true,
-          };
+          return sampleEnvironmentStatus({
+            guardrails: { privacyMode: true, quietStartHour: 23, quietEndHour: 7 },
+          });
         }
         throw new Error(`unexpected method ${method}`);
       },
     });
 
+    const t = ENVIRONMENT_TEXT.zh;
     await vi.waitFor(() => {
-      expect(root.textContent).toContain(SCREEN_VISION_TEXT.zh.sensUnifiedSummary(3));
+      expect(root.textContent).toContain(t.guardrailsPrivacyOn);
+      expect(root.textContent).toContain(t.guardrailsQuietHours(23, 7));
     });
     const jumpBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent === SCREEN_VISION_TEXT.zh.openContextSettings,
+      (b) => b.textContent === t.goToHabits,
     )!;
     expect(jumpBtn).toBeDefined();
     jumpBtn.click();
-    expect(window.location.hash).toBe('#/provider/world%3Adesktop-context');
+    expect(window.location.hash).toBe('#/pet');
   });
 
   it('shows deactivated notice and off pill when worldRunning is false', async () => {
-    const { root } = mountPanel(visionBundle.panels.vision, {
+    const { root } = mountPanel(environmentBundle.panels.environment, {
       language: 'zh',
-      invoke: async () => ({
-        ...sampleVisionStatus([], { screenVisionEnabled: true, rollingVideoEnabled: false }),
-        worldRunning: false,
-      }),
+      invoke: async () => sampleEnvironmentStatus({ worldRunning: false }),
     });
+    const t = ENVIRONMENT_TEXT.zh;
     await vi.waitFor(() => {
-      const pill = root.querySelector('.pill');
-      expect(pill?.textContent).toBe(SCREEN_VISION_TEXT.zh.worldDeactivated);
+      expect(root.textContent).toContain(t.worldDeactivated);
     });
-    expect(root.querySelector('.pill')?.className).toContain('off');
-    expect(root.textContent).toContain(SCREEN_VISION_TEXT.zh.worldDeactivatedDesc);
+    expect(root.textContent).toContain(t.worldDeactivatedDesc);
     const goBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent === SCREEN_VISION_TEXT.zh.goToWorlds,
+      (b) => b.textContent === t.goToWorlds,
     )!;
     goBtn.click();
     expect(window.location.hash).toBe('#/world');
   });
 
-  it('renders localized labels in zh, en, and ja and hides unused capability controls', async () => {
+  it('renders localized labels in zh, en, and ja and switches between all 3 tabs', async () => {
     for (const lang of ['zh', 'en', 'ja'] as const) {
-      const { root, unmount } = mountPanel(visionBundle.panels.vision, {
+      const { root, unmount } = mountPanel(environmentBundle.panels.environment, {
         language: lang,
-        invoke: async () => sampleVisionStatus([], { screenVisionEnabled: true, rollingVideoEnabled: false }),
+        invoke: async () => sampleEnvironmentStatus(),
       });
-      await vi.waitFor(() => expect(root.textContent).toContain(SCREEN_VISION_TEXT[lang].title));
-      expect(root.textContent).toContain(SCREEN_VISION_TEXT[lang].swVision);
-      expect(root.textContent).toContain(SCREEN_VISION_TEXT[lang].testShotBtn);
-      expect(root.textContent).toContain(SCREEN_VISION_TEXT[lang].openContextSettings);
-      const testShotBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
-        (b) => b.textContent === SCREEN_VISION_TEXT[lang].testShotBtn,
-      )!;
-      const testClipBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
-        (b) => b.textContent === SCREEN_VISION_TEXT[lang].testClipBtn,
-      )!;
-      expect(testShotBtn.hidden).toBe(false);
-      expect(testClipBtn.hidden).toBe(true);
+      const t = ENVIRONMENT_TEXT[lang];
+      await vi.waitFor(() => expect(root.textContent).toContain(t.sensingTitle));
+      expect(root.textContent).toContain(t.visionTitle);
+      expect(root.textContent).toContain(t.testShotBtn);
+      expect(root.textContent).toContain(t.tabSensing);
+      expect(root.textContent).toContain(t.tabRules);
+      expect(root.textContent).toContain(t.tabLive);
+
+      const rulesTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabRules)!;
+      const liveTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabLive)!;
+      rulesTab.click();
+      expect(root.textContent).toContain(t.sensitiveTitle);
+      expect(root.textContent).toContain(t.rulesTitle);
+      liveTab.click();
+      expect(root.textContent).toContain(t.watchesTitle);
       unmount();
     }
   });
@@ -539,10 +642,12 @@ describe('tts-client', () => {
   });
 });
 
-describe('web-search-client and companion-brain-client', () => {
-  it('separates companion-brain (memory, expression), proactive, and coopanion (alarms, tiers)', () => {
-    expect(Object.keys(brainBundle.panels).sort()).toEqual(['expression', 'memory']);
-    expect(Object.keys(proactiveBundle.panels).sort()).toEqual(['proactive']);
+describe('web-search-client and atomic companion panel bundles', () => {
+  it('separates memory, expression, environment, proactive, and coopanion (alarms, tiers)', () => {
+    expect(Object.keys(memoryBundle.panels)).toEqual(['memory']);
+    expect(Object.keys(expressionBundle.panels)).toEqual(['expression']);
+    expect(Object.keys(environmentBundle.panels)).toEqual(['environment']);
+    expect(Object.keys(proactiveBundle.panels)).toEqual(['proactive']);
     expect(Object.keys(coopanionBundle.panels).sort()).toEqual(['alarms', 'tiers']);
   });
 
@@ -586,7 +691,7 @@ describe('web-search-client and companion-brain-client', () => {
       expect(COMPANION_STRINGS[lang].memTitle).toBeTruthy();
       expect(TIERS_STRINGS[lang].title).toBeTruthy();
       expect(POMODORO_TEXT[lang].title).toBeTruthy();
-      expect(SCREEN_VISION_TEXT[lang].title).toBeTruthy();
+      expect(ENVIRONMENT_TEXT[lang].sensingTitle).toBeTruthy();
       expect(TTS_TEXT[lang].title).toBeTruthy();
       expect(WEBDAV_SYNC_TEXT[lang].title).toBeTruthy();
       expect(WEB_SEARCH_TEXT[lang].title).toBeTruthy();
@@ -622,9 +727,6 @@ describe('web-search-client and companion-brain-client', () => {
             recoveryBufferEnabled: true,
             recoveryBufferMinSeconds: 30,
             recoveryBufferMaxSeconds: 150,
-            quietStartHour: 23,
-            quietEndHour: 8,
-            privacyMode: false,
             startupGreeting: true,
             breakReminder: true,
             breakMinutes: 90,
@@ -632,21 +734,23 @@ describe('web-search-client and companion-brain-client', () => {
             gameCompanionEnabled: true,
             attachVisual: true,
             workQuietEnabled: true,
-            afkDeferEnabled: true,
             aiSceneClassifierEnabled: false,
             transitionTriggersEnabled: true,
-            afkMinutes: 10,
             intensityWindowSeconds: 30,
             gameCooldownMultiplier: 0.5,
             gameMinIntervalMinutes: 8,
-            sceneRules: [],
+          },
+          guardrails: {
+            privacyMode: false,
+            quietStartHour: 23,
+            quietEndHour: 8,
           },
           unansweredStreak: 0,
           effectiveCooldownMinutes: 30,
           recentOutreach: [],
           worldRunning: true,
+          environmentAvailable: true,
           visionAvailable: true,
-          privacyMode: false,
         }),
       });
       await vi.waitFor(() => expect(proactive.root.textContent).toContain(COMPANION_STRINGS[lang].proTitle));
@@ -659,12 +763,12 @@ describe('web-search-client and companion-brain-client', () => {
       await vi.waitFor(() => expect(pomo.root.textContent).toContain(POMODORO_TEXT[lang].title));
       pomo.unmount();
 
-      const vis = mountPanel(visionBundle.panels.vision, {
+      const env = mountPanel(environmentBundle.panels.environment, {
         language: lang,
-        invoke: async () => sampleVisionStatus([]),
+        invoke: async () => sampleEnvironmentStatus(),
       });
-      await vi.waitFor(() => expect(vis.root.textContent).toContain(SCREEN_VISION_TEXT[lang].title));
-      vis.unmount();
+      await vi.waitFor(() => expect(env.root.textContent).toContain(ENVIRONMENT_TEXT[lang].sensingTitle));
+      env.unmount();
 
       const tts = mountPanel(ttsBundle.panels.tts, {
         language: lang,
@@ -931,149 +1035,44 @@ describe('web-search-client and companion-brain-client', () => {
   });
 });
 
-function sampleDesktopContextStatus(overrides: Record<string, unknown> = {}) {
-  const now = Date.now();
-  return {
-    policy: {
-      enabled: true,
-      privacyMode: false,
-      trackWindows: true,
-      trackBrowserTitles: true,
-      foregroundInjection: true,
-      touchAttachVisual: false,
-      minDwellSec: 5,
-      timelineWindowMinutes: 30,
-      maxTimelineEntries: 12,
-      habitSummaryEnabled: true,
-      watchesEnabled: true,
-      allowSelfInitiatedWatches: true,
-      maxActiveWatches: 6,
-      defaultWatchTtlHours: 6,
-      watchAttachScreenshot: true,
-      watchCooldownSec: 120,
-      afkDeferEnabled: true,
-      afkMinutes: 10,
-      sensitivePatterns: ['secret-bank'],
-      sceneRules: [{ id: 'r1', pattern: 'existing.exe', mode: 'entertainment_game' as const }],
-    },
-    scene: {
-      scene: 'deep_work' as const,
-      reason: 'editor',
-      source: 'builtin_rule' as const,
-      processName: 'code.exe',
-      title: 'main.ts - VS Code',
-      fullscreen: false,
-      gamepadActive: false,
-      intensity: 'medium' as const,
-      idleMs: 1000,
-    },
-    browser: { isBrowser: false, browserName: null, pageTitle: null },
-    input: {
-      idleMs: 1000,
-      keyboardMouseIdleMs: 1000,
-      gamepadIdleMs: null,
-      gamepadActive: false,
-      intensity: 'medium' as const,
-      activeTicksInWindow: 5,
-      windowSec: 30,
-    },
-    recentSessions: [
-      {
-        id: 's1',
-        startedAt: now - 300_000,
-        endedAt: now,
-        durationSec: 300,
-        processName: 'chrome.exe',
-        appLabel: 'Chrome',
-        title: 'Docs - Chrome',
-        browserPageTitle: 'TypeScript Handbook',
-        scene: 'casual' as const,
-        intensity: 'low' as const,
-      },
-    ],
-    timelineText: '- 10:00–现在 Chrome · 网页「TypeScript Handbook」（日常，5分钟）',
-    watches: [
-      {
-        id: 'w_self',
-        kind: 'app_opened' as const,
-        origin: 'self_initiated' as const,
-        match: { processPattern: 'steam' },
-        reason: 'Check in when gaming starts',
-        once: true,
-        attachScreenshot: true,
-        cooldownSec: 120,
-        createdAt: now - 60_000,
-        expiresAt: now + 3_600_000,
-        triggeredCount: 0,
-        lastTriggeredAt: null,
-      },
-      {
-        id: 'w_user',
-        kind: 'window_dwell' as const,
-        origin: 'user_requested' as const,
-        match: { processPattern: 'code', dwellSeconds: 1800 },
-        reason: 'Remind me to stretch',
-        once: true,
-        attachScreenshot: false,
-        cooldownSec: 120,
-        createdAt: now - 60_000,
-        expiresAt: now + 3_600_000,
-        triggeredCount: 0,
-        lastTriggeredAt: null,
-      },
-    ],
-    todayStats: {
-      dateKey: '2026-12-19',
-      totalTrackedSec: 1800,
-      sceneSec: { deep_work: 1200, entertainment_game: 300, casual: 300, away: 0 },
-      hourlyActiveMin: new Array<number>(24).fill(0),
-      apps: {},
-      firstActiveAt: now - 1800_000,
-      lastActiveAt: now,
-    },
-    worldRunning: true,
-    visionAvailable: true,
-    memoryAvailable: true,
-    pendingHabitDate: null,
-    lastDigestDate: '2026-12-18',
-    ...overrides,
-  };
-}
-
-describe('desktop-context-client', () => {
-  it('guards adding sensitivePatterns and sceneRules until initial status loads', async () => {
-    const initial = deferred<ReturnType<typeof sampleDesktopContextStatus>>();
+describe('environment-client tabs, rules, and watches', () => {
+  it('saves sensitivePatterns and sceneRules on the rules tab and ignores clicks before initial status loads', async () => {
+    const initial = deferred<ReturnType<typeof sampleEnvironmentStatus>>();
     const savedPatches: Array<Record<string, unknown>> = [];
 
-    const { root } = mountPanel(desktopContextBundle.panels.context, {
+    const { root } = mountPanel(environmentBundle.panels.environment, {
       language: 'zh',
       invoke: async (method, args = []) => {
         if (method === 'status') return initial.promise;
         if (method === 'savePolicy') {
           const patch = (args[0] ?? {}) as Record<string, unknown>;
           savedPatches.push(patch);
-          const base = sampleDesktopContextStatus();
+          const base = sampleEnvironmentStatus();
           return { ...base, policy: { ...base.policy, ...patch } };
         }
         throw new Error(`unexpected method ${method}`);
       },
     });
 
-    const t = DESKTOP_CONTEXT_TEXT.zh;
-    const sensIn = root.querySelector<HTMLInputElement>(`input[placeholder="${t.sensPlaceholder}"]`)!;
-    const ruleIn = root.querySelector<HTMLInputElement>(`input[placeholder="${t.rulesPlaceholder}"]`)!;
-    const addBtns = [...root.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.textContent === t.sensAddBtn);
+    const t = ENVIRONMENT_TEXT.zh;
+    const rulesTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabRules)!;
+    rulesTab.click();
+
+    const sensIn = root.querySelector<HTMLInputElement>(`input[placeholder="${t.sensitivePlaceholder}"]`)!;
+    const ruleIn = root.querySelector<HTMLInputElement>(`input[placeholder="${t.rulePatternPlaceholder}"]`)!;
+    const addBtns = [...root.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.textContent === t.addBtn);
     expect(addBtns).toHaveLength(2);
     expect(addBtns[0]!.disabled).toBe(true);
     expect(addBtns[1]!.disabled).toBe(true);
 
+    // Clicks before initial status loads are ignored safely (lastStatus is null)
     sensIn.value = 'payroll';
     ruleIn.value = 'blender';
     addBtns[0]!.click();
     addBtns[1]!.click();
     expect(savedPatches).toHaveLength(0);
 
-    initial.resolve(sampleDesktopContextStatus());
+    initial.resolve(sampleEnvironmentStatus());
     await vi.waitFor(() => expect(addBtns[0]!.disabled).toBe(false));
     expect(addBtns[1]!.disabled).toBe(false);
 
@@ -1089,11 +1088,11 @@ describe('desktop-context-client', () => {
     ]);
   });
 
-  it('renders timeline, active watches, and invokes cancelWatch and clearWatches', async () => {
+  it('renders timeline, active watches, and invokes cancelWatch and clearWatches on the live tab', async () => {
     const calls: Array<{ method: string; args: unknown[] }> = [];
-    let current = sampleDesktopContextStatus();
+    let current = sampleEnvironmentStatus();
 
-    const { root } = mountPanel(desktopContextBundle.panels.context, {
+    const { root } = mountPanel(environmentBundle.panels.environment, {
       language: 'zh',
       invoke: async (method, args = []) => {
         calls.push({ method, args });
@@ -1113,20 +1112,30 @@ describe('desktop-context-client', () => {
       },
     });
 
-    const t = DESKTOP_CONTEXT_TEXT.zh;
+    const t = ENVIRONMENT_TEXT.zh;
+    const liveTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabLive)!;
+    liveTab.click();
+
     await vi.waitFor(() => expect(root.textContent).toContain('TypeScript Handbook'));
-    expect(root.textContent).toContain(t.originSelf);
-    expect(root.textContent).toContain(t.originUser);
+    expect(root.textContent).toContain(t.watchOriginSelf);
+    expect(root.textContent).toContain(t.watchOriginUser);
     expect(root.textContent).toContain('Check in when gaming starts');
 
-    const cancelBtns = [...root.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.textContent === t.watchCancelBtn);
+    const cancelBtns = [...root.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.textContent === t.cancelWatchBtn);
     expect(cancelBtns).toHaveLength(2);
     cancelBtns[0]!.click();
     await vi.waitFor(() => expect(calls.some((c) => c.method === 'cancelWatch' && c.args[0] === 'w_self')).toBe(true));
 
-    const clearBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.watchClearAllBtn)!;
+    const clearBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.clearWatchesBtn)!;
     clearBtn.click();
+    await vi.waitFor(() => {
+      const confirmBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
+        (b) => b.className.includes('primary') && b.textContent !== t.clearWatchesBtn && b.closest('.modal, [role="dialog"]'),
+      );
+      expect(confirmBtn).toBeDefined();
+      confirmBtn!.click();
+    });
     await vi.waitFor(() => expect(calls.some((c) => c.method === 'clearWatches')).toBe(true));
-    expect(root.textContent).toContain(t.activeWatchesEmpty);
+    expect(root.textContent).toContain(t.watchesEmpty);
   });
 });

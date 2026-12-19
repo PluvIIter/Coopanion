@@ -9,9 +9,9 @@
  * - Separate `user_requested` vs `self_initiated` origins for transparent UI control
  */
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, readFileSafe } from 'companion-runtime';
+import { SerializedJsonStore } from 'companion-runtime';
 import { parseBrowserTitle } from './browser.ts';
 import { isSensitiveWindow } from './policy.ts';
 import type {
@@ -90,52 +90,52 @@ function sanitizeMatch(kind: DesktopWatchKind, raw: DesktopWatchMatch): DesktopW
   return out;
 }
 
+interface PersistedWatchesFile {
+  version: 1;
+  watches: DesktopWatch[];
+}
+
 export class WatchManager {
-  private readonly filePath: string;
-  private readonly writer = new FileWriteQueue();
-  private watches: DesktopWatch[] = [];
-  private loadBlocked = false;
+  private readonly store: SerializedJsonStore<PersistedWatchesFile>;
+  private get watches(): DesktopWatch[] {
+    return this.store.get().watches;
+  }
+  private set watches(next: DesktopWatch[]) {
+    this.store.get().watches = next;
+  }
   private readonly dwellStartMs = new Map<string, number>();
   private readonly idleFired = new Set<string>();
   private lastGlobalSelfTriggerAt = 0;
-  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true });
-    this.filePath = join(dir, 'watches.json');
-    if (existsSync(this.filePath)) {
-      const read = readFileSafe(this.filePath);
-      if (read.readError) {
-        this.loadBlocked = true;
-        console.warn(`[companion-context] refused to overwrite ${this.filePath} because startup read failed`);
-      } else if (read.content !== null) {
-        try {
-          const parsed = JSON.parse(read.content) as { version?: number; watches?: DesktopWatch[] };
-          if (Array.isArray(parsed?.watches)) {
-            const now = Date.now();
-            this.watches = parsed.watches.filter((w) =>
-              w && typeof w.id === 'string' && VALID_KINDS.has(w.kind) && typeof w.expiresAt === 'number' && w.expiresAt > now
-              && Boolean(w.match) && typeof w.match === 'object' && !Array.isArray(w.match),
-            ).map((w) => ({
-              ...w,
-              cooldownSec: typeof w.cooldownSec === 'number' && Number.isFinite(w.cooldownSec) ? Math.max(5, Math.round(w.cooldownSec)) : 120,
-              triggeredCount: typeof w.triggeredCount === 'number' && Number.isFinite(w.triggeredCount) && w.triggeredCount >= 0 ? Math.round(w.triggeredCount) : 0,
-              lastTriggeredAt: typeof w.lastTriggeredAt === 'number' && Number.isFinite(w.lastTriggeredAt) ? w.lastTriggeredAt : null,
-            }));
-          } else {
-            this.loadBlocked = true;
-            console.warn(`[companion-context] refused to overwrite ${this.filePath} because top-level watches array is missing`);
-          }
-        } catch {
-          this.loadBlocked = true;
-          console.warn(`[companion-context] refused to overwrite ${this.filePath} because JSON parse failed`);
+    this.store = new SerializedJsonStore<PersistedWatchesFile>({
+      file: join(dir, 'watches.json'),
+      label: 'companion-context',
+      createDefault: () => ({ version: 1, watches: [] }),
+      parse: (raw) => {
+        const parsed = raw as { version?: number; watches?: DesktopWatch[] };
+        if (!Array.isArray(parsed?.watches)) {
+          return { ok: false, error: 'top-level watches array is missing' };
         }
-      }
-    }
+        const now = Date.now();
+        const watches = parsed.watches.filter((w) =>
+          w && typeof w.id === 'string' && VALID_KINDS.has(w.kind) && typeof w.expiresAt === 'number' && w.expiresAt > now
+          && Boolean(w.match) && typeof w.match === 'object' && !Array.isArray(w.match),
+        ).map((w) => ({
+          ...w,
+          cooldownSec: typeof w.cooldownSec === 'number' && Number.isFinite(w.cooldownSec) ? Math.max(5, Math.round(w.cooldownSec)) : 120,
+          triggeredCount: typeof w.triggeredCount === 'number' && Number.isFinite(w.triggeredCount) && w.triggeredCount >= 0 ? Math.round(w.triggeredCount) : 0,
+          lastTriggeredAt: typeof w.lastTriggeredAt === 'number' && Number.isFinite(w.lastTriggeredAt) ? w.lastTriggeredAt : null,
+        }));
+        return { ok: true, value: { version: 1, watches } };
+      },
+      serialize: (s) => `${JSON.stringify(s, null, 2)}\n`,
+    });
   }
 
   isLoadBlocked(): boolean {
-    return this.loadBlocked;
+    return this.store.isLoadBlocked();
   }
 
   /** Clears volatile dwell/idle tracking without removing persisted watches. */
@@ -145,38 +145,18 @@ export class WatchManager {
   }
 
   private assertWritable(): void {
-    if (this.loadBlocked) {
+    if (this.store.isLoadBlocked()) {
       throw new Error('事件订阅配置文件启动读取失败，已阻止覆盖以保护原有数据');
     }
   }
 
-  private runSerializedSave<T>(op: () => { result: T; rollback: () => void }): Promise<T> {
-    const run = this.saveChain.then(async () => {
-      this.assertWritable();
-      const mark = this.writer.markSeq();
-      const { result, rollback } = op();
-      try {
-        await this.writer.flushStrictSince(mark);
-        return result;
-      } catch (err) {
-        rollback();
-        const rbMark = this.writer.markSeq();
-        void this.writer.writeAtomic(this.filePath, `${JSON.stringify({ version: 1, watches: this.watches }, null, 2)}\n`).catch(() => {});
-        await this.writer.flushStrictSince(rbMark).catch(() => {});
-        throw err;
-      }
-    });
-    this.saveChain = run.then(() => undefined, () => undefined);
-    return run;
-  }
-
   saveCreateWatch(input: CreateWatchInput, policy: DesktopContextConfig, nowMs = Date.now()): Promise<DesktopWatch> {
-    return this.runSerializedSave(() => {
-      const created = this.createWatch(input, policy, nowMs);
+    return this.store.transact((state) => {
+      const created = this.createWatch(input, policy, nowMs, false);
       return {
         result: created,
         rollback: () => {
-          this.watches = this.watches.filter((w) => w.id !== created.id);
+          state.watches = state.watches.filter((w) => w.id !== created.id);
           this.dwellStartMs.delete(created.id);
           this.idleFired.delete(created.id);
         },
@@ -185,18 +165,18 @@ export class WatchManager {
   }
 
   saveCancelWatch(id: string): Promise<boolean> {
-    return this.runSerializedSave(() => {
-      const existing = this.watches.find((w) => w.id === id);
+    return this.store.transact((state) => {
+      const existing = state.watches.find((w) => w.id === id);
       const snapshot = existing ? { ...existing, match: { ...existing.match } } : null;
       const prevDwell = this.dwellStartMs.get(id);
       const hadIdle = this.idleFired.has(id);
-      const ok = this.cancelWatch(id);
+      const ok = this.cancelWatch(id, false);
       return {
         result: ok,
         rollback: () => {
           if (!snapshot) return;
-          if (!this.watches.some((w) => w.id === snapshot.id)) {
-            this.watches.push(snapshot);
+          if (!state.watches.some((w) => w.id === snapshot.id)) {
+            state.watches.push(snapshot);
             if (prevDwell !== undefined) this.dwellStartMs.set(snapshot.id, prevDwell);
             if (hadIdle) this.idleFired.add(snapshot.id);
           }
@@ -206,17 +186,17 @@ export class WatchManager {
   }
 
   saveClearAll(): Promise<number> {
-    return this.runSerializedSave(() => {
-      const cleared = this.watches.map((w) => ({ ...w, match: { ...w.match } }));
+    return this.store.transact((state) => {
+      const cleared = state.watches.map((w) => ({ ...w, match: { ...w.match } }));
       const prevDwell = new Map(this.dwellStartMs);
       const prevIdle = new Set(this.idleFired);
-      const count = this.clearAll();
+      const count = this.clearAll(false);
       return {
         result: count,
         rollback: () => {
           for (const w of cleared) {
-            if (!this.watches.some((cur) => cur.id === w.id)) {
-              this.watches.push(w);
+            if (!state.watches.some((cur) => cur.id === w.id)) {
+              state.watches.push(w);
               const d = prevDwell.get(w.id);
               if (d !== undefined) this.dwellStartMs.set(w.id, d);
               if (prevIdle.has(w.id)) this.idleFired.add(w.id);
@@ -228,8 +208,8 @@ export class WatchManager {
   }
 
   private persist(): void {
-    if (this.loadBlocked) return;
-    void this.writer.writeAtomic(this.filePath, `${JSON.stringify({ version: 1, watches: this.watches }, null, 2)}\n`).catch(() => {});
+    if (this.store.isLoadBlocked()) return;
+    void this.store.enqueueSave().catch(() => {});
   }
 
   pruneExpired(nowMs = Date.now()): number {
@@ -252,7 +232,7 @@ export class WatchManager {
     return this.watches.map((w) => ({ ...w, match: { ...w.match } }));
   }
 
-  createWatch(input: CreateWatchInput, policy: DesktopContextConfig, nowMs = Date.now()): DesktopWatch {
+  createWatch(input: CreateWatchInput, policy: DesktopContextConfig, nowMs = Date.now(), persist = true): DesktopWatch {
     this.assertWritable();
     if (!policy.enabled || !policy.watchesEnabled) {
       throw new Error('事件订阅功能已在设置中关闭');
@@ -295,28 +275,28 @@ export class WatchManager {
       lastTriggeredAt: null,
     };
     this.watches.push(watch);
-    this.persist();
+    if (persist) this.persist();
     return { ...watch, match: { ...watch.match } };
   }
 
-  cancelWatch(id: string): boolean {
+  cancelWatch(id: string, persist = true): boolean {
     this.assertWritable();
     const idx = this.watches.findIndex((w) => w.id === id);
     if (idx < 0) return false;
     this.watches.splice(idx, 1);
     this.dwellStartMs.delete(id);
     this.idleFired.delete(id);
-    this.persist();
+    if (persist) this.persist();
     return true;
   }
 
-  clearAll(): number {
+  clearAll(persist = true): number {
     this.assertWritable();
     const count = this.watches.length;
     this.watches = [];
     this.dwellStartMs.clear();
     this.idleFired.clear();
-    if (count > 0) this.persist();
+    if (persist && count > 0) this.persist();
     return count;
   }
 
@@ -329,6 +309,8 @@ export class WatchManager {
     prevIdleMs: number | null;
     sensorEvents: readonly DesktopSensorEvent[];
     policy: DesktopContextConfig;
+    /** Global Layer-0 privacy mode flag. */
+    privacyMode?: boolean;
     /** Explicit upstream sensitivity flag (set when `windowInfo` was already scrubbed by caller). */
     fgSensitive?: boolean;
     /** Optional delivery-gate predicate; returning false keeps the watch armed instead of consuming/deleting it. */
@@ -336,7 +318,7 @@ export class WatchManager {
   }): DesktopWatchTrigger[] {
     const { nowMs, windowInfo, scene, prevScene, idleMs, prevIdleMs, sensorEvents, policy, canTrigger } = input;
     this.pruneExpired(nowMs);
-    if (!policy.enabled || !policy.watchesEnabled || policy.privacyMode) {
+    if (!policy.enabled || !policy.watchesEnabled || input.privacyMode === true) {
       this.dwellStartMs.clear();
       this.idleFired.clear();
       return [];
@@ -460,10 +442,10 @@ export class WatchManager {
   }
 
   async flush(): Promise<void> {
-    await this.writer.flush();
+    await this.store.flush();
   }
 
   async flushStrict(): Promise<void> {
-    await this.writer.flushStrict();
+    await this.store.flushStrict();
   }
 }

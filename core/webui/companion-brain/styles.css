@@ -1,4 +1,16 @@
-/* Shared styles for `world:companion-brain`, `world:proactive`, and `world:coopanion` panels. */
+/* Shared styles for `world:memory`, `world:expression`, `world:environment`, `world:proactive`, and `world:coopanion` panels. */
+
+.companion-guardrails-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  margin-bottom: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
 
 .companion-card-list {
   display: flex;

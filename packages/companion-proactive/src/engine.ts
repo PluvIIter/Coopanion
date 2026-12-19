@@ -1,25 +1,28 @@
 /**
- * Multi-stage Proactive Companion Engine with strict ordered gates:
- * 0. Admission Gate: master switch, quiet hours, idle cooldown * exponential backoff, privacy boundary.
- * 1. Candidate Selection: startup greeting (angle rotation) / pinned commitments / break reminder / gentle check-in.
- * 2. Hard Gate 1 — User Directives (runs BEFORE any anti-repeat persistence or logging; drops silently on hit).
- * 3. Hard Gate 2 — 3-Layer Anti-Repeat (exact + BM25 + topic cooldown).
- * 4. Hard Gate 3 — Atomic Round Preemption (aborts immediately if user interacted during generation).
- * 5. Commit-on-Delivery Accounting (writes anti-repeat ledger & increments unanswered streak ONLY on success).
+ * Multi-stage Proactive Companion Engine (pure rhythm + scene/transition wake scheduler).
+ *
+ * Strictly decoupled from `world:memory` and `world:expression`:
+ * - Reads global privacy & quiet hours from Layer-0 `CompanionGuardrailsReader`.
+ * - Optionally consumes sanitized desktop environment signals from `world:environment`.
+ * - When woken, the main model already sees its full Memory prefix, and `world:expression`'s
+ *   `PersonaLifecycleHook.validateSpeech` enforces user directives uniformly across all autonomous speech.
+ * - Tracks 3-layer anti-repeat and commit-on-delivery accounting locally.
  */
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
-import { FileWriteQueue, readFileSafe, type AuxiliaryModelClient } from 'companion-runtime';
+import {
+  isWithinQuietHours,
+  SerializedJsonStore,
+  type AuxiliaryModelClient,
+  type CompanionGuardrailsReader,
+} from 'companion-runtime';
 import type { DesktopTransitionEvent } from 'companion-context';
-import type { ExpressionGuard } from 'companion-expression';
-import type { MemoryEngine } from 'companion-memory';
 import { AntiRepeatLedger } from './anti-repeat.ts';
 import {
   aiSceneCacheKey,
   classifyScene,
   classifyUnknownAppWithAi,
   FocusSignalBus,
-  sanitizeSceneRules,
   type ActivityScene,
   type ForegroundWindowInfo,
   type InputActivitySnapshot,
@@ -27,11 +30,11 @@ import {
   type SceneAssessment,
 } from './scene.ts';
 
+export { isWithinQuietHours };
+
 export interface ProactiveConfig {
   /** Master on/off toggle for proactive emotional outreach. */
   enabled: boolean;
-  /** Privacy mode: when true, NEVER reads foreground window / screen context (memory & promises still work). */
-  privacyMode: boolean;
   /** Base idle minutes before considering proactive outreach. */
   intervalMinutes: number;
   /** Add per-cycle cooldown jitter within `[naturalRhythmMinMultiplier, naturalRhythmMaxMultiplier]`. */
@@ -46,25 +49,17 @@ export interface ProactiveConfig {
   recoveryBufferMinSeconds: number;
   /** Maximum recovery buffer wait in seconds (0–600). */
   recoveryBufferMaxSeconds: number;
-  /** Quiet hours start (0-23, local time). */
-  quietStartHour: number;
-  /** Quiet hours end (0-23, local time). */
-  quietEndHour: number;
   /** Enable gentle startup greeting once per app launch. */
   startupGreeting: boolean;
   /** Enable gentle break reminder after continuous activity. */
   breakReminder: boolean;
   /** Minutes of continuous activity before suggesting a short break. */
   breakMinutes: number;
-  /** When true, indefinitely defer all proactive outreach when keyboard + mouse + gamepad are idle >= `afkMinutes`. */
-  afkDeferEnabled: boolean;
-  /** Idle threshold (minutes) before entering `away` (infinite deferral). */
-  afkMinutes: number;
   /** Enable 4-state scene awareness (distinguishing games/entertainment vs deep work vs casual vs away). */
   sceneAwareEnabled: boolean;
   /** Allow speaking during games/entertainment (including fullscreen games) with accelerated companion pacing. */
   gameCompanionEnabled: boolean;
-  /** Attach recent screen video/screenshot directly on game-companion outreach when `world:screen-vision` is active. */
+  /** Attach recent screen video/screenshot directly on game-companion outreach when `world:environment` vision is active. */
   attachVisual: boolean;
   /** Cooldown multiplier applied in `entertainment_game` mode (0.15–1.0). */
   gameCooldownMultiplier: number;
@@ -78,14 +73,11 @@ export interface ProactiveConfig {
   aiSceneClassifierEnabled: boolean;
   /** Allow desktop state transitions (focus ended, game ended, return from away, late night) to trigger natural check-ins. */
   transitionTriggersEnabled: boolean;
-  /** User-configured app/window classification rules (highest priority after AFK and plugin focus locks). */
-  sceneRules: SceneAppRule[];
 }
 
 export function defaultProactiveConfig(): ProactiveConfig {
   return {
     enabled: true,
-    privacyMode: false,
     intervalMinutes: 45,
     naturalRhythm: true,
     naturalRhythmMinMultiplier: 0.75,
@@ -93,13 +85,9 @@ export function defaultProactiveConfig(): ProactiveConfig {
     recoveryBufferEnabled: true,
     recoveryBufferMinSeconds: 30,
     recoveryBufferMaxSeconds: 150,
-    quietStartHour: 23,
-    quietEndHour: 8,
     startupGreeting: true,
     breakReminder: true,
     breakMinutes: 90,
-    afkDeferEnabled: true,
-    afkMinutes: 3,
     sceneAwareEnabled: true,
     gameCompanionEnabled: true,
     attachVisual: true,
@@ -109,7 +97,6 @@ export function defaultProactiveConfig(): ProactiveConfig {
     intensityWindowSeconds: 30,
     aiSceneClassifierEnabled: false,
     transitionTriggersEnabled: true,
-    sceneRules: [],
   };
 }
 
@@ -125,7 +112,6 @@ export type ProactiveReasonCode =
   | 'cooldown_active'
   | 'in_flight'
   | 'no_candidate'
-  | 'blocked_directive'
   | 'blocked_anti_repeat'
   | 'preempted_by_user'
   | 'delivery_failed';
@@ -167,12 +153,11 @@ export interface ProactiveOutcome {
   reasonCode: ProactiveReasonCode;
   text?: string;
   topicKey?: string;
-  directiveHitCount?: number;
   scene?: ActivityScene;
 }
 
 export interface ProactiveCandidate {
-  kind: 'startup_greeting' | 'pinned_followup' | 'break_reminder' | 'gentle_checkin' | 'game_companion' | 'desktop_transition';
+  kind: 'startup_greeting' | 'break_reminder' | 'gentle_checkin' | 'game_companion' | 'desktop_transition';
   topicKey: string;
   /** Topic cooldown used consistently by BOTH `selectCandidate` and Hard Gate 2 (`undefined` = ledger 12h default). */
   topicCooldownMs?: number;
@@ -193,19 +178,11 @@ export interface ProactiveDeliveryPayload {
 
 export interface ProactiveEngineDeps {
   dir: string;
-  /** Optional static memory engine (or use `getMemory` for dynamic World toggling). */
-  memory?: MemoryEngine | null;
-  /** Optional dynamic getter for `MemoryEngine` (returns null when memory World is disabled). */
-  getMemory?: () => MemoryEngine | null;
-  /** Optional static expression guard (or use `getExpression` for dynamic World toggling). */
-  expression?: ExpressionGuard | null;
-  /** Optional dynamic getter for `ExpressionGuard` (returns null when expression World is disabled). */
-  getExpression?: () => ExpressionGuard | null;
-  /** Optional global privacy mode reader; when supplied, overrides local `config.privacyMode`. */
-  isPrivacyMode?: () => boolean;
-  /** Optional SSOT AFK policy reader (overrides local `config.afkDeferEnabled` / `config.afkMinutes`). */
+  /** Layer-0 global privacy & quiet-hours guardrails reader (SSOT). */
+  guardrails?: CompanionGuardrailsReader;
+  /** Optional AFK policy reader from `world:environment` (when absent, AFK defer is disabled). */
   getAfkPolicy?: () => { afkDeferEnabled: boolean; afkMinutes: number };
-  /** Optional SSOT scene rules reader (overrides local `config.sceneRules`). */
+  /** Optional scene classification rules reader from `world:environment`. */
   getSceneRules?: () => SceneAppRule[];
   /** Optional debounced recent activity timeline text (called only when `!isPrivacyActive()`). */
   readTimelineSummary?: () => string | null;
@@ -218,7 +195,7 @@ export interface ProactiveEngineDeps {
   deliver: (payload: ProactiveDeliveryPayload) => Promise<DeliverResult> | DeliverResult;
   /** Optional pre-check before triggering (e.g. pet hidden, disconnected, or Core paused). */
   canDeliver?: () => boolean;
-  /** Optional desktop activity snapshot reader — called ONLY when `privacyMode === false`. */
+  /** Optional desktop activity snapshot reader — called ONLY when privacyMode is false. */
   readActivitySummary?: () => string | null;
   /** Optional structured foreground window sensor (respects `includeTitle = !privacyMode`). */
   readForegroundWindow?: (includeTitle: boolean) => ForegroundWindowInfo;
@@ -259,19 +236,14 @@ function clampFloat(val: unknown, min: number, max: number, fallback: number): n
   return Math.max(min, Math.min(max, Math.round(n * 100) / 100));
 }
 
-/** Checks whether local hour falls inside `[startHour, endHour)` (supports midnight wrap like 23..8). */
-export function isWithinQuietHours(hour: number, startHour: number, endHour: number): boolean {
-  if (startHour === endHour) return false;
-  if (startHour < endHour) return hour >= startHour && hour < endHour;
-  return hour >= startHour || hour < endHour;
-}
-
 export class ProactiveEngine {
-  private readonly cfgFile: string;
-  private readonly writer = new FileWriteQueue();
-  private configLoadBlocked = false;
-  private saveChain: Promise<void> = Promise.resolve();
-  private config: ProactiveConfig;
+  private readonly cfgStore: SerializedJsonStore<ProactiveConfig>;
+  private get config(): ProactiveConfig {
+    return this.cfgStore.get();
+  }
+  private set config(next: ProactiveConfig) {
+    this.cfgStore.set(next);
+  }
   readonly ledger: AntiRepeatLedger;
   readonly focusBus: FocusSignalBus;
   private readonly now: () => number;
@@ -295,7 +267,7 @@ export class ProactiveEngine {
   private inFlight = false;
   /** Backoff timestamp after empty/rejected attempts so a failing candidate never triggers a 60s LLM spin loop. */
   private nextAttemptAt = 0;
-  /** Per-topic cooldown after Hard Gate 1/2 rejection so a directive-blocked pin doesn't starve or burn tokens. */
+  /** Per-topic cooldown after anti-repeat rejection so a rejected topic doesn't starve or burn tokens. */
   private readonly rejectedUntilByTopic = new Map<string, number>();
   private pendingDelivery: { candidate: ProactiveCandidate; contextHint: string; queuedAt: number; confirmed?: boolean } | null = null;
 
@@ -303,8 +275,13 @@ export class ProactiveEngine {
     mkdirSync(deps.dir, { recursive: true });
     this.now = deps.now ?? Date.now;
     this.random = deps.random ?? Math.random;
-    this.cfgFile = join(deps.dir, 'proactive_config.json');
-    this.config = this.loadConfig();
+    this.cfgStore = new SerializedJsonStore<ProactiveConfig>({
+      file: join(deps.dir, 'proactive_config.json'),
+      label: 'companion-proactive',
+      createDefault: () => defaultProactiveConfig(),
+      parse: (raw) => this.sanitizeConfig(defaultProactiveConfig(), raw as Partial<ProactiveConfig>),
+      serialize: (cfg) => `${JSON.stringify(cfg, null, 2)}\n`,
+    });
     this.cycleJitterFactor = this.rollJitterFactor();
     this.ledger = new AntiRepeatLedger(deps.dir);
     this.focusBus = deps.focusBus ?? new FocusSignalBus();
@@ -319,7 +296,7 @@ export class ProactiveEngine {
 
   private sanitizeConfig(base: ProactiveConfig, patch?: Partial<ProactiveConfig>): ProactiveConfig {
     if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
-      return { ...base, sceneRules: base.sceneRules.map((r) => ({ ...r })) };
+      return { ...base };
     }
     const parsedRhythmMin = clampFloat(patch.naturalRhythmMinMultiplier, 0.3, 2.5, Number.NaN);
     const parsedRhythmMax = clampFloat(patch.naturalRhythmMaxMultiplier, 0.3, 2.5, Number.NaN);
@@ -348,12 +325,10 @@ export class ProactiveEngine {
     return {
       ...base,
       ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
-      ...(typeof patch.privacyMode === 'boolean' ? { privacyMode: patch.privacyMode } : {}),
       ...(typeof patch.naturalRhythm === 'boolean' ? { naturalRhythm: patch.naturalRhythm } : {}),
       ...(typeof patch.recoveryBufferEnabled === 'boolean' ? { recoveryBufferEnabled: patch.recoveryBufferEnabled } : {}),
       ...(typeof patch.startupGreeting === 'boolean' ? { startupGreeting: patch.startupGreeting } : {}),
       ...(typeof patch.breakReminder === 'boolean' ? { breakReminder: patch.breakReminder } : {}),
-      ...(typeof patch.afkDeferEnabled === 'boolean' ? { afkDeferEnabled: patch.afkDeferEnabled } : {}),
       ...(typeof patch.sceneAwareEnabled === 'boolean' ? { sceneAwareEnabled: patch.sceneAwareEnabled } : {}),
       ...(typeof patch.gameCompanionEnabled === 'boolean' ? { gameCompanionEnabled: patch.gameCompanionEnabled } : {}),
       ...(typeof patch.attachVisual === 'boolean' ? { attachVisual: patch.attachVisual } : {}),
@@ -366,44 +341,18 @@ export class ProactiveEngine {
       recoveryBufferMinSeconds: recMin,
       recoveryBufferMaxSeconds: recMax,
       breakMinutes: clampInt(patch.breakMinutes, 20, 360, base.breakMinutes),
-      quietStartHour: clampInt(patch.quietStartHour, 0, 23, base.quietStartHour),
-      quietEndHour: clampInt(patch.quietEndHour, 0, 23, base.quietEndHour),
-      afkMinutes: clampInt(patch.afkMinutes, 1, 60, base.afkMinutes),
       gameCooldownMultiplier: clampFloat(patch.gameCooldownMultiplier, 0.15, 1, base.gameCooldownMultiplier),
       gameMinIntervalMinutes: clampInt(patch.gameMinIntervalMinutes, 2, 60, base.gameMinIntervalMinutes),
       intensityWindowSeconds: clampInt(patch.intensityWindowSeconds, 10, 120, base.intensityWindowSeconds),
-      sceneRules: patch.sceneRules !== undefined ? sanitizeSceneRules(patch.sceneRules) : base.sceneRules.map((r) => ({ ...r })),
     };
-  }
-
-  private loadConfig(): ProactiveConfig {
-    const def = defaultProactiveConfig();
-    try {
-      const res = readFileSafe(this.cfgFile);
-      if (res.readError) {
-        this.configLoadBlocked = true;
-        console.error('[companion-proactive] startup read error for proactive_config.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
-        return def;
-      }
-      if (!res.exists || res.content === null) return def;
-      const parsed = JSON.parse(res.content) as Partial<ProactiveConfig>;
-      return this.sanitizeConfig(def, parsed);
-    } catch (err) {
-      this.configLoadBlocked = true;
-      console.error('[companion-proactive] failed to parse proactive_config.json; blocking overwrite:', err instanceof Error ? err.message : String(err));
-      return def;
-    }
   }
 
   isConfigLoadBlocked(): boolean {
-    return this.configLoadBlocked;
+    return this.cfgStore.isLoadBlocked();
   }
 
   getConfig(): ProactiveConfig {
-    return {
-      ...this.config,
-      sceneRules: this.config.sceneRules.map((r) => ({ ...r })),
-    };
+    return { ...this.config };
   }
 
   private rollJitterFactor(cfg: ProactiveConfig = this.config): number {
@@ -423,15 +372,15 @@ export class ProactiveEngine {
   }
 
   updateConfig(patch: Partial<ProactiveConfig>): ProactiveConfig {
-    const prev = this.config;
-    const next = this.sanitizeConfig(this.config, patch);
-    if (this.configLoadBlocked) {
+    if (this.cfgStore.isLoadBlocked()) {
       console.error('[companion-proactive] refused to overwrite proactive_config.json because startup read failed');
       return this.getConfig();
     }
-    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
+    const prev = { ...this.config };
+    const next = this.sanitizeConfig(this.config, patch);
     this.config = next;
     this.applyConfigSideEffects(prev, next);
+    void this.cfgStore.enqueueSave(next).catch(() => {});
     return this.getConfig();
   }
 
@@ -452,45 +401,35 @@ export class ProactiveEngine {
     }
   }
 
-  /** Serialized, rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
+  /** Serialized, targeted rollback-safe persistence for RPC saves. */
   saveConfig(patch: Partial<ProactiveConfig>): Promise<ProactiveConfig> {
-    const run = this.saveChain.then(async () => {
-      if (this.configLoadBlocked) {
-        throw new Error('主动陪伴配置文件启动读取失败，已阻止覆盖以保护原有数据');
-      }
-      const prev = this.config;
+    return this.cfgStore.transact((cur) => {
+      const prev = { ...cur };
       const prevRecoveryHoldUntil = this.recoveryHoldUntil;
       const prevJitterFactor = this.cycleJitterFactor;
-      const next = this.sanitizeConfig(this.config, patch);
-      const mark = this.writer.markSeq();
-      this.config = next;
+      const next = this.sanitizeConfig(cur, patch);
+      Object.assign(cur, next);
       this.applyConfigSideEffects(prev, next);
-      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
-      try {
-        await this.writer.flushStrictSince(mark);
-        return this.getConfig();
-      } catch (err) {
-        this.config = prev;
-        this.recoveryHoldUntil = prevRecoveryHoldUntil;
-        this.cycleJitterFactor = prevJitterFactor;
-        const rbMark = this.writer.markSeq();
-        void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
-        await this.writer.flushStrictSince(rbMark).catch(() => {});
-        throw err;
-      }
+      return {
+        result: { ...cur },
+        snapshot: (live) => ({ ...live }),
+        rollback: () => {
+          this.config = prev;
+          this.recoveryHoldUntil = prevRecoveryHoldUntil;
+          this.cycleJitterFactor = prevJitterFactor;
+        },
+      };
     });
-    this.saveChain = run.then(() => undefined, () => undefined);
-    return run;
   }
 
   /** Flushes pending async config & ledger writes to disk (non-throwing, for shutdown). */
   async flush(): Promise<void> {
-    await Promise.all([this.writer.flush(), this.ledger.flush()]);
+    await Promise.all([this.cfgStore.flush(), this.ledger.flush()]);
   }
 
   /** Flushes pending disk writes and rejects if any write failed (for explicit user config saves). */
   async flushStrict(): Promise<void> {
-    await Promise.all([this.writer.flushStrict(), this.ledger.flushStrict()]);
+    await Promise.all([this.cfgStore.flushStrict(), this.ledger.flushStrict()]);
   }
 
   /** Subscribes to FocusSignalBus events idempotently (called on World start). */
@@ -511,40 +450,27 @@ export class ProactiveEngine {
     this.unsubFocusBus = null;
   }
 
-  private currentMemory(): MemoryEngine | null {
-    return this.deps.getMemory ? this.deps.getMemory() : (this.deps.memory ?? null);
-  }
-
-  private currentExpression(): ExpressionGuard | null {
-    return this.deps.getExpression ? this.deps.getExpression() : (this.deps.expression ?? null);
-  }
-
   private isPrivacyActive(): boolean {
-    return this.deps.isPrivacyMode ? this.deps.isPrivacyMode() : this.config.privacyMode;
+    return this.deps.guardrails?.isPrivacyMode() === true;
+  }
+
+  private isQuietHoursNow(nowMs: number): boolean {
+    return this.deps.guardrails ? this.deps.guardrails.isQuietHours(new Date(nowMs).getHours()) : false;
   }
 
   private effectiveAfkPolicy(): { afkDeferEnabled: boolean; afkMinutes: number } {
     return this.deps.getAfkPolicy
       ? this.deps.getAfkPolicy()
-      : { afkDeferEnabled: this.config.afkDeferEnabled, afkMinutes: this.config.afkMinutes };
+      : { afkDeferEnabled: false, afkMinutes: 10 };
   }
 
   private effectiveSceneRules(): SceneAppRule[] {
-    return this.deps.getSceneRules ? this.deps.getSceneRules() : this.config.sceneRules;
+    return this.deps.getSceneRules ? this.deps.getSceneRules() : [];
   }
 
-  /** Validates final speech text before display on a proactive turn (enforces user directives + 3-layer anti-repeat). */
-  validateOutboundSpeech(text: string): { ok: true } | { ok: false; reason: 'blocked_directive' | 'blocked_anti_repeat' } {
+  /** Validates final speech text before display on a proactive turn (enforces 3-layer anti-repeat). */
+  validateOutboundSpeech(text: string): { ok: true } | { ok: false; reason: 'blocked_anti_repeat' } {
     const nowMs = this.now();
-    const expr = this.currentExpression();
-    if (expr && expr.checkProactiveDirectives(text, nowMs).blocked) {
-      const topicKey = this.pendingDelivery?.candidate.topicKey;
-      if (topicKey) {
-        this.pruneRejectedTopics(nowMs);
-        this.rejectedUntilByTopic.set(topicKey, nowMs + 2 * 3600_000);
-      }
-      return { ok: false, reason: 'blocked_directive' };
-    }
     const topicKey = this.pendingDelivery?.candidate.topicKey ?? '';
     if (!this.ledger.check(text, topicKey, nowMs, 0).allowed) {
       return { ok: false, reason: 'blocked_anti_repeat' };
@@ -733,7 +659,7 @@ export class ProactiveEngine {
     if (this.effectiveAfkPolicy().afkDeferEnabled && scene.scene === 'away') {
       return { ...base, kind: 'away', remainingMs: 0 };
     }
-    if (isWithinQuietHours(new Date(nowMs).getHours(), this.config.quietStartHour, this.config.quietEndHour)) {
+    if (this.isQuietHoursNow(nowMs)) {
       return { ...base, kind: 'quiet_hours', remainingMs: 0 };
     }
     if (this.deps.canDeliver && !this.deps.canDeliver()) {
@@ -909,30 +835,7 @@ export class ProactiveEngine {
       }
     }
 
-    // 2. Live Pinned Commitments / Upcoming Plans (honors explicit YYYY-MM-DD date in text if present, else expiresAt)
-    const mem = this.currentMemory();
-    const livePinned = mem ? mem.store.getLivePinned(nowMs) : [];
-    const soonPin = livePinned.find((p) => {
-      const pinKey = `pin:${p.id}`;
-      if (this.isTopicRejected(pinKey, nowMs, force)) return false;
-      const explicitDate = p.text.match(/\b(20\d{2}-\d{2}-\d{2})\b/)?.[1];
-      let targetMs = Date.parse(p.expiresAt);
-      if (explicitDate) {
-        const parsedDay = Date.parse(`${explicitDate}T12:00:00`);
-        if (Number.isFinite(parsedDay)) targetMs = parsedDay;
-      }
-      const rem = targetMs - nowMs;
-      return rem >= -12 * 3600_000 && rem <= 48 * 3600_000 && !this.ledger.isTopicOnCooldown(pinKey, undefined, nowMs);
-    });
-    if (soonPin) {
-      return {
-        kind: 'pinned_followup',
-        topicKey: `pin:${soonPin.id}`,
-        contextHint: `常驻记忆中有一条临近事项/承诺（${soonPin.category}）：${soonPin.text}。顺口关心一下进展或轻声提醒。`,
-      };
-    }
-
-    // 3. Gentle Break Reminder (stable topicKey with 3h cooldown — passed identically to Hard Gate 2!)
+    // 2. Gentle Break Reminder (stable topicKey with 3h cooldown — passed identically to Hard Gate 2!)
     const continuousMin = (nowMs - this.sessionStartAt) / 60_000;
     const breakCooldownMs = 3 * 3600_000;
     if (this.config.breakReminder && continuousMin >= this.config.breakMinutes) {
@@ -981,12 +884,12 @@ export class ProactiveEngine {
       }
     }
 
-    // 4. Gentle Check-in (reads activity summary & recent timeline ONLY when privacyMode === false; stable key with 2h cooldown unless forced)
+    // 4. Gentle Check-in (reads activity summary & recent timeline ONLY when privacyMode === false; falls back to a light generic check-in so the main model decides using its own system prefix)
     const checkinCooldown = force ? 0 : 2 * 3600_000;
     const privacy = this.isPrivacyActive();
     const activity = privacy ? null : (this.deps.readActivitySummary?.() ?? null);
     const timeline = privacy ? null : (this.deps.readTimelineSummary?.() ?? null);
-    if ((activity || timeline || force) && !this.isTopicRejected('checkin:gentle', nowMs, force) && !this.ledger.isTopicOnCooldown('checkin:gentle', checkinCooldown, nowMs)) {
+    if (!this.isTopicRejected('checkin:gentle', nowMs, force) && !this.ledger.isTopicOnCooldown('checkin:gentle', checkinCooldown, nowMs)) {
       const ctxParts: string[] = [];
       if (activity) ctxParts.push(`对方此刻桌面活动简述：${activity}`);
       if (timeline) ctxParts.push(`近期轨迹：\n${timeline}`);
@@ -996,18 +899,7 @@ export class ProactiveEngine {
         topicCooldownMs: checkinCooldown,
         contextHint: ctxParts.length > 0
           ? `${ctxParts.join('\n')}。轻轻搭一句自然的话，不打扰也不要查户口。`
-          : '空闲时间轻轻问候一句或找个轻松简短的小话题。',
-      };
-    }
-
-    // Fallback check-in using durable persona/reflections even in privacy mode (read-only so lastRenderedIds is untouched)
-    const rendered = mem ? mem.renderPrefixReadOnly(nowMs) : '';
-    if (rendered && !this.isTopicRejected('checkin:gentle', nowMs, force) && !this.ledger.isTopicOnCooldown('checkin:gentle', checkinCooldown, nowMs)) {
-      return {
-        kind: 'gentle_checkin',
-        topicKey: 'checkin:gentle',
-        topicCooldownMs: checkinCooldown,
-        contextHint: '在空闲时基于你们过往的默契轻轻聊一句（一两句即可，不要说教）。',
+          : '空闲时间可以结合你已知的记忆轻轻问候一句，或找个轻松简短的小话题；若此刻不适合开口就调用 end_turn 保持安静。',
       };
     }
     return null;
@@ -1021,22 +913,7 @@ export class ProactiveEngine {
   ): Promise<ProactiveOutcome> {
     this.inFlight = true;
     try {
-      // HARD GATE 1 (pre-wake): Drop candidate topics whose own cue already hits a user directive before waking the main model
-      const expr = this.currentExpression();
-      const cueCheck = expr
-        ? expr.checkProactiveDirectives(candidate.contextHint, this.now())
-        : { blocked: false, hitCount: 0 };
-      if (cueCheck.blocked) {
-        if (!force) {
-          const t = this.now();
-          this.pruneRejectedTopics(t);
-          this.rejectedUntilByTopic.set(candidate.topicKey, t + 2 * 3600_000);
-          this.nextAttemptAt = t + 10 * 60_000;
-        }
-        return { ok: false, reasonCode: 'blocked_directive', directiveHitCount: cueCheck.hitCount, topicKey: candidate.topicKey, scene: scene.scene };
-      }
-
-      // HARD GATE 2 (pre-wake): Enforce candidate topic cooldown consistently before waking the main model
+      // Pre-wake topic cooldown gate (user directives are enforced uniformly by `world:expression` on `autonomous` turns).
       const topicCooldown = force ? 0 : (candidate.topicCooldownMs ?? 12 * 3600_000);
       if (this.ledger.isTopicOnCooldown(candidate.topicKey, topicCooldown, this.now())) {
         if (!force) {
@@ -1140,7 +1017,7 @@ export class ProactiveEngine {
     if (afk.afkDeferEnabled && scene.scene === 'away') {
       return { ok: false, reasonCode: 'user_away', scene: 'away' };
     }
-    if (isWithinQuietHours(new Date(nowMs).getHours(), this.config.quietStartHour, this.config.quietEndHour)) {
+    if (this.isQuietHoursNow(nowMs)) {
       return { ok: false, reasonCode: 'quiet_hours', scene: scene.scene };
     }
     if (this.deps.canDeliver && !this.deps.canDeliver()) {
@@ -1243,8 +1120,7 @@ export class ProactiveEngine {
       }
 
       // 0b. Quiet hours gate BEFORE any optional AI scene classifier LLM call
-      const hour = new Date(nowMs).getHours();
-      if (isWithinQuietHours(hour, this.config.quietStartHour, this.config.quietEndHour)) {
+      if (this.isQuietHoursNow(nowMs)) {
         return { ok: false, reasonCode: 'quiet_hours', scene: scene.scene };
       }
 
@@ -1325,7 +1201,7 @@ export class ProactiveEngine {
           this.suppressedByScene = true;
           return { ok: false, reasonCode: 'user_away', scene: 'away' };
         }
-        if (isWithinQuietHours(new Date(nowMs).getHours(), this.config.quietStartHour, this.config.quietEndHour)) {
+        if (this.isQuietHoursNow(nowMs)) {
           return { ok: false, reasonCode: 'quiet_hours', scene: scene.scene };
         }
         if (this.deps.canDeliver && !this.deps.canDeliver()) {

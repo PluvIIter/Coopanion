@@ -1,5 +1,5 @@
 /**
- * `memory` panel of `world:companion-brain`: Memory Workshop (4-Layer Memory)
+ * `memory` panel of `world:memory`: Memory Workshop (4-Layer Memory)
  * and Workspace Git Snapshots drawer.
  */
 import type { MemoryWorkshopSnapshot, PinnedCategory, PinnedLifetimeDays } from 'companion-memory';

@@ -70,11 +70,30 @@ import { followPetLook, refreshFigureSchemes } from './console-theme.ts';
 import { askForKey, guideDone, runGuide, type GuideDeps } from './guide.ts';
 import { NOTICE_ID, noticeDefinition, type NoticeWorld } from './notice.ts';
 import {
-  COMPANION_BRAIN_ID,
-  companionBrainDefinition,
+  ENVIRONMENT_WORLD_ID,
+  environmentWorldDefinition,
+  type EnvironmentWorld,
+} from './plugins/environment-world.ts';
+import {
+  EXPRESSION_WORLD_ID,
+  expressionWorldDefinition,
   wrapResponseClientForSlop,
-  type CompanionBrainWorld,
-} from './companion-world.ts';
+  type ExpressionWorld,
+} from './plugins/expression-world.ts';
+import {
+  MEMORY_WORLD_ID,
+  memoryWorldDefinition,
+  type MemoryWorld,
+} from './plugins/memory-world.ts';
+import {
+  CompanionGuardrails,
+  DEFAULT_PRIVACY_MODE,
+  DEFAULT_QUIET_END_HOUR,
+  DEFAULT_QUIET_START_HOUR,
+  PRIVACY_MODE_KEY,
+  QUIET_END_HOUR_KEY,
+  QUIET_START_HOUR_KEY,
+} from './guardrails.ts';
 import { coreText } from './i18n/index.ts';
 import { petToolDescriber } from './pet-status.ts';
 import { appLanguage, modelLanguage, replyLanguage } from './language.ts';
@@ -95,16 +114,13 @@ import {
   type TierName,
 } from 'companion-runtime';
 import { DesktopContextEngine, FocusSignalBus, type DesktopContextConfig, type SceneAppRule } from 'companion-context';
-import { isWithinQuietHours } from 'companion-proactive';
 import { lookupSystemProxy, setManualProxy } from './system-proxy.ts';
 import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
 import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
 import { createElectronTtsTransport, TtsEngine } from './tts-engine.ts';
 import { POMODORO_WORLD_ID, pomodoroWorldDefinition } from 'cortico-world-pomodoro';
-import { DESKTOP_CONTEXT_WORLD_ID, desktopContextWorldDefinition, type DesktopContextWorld } from './plugins/desktop-context-world.ts';
 import { PROACTIVE_WORLD_ID, proactiveWorldDefinition, type ProactiveWorld } from './plugins/proactive-world.ts';
-import { SCREEN_VISION_WORLD_ID, screenVisionWorldDefinition, type ScreenVisionWorld } from './plugins/screen-vision-world.ts';
 import { TTS_WORLD_ID, ttsWorldDefinition } from './plugins/tts-world.ts';
 import { WebdavSyncEngine } from './webdav-sync.ts';
 import { WEBDAV_SYNC_WORLD_ID, webdavSyncWorldDefinition, type WebdavSyncWorld } from './plugins/webdav-sync-world.ts';
@@ -229,7 +245,7 @@ function createPrimaryLlmInvoker(getCore: () => Core<CoreConfig> | null): Primar
         c.usageLog.append({
           ts: new Date().toISOString(),
           sessionId: 'companion-aux',
-          role: 'worlds.companion-brain',
+          role: 'companion-aux',
           label: `辅助模型 (${req.tier})`,
           model: resolvedModel,
           promptTokens: m.input ?? 0,
@@ -288,10 +304,13 @@ const LANGUAGE_OPTIONS = 'coopanion.language';
 interface CompanionAppConfig {
   proxyUrl?: string;
   contextRing?: boolean;
+  privacyMode?: boolean;
+  quietStartHour?: number;
+  quietEndHour?: number;
 }
 
 /**
- * Coopanion's own settings: the app language, manual proxy override, the context ring and the round caps.
+ * Coopanion's own settings: the app language, manual proxy override, global guardrails, context ring and round caps.
  */
 function companionGroup(language: Language): ConfigGroup {
   const s = coreText(language).settings;
@@ -309,6 +328,9 @@ function companionGroup(language: Language): ConfigGroup {
           description: s.proxyUrl.description,
           'x-hot': true,
         },
+        [PRIVACY_MODE_KEY]: { type: 'boolean', title: s.privacyMode.title, description: s.privacyMode.description, 'x-hot': true },
+        [QUIET_START_HOUR_KEY]: { type: 'integer', title: s.quietStartHour.title, description: s.quietStartHour.description, minimum: 0, maximum: 23, 'x-hot': true },
+        [QUIET_END_HOUR_KEY]: { type: 'integer', title: s.quietEndHour.title, description: s.quietEndHour.description, minimum: 0, maximum: 23, 'x-hot': true },
         [CONTEXT_RING_KEY]: { type: 'boolean', title: s.contextRing.title, description: s.contextRing.description, 'x-hot': true },
         // Cormini copies `rounds` when the bot is built, so a change applies from the next start
         'rounds.soft': { type: 'integer', title: s.roundsSoft.title, minimum: 1, 'x-suffix': s.roundsSoft.suffix, 'x-hot': false, description: s.roundsSoft.description },
@@ -478,10 +500,10 @@ export async function main(): Promise<void> {
   let guide: GuideDeps | null = null;
   let config: CoreConfig | null = null;
   let notice: NoticeWorld | null = null;
-  let brain: CompanionBrainWorld | null = null;
-  let desktopContextWorld: DesktopContextWorld | null = null;
+  let environmentWorld: EnvironmentWorld | null = null;
+  let expressionWorld: ExpressionWorld | null = null;
+  let memoryWorld: MemoryWorld | null = null;
   let proactiveWorld: ProactiveWorld | null = null;
-  let visionWorld: ScreenVisionWorld | null = null;
   let webdavWorld: WebdavSyncWorld | null = null;
   let requestRestartFn: (() => boolean) | null = null;
   let coo: CoopanionPersona | null = null;
@@ -512,7 +534,7 @@ export async function main(): Promise<void> {
         core.usageLog.append({
           ts: new Date().toISOString(),
           sessionId: 'companion-aux',
-          role: 'worlds.companion-brain',
+          role: 'companion-aux',
           label: `辅助模型 (${u.tier})`,
           model: u.model,
           promptTokens: u.promptTokens,
@@ -542,6 +564,7 @@ export async function main(): Promise<void> {
       return auxClient.testConnectivity(tier as TierName, { draft: draftObj });
     },
   };
+  const guardrails = new CompanionGuardrails();
   const desktopSensors = createDesktopSensors();
   const focusBus = new FocusSignalBus();
   const contextDir = join(deployDir, 'context');
@@ -552,19 +575,16 @@ export async function main(): Promise<void> {
       const rawCfg = JSON.parse(readFileSync(join(deployDir, 'config.json'), 'utf8')) as { companion?: Record<string, unknown> };
       const comp = rawCfg.companion;
       if (comp && typeof comp === 'object') {
-        if (typeof comp.privacyMode === 'boolean') seed.privacyMode = comp.privacyMode;
         if (typeof comp.foregroundContext === 'boolean') seed.foregroundInjection = comp.foregroundContext;
         if (typeof comp.touchAttachVisual === 'boolean') seed.touchAttachVisual = comp.touchAttachVisual;
       }
     } catch { /* missing or unreadable config.json */ }
     try {
       const rawPro = JSON.parse(readFileSync(join(deployDir, 'proactive', 'proactive_config.json'), 'utf8')) as {
-        privacyMode?: unknown;
         afkDeferEnabled?: unknown;
         afkMinutes?: unknown;
         sceneRules?: unknown;
       };
-      if (seed.privacyMode === undefined && typeof rawPro.privacyMode === 'boolean') seed.privacyMode = rawPro.privacyMode;
       if (typeof rawPro.afkDeferEnabled === 'boolean') seed.afkDeferEnabled = rawPro.afkDeferEnabled;
       if (typeof rawPro.afkMinutes === 'number' && Number.isFinite(rawPro.afkMinutes)) seed.afkMinutes = rawPro.afkMinutes;
       if (Array.isArray(rawPro.sceneRules)) seed.sceneRules = rawPro.sceneRules as SceneAppRule[];
@@ -592,6 +612,7 @@ export async function main(): Promise<void> {
     dir: contextDir,
     sensors: desktopSensors,
     focusBus,
+    isPrivacyMode: () => guardrails.isPrivacyMode(),
     ...(existsSync(join(contextDir, 'context_config.json')) ? {} : { legacySeed: legacyContext.seed }),
   });
   const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport(), {
@@ -668,85 +689,75 @@ export async function main(): Promise<void> {
     } | undefined;
     return voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true));
   };
-  const isGlobalPrivacy = (): boolean => desktopContextEngine.policy.getConfig().privacyMode;
+  const isEnvVisible = () => Boolean(environmentWorld?.isRunning && (!core || core.isWorldVisible(ENVIRONMENT_WORLD_ID)));
+  guardrails.onChange(() => {
+    environmentWorld?.onGuardrailsChanged();
+  });
   desktopContextEngine.policy.onChange(() => {
-    visionWorld?.syncRecorder();
+    environmentWorld?.syncRecorder();
   });
   desktopContextEngine.onTransition((ev) => {
-    if (proactiveWorld?.isRunning && (!core || core.isWorldVisible(PROACTIVE_WORLD_ID))) {
+    if (isEnvVisible() && proactiveWorld?.isRunning && (!core || core.isWorldVisible(PROACTIVE_WORLD_ID))) {
       proactiveWorld.onDesktopTransition(ev);
     }
   });
 
-  const COMPANION_BRAIN = companionBrainDefinition({
+  const ENVIRONMENT = environmentWorldDefinition({
+    engine: desktopContextEngine,
+    vision: screenVision,
+    sensors: desktopSensors,
+    guardrails,
+    isVoiceActive,
+    canDeliverWatch: () => {
+      const petSt = (pet as DesktopPetWorld | null)?.petState();
+      return !(bus?.isPaused() ?? true)
+        && (core ? core.isWorldVisible(ENVIRONMENT_WORLD_ID) : true)
+        && petSt?.connected === true
+        && petSt?.onDesktop === true;
+    },
+    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    language,
+    onActiveChange: (world) => { environmentWorld = world; },
+  });
+  const EXPRESSION = expressionWorldDefinition({
     deployDir,
     getWorkspaceDir: () => resolvedMemoryDir,
     client: auxClient,
     getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
+    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    language,
+    onActiveChange: (world) => { expressionWorld = world; },
+  });
+  const MEMORY = memoryWorldDefinition({
+    deployDir,
+    getWorkspaceDir: () => resolvedMemoryDir,
+    client: auxClient,
+    getHabitDigest: (nowMs) => (
+      environmentWorld?.isRunning && (!core || core.isWorldVisible(ENVIRONMENT_WORLD_ID))
+        ? environmentWorld.readDailyHabitDigest(nowMs)
+        : null
+    ),
     onSnapshotWritten: (msg) => coo?.commitProjection(msg),
     listGitSnapshots: () => coo?.listGitSnapshots(30) ?? Promise.resolve({ available: false, commits: [], tags: [] }),
     rollbackGitSnapshot: (rev) => coo?.rollbackGitSnapshot(rev) ?? Promise.resolve({ ok: false, error: '工作区尚未初始化' }),
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     language,
-    onActiveChange: (world) => { brain = world; },
-  });
-  const DESKTOP_CONTEXT = desktopContextWorldDefinition({
-    engine: desktopContextEngine,
-    getMemory: () => (brain && (!core || core.isWorldVisible(COMPANION_BRAIN_ID)) ? brain.memory : null),
-    isQuietHours: () => {
-      const pc = proactiveWorld?.proactive.getConfig();
-      if (!pc) return false;
-      return isWithinQuietHours(new Date().getHours(), pc.quietStartHour, pc.quietEndHour);
-    },
-    isVoiceActive,
-    canDeliverWatch: () => {
-      const petSt = (pet as DesktopPetWorld | null)?.petState();
-      return !(bus?.isPaused() ?? true)
-        && (core ? core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID) : true)
-        && petSt?.connected === true
-        && petSt?.onDesktop === true;
-    },
-    isScreenshotAvailable: () => Boolean(visionWorld && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID)) && visionWorld.isScreenshotAvailable()),
-    captureScreenshot: async (captionPrefix) => (
-      visionWorld && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID))
-        ? visionWorld.captureDirectScreenshot(captionPrefix)
-        : null
-    ),
-    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
-    language,
-    onActiveChange: (world) => { desktopContextWorld = world; },
+    onActiveChange: (world) => { memoryWorld = world; },
   });
   const PROACTIVE = proactiveWorldDefinition({
     deployDir,
     client: auxClient,
-    getMemory: () => (brain && (!core || core.isWorldVisible(COMPANION_BRAIN_ID)) ? brain.memory : null),
-    getExpression: () => (brain && (!core || core.isWorldVisible(COMPANION_BRAIN_ID)) ? brain.expression : null),
-    isPrivacyMode: isGlobalPrivacy,
-    getAfkPolicy: () => {
-      const p = desktopContextEngine.policy.getConfig();
-      return { afkDeferEnabled: p.afkDeferEnabled, afkMinutes: p.afkMinutes };
-    },
-    getSceneRules: () => desktopContextEngine.policy.getConfig().sceneRules,
-    readTimelineSummary: () => {
-      if (!desktopContextWorld?.isRunning) return null;
-      const p = desktopContextEngine.policy.getConfig();
-      if (!p.enabled || p.privacyMode || !p.trackWindows) return null;
-      return desktopContextEngine.timeline.formatRecentTimeline({
-        windowMinutes: p.timelineWindowMinutes,
-        maxEntries: Math.min(8, p.maxTimelineEntries),
-        sensitivePatterns: p.sensitivePatterns,
-        trackBrowserTitles: p.trackBrowserTitles,
-      });
-    },
-    canDeliverProactive: () => {
-      const petSt = (pet as DesktopPetWorld | null)?.petState();
-      return !(bus?.isPaused() ?? true)
-        && (core ? core.isWorldVisible(PROACTIVE_WORLD_ID) : true)
-        && petSt?.connected === true
-        && petSt?.onDesktop === true;
-    },
-    readActivitySummary: () => desktopContextEngine.readSanitizedActivitySummary(),
-    readForegroundWindow: (includeTitle) => desktopContextEngine.readSanitizedForegroundWindow(includeTitle),
+    guardrails,
+    isEnvironmentAvailable: isEnvVisible,
+    getAfkPolicy: () => (isEnvVisible() ? environmentWorld!.service.getAfkPolicy() : { afkDeferEnabled: false, afkMinutes: 10 }),
+    getSceneRules: () => (isEnvVisible() ? environmentWorld!.service.getSceneRules() : []),
+    readTimelineSummary: () => (isEnvVisible() ? environmentWorld!.service.readSanitizedTimelineSummary(8) : null),
+    readActivitySummary: () => (isEnvVisible() ? environmentWorld!.service.readSanitizedActivitySummary() : null),
+    readForegroundWindow: (includeTitle) => (
+      isEnvVisible()
+        ? environmentWorld!.service.readSanitizedForegroundWindow(includeTitle)
+        : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' }
+    ),
     readInputActivity: (windowSec) => desktopSensors.readInputActivity(windowSec),
     isFullscreenActive: () => desktopSensors.isFullscreenActive(),
     getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
@@ -756,31 +767,21 @@ export async function main(): Promise<void> {
       const idleMs = desktopSensors.getSystemIdleMs();
       return idleMs !== null && idleMs < 5_000;
     },
+    canDeliverProactive: () => {
+      const petSt = (pet as DesktopPetWorld | null)?.petState();
+      return !(bus?.isPaused() ?? true)
+        && (core ? core.isWorldVisible(PROACTIVE_WORLD_ID) : true)
+        && petSt?.connected === true
+        && petSt?.onDesktop === true;
+    },
     focusBus,
-    isVisionAvailable: () => Boolean(visionWorld && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID)) && visionWorld.isAnyVisualAvailable()),
+    isVisionAvailable: () => isEnvVisible() && environmentWorld!.service.isVisionAvailable(),
     captureProactiveVisual: async () => (
-      visionWorld && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID))
-        ? visionWorld.captureDirectProactiveVisual()
-        : null
+      isEnvVisible() ? environmentWorld!.captureDirectProactiveVisual() : null
     ),
     legacyAttachVisual: legacyContext.legacyProactiveAttachVisual,
     language,
     onActiveChange: (world) => { proactiveWorld = world; },
-  });
-  const SCREEN_VISION = screenVisionWorldDefinition({
-    vision: screenVision,
-    isPrivacyMode: isGlobalPrivacy,
-    getAfkThresholdMs: () => {
-      const p = desktopContextEngine.policy.getConfig();
-      return p.afkDeferEnabled ? p.afkMinutes * 60_000 : 0;
-    },
-    readForegroundWindow: (includeTitle) => desktopSensors.readForegroundWindow(includeTitle),
-    readForegroundWindowFresh: (includeTitle) => desktopSensors.readForegroundWindowFresh?.(includeTitle) ?? Promise.resolve(desktopSensors.readForegroundWindow(includeTitle)),
-    readVisibleWindows: (includeTitle) => desktopSensors.readVisibleWindows?.(includeTitle) ?? [],
-    getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
-    language,
-    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
-    onActiveChange: (world) => { visionWorld = world; },
   });
   const TTS = ttsWorldDefinition({
     tts: ttsEngine,
@@ -791,11 +792,11 @@ export async function main(): Promise<void> {
   });
   const flushRegistry = new FlushRegistry();
   flushRegistry.register('tiers', () => tierStore.flush());
-  flushRegistry.register('desktop-context', () => desktopContextEngine.flush());
-  flushRegistry.register('screen-vision', () => screenVision.flush());
+  flushRegistry.register('environment-context', () => desktopContextEngine.flush());
+  flushRegistry.register('environment-vision', () => screenVision.flush());
   flushRegistry.register('env', () => envStore.flush());
-  flushRegistry.register('companion-brain', () => brain?.memory.store.flush());
-  flushRegistry.register('expression', () => brain?.expression.flush());
+  flushRegistry.register('memory', () => memoryWorld?.memory.store.flush());
+  flushRegistry.register('expression', () => expressionWorld?.expression.flush());
   flushRegistry.register('proactive', () => proactiveWorld?.proactive.flush());
   flushRegistry.register('workspace-git', () => coo?.flushCommits(3_000));
   const webdavEngine = new WebdavSyncEngine({
@@ -835,7 +836,7 @@ export async function main(): Promise<void> {
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig & { companion: CompanionAppConfig }> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_BRAIN.id, DESKTOP_CONTEXT_WORLD_ID, PROACTIVE_WORLD_ID, SCREEN_VISION_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, ENVIRONMENT_WORLD_ID, EXPRESSION_WORLD_ID, MEMORY_WORLD_ID, PROACTIVE_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],
@@ -854,7 +855,13 @@ export async function main(): Promise<void> {
       // e2e harnesses give their persona
       rounds: { soft: 20, hard: 40 },
       context: { ...base.definition.defaults().context, maxTokens: 128_000, keepRatio: 0.25 },
-      companion: { proxyUrl: '', contextRing: false },
+      companion: {
+        proxyUrl: '',
+        contextRing: false,
+        privacyMode: DEFAULT_PRIVACY_MODE,
+        quietStartHour: DEFAULT_QUIET_START_HOUR,
+        quietEndHour: DEFAULT_QUIET_END_HOUR,
+      },
     }),
     // Cormini's own build with Coo's Persona class; the workspace is snapshotted before Coo can write to it
     build: (loaded, worlds) => {
@@ -908,11 +915,10 @@ export async function main(): Promise<void> {
         },
       });
       persona.registerHook({
-        id: DESKTOP_CONTEXT_WORLD_ID,
+        id: ENVIRONMENT_WORLD_ID,
         priority: 20,
-        isActive: () => Boolean(desktopContextWorld?.isRunning && (!core || core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID))),
-        onDelivery: (events, inject) => desktopContextWorld?.handleDelivery(events, inject),
-        onBatchOrTurnEnd: () => desktopContextWorld?.onBatchOrTurnEnded(),
+        isActive: () => Boolean(environmentWorld?.isRunning && (!core || core.isWorldVisible(ENVIRONMENT_WORLD_ID))),
+        onDelivery: (events, inject) => environmentWorld?.handleDelivery(events, inject),
       });
       persona.registerHook({
         id: PROACTIVE_WORLD_ID,
@@ -926,23 +932,26 @@ export async function main(): Promise<void> {
         onBatchOrTurnEnd: () => proactiveWorld?.onBatchOrTurnEnded(),
       });
       persona.registerHook({
-        id: COMPANION_BRAIN_ID,
+        id: EXPRESSION_WORLD_ID,
         priority: 40,
-        isActive: () => Boolean(brain?.isRunning && (!core || core.isWorldVisible(COMPANION_BRAIN_ID))),
-        onDelivery: (events, inject) => brain?.handleDelivery(events, inject),
+        isActive: () => Boolean(expressionWorld?.isRunning && (!core || core.isWorldVisible(EXPRESSION_WORLD_ID))),
+        onDelivery: (events) => expressionWorld?.handleDelivery(events),
+        validateSpeech: (text, ctx) => expressionWorld?.validateSpeech(text, ctx) ?? null,
         onAfterSpeak: (ctx) => {
-          if (!ctx.displayText.trim()) return;
-          const isPureProactive = proactiveWorld?.isRunning && (!core || core.isWorldVisible(PROACTIVE_WORLD_ID))
-            ? proactiveWorld.isPureProactiveBatch()
-            : false;
-          const isPureSelfWatch = desktopContextWorld?.isRunning && (!core || core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID))
-            ? desktopContextWorld.isPureSelfWatchBatch()
-            : false;
-          brain?.onAssistantSpeechDelivered(ctx.displayText, ctx.tool, { engaged: !isPureProactive && !isPureSelfWatch });
+          if (ctx.displayText.trim()) expressionWorld?.onAssistantSpeechDelivered(ctx.displayText);
+        },
+      });
+      persona.registerHook({
+        id: MEMORY_WORLD_ID,
+        priority: 50,
+        isActive: () => Boolean(memoryWorld?.isRunning && (!core || core.isWorldVisible(MEMORY_WORLD_ID))),
+        onDelivery: (events, inject) => memoryWorld?.handleDelivery(events, inject),
+        onAfterSpeak: (ctx) => {
+          if (ctx.displayText.trim()) memoryWorld?.onAssistantSpeechDelivered(ctx.displayText, ctx.tool, ctx.turnOrigin);
         },
         onBatchOrTurnEnd: (complete) => {
-          if (brain?.isRunning && (!core || core.isWorldVisible(COMPANION_BRAIN_ID))) {
-            brain.onBatchOrTurnEnded(complete);
+          if (memoryWorld?.isRunning && (!core || core.isWorldVisible(MEMORY_WORLD_ID))) {
+            memoryWorld.onBatchOrTurnEnded(complete);
           }
         },
       });
@@ -955,8 +964,8 @@ export async function main(): Promise<void> {
         persona,
         llm: wrapResponseClientForSlop(
           primaryLlm,
-          () => brain,
-          () => (core ? core.isWorldVisible(COMPANION_BRAIN_ID) : true),
+          () => expressionWorld,
+          () => (core ? core.isWorldVisible(EXPRESSION_WORLD_ID) : true),
         ),
         onStart: () => persona.startRhythm(),
         onStop: () => persona.stopRhythm(),
@@ -983,7 +992,7 @@ export async function main(): Promise<void> {
     language,
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
   });
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, COMPANION_BRAIN, DESKTOP_CONTEXT, PROACTIVE, SCREEN_VISION, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, ENVIRONMENT, EXPRESSION, MEMORY, PROACTIVE, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -996,10 +1005,10 @@ export async function main(): Promise<void> {
     { id: WEB_SEARCH_WORLD_ID, packageName: 'cortico-world-web-search' },
     { id: POMODORO_WORLD_ID, packageName: 'cortico-world-pomodoro' },
   ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION),
-  ...appWebUiAsset(COMPANION_BRAIN_ID, join(APP_ROOT, 'build', 'panels', 'companion-brain'), APP_VERSION),
-  ...appWebUiAsset(DESKTOP_CONTEXT_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'desktop-context'), APP_VERSION),
+  ...appWebUiAsset(ENVIRONMENT_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'environment'), APP_VERSION),
+  ...appWebUiAsset(EXPRESSION_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'expression'), APP_VERSION),
+  ...appWebUiAsset(MEMORY_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'memory'), APP_VERSION),
   ...appWebUiAsset(PROACTIVE_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'proactive'), APP_VERSION),
-  ...appWebUiAsset(SCREEN_VISION_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'screen-vision'), APP_VERSION),
   ...appWebUiAsset(TTS_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'tts'), APP_VERSION),
   ...appWebUiAsset(WEBDAV_SYNC_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'webdav-sync'), APP_VERSION));
   const definition = withWorlds(definitionBase, [...bundled, ...extensions.worlds]);
@@ -1008,6 +1017,7 @@ export async function main(): Promise<void> {
   resolvedMemoryDir = loaded.memoryDir;
   config = loaded.config;
   watchManualProxy(loaded.config);
+  guardrails.attachConfig(loaded.config.companion);
   Object.assign(settingsGroup, companionGroup(language()));
   watchLanguage(loaded.config, (next) => {
     Object.assign(settingsGroup, companionGroup(next));
@@ -1026,7 +1036,7 @@ export async function main(): Promise<void> {
   bus = bot.core.bus;
   core = bot.core;
   const syncLivePrefix = () => {
-    brain?.syncRenderedPrefix(bot.core.isWorldVisible(COMPANION_BRAIN_ID));
+    memoryWorld?.syncRenderedPrefix(bot.core.isWorldVisible(MEMORY_WORLD_ID));
   };
   bot.core.session.onAppend((rec) => {
     if (rec.item.type === 'message' && rec.item.role === 'system') syncLivePrefix();

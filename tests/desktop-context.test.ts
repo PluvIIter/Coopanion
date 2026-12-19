@@ -9,13 +9,14 @@ import {
   type ForegroundWindowInfo,
   type InputActivitySnapshot,
 } from 'companion-context';
-import { MemoryEngine } from 'companion-memory';
 import { ProactiveEngine } from 'companion-proactive';
 import type { AuxiliaryModelClient } from 'companion-runtime';
+import { CompanionGuardrails } from '../core/guardrails.ts';
 import {
   DESKTOP_WATCH_EVENT_TYPE,
-  DesktopContextWorld,
-} from '../core/plugins/desktop-context-world.ts';
+  EnvironmentWorld,
+} from '../core/plugins/environment-world.ts';
+import { MemoryWorld } from '../core/plugins/memory-world.ts';
 import { ScreenVisionController, type ScreenVisionTransport } from '../core/screen-vision.ts';
 
 function makeTempDir(prefix = 'coo-dc-test-'): string {
@@ -75,7 +76,18 @@ function localDateKey(ms: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
-describe('DesktopContextWorld integration', () => {
+function makeTestGuardrails(opts: { privacyMode?: boolean; quietStartHour?: number; quietEndHour?: number } = {}) {
+  const cfg = {
+    privacyMode: opts.privacyMode ?? false,
+    quietStartHour: opts.quietStartHour ?? 0,
+    quietEndHour: opts.quietEndHour ?? 0,
+  };
+  const guardrails = new CompanionGuardrails(cfg);
+  guardrails.attachConfig(cfg);
+  return { guardrails, cfg };
+}
+
+describe('EnvironmentWorld integration', () => {
   const dirs: string[] = [];
   afterEach(() => {
     while (dirs.length > 0) {
@@ -90,7 +102,6 @@ describe('DesktopContextWorld integration', () => {
     isQuietHours?: () => boolean;
     isVoiceActive?: () => boolean;
     screenshot?: { text: string; blobs: BlobInput[] } | null;
-    memory?: MemoryEngine | null;
   } = {}) {
     const dir = makeTempDir();
     dirs.push(dir);
@@ -107,24 +118,60 @@ describe('DesktopContextWorld integration', () => {
       input: {} as Partial<InputActivitySnapshot>,
     };
     const sensors = makeFakeSensors(sensorState);
-    const engine = new DesktopContextEngine({ dir: join(dir, 'context'), sensors, now: () => nowMs });
-    const captureScreenshot = vi.fn(async () => opts.screenshot ?? null);
-    const world = new DesktopContextWorld({
+    const { guardrails, cfg: guardCfg } = makeTestGuardrails();
+    const guardReader = opts.isQuietHours
+      ? {
+          isPrivacyMode: () => guardrails.isPrivacyMode(),
+          isQuietHours: () => opts.isQuietHours!(),
+          getSnapshot: () => guardrails.getSnapshot(),
+        }
+      : guardrails;
+    const engine = new DesktopContextEngine({
+      dir: join(dir, 'context'),
+      sensors,
+      isPrivacyMode: () => guardReader.isPrivacyMode(),
+      now: () => nowMs,
+    });
+    const shotData = opts.screenshot?.blobs?.[0];
+    const captureScreenshot = vi.fn(async () => (
+      shotData && 'bytes' in shotData
+        ? { ok: true, jpegBase64: Buffer.from(shotData.bytes).toString('base64'), width: 1280, height: 720 }
+        : { ok: false, error: 'no screenshot' }
+    ));
+    const transport: ScreenVisionTransport = {
+      captureScreenshot,
+      configureRecorder: vi.fn(),
+      captureClip: vi.fn(async () => ({ ok: false })),
+      dispose: vi.fn(),
+    };
+    const vision = new ScreenVisionController(join(dir, 'vision'), transport, {
+      getSensitivePatterns: () => engine.policy.getConfig().sensitivePatterns,
+    });
+    if (opts.screenshot) {
+      vision.updateConfig({ screenVisionEnabled: true });
+    }
+    const world = new EnvironmentWorld({
       engine,
-      getMemory: () => opts.memory ?? null,
-      isQuietHours: opts.isQuietHours ?? (() => false),
+      vision,
+      sensors,
+      guardrails: guardReader,
       isVoiceActive: opts.isVoiceActive ?? (() => false),
       canDeliverWatch: () => true,
-      isScreenshotAvailable: () => opts.screenshot !== undefined && opts.screenshot !== null,
-      captureScreenshot,
       reloadPrefix: async () => {},
     });
     const { host, pushed } = makeFakeHost();
+    const origHost = {
+      ...host,
+      modelFacts: { model: () => 'test-model', contextWindow: () => 128_000, accepts: (m: string) => m.startsWith('image/') },
+    } as unknown as WorldHost;
     return {
       dir,
       engine,
+      vision,
       world,
-      host,
+      guardrails,
+      guardCfg,
+      host: origHost,
       pushed,
       sensorState,
       captureScreenshot,
@@ -266,7 +313,7 @@ describe('DesktopContextWorld integration', () => {
       expect(rendered).toContain('你自主订阅');
       expect(rendered).toContain('Notice when user launches Elden Ring');
 
-      // handleDelivery captures screenshot and marks pure self-watch batch
+      // handleDelivery captures screenshot for watch event with attachScreenshot: true
       const injected: Array<{ text: string; kind?: string; blobs?: BlobInput[] }> = [];
       const watchEv = {
         type: DESKTOP_WATCH_EVENT_TYPE,
@@ -275,22 +322,8 @@ describe('DesktopContextWorld integration', () => {
         meta: { watchId: wSelf.id, origin: 'self_initiated', attachScreenshot: true },
       } as unknown as EventEnvelope;
       await world.handleDelivery([watchEv], (text, kind, blobs) => injected.push({ text, kind, blobs }));
-      expect(world.isPureSelfWatchBatch()).toBe(true);
       expect(captureScreenshot).toHaveBeenCalledTimes(1);
       expect(injected.some((i) => i.kind === 'watch_visual' && i.blobs?.length === 1)).toBe(true);
-
-      world.onBatchOrTurnEnded();
-      expect(world.isPureSelfWatchBatch()).toBe(false);
-
-      // Mixing user input clears pure self-watch flag
-      await world.handleDelivery(
-        [
-          watchEv,
-          { type: 'desktop-pet.message', origin: 'external', ts: new Date().toISOString() } as unknown as EventEnvelope,
-        ],
-        () => {},
-      );
-      expect(world.isPureSelfWatchBatch()).toBe(false);
     } finally {
       await world.stop();
     }
@@ -303,7 +336,7 @@ describe('DesktopContextWorld integration', () => {
       name: 'touch.jpg',
       fallbackText: 'touch',
     };
-    const { world, engine, host, advanceMs, captureScreenshot } = setup({
+    const { world, engine, guardCfg, host, advanceMs, captureScreenshot } = setup({
       screenshot: { text: '[当前屏幕画面] 已附带互动时的当前屏幕截图', blobs: [shotBlob] },
     });
     engine.policy.update({ touchAttachVisual: true, minDwellSec: 2 });
@@ -336,7 +369,8 @@ describe('DesktopContextWorld integration', () => {
       expect(injected.some((i) => i.kind === 'touch_visual' && i.blobs?.length === 1)).toBe(true);
 
       // Privacy mode injects nothing
-      engine.policy.update({ privacyMode: true });
+      guardCfg.privacyMode = true;
+      world.onGuardrailsChanged();
       injected.length = 0;
       await world.handleDelivery(
         [{ type: 'desktop-pet.touch', origin: 'external', ts: new Date().toISOString() } as unknown as EventEnvelope],
@@ -348,7 +382,7 @@ describe('DesktopContextWorld integration', () => {
     }
   });
 
-  it('ingests yesterday habit digest into MemoryEngine once without inflating pendingUserTurns', async () => {
+  it('pulls yesterday habit digest from EnvironmentWorld into MemoryWorld once without inflating pendingUserTurns', async () => {
     const dir = makeTempDir();
     dirs.push(dir);
     const nowMs = Date.parse('2026-12-19T10:00:00');
@@ -373,29 +407,42 @@ describe('DesktopContextWorld integration', () => {
       },
     }), 'utf8');
 
-    const memory = new MemoryEngine({
-      engineDir: join(dir, 'memory'),
-      workspaceDir: () => null,
-      client: makeFakeClient(),
-      autoStart: false,
-    });
+    const { guardrails } = makeTestGuardrails();
+    const sensors = makeFakeSensors({ fg: { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' } });
     const engine = new DesktopContextEngine({
       dir: contextDir,
-      sensors: makeFakeSensors({ fg: { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' } }),
+      sensors,
+      isPrivacyMode: () => guardrails.isPrivacyMode(),
       now: () => nowMs,
     });
-    const world = new DesktopContextWorld({
+    const vision = new ScreenVisionController(join(dir, 'vision'), {
+      captureScreenshot: async () => ({ ok: false }),
+      configureRecorder: () => {},
+      captureClip: async () => ({ ok: false }),
+      dispose: () => {},
+    });
+    const envWorld = new EnvironmentWorld({
       engine,
-      getMemory: () => memory,
+      vision,
+      sensors,
+      guardrails,
+      reloadPrefix: async () => {},
+    });
+    const memWorld = new MemoryWorld({
+      deployDir: dir,
+      getWorkspaceDir: () => null,
+      client: makeFakeClient(),
+      getHabitDigest: (ms) => envWorld.readDailyHabitDigest(ms),
       reloadPrefix: async () => {},
     });
     const { host } = makeFakeHost();
-    await world.start(host);
+    await envWorld.start(host);
+    await memWorld.start(host);
     try {
-      const beforePending = memory.store.getCursors().pendingUserTurns;
-      expect(world.maybeIngestDailyHabitDigest(nowMs)).toBe(true);
-      expect(memory.store.getCursors().pendingUserTurns).toBe(beforePending);
-      const journal = memory.store.getJournal();
+      const beforePending = memWorld.memory.store.getCursors().pendingUserTurns;
+      expect(memWorld.maybePullHabitDigest(nowMs)).toBe(true);
+      expect(memWorld.memory.store.getCursors().pendingUserTurns).toBe(beforePending);
+      const journal = memWorld.memory.store.getJournal();
       const digestRow = journal.find((r) => r.source === `desktop-context.habit:${yesterdayKey}`);
       expect(digestRow).toBeDefined();
       expect(digestRow!.engaged).toBe(true);
@@ -403,10 +450,10 @@ describe('DesktopContextWorld integration', () => {
       expect(digestRow!.text).toContain('专注 40 分钟');
 
       // Second call is idempotent
-      expect(world.maybeIngestDailyHabitDigest(nowMs)).toBe(false);
+      expect(memWorld.maybePullHabitDigest(nowMs)).toBe(false);
     } finally {
-      await world.stop();
-      await memory.stop();
+      await memWorld.stop();
+      await envWorld.stop();
     }
   });
 
@@ -417,6 +464,7 @@ describe('DesktopContextWorld integration', () => {
     const delivered: Array<{ kind: string; topicKey: string; contextHint: string }> = [];
     const proactive = new ProactiveEngine({
       dir: join(dir, 'proactive'),
+      guardrails: makeTestGuardrails().guardrails,
       client: makeFakeClient(),
       now: () => nowMs,
       canDeliver: () => true,
@@ -495,6 +543,7 @@ describe('DesktopContextWorld integration', () => {
     // Verify ProactiveEngine reads SSOT afk policy & sceneRules
     const proactive = new ProactiveEngine({
       dir: join(dir, 'proactive'),
+      guardrails: makeTestGuardrails().guardrails,
       client: makeFakeClient(),
       getAfkPolicy: () => ({
         afkDeferEnabled: engine.policy.getConfig().afkDeferEnabled,
@@ -585,6 +634,7 @@ describe('DesktopContextWorld integration', () => {
     const delivered: string[] = [];
     const proactive = new ProactiveEngine({
       dir: join(dir, 'proactive'),
+      guardrails: makeTestGuardrails().guardrails,
       client: makeFakeClient(),
       now: () => nowMs,
       canDeliver: () => true,
@@ -695,23 +745,7 @@ describe('DesktopContextWorld integration', () => {
       expect(transitions).toEqual([]);
       expect(engine.getSnapshot().recentSessions.some((s) => s.appLabel === '桌面')).toBe(false);
 
-      // 3. P2-10: mixed user_requested + self_initiated watch batch is NOT pure self-watch
-      const selfEv = {
-        type: DESKTOP_WATCH_EVENT_TYPE,
-        origin: 'internal',
-        ts: new Date().toISOString(),
-        meta: { watchId: 'w1', origin: 'self_initiated', attachScreenshot: false },
-      } as unknown as EventEnvelope;
-      const userEv = {
-        type: DESKTOP_WATCH_EVENT_TYPE,
-        origin: 'internal',
-        ts: new Date().toISOString(),
-        meta: { watchId: 'w2', origin: 'user_requested', attachScreenshot: false },
-      } as unknown as EventEnvelope;
-      await world.handleDelivery([selfEv, userEv], () => {});
-      expect(world.isPureSelfWatchBatch()).toBe(false);
-
-      // 4. P2-9: trackWindows: false hides recentSessions and timelineText
+      // 3. P2-9: trackWindows: false hides recentSessions and timelineText
       engine.policy.update({ trackWindows: false });
       expect(engine.getSnapshot().recentSessions).toEqual([]);
       expect(engine.getSnapshot().timelineText).toBeNull();
@@ -758,15 +792,24 @@ describe('DesktopContextWorld integration', () => {
         lastTriggeredAt: null,
       }],
     }), 'utf8');
+    const sensorsB = makeFakeSensors({
+      fg: { title: 'Desktop', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      input: { idleMs: 120_000 },
+    });
+    const gB = makeTestGuardrails().guardrails;
     const engB = new DesktopContextEngine({
       dir: ctxDirB,
-      sensors: makeFakeSensors({
-        fg: { title: 'Desktop', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
-        input: { idleMs: 120_000 },
-      }),
+      sensors: sensorsB,
+      isPrivacyMode: () => gB.isPrivacyMode(),
       now: () => nowB,
     });
-    const worldB = new DesktopContextWorld({ engine: engB, canDeliverWatch: () => true, reloadPrefix: async () => {} });
+    const visB = new ScreenVisionController(join(dirB, 'vision'), {
+      captureScreenshot: async () => ({ ok: false }),
+      configureRecorder: () => {},
+      captureClip: async () => ({ ok: false }),
+      dispose: () => {},
+    });
+    const worldB = new EnvironmentWorld({ engine: engB, vision: visB, sensors: sensorsB, guardrails: gB, canDeliverWatch: () => true, reloadPrefix: async () => {} });
     const hostB = makeFakeHost();
     await worldB.start(hostB.host);
     try {
@@ -943,7 +986,7 @@ describe('DesktopContextWorld integration', () => {
     }
 
     // D. Round-3 P2-2: privacyMode clears prevScene & prevIdleMs so exiting does NOT false-fire scene_change / user_return
-    const { world: wP, engine: engP, host: hP, pushed: pP, sensorState: stP, advanceMs: advP } = setup({
+    const { world: wP, engine: engP, guardCfg: gCfgP, host: hP, pushed: pP, sensorState: stP, advanceMs: advP } = setup({
       fg: { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
     });
     await wP.start(hP);
@@ -960,13 +1003,15 @@ describe('DesktopContextWorld integration', () => {
         match: { dwellSeconds: 60 },
         reason: 'No privacy return leak',
       }, engP.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
-      engP.policy.update({ privacyMode: true });
+      gCfgP.privacyMode = true;
+      wP.onGuardrailsChanged();
       stP.fg = { title: 'Explorer', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
       stP.input = { idleMs: 120_000, keyboardMouseIdleMs: 120_000 };
       advP(10_000);
       engP.tick();
       stP.input = { idleMs: 500, keyboardMouseIdleMs: 500 };
-      engP.policy.update({ privacyMode: false });
+      gCfgP.privacyMode = false;
+      wP.onGuardrailsChanged();
       advP(1000);
       engP.tick();
       expect(pP).toHaveLength(0);
@@ -980,11 +1025,20 @@ describe('DesktopContextWorld integration', () => {
     const ctxDirE = join(dirE, 'context');
     mkdirSync(ctxDirE, { recursive: true });
     writeFileSync(join(ctxDirE, 'watches.json'), '{broken json', 'utf8');
+    const sensorsE = makeFakeSensors({ fg: { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' } });
+    const gE = makeTestGuardrails().guardrails;
     const engE = new DesktopContextEngine({
       dir: ctxDirE,
-      sensors: makeFakeSensors({ fg: { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' } }),
+      sensors: sensorsE,
+      isPrivacyMode: () => gE.isPrivacyMode(),
     });
-    const wE = new DesktopContextWorld({ engine: engE, reloadPrefix: async () => {} });
+    const visE = new ScreenVisionController(join(dirE, 'vision'), {
+      captureScreenshot: async () => ({ ok: false }),
+      configureRecorder: () => {},
+      captureClip: async () => ({ ok: false }),
+      dispose: () => {},
+    });
+    const wE = new EnvironmentWorld({ engine: engE, vision: visE, sensors: sensorsE, guardrails: gE, reloadPrefix: async () => {} });
     const cancelTool = wE.tools().find((t) => t.name === 'desktop_watch_cancel')!;
     const resE = await cancelTool.handler({ all: true }, {} as never);
     expect(resE).toMatchObject({ failed: true });
@@ -1043,10 +1097,11 @@ describe('DesktopContextWorld integration', () => {
     expect(engC.policy.isLoadBlocked()).toBe(true);
     await expect(engC.policy.save({ enabled: false })).rejects.toThrow();
 
-    // D. Round-4 P2-9: disabled desktop-context blocks watch tools
+    // D. Round-4 P2-9: disabled environment context blocks context/watch tools
     const { world: wD, engine: engD } = setup();
     engD.policy.update({ enabled: false });
-    expect(wD.tools()).toEqual([]);
+    expect(wD.tools().map((t) => t.name)).not.toContain('desktop_watch_add');
+    expect(wD.tools().map((t) => t.name)).not.toContain('desktop_get_timeline');
     await engD.flush();
   });
 
@@ -1057,6 +1112,7 @@ describe('DesktopContextWorld integration', () => {
     let nowMs = Date.parse('2026-12-19T14:00:00');
     const proactive = new ProactiveEngine({
       dir: join(dirA, 'proactive'),
+      guardrails: makeTestGuardrails().guardrails,
       client: makeFakeClient(),
       now: () => nowMs,
       canDeliver: () => true,

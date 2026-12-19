@@ -81,21 +81,19 @@ describe('companion-context', () => {
   it('validates unified policy store, seeds legacy flags once, guards startup readError, and checks sensitivity', async () => {
     const dir = makeDir();
     const store = new DesktopContextPolicyStore(dir, {
-      privacyMode: true,
       afkMinutes: 15,
       sensitivePatterns: ['工资表', '工资表', '  '],
     });
-    expect(store.getConfig().privacyMode).toBe(true);
     expect(store.getConfig().afkMinutes).toBe(15);
     expect(store.getConfig().sensitivePatterns).toEqual(['工资表']);
 
     // Strict boolean + numeric clamping
     await store.save({
-      privacyMode: 'yes' as unknown as boolean,
+      trackWindows: 'yes' as unknown as boolean,
       maxActiveWatches: 99,
       minDwellSec: 0,
     });
-    expect(store.getConfig().privacyMode).toBe(true);
+    expect(store.getConfig().trackWindows).toBe(true);
     expect(store.getConfig().maxActiveWatches).toBe(16);
     expect(store.getConfig().minDwellSec).toBe(2);
     await store.flush();
@@ -113,7 +111,7 @@ describe('companion-context', () => {
     mkdirSync(join(blockedDir, 'context_config.json'), { recursive: true });
     const blockedStore = new DesktopContextPolicyStore(blockedDir);
     expect(blockedStore.isLoadBlocked()).toBe(true);
-    await expect(blockedStore.save({ privacyMode: true })).rejects.toThrow(/启动读取失败/);
+    await expect(blockedStore.save({ trackWindows: false })).rejects.toThrow(/启动读取失败/);
     expect(statSync(join(blockedDir, 'context_config.json')).isDirectory()).toBe(true);
   });
 
@@ -258,7 +256,8 @@ describe('companion-context', () => {
       idleMs: 1_000,
       prevIdleMs: 1_000,
       sensorEvents: [{ kind: 'app_opened', ts: t0 + 1_000, processName: 'editor.exe', title: 'notes' }],
-      policy: { ...policy, privacyMode: true },
+      policy,
+      privacyMode: true,
     })).toEqual([]);
 
     // Matching app_opened + scene_change fires both; once watches are removed

@@ -1,21 +1,18 @@
 /**
- * Independent Pluggable World Plugin: `world:proactive` (主动陪伴)
+ * Atomic Pluggable World Plugin: `world:proactive` (主动陪伴)
  *
- * Decoupled from `world:companion-brain` (memory & expression) and `world:screen-vision` (visual capability):
- * - Owns `ProactiveEngine` (`<deployDir>/proactive/`), the 60s admission/outreach tick, and per-batch
- *   outbound validation + commit-on-delivery accounting.
- * - Optionally collaborates with `world:companion-brain` (pinned commitments & user directive hard gate)
- *   and `world:screen-vision` (direct 1-turn visual attachment on `game_companion` outreach when opted in).
- * - Disabling this World immediately stops the 60s timer, detaches FocusSignalBus listeners, and flushes state.
+ * Pure rhythm + scene/transition wake scheduler:
+ * - Zero dependency on `world:memory` or `world:expression`.
+ * - Reads global privacy & quiet hours solely from Layer-0 `CompanionGuardrailsReader`.
+ * - Optionally consumes sanitized desktop context & visual capture callbacks from `world:environment`;
+ *   when `world:environment` is disabled, degrades cleanly to pure rhythm check-ins.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { WorldDefinition, WorldDescribe, WorldSection } from 'cortico/world.ts';
-import type { ExpressionGuard } from 'companion-expression';
 import type { DesktopTransitionEvent, SceneAppRule } from 'companion-context';
-import type { MemoryEngine } from 'companion-memory';
 import {
   ProactiveEngine,
   type FocusSignalBus,
@@ -24,7 +21,7 @@ import {
   type ProactiveConfig,
   type ProactiveReasonCode,
 } from 'companion-proactive';
-import type { AuxiliaryModelClient } from 'companion-runtime';
+import type { AuxiliaryModelClient, CompanionGuardrailsReader } from 'companion-runtime';
 
 export const PROACTIVE_WORLD_ID = 'proactive';
 export const PROACTIVE_EVENT_TYPE = 'proactive.outreach';
@@ -37,19 +34,13 @@ function stripPetMarkup(raw: string): string {
 export interface ProactiveWorldAssembly {
   deployDir: string;
   client: AuxiliaryModelClient;
-  /** Optional dynamic getters for `world:companion-brain` subsystems (null when disabled). */
-  getMemory?: () => MemoryEngine | null;
-  getExpression?: () => ExpressionGuard | null;
-  /** Global privacy boundary reader (when true, blocks foreground titles and visual capture). */
-  isPrivacyMode?: () => boolean;
-  /** Optional SSOT AFK policy reader from `DesktopContextEngine`. */
+  /** Layer-0 global privacy & quiet-hours guardrails reader (SSOT). */
+  guardrails: CompanionGuardrailsReader;
+  /** Optional callbacks wired from `EnvironmentService` (all nullable when `world:environment` is off). */
+  isEnvironmentAvailable?: () => boolean;
   getAfkPolicy?: () => { afkDeferEnabled: boolean; afkMinutes: number };
-  /** Optional SSOT scene rules reader from `DesktopContextEngine`. */
   getSceneRules?: () => SceneAppRule[];
-  /** Optional debounced recent activity timeline reader from `DesktopContextEngine`. */
   readTimelineSummary?: () => string | null;
-  /** Returns true when desktop-pet is connected and Core event bus is not paused. */
-  canDeliverProactive?: () => boolean;
   readActivitySummary?: () => string | null;
   readForegroundWindow?: (includeTitle: boolean) => ForegroundWindowInfo;
   readInputActivity?: (windowSec: number) => InputActivitySnapshot;
@@ -57,14 +48,10 @@ export interface ProactiveWorldAssembly {
   getSystemIdleMs?: () => number | null;
   isVoiceActive?: () => boolean;
   isUserBusy?: () => boolean;
+  canDeliverProactive?: () => boolean;
   focusBus?: FocusSignalBus;
-  /** Returns true when `world:screen-vision` is active with screenshot or rolling video enabled. */
   isVisionAvailable?: () => boolean;
-  /** Captures recent rolling video/keyframes or current screenshot directly for game-companion outreach. */
   captureProactiveVisual?: () => Promise<{ text: string; blobs: BlobInput[] } | null>;
-  /** Notifies dependent worlds (e.g. `world:screen-vision`) when AFK threshold or scene rules change. */
-  onConfigChange?: () => void;
-  /** Optional legacy `proactiveAttachVisual` flag migrated from pre-refactor `vision_config.json`. */
   legacyAttachVisual?: boolean;
   language?: () => Language;
   onActiveChange?: (world: ProactiveWorld | null) => void;
@@ -93,9 +80,7 @@ export class ProactiveWorld implements World {
     } catch { /* missing or unreadable config */ }
     this.proactive = new ProactiveEngine({
       dir,
-      getMemory: a.getMemory,
-      getExpression: a.getExpression,
-      isPrivacyMode: a.isPrivacyMode,
+      guardrails: a.guardrails,
       getAfkPolicy: a.getAfkPolicy,
       getSceneRules: a.getSceneRules,
       readTimelineSummary: a.readTimelineSummary,
@@ -153,20 +138,17 @@ export class ProactiveWorld implements World {
         const statusView = () => ({
           ...this.proactive.getStatus(),
           worldRunning: this.running,
+          guardrails: this.a.guardrails.getSnapshot(),
+          environmentAvailable: this.a.isEnvironmentAvailable?.() === true,
           visionAvailable: this.a.isVisionAvailable?.() === true,
-          privacyMode: this.a.isPrivacyMode ? this.a.isPrivacyMode() : this.proactive.getConfig().privacyMode,
-          policyManagedExternally: Boolean(this.a.getAfkPolicy || this.a.getSceneRules),
-          effectiveAfk: this.a.getAfkPolicy
-            ? this.a.getAfkPolicy()
-            : { afkDeferEnabled: this.proactive.getConfig().afkDeferEnabled, afkMinutes: this.proactive.getConfig().afkMinutes },
-          effectiveSceneRuleCount: (this.a.getSceneRules ? this.a.getSceneRules() : this.proactive.getConfig().sceneRules).length,
+          effectiveAfk: this.a.getAfkPolicy?.() ?? { afkDeferEnabled: false, afkMinutes: 10 },
+          effectiveSceneRuleCount: (this.a.getSceneRules?.() ?? []).length,
           nextTickInMs: this.running && this.nextTickAt !== null ? Math.max(0, this.nextTickAt - Date.now()) : null,
           lastTick: this.lastTick ? { ...this.lastTick } : null,
         });
         if (method === 'status') return statusView();
         if (method === 'save') {
           await this.proactive.saveConfig((args[0] ?? {}) as Partial<ProactiveConfig>);
-          this.a.onConfigChange?.();
           return statusView();
         }
         if (method === 'triggerNow') return this.proactive.maybeTrigger({ force: true });
@@ -214,12 +196,18 @@ export class ProactiveWorld implements World {
       const kind = proactiveKind ?? this.proactive.getPendingKind();
       this.activeProactiveBatch = { spoken: false, mixedWithUser: false, kind };
       const cfg = this.proactive.getConfig();
-      const privacy = this.a.isPrivacyMode ? this.a.isPrivacyMode() : cfg.privacyMode;
-      // Direct 1-turn visual attachment on game-companion outreach when opted in and screen-vision is available
+      const privacy = this.a.guardrails.isPrivacyMode();
       if (kind === 'game_companion' && cfg.attachVisual && !privacy && this.a.captureProactiveVisual) {
         try {
           const captured = await this.a.captureProactiveVisual();
-          if (this.running && this.activeProactiveBatch && !this.activeProactiveBatch.mixedWithUser && captured && captured.blobs.length > 0) {
+          if (
+            this.running
+            && !this.a.guardrails.isPrivacyMode()
+            && this.activeProactiveBatch
+            && !this.activeProactiveBatch.mixedWithUser
+            && captured
+            && captured.blobs.length > 0
+          ) {
             injectInternal(`${captured.text} 请直接结合画面内容简短搭一句（1~2 句）；若此刻不适合打扰请直接调用 end_turn。`, 'proactive_visual', captured.blobs);
           }
         } catch (err) {
@@ -233,26 +221,13 @@ export class ProactiveWorld implements World {
     return this.activeProactiveBatch !== null && !this.activeProactiveBatch.mixedWithUser;
   }
 
+  /** Enforces 3-layer anti-repeat on pure proactive turns (user directives are enforced by `world:expression`). */
   validateProactiveSpeech(script: string): string | null {
-    if (!this.activeProactiveBatch) return null;
+    if (!this.isPureProactiveBatch()) return null;
     const clean = stripPetMarkup(script);
     if (!clean) return null;
-    const expr = this.a.getExpression?.() ?? null;
-    if (this.activeProactiveBatch.mixedWithUser) {
-      if (expr && expr.checkProactiveDirectives(clean).blocked) {
-        const hit = expr.directives.checkHardGate(clean).matches[0];
-        const detail = hit ? `（规则「${hit.rule}」/ 关键词「${hit.keyword}」）` : '';
-        return `[blocked] 回复内容触发了用户设定的禁令词${detail}，已拦截。请换一种说法回应用户。`;
-      }
-      return null;
-    }
     const check = this.proactive.validateOutboundSpeech(clean);
     if (!check.ok) {
-      if (check.reason === 'blocked_directive') {
-        const hit = expr?.directives.checkHardGate(clean).matches[0];
-        const detail = hit ? `（规则「${hit.rule}」/ 关键词「${hit.keyword}」）` : '';
-        return `[blocked] 这句主动搭话触发了用户设定的禁令词${detail}，已拦截。请直接调用 end_turn 保持安静。`;
-      }
       return '[blocked] 这句主动搭话与近期内容过于重复，已拦截。请直接调用 end_turn 保持安静。';
     }
     return null;
@@ -275,7 +250,7 @@ export class ProactiveWorld implements World {
     this.activeProactiveBatch = null;
   }
 
-  /** Receives high-signal desktop state transitions from `DesktopContextEngine`. */
+  /** Receives high-signal desktop state transitions from optional `world:environment`. */
   onDesktopTransition(ev: DesktopTransitionEvent): void {
     if (!this.running || !this.loopIdle) return;
     const gen = this.runGen;
@@ -350,7 +325,7 @@ const DESCRIBE: WorldDescribe = {
   events: [
     {
       type: PROACTIVE_EVENT_TYPE,
-      description: { zh: '主动陪伴引擎通过防打扰与禁令门控后投递的一次主动搭话提示。', en: 'Approved proactive companion prompt.' },
+      description: { zh: '主动陪伴引擎通过防打扰门控后投递的一次主动搭话提示。', en: 'Approved proactive companion prompt.' },
       trigger: 'flush',
     },
   ],

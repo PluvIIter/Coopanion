@@ -6,16 +6,32 @@ import { renderWorldEnvPrompt } from 'cortico/core/prefix.ts';
 import type { EventEnvelope } from 'cortico/core/types.ts';
 import { record, type ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
-import { CompanionBrainWorld, wrapResponseClientForSlop } from '../core/companion-world.ts';
+import { CompanionGuardrails } from '../core/guardrails.ts';
+import { ExpressionWorld, wrapResponseClientForSlop } from '../core/plugins/expression-world.ts';
+import { MemoryWorld } from '../core/plugins/memory-world.ts';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
 import { createDesktopSensors } from '../core/desktop-sensors.ts';
+import type { PersonaSpeechContext } from '../core/persona.ts';
 
-describe('companion-brain World & Native Cortico integration (R1)', () => {
+function makeSpeechCtx(turnOrigin: 'user' | 'autonomous'): PersonaSpeechContext {
+  return {
+    tool: 'pet_say',
+    displayText: '',
+    optionText: '',
+    speechText: '',
+    hasDisplayText: true,
+    crossLanguageActive: false,
+    turnOrigin,
+    tokens: new Map(),
+  };
+}
+
+describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integration', () => {
   const dirs: string[] = [];
   afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-  it('uses native Persona hooks (onDelivery passive hint, anti-bypass pet_say, deferred proactive commit, read-only envPromptVars, assistant-only slop decorator)', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'companion-brain-int-'));
+  it('keeps MemoryWorld, ExpressionWorld, and ProactiveWorld decoupled with native Persona hooks and autonomous directive gating', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-atomic-int-'));
     dirs.push(dir);
 
     let invokedPrimary = 0;
@@ -36,7 +52,6 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
     });
     tierStore.update({ recognition: { thinking: true } });
 
-    // 1. Both diagnostic probe and normal chat honor the configured `ep.thinking` flag (prevents breaking thinking-only models)
     const probe = await client.testConnectivity('recognition');
     expect(probe.ok).toBe(true);
     expect(probe.model).toBe('claude-3-7-sonnet');
@@ -50,19 +65,26 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
     expect(invokedPrimary).toBe(3);
 
     const workspaceDir = join(dir, 'custom-memory-dir');
-    const brain = new CompanionBrainWorld({
+    const memoryWorld = new MemoryWorld({
       deployDir: join(dir, 'deploy'),
       getWorkspaceDir: () => workspaceDir,
       client,
       reloadPrefix: async () => {},
     });
-    await brain.start({
-      pushDeferred: () => {},
-    } as never);
+    const expressionWorld = new ExpressionWorld({
+      deployDir: join(dir, 'deploy'),
+      getWorkspaceDir: () => workspaceDir,
+      client,
+      reloadPrefix: async () => {},
+    });
+    const guardrails = new CompanionGuardrails({ privacyMode: false, quietStartHour: 23, quietEndHour: 8 });
 
-    // Seed a pinned fact and an active fact
-    await brain.memory.applyWorkshopAction({ type: 'addPinned', text: '明天上午九点评审会', category: 'plan', lifetimeDays: 3 });
-    brain.memory.store.getFacts().push({
+    await memoryWorld.start({ pushDeferred: () => {} } as never);
+    await expressionWorld.start({ pushDeferred: () => {} } as never);
+
+    // Seed pinned + active fact in MemoryWorld
+    await memoryWorld.memory.applyWorkshopAction({ type: 'addPinned', text: '明天上午九点评审会', category: 'plan', lifetimeDays: 3 });
+    memoryWorld.memory.store.getFacts().push({
       id: 'f_seed_1',
       text: '对方特别喜欢喝冰美式，但不喜欢香菜',
       source: 'user',
@@ -71,30 +93,27 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
       createdAt: '2026-12-10T10:00:00.000Z',
       embedding: [1, 0, 0],
     });
-    brain.memory.store.saveFacts();
+    memoryWorld.memory.store.saveFacts();
 
-    // 2. Read-only `envPromptVars()` renders section via promptDocs WITHOUT mutating `lastRenderedIds`,
-    //    explains workspace vs structured memory division, and surfaces entry IDs for `manage_memory`
-    const envRendered = await renderWorldEnvPrompt(brain);
-    expect(envRendered.text).toContain('情感记忆与表达守则');
+    const envRendered = await renderWorldEnvPrompt(memoryWorld);
+    expect(envRendered.text).toContain('长期记忆');
     expect(envRendered.text).toContain('manage_memory');
     expect(envRendered.text).toContain('明天上午九点评审会');
-    const pinId = brain.memory.store.getPinned()[0]!.id;
+    const pinId = memoryWorld.memory.store.getPinned()[0]!.id;
     expect(envRendered.text).toContain(`[${pinId} |`);
 
-    // Main-model `manage_memory` tool can edit/delete/pin structured memories and rejects missing IDs
-    const manageTool = brain.tools().find((t) => t.name === 'manage_memory')!;
+    // Main-model `manage_memory` edits/deletes/pins
+    const manageTool = memoryWorld.tools().find((t) => t.name === 'manage_memory')!;
     expect(manageTool).toBeTruthy();
     const editRes = await manageTool.handler({ action: 'edit', target: 'pinned', id: pinId, text: '明天上午十点评审会' }, {} as never);
     expect(typeof editRes === 'string' && editRes.includes(pinId)).toBe(true);
-    expect(brain.memory.store.getPinned()[0]!.text).toBe('明天上午十点评审会');
+    expect(memoryWorld.memory.store.getPinned()[0]!.text).toBe('明天上午十点评审会');
     const missRes = await manageTool.handler({ action: 'delete', target: 'fact', id: 'f_nonexistent' }, {} as never);
     expect(typeof missRes === 'object' && missRes !== null && 'failed' in missRes && missRes.failed).toBe(true);
     const delFactRes = await manageTool.handler({ action: 'delete', target: 'fact', id: 'f_seed_1' }, {} as never);
     expect(typeof delFactRes === 'string').toBe(true);
-    expect(brain.memory.store.getFacts().some((f) => f.id === 'f_seed_1')).toBe(false);
-    // Re-seed `f_seed_1` for downstream recall check
-    brain.memory.store.getFacts().push({
+    expect(memoryWorld.memory.store.getFacts().some((f) => f.id === 'f_seed_1')).toBe(false);
+    memoryWorld.memory.store.getFacts().push({
       id: 'f_seed_1',
       text: '对方特别喜欢喝冰美式，但不喜欢香菜',
       source: 'user',
@@ -103,13 +122,11 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
       createdAt: '2026-12-10T10:00:00.000Z',
       embedding: [1, 0, 0],
     });
-    brain.memory.store.saveFacts();
+    memoryWorld.memory.store.saveFacts();
+    await memoryWorld.memory.applyWorkshopAction({ type: 'editFact', id: 'f_seed_1', text: '对方特别喜欢喝冰美式，坚决不放香菜' });
+    expect(memoryWorld.memory.store.getFacts().find((f) => f.id === 'f_seed_1')?.embedding).toBeUndefined();
 
-    // Editing a fact clears stale embedding vector
-    await brain.memory.applyWorkshopAction({ type: 'editFact', id: 'f_seed_1', text: '对方特别喜欢喝冰美式，坚决不放香菜' });
-    expect(brain.memory.store.getFacts().find((f) => f.id === 'f_seed_1')?.embedding).toBeUndefined();
-
-    // 3. Native `onDelivery`: ignores dismissed `pet_ask`, records real user turn, injects passive hint ONCE via `injectInternal`
+    // Native `onDelivery`: ignores dismissed `pet_ask`, records real user turn, injects passive hint ONCE
     const injected: Array<{ text: string; kind?: string }> = [];
     const batchEvents: EventEnvelope[] = [
       {
@@ -131,17 +148,16 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
         meta: { text: '中午买了一杯冰美式，差点被放香菜' },
       },
     ];
-    await brain.handleDelivery(batchEvents, (text, kind) => injected.push({ text, kind }));
-    // Dismissed answer MUST NOT be recorded in journal
-    expect(brain.memory.store.getJournal()).toHaveLength(1);
-    expect(brain.memory.store.getJournal()[0]!.text).toBe('中午买了一杯冰美式，差点被放香菜');
+    await memoryWorld.handleDelivery(batchEvents, (text, kind) => injected.push({ text, kind }));
+    expect(memoryWorld.memory.store.getJournal()).toHaveLength(1);
+    expect(memoryWorld.memory.store.getJournal()[0]!.text).toBe('中午买了一杯冰美式，差点被放香菜');
     expect(injected).toHaveLength(1);
     expect(injected[0]!.kind).toBe('memory_hint');
     expect(injected[0]!.text).toContain('冰美式');
 
-    // 4. `SlopFilter` defaults to OFF (opt-in fallback) and when enabled ONLY rewrites assistant clichés — NEVER appends `role: 'user'` items!
-    expect(brain.expression.getConfig().slopFilterEnabled).toBe(false);
-    brain.expression.updateConfig({ slopFilterEnabled: true });
+    // SlopFilter defaults OFF; when enabled only rewrites assistant items
+    expect(expressionWorld.expression.getConfig().slopFilterEnabled).toBe(false);
+    expressionWorld.expression.updateConfig({ slopFilterEnabled: true });
     let seenOptions: { context?: readonly ContextRecord[] } | null = null;
     const decorated = wrapResponseClientForSlop(
       {
@@ -150,7 +166,7 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
           return { response: { id: 'r1', output: [] } as never, origin: {} as never, attempts: [] };
         },
       },
-      () => brain,
+      () => expressionWorld,
     );
     const originalContext: ContextRecord[] = [
       record({ type: 'function_call', id: 'fc1', call_id: 'c1', name: 'pet_say', arguments: JSON.stringify({ script: '嘴角微微勾起一抹弧度，欢迎回来！' }), status: 'completed' }),
@@ -161,81 +177,115 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
     await decorated.respond({ model: 'm', input: originalContext.map((r) => r.item) } as never, { context: originalContext });
     expect(JSON.stringify(originalContext)).toBe(before);
     const outCtx = (seenOptions as { context?: readonly ContextRecord[] } | null)?.context ?? [];
-    // Exact same length (no trailing `role: 'user'` injected!) AND `pet_ask` is rewritten too!
     expect(outCtx).toHaveLength(3);
     expect(JSON.parse((outCtx[1]!.item as { arguments: string }).arguments).question).not.toContain('嘴角轻轻勾起一丝笑意');
 
-    // Desktop sensors load cleanly in dev/test (on Windows, koffi resolves without MODULE_NOT_FOUND)
     const sensors = createDesktopSensors();
     if (process.platform === 'win32') {
       expect(typeof sensors.getSystemIdleMs()).toBe('number');
     }
 
-    // 5. Independent ProactiveWorld main-model authoring, anti-bypass & deferred commit:
-    // Queue proactive outreach with ZERO small-model drafting calls -> NOT committed yet; main-LLM directive bypass gets blocked; silence aborts without burning cooldown!
+    // Standalone ProactiveWorld + independent ExpressionWorld autonomous speech directive gate
     const proactiveWorld = new ProactiveWorld({
       deployDir: join(dir, 'deploy'),
       client,
-      getMemory: () => brain.memory,
-      getExpression: () => brain.expression,
-      isPrivacyMode: () => false,
+      guardrails,
     });
     await proactiveWorld.start({ pushDeferred: () => {} } as never);
-    brain.expression.directives.addManual('不要提加班', ['加班']);
+    expressionWorld.expression.directives.addManual('不要提加班', ['加班']);
+
     const invokedBeforeProactive = invokedPrimary;
     const trig = await proactiveWorld.proactive.maybeTrigger({ force: true });
     expect(trig.ok).toBe(true);
     expect(trig.reasonCode).toBe('queued');
     expect(invokedPrimary).toBe(invokedBeforeProactive);
     expect(proactiveWorld.proactive.getStatus().unansweredStreak).toBe(0);
-    expect(proactiveWorld.proactive.getStatus().recentOutreach).toHaveLength(0);
 
-    // Simulate proactive-only batch entering `onDelivery`
     const proBatch = [{ cursor: 20, type: PROACTIVE_EVENT_TYPE, ts: '2026-12-17T10:10:00+08:00', source: 'proactive', origin: 'internal' as const, text: '[主动陪伴提示]' }];
     await proactiveWorld.handleDelivery(proBatch, () => {});
-    await brain.handleDelivery(proBatch, () => {});
-    // Main LLM tries to bypass directive -> BLOCKED before display!
-    expect(proactiveWorld.validateProactiveSpeech('今天加班累不累呀')).toContain('blocked');
-    // Turn ends silently -> aborts pending delivery without burning cooldown!
+    // ExpressionWorld blocks directive violations on autonomous turns (proactive AND environment watches)
+    expect(expressionWorld.validateSpeech('今天加班累不累呀', makeSpeechCtx('autonomous'))).toContain('拦截');
+    // User-initiated turns are never blocked by the autonomous gate
+    expect(expressionWorld.validateSpeech('今天加班累不累呀', makeSpeechCtx('user'))).toBeNull();
+
+    // Silence aborts without burning cooldown
     proactiveWorld.onBatchOrTurnEnded();
-    brain.onBatchOrTurnEnded();
     expect(proactiveWorld.proactive.getStatus().unansweredStreak).toBe(0);
     expect(proactiveWorld.proactive.getStatus().recentOutreach).toHaveLength(0);
 
-    // Now queue again and deliver cleanly -> commits cooldown & ledger!
+    // Queue again and deliver cleanly
     const trig2 = await proactiveWorld.proactive.maybeTrigger({ force: true });
     expect(trig2.reasonCode).toBe('queued');
     const proBatch2 = [{ cursor: 21, type: PROACTIVE_EVENT_TYPE, ts: '2026-12-17T10:12:00+08:00', source: 'proactive', origin: 'internal' as const, text: '[主动陪伴提示]' }];
     await proactiveWorld.handleDelivery(proBatch2, () => {});
-    await brain.handleDelivery(proBatch2, () => {});
     expect(proactiveWorld.validateProactiveSpeech('记得喝口水歇会儿呀。')).toBeNull();
+    expect(expressionWorld.validateSpeech('记得喝口水歇会儿呀。', makeSpeechCtx('autonomous'))).toBeNull();
     proactiveWorld.onAssistantSpeechDelivered('记得喝口水歇会儿呀。');
-    brain.onAssistantSpeechDelivered('记得喝口水歇会儿呀。', 'pet_say', { engaged: !proactiveWorld.isPureProactiveBatch() });
+    expressionWorld.onAssistantSpeechDelivered('记得喝口水歇会儿呀。');
+    memoryWorld.onAssistantSpeechDelivered('记得喝口水歇会儿呀。', 'pet_say', 'autonomous');
     proactiveWorld.onBatchOrTurnEnded();
-    brain.onBatchOrTurnEnded();
+    memoryWorld.onBatchOrTurnEnded();
     expect(proactiveWorld.proactive.getStatus().unansweredStreak).toBe(1);
     expect(proactiveWorld.proactive.getStatus().recentOutreach).toHaveLength(1);
-    // Proactive speech recorded with `engaged: false`
-    expect(brain.memory.store.getJournal().at(-1)?.engaged).toBe(false);
+    expect(memoryWorld.memory.store.getJournal().at(-1)?.engaged).toBe(false);
+    // ExpressionWorld persisted assistant turn independently of MemoryWorld
+    expect(expressionWorld.expression.getRecentAssistantTurns()).toHaveLength(1);
+    expect(expressionWorld.expression.getRecentAssistantTurns()[0]!.text).toBe('记得喝口水歇会儿呀。');
 
     await proactiveWorld.stop();
-    await brain.stop();
+    await expressionWorld.stop();
+    await memoryWorld.stop();
   });
 
-  it('declares envPrompt template vars matching envPromptVars()', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'companion-brain-vars-'));
+  it('declares envPrompt template vars matching envPromptVars() for both MemoryWorld and ExpressionWorld', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-atomic-vars-'));
     dirs.push(dir);
     const tierStore = new TierSettingsStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
     const client = new AuxiliaryModelClient({ store: tierStore, primaryInvoker: async () => ({ text: '', model: '', promptTokens: 0, completionTokens: 0 }) });
-    const brain = new CompanionBrainWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
+    const memoryWorld = new MemoryWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
+    const expressionWorld = new ExpressionWorld({ deployDir: dir, getWorkspaceDir: () => null, client, reloadPrefix: async () => {} });
 
-    const doc = brain.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
-    const declared = (doc?.vars ?? []).map((v) => v.name);
-    expect(declared).toEqual(Object.keys(brain.envPromptVars()));
+    const memDoc = memoryWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
+    expect((memDoc?.vars ?? []).map((v) => v.name)).toEqual(Object.keys(memoryWorld.envPromptVars()));
+    const expDoc = expressionWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
+    expect((expDoc?.vars ?? []).map((v) => v.name)).toEqual(Object.keys(expressionWorld.envPromptVars()));
   });
 
-  it('handles touch+proactive collision as mixed user turn, respects SlopFilter visibility, reloads prefix on partial gitRollback, and reports worldRunning', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'companion-brain-reg-'));
+  it('supports pull-based HabitDigestSource on MemoryWorld and leaves digest unconsumed when memory is disabled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-habit-pull-'));
+    dirs.push(dir);
+    const tierStore = new TierSettingsStore(dir, () => ({ available: false, model: '', kind: 'openai', providerName: '' }));
+    const client = new AuxiliaryModelClient({ store: tierStore, primaryInvoker: async () => ({ text: '', model: '', promptTokens: 0, completionTokens: 0 }) });
+
+    let consumed = 0;
+    const memoryWorld = new MemoryWorld({
+      deployDir: dir,
+      getWorkspaceDir: () => join(dir, 'ws'),
+      client,
+      getHabitDigest: () => ({
+        dateKey: '2026-12-18',
+        summary: '[2026-12-18 桌面行为摘要] 专注 60 分钟',
+        markConsumed: () => { consumed += 1; },
+      }),
+      reloadPrefix: async () => {},
+    });
+    await memoryWorld.start({ pushDeferred: () => {} } as never);
+
+    // Disabled memory must NOT consume the pending digest
+    memoryWorld.memory.store.setConfig({ enabled: false });
+    expect(memoryWorld.maybePullHabitDigest()).toBe(false);
+    expect(consumed).toBe(0);
+
+    // Re-enabled memory ingests and consumes cleanly
+    memoryWorld.memory.store.setConfig({ enabled: true });
+    expect(memoryWorld.maybePullHabitDigest()).toBe(true);
+    expect(consumed).toBe(1);
+    expect(memoryWorld.memory.store.getJournal().some((r) => r.source === 'desktop-context.habit:2026-12-18')).toBe(true);
+    await memoryWorld.stop();
+  });
+
+  it('handles touch+proactive collision as mixed user turn, reloads prefix on partial gitRollback, and respects SlopFilter visibility', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-atomic-reg-'));
     dirs.push(dir);
     const tierStore = new TierSettingsStore(dir, () => ({ available: true, model: 'm', kind: 'openai', providerName: 'openai' }));
     const client = new AuxiliaryModelClient({
@@ -243,60 +293,44 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
       primaryInvoker: async () => ({ text: '你好呀，摸摸头！', model: 'm', promptTokens: 10, completionTokens: 5 }),
     });
     let reloadCount = 0;
-    const brain = new CompanionBrainWorld({
+    const memoryWorld = new MemoryWorld({
       deployDir: join(dir, 'deploy'),
       getWorkspaceDir: () => join(dir, 'workspace'),
       client,
       reloadPrefix: async () => { reloadCount += 1; },
       rollbackGitSnapshot: async () => ({ ok: true, hash: 'abc1234' }),
     });
+    const expressionWorld = new ExpressionWorld({
+      deployDir: join(dir, 'deploy'),
+      getWorkspaceDir: () => join(dir, 'workspace'),
+      client,
+      reloadPrefix: async () => { reloadCount += 1; },
+    });
+    const guardrails = new CompanionGuardrails();
 
-    // Before start(), worldRunning is false
-    const preSnap = await brain.webUi('en').invoke!('memory', 'snapshot', []) as { worldRunning?: boolean };
+    const preSnap = await memoryWorld.webUi('en').invoke!('memory', 'snapshot', []) as { worldRunning?: boolean };
     expect(preSnap.worldRunning).toBe(false);
-    expect(brain.webUi('en').label).toBe('Memory & Mood');
+    expect(memoryWorld.webUi('en').label).toBe('Long-Term Memory');
+    expect(expressionWorld.webUi('en').label).toBe('Expression Guard');
 
-    await brain.start({ pushDeferred: () => {} } as never);
-    const liveSnap = await brain.webUi('zh').invoke!('memory', 'snapshot', []) as { worldRunning?: boolean };
+    await memoryWorld.start({ pushDeferred: () => {} } as never);
+    await expressionWorld.start({ pushDeferred: () => {} } as never);
+
+    const liveSnap = await memoryWorld.webUi('zh').invoke!('memory', 'snapshot', []) as { worldRunning?: boolean };
     expect(liveSnap.worldRunning).toBe(true);
 
-    // Partial gitRollback (Git succeeded, structured memory snapshot corrupt -> ok: false) still reloads system prefix
     mkdirSync(join(dir, 'workspace', '.companion-state'), { recursive: true });
     writeFileSync(join(dir, 'workspace', '.companion-state', 'memory-state.json'), '{broken-json', 'utf8');
-    const rb = await brain.webUi('zh').invoke!('memory', 'gitRollback', ['HEAD~1']) as { ok: boolean };
+    const rb = await memoryWorld.webUi('zh').invoke!('memory', 'gitRollback', ['HEAD~1']) as { ok: boolean };
     expect(rb.ok).toBe(false);
     expect(reloadCount).toBeGreaterThanOrEqual(1);
 
-    // Touch + proactive collision: user touch reply must NOT be blocked by proactive anti-repeat and records engaged: true
     const proactiveWorld = new ProactiveWorld({
       deployDir: join(dir, 'deploy'),
       client,
-      getMemory: () => brain.memory,
-      getExpression: () => brain.expression,
-      isPrivacyMode: () => false,
+      guardrails,
     });
-    const preProStatus = await proactiveWorld.webUi('zh').invoke!('proactive', 'status', []) as {
-      worldRunning?: boolean;
-      nextTickInMs?: number | null;
-      lastTick?: unknown;
-      countdown?: { kind: string; effectiveCooldownMinutes: number };
-    };
-    expect(preProStatus.worldRunning).toBe(false);
-    expect(preProStatus.nextTickInMs).toBeNull();
-    expect(preProStatus.lastTick).toBeNull();
-    expect(preProStatus.countdown?.kind).toBeTruthy();
-
     await proactiveWorld.start({ pushDeferred: () => {} } as never);
-    const liveProStatus = await proactiveWorld.webUi('zh').invoke!('proactive', 'status', []) as {
-      worldRunning?: boolean;
-      nextTickInMs?: number | null;
-      countdown?: { kind: string };
-    };
-    expect(liveProStatus.worldRunning).toBe(true);
-    expect(typeof liveProStatus.nextTickInMs).toBe('number');
-    expect(liveProStatus.nextTickInMs!).toBeGreaterThan(0);
-    expect(liveProStatus.nextTickInMs!).toBeLessThanOrEqual(60_000);
-    expect(liveProStatus.countdown?.kind).toBeTruthy();
     proactiveWorld.proactive.ledger.recordDelivered({
       topicKey: 'hello-topic',
       text: '你好呀，摸摸头！',
@@ -308,25 +342,16 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
       { cursor: 2, type: 'desktop-pet.touch', ts: '2026-12-17T10:00:01+08:00', source: 'desktop-pet', origin: 'external' as const, text: '[10:00] [touch] poked' },
     ];
     await proactiveWorld.handleDelivery(mixedBatch, () => {});
-    await brain.handleDelivery(mixedBatch, () => {});
+    await memoryWorld.handleDelivery(mixedBatch, () => {});
     expect(proactiveWorld.validateProactiveSpeech('你好呀，摸摸头！')).toBeNull();
     proactiveWorld.onAssistantSpeechDelivered('你好呀，摸摸头！');
-    brain.onAssistantSpeechDelivered('你好呀，摸摸头！', 'pet_say', { engaged: !proactiveWorld.isPureProactiveBatch() });
-    expect(brain.memory.store.getJournal().at(-1)?.engaged).toBe(true);
+    memoryWorld.onAssistantSpeechDelivered('你好呀，摸摸头！', 'pet_say', 'user');
+    expect(memoryWorld.memory.store.getJournal().at(-1)?.engaged).toBe(true);
     proactiveWorld.onBatchOrTurnEnded();
-    brain.onBatchOrTurnEnded(false);
+    memoryWorld.onBatchOrTurnEnded(false);
     await proactiveWorld.stop();
-    const postStopProStatus = await proactiveWorld.webUi('zh').invoke!('proactive', 'status', []) as {
-      worldRunning?: boolean;
-      nextTickInMs?: number | null;
-      lastTick?: unknown;
-    };
-    expect(postStopProStatus.worldRunning).toBe(false);
-    expect(postStopProStatus.nextTickInMs).toBeNull();
-    expect(postStopProStatus.lastTick).toBeNull();
 
-    // wrapResponseClientForSlop respects visibility predicate (when opted in)
-    brain.expression.updateConfig({ slopFilterEnabled: true });
+    expressionWorld.expression.updateConfig({ slopFilterEnabled: true });
     let visible = false;
     let seenCtx: readonly ContextRecord[] | undefined;
     const decorated = wrapResponseClientForSlop(
@@ -336,7 +361,7 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
           return { response: { id: 'r1', output: [] } as never, origin: {} as never, attempts: [] };
         },
       },
-      () => brain,
+      () => expressionWorld,
       () => visible,
     );
     const ctx: ContextRecord[] = [
@@ -350,7 +375,8 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
     await decorated.respond({ model: 'm', input: ctx.map((r) => r.item) } as never, { context: ctx });
     expect(JSON.parse((seenCtx![1]!.item as { arguments: string }).arguments).script).not.toContain('嘴角轻轻勾起一丝笑意');
 
-    await brain.stop();
+    await expressionWorld.stop();
+    await memoryWorld.stop();
   });
 
   it('updates ProactiveWorld lastTick and nextTickInMs on 60s ticks and ignores stale ticks across stop/start', async () => {
@@ -367,7 +393,7 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
       const proactiveWorld = new ProactiveWorld({
         deployDir: join(dir, 'deploy'),
         client,
-        isPrivacyMode: () => false,
+        guardrails: new CompanionGuardrails(),
       });
       proactiveWorld.proactive.updateConfig({ enabled: false });
 
@@ -383,13 +409,12 @@ describe('companion-brain World & Native Cortico integration (R1)', () => {
       expect(typeof afterTick.nextTickInMs).toBe('number');
       expect(afterTick.nextTickInMs!).toBeGreaterThan(0);
 
-      // In-flight tick from run #1 resolving after stop() + start() (run #2) must NOT overwrite run #2's lastTick
       let resolveStaleTick!: (out: { ok: boolean; reasonCode: 'cooldown_active' }) => void;
       const origMaybeTrigger = proactiveWorld.proactive.maybeTrigger.bind(proactiveWorld.proactive);
       vi.spyOn(proactiveWorld.proactive, 'maybeTrigger').mockImplementationOnce(
         () => new Promise((resolve) => { resolveStaleTick = resolve; }),
       );
-      await vi.advanceTimersByTimeAsync(60_000); // fires stale tick #1 (still pending)
+      await vi.advanceTimersByTimeAsync(60_000);
       await proactiveWorld.stop();
       await proactiveWorld.start({ pushDeferred: () => {} } as never);
       resolveStaleTick({ ok: false, reasonCode: 'cooldown_active' });

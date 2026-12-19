@@ -150,12 +150,6 @@ importers:
       companion-context:
         specifier: workspace:*
         version: link:../companion-context
-      companion-expression:
-        specifier: workspace:*
-        version: link:../companion-expression
-      companion-memory:
-        specifier: workspace:*
-        version: link:../companion-memory
       companion-runtime:
         specifier: workspace:*
         version: link:../companion-runtime

@@ -13,7 +13,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
-import { FileWriteQueue, readFileSafe, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
+import { SerializedJsonStore, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
 
 export interface BehaviorNote {
   id: string;
@@ -53,62 +53,56 @@ export function verifyBehaviorEvidence(
 }
 
 export class BehaviorNotesStore {
-  private readonly file: string;
-  private readonly writer = new FileWriteQueue();
-  private loadBlocked = false;
-  private state: StoredBehaviorNotes;
+  private readonly store: SerializedJsonStore<StoredBehaviorNotes>;
+  private get state(): StoredBehaviorNotes {
+    return this.store.get();
+  }
 
   constructor(dir: string) {
-    this.file = join(dir, 'behavior_notes.json');
-    this.state = this.load();
+    this.store = new SerializedJsonStore<StoredBehaviorNotes>({
+      file: join(dir, 'behavior_notes.json'),
+      label: 'companion-expression',
+      createDefault: () => ({ lastReviewedAt: null, notes: [] }),
+      parse: (raw) => {
+        const parsed = raw as Partial<StoredBehaviorNotes>;
+        return {
+          ok: true,
+          value: {
+            lastReviewedAt: typeof parsed.lastReviewedAt === 'string' ? parsed.lastReviewedAt : null,
+            notes: Array.isArray(parsed.notes) ? parsed.notes : [],
+          },
+        };
+      },
+      serialize: (s) => `${JSON.stringify(s, null, 2)}\n`,
+    });
   }
 
   isLoadBlocked(): boolean {
-    return this.loadBlocked;
-  }
-
-  private load(): StoredBehaviorNotes {
-    try {
-      const res = readFileSafe(this.file);
-      if (res.readError) {
-        this.loadBlocked = true;
-        console.error('[companion-expression] startup read error for behavior_notes.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
-        return { lastReviewedAt: null, notes: [] };
-      }
-      if (!res.exists || res.content === null) return { lastReviewedAt: null, notes: [] };
-      const parsed = JSON.parse(res.content) as Partial<StoredBehaviorNotes>;
-      return {
-        lastReviewedAt: typeof parsed.lastReviewedAt === 'string' ? parsed.lastReviewedAt : null,
-        notes: Array.isArray(parsed.notes) ? parsed.notes : [],
-      };
-    } catch (err) {
-      console.warn('[companion-expression] failed to load behavior_notes.json:', err instanceof Error ? err.message : String(err));
-      return { lastReviewedAt: null, notes: [] };
-    }
+    return this.store.isLoadBlocked();
   }
 
   private save(): void {
-    if (this.loadBlocked) {
+    if (this.store.isLoadBlocked()) {
       console.error('[companion-expression] refused to overwrite behavior_notes.json because startup read failed');
       return;
     }
-    void this.writer.writeAtomic(this.file, `${JSON.stringify(this.state, null, 2)}\n`);
+    void this.store.enqueueSave().catch(() => {});
   }
 
   markSeq(): number {
-    return this.writer.markSeq();
+    return this.store.markSeq();
   }
 
   flush(): Promise<void> {
-    return this.writer.flush();
+    return this.store.flush();
   }
 
   flushStrict(): Promise<void> {
-    return this.writer.flushStrict();
+    return this.store.flushStrict();
   }
 
   flushStrictSince(sinceSeq: number): Promise<void> {
-    return this.writer.flushStrictSince(sinceSeq);
+    return this.store.flushStrictSince(sinceSeq);
   }
 
   listActive(nowMs = Date.now()): BehaviorNote[] {

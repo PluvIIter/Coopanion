@@ -1,7 +1,7 @@
 /**
  * Independent Pluggable World Plugin: `world:tts` (语音播报)
  *
- * Strictly decoupled from `world:companion-brain`:
+ * Strictly decoupled from `world:memory`, `world:expression`, `world:environment`, and `world:proactive`:
  * - Owns the `tts` WebUI panel (`status`, `save`, `preview`, `stop`).
  * - When a cross-language spoken override (`speechLanguage`) is configured while external TTS is active,
  *   injects a concise system prompt via `envPromptVars()` so the main model supplies a matching spoken

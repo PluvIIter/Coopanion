@@ -53,11 +53,13 @@ export class TransitionDetector {
     processName: string | null;
     title: string | null;
     policy: DesktopContextConfig;
+    /** Global Layer-0 privacy mode flag. */
+    privacyMode?: boolean;
     /** Explicit upstream sensitivity flag (pauses transition detection without resetting focus/game duration). */
     sensitive?: boolean;
   }): DesktopTransitionEvent[] {
     const { nowMs, scene, idleMs, policy } = sample;
-    if (!policy.enabled || policy.privacyMode) {
+    if (!policy.enabled || sample.privacyMode === true) {
       this.reset();
       return [];
     }

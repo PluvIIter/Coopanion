@@ -1,4 +1,4 @@
-/** Shared browser-safe UI helpers for `world:companion-brain` panels. */
+/** Shared browser-safe UI helpers for companion World panels. */
 import type { Language } from 'cortico/core/language.ts';
 import type { WebUi } from 'cortico/web/shared/client-panel.ts';
 import { errText } from '../panel-helpers.ts';

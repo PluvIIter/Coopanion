@@ -31,6 +31,8 @@ export interface DesktopContextEngineOptions {
   dir: string;
   sensors: DesktopSensorProvider;
   focusBus?: FocusSignalBus;
+  /** Layer-0 global privacy mode reader (defaults to false in isolated tests). */
+  isPrivacyMode?: () => boolean;
   legacySeed?: Partial<DesktopContextConfig>;
   now?: () => number;
 }
@@ -43,6 +45,7 @@ export class DesktopContextEngine {
   readonly watches: WatchManager;
 
   private readonly sensors: DesktopSensorProvider;
+  private readonly isPrivacyModeFn: () => boolean;
   private readonly now: () => number;
   private readonly watchListeners = new Set<(trigger: DesktopWatchTrigger) => void>();
   private readonly transitionListeners = new Set<(ev: DesktopTransitionEvent) => void>();
@@ -74,7 +77,18 @@ export class DesktopContextEngine {
     this.transitions = new TransitionDetector();
     this.watches = new WatchManager(opts.dir);
     this.sensors = opts.sensors;
+    this.isPrivacyModeFn = opts.isPrivacyMode ?? (() => false);
     this.now = opts.now ?? Date.now;
+  }
+
+  /** Strict boolean view of Layer-0 global privacyMode. */
+  isPrivacyMode(): boolean {
+    return this.isPrivacyModeFn() === true;
+  }
+
+  /** Clears transient baselines and closes active timeline session immediately on global privacy toggle. */
+  onPrivacyChanged(nowMs = this.now()): void {
+    this.clearTransientState(nowMs);
   }
 
   onWatchTriggered(listener: (trigger: DesktopWatchTrigger) => void): () => void {
@@ -101,7 +115,7 @@ export class DesktopContextEngine {
     windowInfo: ForegroundWindowInfo;
     sensitive: boolean;
   } {
-    const includeTitle = cfg.enabled && !cfg.privacyMode;
+    const includeTitle = cfg.enabled && !this.isPrivacyMode();
     const sensitive = !includeTitle || isSensitiveWindow(raw, cfg.sensitivePatterns) !== null;
     if (sensitive) {
       return {
@@ -138,8 +152,9 @@ export class DesktopContextEngine {
   /** Policy-sanitized foreground window reader for sibling Worlds (e.g. `world:proactive`). */
   readSanitizedForegroundWindow(includeTitle: boolean): ForegroundWindowInfo {
     const cfg = this.policy.getConfig();
-    const raw = this.sensors.readForegroundWindow(includeTitle && cfg.enabled && !cfg.privacyMode);
-    if (!cfg.enabled || cfg.privacyMode) {
+    const privacy = this.isPrivacyMode();
+    const raw = this.sensors.readForegroundWindow(includeTitle && cfg.enabled && !privacy);
+    if (!cfg.enabled || privacy) {
       return { title: null, processName: null, processPath: null, fullscreen: raw.fullscreen, fullscreenKind: raw.fullscreenKind };
     }
     const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(raw, cfg);
@@ -152,7 +167,7 @@ export class DesktopContextEngine {
   /** Policy-sanitized one-line foreground summary for sibling Worlds (never leaks sensitive or disabled browser titles). */
   readSanitizedActivitySummary(): string | null {
     const cfg = this.policy.getConfig();
-    if (!cfg.enabled || cfg.privacyMode || !cfg.trackWindows) return null;
+    if (!cfg.enabled || this.isPrivacyMode() || !cfg.trackWindows) return null;
     const raw = this.sensors.readForegroundWindow(true);
     const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(raw, cfg);
     if (sensitive || (!windowInfo.processName && !windowInfo.title)) return null;
@@ -190,7 +205,8 @@ export class DesktopContextEngine {
       return;
     }
 
-    const includeTitle = !cfg.privacyMode;
+    const privacy = this.isPrivacyMode();
+    const includeTitle = !privacy;
     const rawWin = this.sensors.readForegroundWindow(includeTitle);
     const input = this.sensors.readInputActivity(30);
     const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(rawWin, cfg);
@@ -304,6 +320,7 @@ export class DesktopContextEngine {
       scene: sceneInfo.scene,
       intensity: input.intensity,
       policy: cfg,
+      privacyMode: privacy,
       sensitive,
     });
 
@@ -314,6 +331,7 @@ export class DesktopContextEngine {
       processName: windowInfo.processName,
       title: windowInfo.title,
       policy: cfg,
+      privacyMode: privacy,
       sensitive: sensitive && sceneInfo.scene !== 'away',
     });
     for (const tr of transitionEvents) {
@@ -331,6 +349,7 @@ export class DesktopContextEngine {
       prevIdleMs: this.prevIdleMs,
       sensorEvents: events,
       policy: cfg,
+      privacyMode: privacy,
       fgSensitive: sensitive,
       canTrigger: this.watchDeliveryGate ?? undefined,
     });
@@ -340,7 +359,7 @@ export class DesktopContextEngine {
       }
     }
 
-    if (cfg.privacyMode) {
+    if (privacy) {
       this.prevScene = null;
       this.prevIdleMs = null;
     } else {
@@ -352,7 +371,7 @@ export class DesktopContextEngine {
   /** Builds a concise factual foreground + recent-timeline hint for piggyback delivery injection. */
   formatDeliveryContext(nowMs = this.now()): string | null {
     const cfg = this.policy.getConfig();
-    if (!cfg.enabled || cfg.privacyMode || !cfg.foregroundInjection) return null;
+    if (!cfg.enabled || this.isPrivacyMode() || !cfg.foregroundInjection) return null;
 
     const snap = this.getSnapshot(nowMs);
     const parts: string[] = [];
@@ -403,7 +422,8 @@ export class DesktopContextEngine {
     const browser = sensitive
       ? { isBrowser: false, browserName: null, pageTitle: null }
       : parseBrowserTitle(windowInfo.processName, windowInfo.title);
-    const showTimeline = cfg.enabled && !cfg.privacyMode && cfg.trackWindows;
+    const privacy = this.isPrivacyMode();
+    const showTimeline = cfg.enabled && !privacy && cfg.trackWindows;
     const timelineFilter = { sensitivePatterns: cfg.sensitivePatterns, trackBrowserTitles: cfg.trackBrowserTitles };
     const recentSessions = showTimeline
       ? this.timeline.getRecentSessions(cfg.timelineWindowMinutes, cfg.maxTimelineEntries, nowMs, timelineFilter)
@@ -418,6 +438,7 @@ export class DesktopContextEngine {
       : null;
     return {
       policy: cfg,
+      privacyMode: privacy,
       scene,
       browser,
       input: { ...this.lastInput },
