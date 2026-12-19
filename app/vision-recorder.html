@@ -126,15 +126,38 @@
     }
   }
 
+  function clipOverlap(c, winStart, winEnd) {
+    return Math.max(0, Math.min(c.endedAt, winEnd) - Math.max(c.startedAt, winStart));
+  }
+
   function addClipToBookmark(bm, clip) {
     const winStart = bm.anchorAt - cfg.durationSec * 1000;
-    const winEnd = bm.anchorAt + cfg.durationSec * 1000;
+    const winEnd = bm.anchorAt + 5_000;
     if (!clipOverlapsWindow(clip, winStart, winEnd)) return;
     const key = clipKey(clip);
     if (bm.clips.some((c) => clipKey(c) === key)) return;
     bm.clips.push(clip);
+    if (bm.clips.length > MAX_BOOKMARK_CLIPS) {
+      const targetEnd = bm.anchorAt + 3_000;
+      const targetMid = (winStart + targetEnd) / 2;
+      while (bm.clips.length > MAX_BOOKMARK_CLIPS) {
+        let worstIdx = 0;
+        let worstOverlap = Infinity;
+        let worstDist = -1;
+        for (let i = 0; i < bm.clips.length; i++) {
+          const c = bm.clips[i];
+          const ov = clipOverlap(c, winStart, targetEnd);
+          const dist = Math.abs((c.startedAt + c.endedAt) / 2 - targetMid);
+          if (ov < worstOverlap || (ov === worstOverlap && dist > worstDist)) {
+            worstIdx = i;
+            worstOverlap = ov;
+            worstDist = dist;
+          }
+        }
+        bm.clips.splice(worstIdx, 1);
+      }
+    }
     bm.clips.sort((a, b) => a.startedAt - b.startedAt);
-    while (bm.clips.length > MAX_BOOKMARK_CLIPS) bm.clips.shift();
   }
 
   function addFrameToBookmark(bm, frame) {
@@ -160,7 +183,10 @@
 
   function grabKeyframe() {
     const frame = captureFrameData();
-    if (!frame) return;
+    if (!frame) {
+      pruneHistory(Date.now());
+      return;
+    }
     keyframes.push(frame);
     pruneHistory(frame.capturedAt);
     if (activeBookmark && frame.capturedAt <= activeBookmark.expiresAt) {
@@ -361,6 +387,7 @@
   async function rotateMatureSlots(seq) {
     if (seq !== configSeq || !stream) return;
     const now = Date.now();
+    pruneHistory(now);
     const matureMs = cfg.durationSec * 900;
     for (let idx = 0; idx < slots.length; idx++) {
       const s = slots[idx];
@@ -396,14 +423,14 @@
   async function applyConfig(next, seq, nextHostSeq) {
     if (seq !== configSeq) return;
     hostSeq = nextHostSeq;
-    stopStreamAndTimers();
     if (!next || !next.enabled || !next.sourceId) {
+      stopStreamAndTimers();
       emitState({ running: false }, nextHostSeq);
       return;
     }
     const durationSec = Math.max(10, Math.min(30, Number(next.durationSec) || 15));
     const retentionSec = Math.max(durationSec, Math.max(30, Math.min(180, Number(next.retentionSec) || 60)));
-    cfg = {
+    const nextCfg = {
       sourceId: next.sourceId,
       durationSec,
       retentionSec,
@@ -413,6 +440,25 @@
       jpegQuality: Math.max(0.4, Math.min(0.95, (Number(next.jpegQuality) || 75) / 100)),
       recordVideo: next.recordVideo !== false,
     };
+    // Fast path: retentionSec-only updates preserve the live capture stream, history, and active bookmark
+    const streamLive = stream && stream.getVideoTracks().some((t) => t.readyState === 'live');
+    if (
+      streamLive
+      && cfg.sourceId === nextCfg.sourceId
+      && cfg.durationSec === nextCfg.durationSec
+      && cfg.fps === nextCfg.fps
+      && cfg.maxWidth === nextCfg.maxWidth
+      && cfg.maxHeight === nextCfg.maxHeight
+      && cfg.jpegQuality === nextCfg.jpegQuality
+      && cfg.recordVideo === nextCfg.recordVideo
+    ) {
+      cfg.retentionSec = nextCfg.retentionSec;
+      pruneHistory(Date.now());
+      emitState({ running: true }, nextHostSeq);
+      return;
+    }
+    stopStreamAndTimers();
+    cfg = nextCfg;
     let acquired = null;
     let abandoned = false;
     try {
@@ -513,6 +559,7 @@
           }
           return;
         }
+        if (!stream) return;
         const anchorAt = typeof req.anchorAt === 'number' && Number.isFinite(req.anchorAt)
           ? Math.min(now, req.anchorAt)
           : now;
@@ -547,7 +594,7 @@
         const liveEdge = targetEndAt === null || (now - targetEndAt <= 2_000);
         const desiredEnd = liveEdge ? now : targetEndAt;
         const desiredStart = desiredEnd - cfg.durationSec * 1000;
-        const bmMatch = activeBookmark && now <= activeBookmark.expiresAt && (!bookmarkId || activeBookmark.id === bookmarkId)
+        const bmMatch = bookmarkId && activeBookmark && now <= activeBookmark.expiresAt && activeBookmark.id === bookmarkId
           ? activeBookmark
           : null;
 
@@ -645,10 +692,18 @@
             }
           } else {
             const desiredMid = (desiredStart + desiredEnd) / 2;
+            let bestClipCand = null; // { clip, overlap, dist }
             let bestCand = null; // { kind: 'clip' | 'slot', clip?, idx?, overlap, dist }
             for (const c of clipPool) {
-              const overlap = Math.max(0, Math.min(c.endedAt, desiredEnd) - Math.max(c.startedAt, desiredStart));
+              const overlap = clipOverlap(c, desiredStart, desiredEnd);
               const dist = Math.abs((c.startedAt + c.endedAt) / 2 - desiredMid);
+              if (
+                !bestClipCand
+                || overlap > bestClipCand.overlap
+                || (overlap === bestClipCand.overlap && dist < bestClipCand.dist)
+              ) {
+                bestClipCand = { clip: c, overlap, dist };
+              }
               if (
                 !bestCand
                 || overlap > bestCand.overlap
@@ -663,14 +718,11 @@
               const elapsed = now - s.startedAt;
               if (elapsed < 2500) continue;
               const rawOverlap = Math.max(0, Math.min(now, desiredEnd) - Math.max(s.startedAt, desiredStart));
-              // Prefer already-completed clips unless an active slot covers significantly more (>2s) of the target window
-              const scoredOverlap = rawOverlap > 0 ? Math.max(1, rawOverlap - 2_000) : 0;
+              // Never stop a live slot when the requested window has <= 2s overlap with it
+              const scoredOverlap = rawOverlap > 2_000 ? rawOverlap - 2_000 : 0;
+              if (scoredOverlap === 0) continue;
               const dist = Math.abs((s.startedAt + now) / 2 - desiredMid);
-              if (
-                !bestCand
-                || scoredOverlap > bestCand.overlap
-                || (bestCand.overlap === 0 && rawOverlap === 0 && dist < bestCand.dist)
-              ) {
+              if (!bestCand || scoredOverlap > bestCand.overlap || (scoredOverlap === bestCand.overlap && dist < bestCand.dist)) {
                 bestCand = { kind: 'slot', idx: i, overlap: scoredOverlap, dist };
               }
             }
@@ -682,11 +734,21 @@
                 storeClip(video);
                 scheduleSlotRestartAfterCapture(bestCand.idx, seq);
               }
+              if (!video && bestClipCand) video = bestClipCand.clip;
+            } else if (bestClipCand) {
+              video = bestClipCand.clip;
             }
           }
         }
 
-        const videoBase64 = video?.blob ? await blobToBase64(video.blob) : null;
+        let videoBase64 = null;
+        if (video?.blob) {
+          try {
+            videoBase64 = await blobToBase64(video.blob);
+          } catch {
+            videoBase64 = null;
+          }
+        }
         if (!videoBase64 && frames.length === 0) {
           api.replyClip(req.id, { ok: false, error: '环形录屏缓冲尚未就绪，请等待 2–3 秒后重试' });
           return;
