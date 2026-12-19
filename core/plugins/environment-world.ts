@@ -74,10 +74,11 @@ export const LOOK_SCREEN_TOOL_DECL: Omit<ToolDef, 'handler'> = {
 export const LOOK_RECENT_VIDEO_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   name: 'look_recent_video',
   tags: ['read', 'snapshot'],
-  description: 'Fetch the last N seconds of screen activity from the rolling memory video buffer (as a short video clip on video-capable models like Gemini, or evenly spaced keyframe images on image-only models). Use when the user asks about something that just happened over the past several seconds (e.g. how they died in a game, what combo/action just occurred, or a fast animation). The capture may include the desktop pet overlay and its bubbles.',
+  description: 'Fetch a screen replay clip from the rolling RAM video buffer (native video clip on video-capable models like Gemini, or evenly spaced JPEG keyframes on image-only models). On user turns, omitting `secondsAgo` automatically anchors to when the user started speaking/typing (compensating for ASR and thinking latency). Pass `secondsAgo: 0` for the latest live seconds, or a larger value to look further back. The capture may include the desktop pet overlay and its bubbles.',
   parameters: {
     type: 'object',
     properties: {
+      secondsAgo: { type: 'number', minimum: 0, maximum: 180, description: 'Optional end-time lookback offset in seconds from now. Omit on user turns to auto-anchor to when the user started speaking/typing; pass 0 for the latest live seconds.' },
       maxFrames: { type: 'integer', minimum: 2, maximum: 6, description: 'Max keyframe images when falling back on non-video models (default 5).' },
     },
     required: [],
@@ -296,6 +297,7 @@ function prefixPolicyKey(
     cfg.watchAttachScreenshot,
     visCfg.screenVisionEnabled,
     visCfg.rollingVideoEnabled,
+    visCfg.videoRetentionSec,
     visCfg.snapshotArchiveEnabled,
     privacyMode,
   ].join('|');
@@ -341,6 +343,10 @@ export class EnvironmentWorld implements World {
   private lastSnapshotAt = 0;
   private snapshotInFlight = false;
   private snapshotClearEpoch = 0;
+  private pendingSpeechStartAt: number | null = null;
+  private turnAnchor: { anchorAt: number; bookmarkId: string; recordedAt: number } | null = null;
+  private bookmarkSeq = 0;
+  private prevVoiceActive = false;
 
   constructor(private readonly a: EnvironmentWorldAssembly) {
     this.service = {
@@ -395,8 +401,34 @@ export class EnvironmentWorld implements World {
     return this.running;
   }
 
+  /** Records the start of a user voice utterance and pins a zero-copy rolling-video bookmark. */
+  markUserSpeechStart(atMs = Date.now()): void {
+    if (!this.running) return;
+    if (this.pendingSpeechStartAt !== null && atMs - this.pendingSpeechStartAt < 2_000) return;
+    this.pendingSpeechStartAt = atMs;
+    if (this.a.vision.getConfig().rollingVideoEnabled && !this.a.guardrails.isPrivacyMode()) {
+      this.a.vision.pinBookmark(`speech_${++this.bookmarkSeq}`, atMs, 180_000);
+    }
+  }
+
+  private clearReplayAnchor(clearPendingSpeech = true): void {
+    this.turnAnchor = null;
+    if (clearPendingSpeech) this.pendingSpeechStartAt = null;
+    this.a.vision.clearBookmark();
+  }
+
   onRunPhase(phase: RunPhase): void {
+    const wasIdle = this.loopIdle;
     this.loopIdle = phase.state === 'idle';
+    if (!wasIdle && this.loopIdle) {
+      const now = Date.now();
+      const hasFreshSpeech = this.pendingSpeechStartAt !== null && now - this.pendingSpeechStartAt <= 15_000;
+      this.turnAnchor = null;
+      if (!hasFreshSpeech) {
+        this.pendingSpeechStartAt = null;
+        this.a.vision.clearBookmark();
+      }
+    }
   }
 
   /** Pull-based habit digest accessor injected into `world:memory` via Layer-0 `HabitDigestSource`. */
@@ -419,6 +451,9 @@ export class EnvironmentWorld implements World {
 
   /** Called by `core/companion.ts` whenever global Layer-0 guardrails change. */
   onGuardrailsChanged(): void {
+    if (this.a.guardrails.isPrivacyMode()) {
+      this.clearReplayAnchor(true);
+    }
     this.a.engine.onPrivacyChanged();
     this.syncRecorder();
     if (!this.running) return;
@@ -653,11 +688,11 @@ export class EnvironmentWorld implements World {
 
     let vision = '';
     if (visCfg.screenVisionEnabled && visCfg.rollingVideoEnabled) {
-      vision = '\n- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame and `look_recent_video` for what happened in the last few seconds.';
+      vision = `\n- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use \`look_screen\` for the current frame and \`look_recent_video\` for recent replay (retains up to ${visCfg.videoRetentionSec}s; on user turns it defaults to when the user started speaking/typing, or pass \`secondsAgo\` to inspect another offset).`;
     } else if (visCfg.screenVisionEnabled) {
       vision = '\n- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame.';
     } else if (visCfg.rollingVideoEnabled) {
-      vision = '\n- Use `look_recent_video` when you want to see what happened on screen over the last few seconds (e.g. during casual chat or when the user talks about a game/video/task).';
+      vision = `\n- Use \`look_recent_video\` when you want to see recent screen replay (retains up to ${visCfg.videoRetentionSec}s; on user turns it defaults to when the user started speaking/typing, or pass \`secondsAgo\` to inspect another offset).`;
     }
 
     const archive = visCfg.snapshotArchiveEnabled && this.a.snapshots
@@ -783,11 +818,29 @@ export class EnvironmentWorld implements World {
           if (blockedMid) return { text: blockedMid, failed: true };
           const acceptsVideo = this.host?.modelFacts.accepts('video/webm') === true;
           const maxFrames = typeof args.maxFrames === 'number' ? Math.max(2, Math.min(6, Math.round(args.maxFrames))) : 5;
+          const curVis = this.a.vision.getConfig();
+          const now = Date.now();
+          const rawSecondsAgo = typeof args.secondsAgo === 'number' && Number.isFinite(args.secondsAgo)
+            ? Math.max(0, Math.min(curVis.videoRetentionSec, args.secondsAgo))
+            : undefined;
+          let targetEndAt: number | undefined;
+          let bookmarkId: string | undefined;
+          let anchorNote = '';
+          if (rawSecondsAgo !== undefined) {
+            targetEndAt = now - rawSecondsAgo * 1000;
+            anchorNote = rawSecondsAgo === 0 ? '实时最新' : `回溯至约 ${Math.round(rawSecondsAgo)} 秒前`;
+          } else if (this.turnAnchor && now - this.turnAnchor.anchorAt <= 180_000) {
+            targetEndAt = Math.min(now, this.turnAnchor.anchorAt + 3_000);
+            bookmarkId = this.turnAnchor.bookmarkId;
+            anchorNote = '已自动对齐至用户发言时刻';
+          }
           const res = await this.a.vision.captureRecentReplay({
             windowInfo: winInfo,
             privacyMode: this.a.guardrails.isPrivacyMode(),
             modelAcceptsVideo: acceptsVideo,
             maxFrames,
+            targetEndAt,
+            bookmarkId,
             visibleWindows,
           });
           const blockedAfter = this.captureBlockedReason();
@@ -795,9 +848,19 @@ export class EnvironmentWorld implements World {
           if (!res.ok) {
             return { text: res.error ?? '未能获取最近录屏回放', failed: true };
           }
+          const afterNow = Date.now();
+          const startAgo = typeof res.clipStartAt === 'number' ? Math.max(0, Math.round((afterNow - res.clipStartAt) / 1000)) : null;
+          const endAgo = typeof res.clipEndAt === 'number' ? Math.max(0, Math.round((afterNow - res.clipEndAt) / 1000)) : null;
+          const spanLabel = startAgo !== null && endAgo !== null
+            ? (endAgo <= 1 ? `距今 ${startAgo} 秒前至刚刚` : `距今 ${startAgo} 秒前至 ${endAgo} 秒前`)
+            : `最近约 ${res.durationSec ?? 15} 秒`;
+          const historyNote = typeof res.historySpanSec === 'number' && res.historySpanSec > 0
+            ? `；当前缓冲可回溯约 ${res.historySpanSec} 秒，可用 secondsAgo 查看更早或更近画面`
+            : '';
           const fg = [winInfo.title, winInfo.processName ? `(${winInfo.processName})` : ''].filter(Boolean).join(' ');
+          const metaParts = [anchorNote, fg ? `前台：${fg}` : ''].filter(Boolean).join('；');
           if (res.mode === 'video' && res.videoBytes) {
-            const text = `已附加最近约 ${res.durationSec ?? 15} 秒的屏幕视频回放${fg ? `（前台：${fg}）` : ''}。`;
+            const text = `已附加屏幕视频回放（${spanLabel}${metaParts ? `，${metaParts}` : ''}${historyNote}）。`;
             return {
               text,
               blobs: [{
@@ -810,7 +873,7 @@ export class EnvironmentWorld implements World {
           }
           const frames = res.frames ?? [];
           const timeline = frames.map((f) => (f.offsetSec === 0 ? '刚刚' : `${f.offsetSec}秒前`)).join(' → ');
-          const text = `当前模型不支持直接传入视频，已自动抽取最近约 ${res.durationSec ?? 15} 秒内的 ${frames.length} 张连续关键帧（时间轴：${timeline}${fg ? `；前台：${fg}` : ''}）。`;
+          const text = `当前模型不支持直接传入视频，已自动抽取 ${frames.length} 张连续关键帧（${spanLabel}，时间轴：${timeline}${metaParts ? `；${metaParts}` : ''}${historyNote}）。`;
           return {
             text,
             blobs: frames.map((f, idx) => ({
@@ -1065,6 +1128,8 @@ export class EnvironmentWorld implements World {
 
     let sawTouch = false;
     let sawUserInput = false;
+    let sawVoiceSpeech = false;
+    let earliestInputTs: number | null = null;
     let wantWatchShot = false;
 
     for (const ev of events) {
@@ -1076,6 +1141,11 @@ export class EnvironmentWorld implements World {
         || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true)
       ) {
         sawUserInput = true;
+        if (ev.type === 'desktop-pet.speech') sawVoiceSpeech = true;
+        const parsedTs = typeof ev.ts === 'string' ? Date.parse(ev.ts) : NaN;
+        if (Number.isFinite(parsedTs) && (earliestInputTs === null || parsedTs < earliestInputTs)) {
+          earliestInputTs = parsedTs;
+        }
       } else if (ev.type === DESKTOP_WATCH_EVENT_TYPE) {
         if (ev.meta?.attachScreenshot === true) wantWatchShot = true;
       }
@@ -1083,6 +1153,30 @@ export class EnvironmentWorld implements World {
 
     const cfg = this.a.engine.policy.getConfig();
     if (!cfg.enabled || this.a.guardrails.isPrivacyMode()) return;
+
+    const now = Date.now();
+    if (sawUserInput) {
+      let anchorAt: number;
+      if (sawVoiceSpeech && this.pendingSpeechStartAt !== null && now - this.pendingSpeechStartAt <= 60_000) {
+        anchorAt = this.pendingSpeechStartAt;
+        this.pendingSpeechStartAt = null;
+      } else if (earliestInputTs !== null) {
+        anchorAt = Math.max(now - 60_000, Math.min(now, earliestInputTs));
+      } else {
+        anchorAt = now;
+      }
+      const bookmarkId = `turn_${++this.bookmarkSeq}`;
+      this.turnAnchor = { anchorAt, bookmarkId, recordedAt: now };
+      if (this.a.vision.getConfig().rollingVideoEnabled) {
+        this.a.vision.pinBookmark(bookmarkId, anchorAt, 180_000);
+      }
+    } else if (!sawTouch) {
+      this.turnAnchor = null;
+      if (this.pendingSpeechStartAt === null || now - this.pendingSpeechStartAt > 15_000) {
+        this.pendingSpeechStartAt = null;
+        this.a.vision.clearBookmark();
+      }
+    }
 
     if (sawTouch || sawUserInput) {
       if (cfg.foregroundInjection) {
@@ -1191,7 +1285,10 @@ export class EnvironmentWorld implements World {
         if (method === 'savePolicy') {
           const patch = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Partial<DesktopContextConfig>;
           const next = await this.a.engine.policy.save(patch);
-          if (!next.enabled) this.a.engine.onPrivacyChanged();
+          if (!next.enabled) {
+            this.clearReplayAnchor(true);
+            this.a.engine.onPrivacyChanged();
+          }
           this.syncRecorder();
           const nextKey = prefixPolicyKey(
             next,
@@ -1215,6 +1312,9 @@ export class EnvironmentWorld implements World {
           const { config: nextVis, toolsChanged } = await this.a.vision.saveConfig(patch);
           if (patch.snapshotMaxCount !== undefined && this.a.snapshots) {
             await this.a.snapshots.pruneToCount(nextVis.snapshotMaxCount);
+          }
+          if (!nextVis.rollingVideoEnabled) {
+            this.clearReplayAnchor(true);
           }
           this.syncRecorder();
           const nextKey = prefixPolicyKey(
@@ -1319,6 +1419,11 @@ export class EnvironmentWorld implements World {
     if (this.syncTimer) clearInterval(this.syncTimer);
     this.syncTimer = setInterval(() => {
       if (!this.running) return;
+      const voiceActive = this.a.isVoiceActive?.() === true;
+      if (!this.prevVoiceActive && voiceActive) {
+        this.markUserSpeechStart();
+      }
+      this.prevVoiceActive = voiceActive;
       this.syncRecorder();
       void this.maybeCaptureArchiveSnapshot();
     }, 1_000);
@@ -1329,6 +1434,8 @@ export class EnvironmentWorld implements World {
   async stop(): Promise<void> {
     this.running = false;
     this.loopIdle = true;
+    this.prevVoiceActive = false;
+    this.clearReplayAnchor(true);
     this.a.engine.setWatchDeliveryGate(null);
     this.unsubWatch?.();
     this.unsubWatch = null;

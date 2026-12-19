@@ -196,6 +196,7 @@ function sampleEnvironmentStatus(overrides: Record<string, unknown> = {}) {
         snapshotIntervalSec: 60,
         snapshotMaxCount: 120,
         videoDurationSec: 15,
+        videoRetentionSec: 60,
         videoFps: 2,
         maxWidth: 1280,
         maxHeight: 720,
@@ -1339,6 +1340,7 @@ describe('environment-client tabs, rules, and watches', () => {
     expect(offNote.hidden).toBe(false);
     expect(findRow(t.recorderStateLabel).hidden).toBe(false);
     expect(findRow(t.videoDurationLabel).hidden).toBe(true);
+    expect(findRow(t.videoRetentionLabel).hidden).toBe(true);
     expect(findRow(t.snapshotIntervalLabel).hidden).toBe(true);
     expect(findRow(t.snapshotArchiveCountLabel).hidden).toBe(false);
     const testClipBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testClipBtn)!;
@@ -1368,6 +1370,11 @@ describe('environment-client tabs, rules, and watches', () => {
     videoCheck.checked = true;
     videoCheck.dispatchEvent(new Event('change'));
     await vi.waitFor(() => expect(testClipBtn.hidden).toBe(false));
+    expect(findRow(t.videoRetentionLabel).hidden).toBe(false);
+    const retInput = findRow(t.videoRetentionLabel).querySelector<HTMLInputElement>('input')!;
+    retInput.value = '90';
+    retInput.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(retInput.value).toBe('90'));
     testClipBtn.click();
     await vi.waitFor(() => expect(root.textContent).toContain(t.testClipFramesOk(5, 5)));
     videoCheck.checked = false;

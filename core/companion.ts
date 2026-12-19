@@ -691,7 +691,10 @@ export async function main(): Promise<void> {
       orphanSayCues.push(cue);
     },
     onBubbleSkipped: () => ttsEngine.interrupt(),
-    onTalkKeyDown: () => ttsEngine.interrupt(),
+    onTalkKeyDown: () => {
+      ttsEngine.interrupt();
+      environmentWorld?.markUserSpeechStart();
+    },
   });
   const isVoiceActive = () => {
     const voice = (pet as DesktopPetWorld | null)?.voiceState() as {

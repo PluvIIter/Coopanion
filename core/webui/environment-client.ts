@@ -296,6 +296,7 @@ export const environmentPanel: WebUiPanel = {
     const rollingVideoSw = ui.checkbox(t.rollingVideoCheck, { onChange: (on) => void callSaveVision({ rollingVideoEnabled: on }, [rollingVideoSw.input]) });
     const snapArchiveSw = ui.checkbox(t.snapshotArchiveCheck, { onChange: (on) => void callSaveVision({ snapshotArchiveEnabled: on }, [snapArchiveSw.input]) });
     const vidDur = makeNumInput(10, 30, t.secondsUnit, (v, el) => void callSaveVision({ videoDurationSec: v }, [el]));
+    const vidRet = makeNumInput(30, 180, t.secondsUnit, (v, el) => void callSaveVision({ videoRetentionSec: v }, [el]));
     const vidFps = makeNumInput(1, 15, t.fpsUnit, (v, el) => void callSaveVision({ videoFps: v }, [el]));
     const jpgQual = makeNumInput(40, 95, '%', (v, el) => void callSaveVision({ jpegQuality: v }, [el]));
     const snapInterval = makeNumInput(10, 600, t.secondsUnit, (v, el) => void callSaveVision({ snapshotIntervalSec: v }, [el]));
@@ -387,16 +388,19 @@ export const environmentPanel: WebUiPanel = {
     visionAdvSheet.el.hidden = true;
     const jpgQualRow = row(t.jpegQualityLabel, jpgQual.box);
     const vidDurRow = row(t.videoDurationLabel, vidDur.box);
+    const vidRetRow = row(t.videoRetentionLabel, vidRet.box);
     const vidFpsRow = row(t.videoFpsLabel, vidFps.box);
     const snapIntervalRow = row(t.snapshotIntervalLabel, snapInterval.box);
     const snapMaxRow = row(t.snapshotMaxCountLabel, snapMax.box);
     vidDurRow.hidden = true;
+    vidRetRow.hidden = true;
     vidFpsRow.hidden = true;
     snapIntervalRow.hidden = true;
     snapMaxRow.hidden = true;
     visionAdvSheet.body.append(
       jpgQualRow,
       vidDurRow,
+      vidRetRow,
       vidFpsRow,
       snapIntervalRow,
       snapMaxRow,
@@ -667,6 +671,7 @@ export const environmentPanel: WebUiPanel = {
       rollingVideoSw.setChecked(v.config.rollingVideoEnabled);
       snapArchiveSw.setChecked(v.config.snapshotArchiveEnabled);
       syncNum(vidDur.inp, v.config.videoDurationSec);
+      syncNum(vidRet.inp, v.config.videoRetentionSec);
       syncNum(vidFps.inp, v.config.videoFps);
       syncNum(jpgQual.inp, v.config.jpegQuality);
       syncNum(snapInterval.inp, v.config.snapshotIntervalSec);
@@ -691,6 +696,7 @@ export const environmentPanel: WebUiPanel = {
         testResultLine.textContent = '';
       }
       vidDurRow.hidden = !v.config.rollingVideoEnabled;
+      vidRetRow.hidden = !v.config.rollingVideoEnabled;
       vidFpsRow.hidden = !v.config.rollingVideoEnabled;
       snapIntervalRow.hidden = !v.config.snapshotArchiveEnabled;
       snapMaxRow.hidden = !v.config.snapshotArchiveEnabled;
@@ -767,7 +773,7 @@ export const environmentPanel: WebUiPanel = {
     const hydratedControls: Array<{ disabled: boolean }> = [
       enabledSw.input, trackWinSw.input, trackBrowserSw.input, fgInjSw.input, touchVisSw.input, habitSumSw.input, afkDeferSw.input,
       minDwell.inp, tlWindow.inp, maxEntries.inp, afkMin.inp,
-      screenVisionSw.input, rollingVideoSw.input, snapArchiveSw.input, vidDur.inp, vidFps.inp, jpgQual.inp, snapInterval.inp, snapMax.inp,
+      screenVisionSw.input, rollingVideoSw.input, snapArchiveSw.input, vidDur.inp, vidRet.inp, vidFps.inp, jpgQual.inp, snapInterval.inp, snapMax.inp,
       watchesEnabledSw.input, selfWatchesSw.input, watchShotSw.input, maxWatches.inp, maxPermWatches.inp, defaultTtl.inp, watchCd.inp,
     ];
     const setHydratedControlsEnabled = (enabled: boolean) => {

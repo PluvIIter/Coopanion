@@ -53,6 +53,7 @@ export interface EnvironmentStrings {
   rollingVideoLabel: string;
   rollingVideoCheck: string;
   videoDurationLabel: string;
+  videoRetentionLabel: string;
   videoFpsLabel: string;
   jpegQualityLabel: string;
   snapshotArchiveLabel: string;
@@ -192,7 +193,8 @@ const zh: EnvironmentStrings = {
   screenVisionCheck: '允许 Coo 通过 look_screen 读取当前屏幕画面',
   rollingVideoLabel: '环形录屏',
   rollingVideoCheck: '在内存中保留最近若干秒的画面缓存（look_recent_video）',
-  videoDurationLabel: '缓冲时长',
+  videoDurationLabel: '单段时长',
+  videoRetentionLabel: '回溯保留',
   videoFpsLabel: '采集帧率',
   jpegQualityLabel: '画面质量',
   snapshotArchiveLabel: '定时截图留档',

@@ -34,8 +34,10 @@ export interface ScreenVisionConfig {
   snapshotIntervalSec: number;
   /** Maximum number of archived screenshots kept on disk (10–500). */
   snapshotMaxCount: number;
-  /** Rolling buffer duration in seconds (10–30). */
+  /** Rolling clip duration in seconds (10–30). */
   videoDurationSec: number;
+  /** Total rolling history kept in RAM for lookback queries in seconds (30–180). */
+  videoRetentionSec: number;
   /** Rolling buffer frame rate in fps (1–15). */
   videoFps: number;
   /** Max captured width in pixels (640–1920). */
@@ -56,6 +58,9 @@ export interface LegacyVisionPolicyFlags {
 
 export const VIDEO_FPS_MIN = 1;
 export const VIDEO_FPS_MAX = 15;
+export const VIDEO_RETENTION_MIN = 30;
+export const VIDEO_RETENTION_MAX = 180;
+export const VIDEO_RETENTION_DEFAULT = 60;
 
 export function defaultScreenVisionConfig(): ScreenVisionConfig {
   return {
@@ -65,6 +70,7 @@ export function defaultScreenVisionConfig(): ScreenVisionConfig {
     snapshotIntervalSec: 60,
     snapshotMaxCount: 120,
     videoDurationSec: 15,
+    videoRetentionSec: VIDEO_RETENTION_DEFAULT,
     videoFps: 2,
     maxWidth: 1280,
     maxHeight: 720,
@@ -86,6 +92,9 @@ export interface RollingClipResult {
   videoBase64?: string;
   videoMime?: string;
   durationSec?: number;
+  clipStartAt?: number;
+  clipEndAt?: number;
+  historySpanSec?: number;
   frames?: Array<{ jpegBase64: string; offsetSec: number }>;
   error?: string;
 }
@@ -100,6 +109,7 @@ export interface ScreenVisionTransport {
   configureRecorder(cfg: {
     enabled: boolean;
     durationSec: number;
+    retentionSec?: number;
     fps: number;
     maxWidth: number;
     maxHeight: number;
@@ -107,7 +117,9 @@ export interface ScreenVisionTransport {
     /** When false (image-only model), only captures periodic JPEG keyframes without running dual MediaRecorders. */
     recordVideo?: boolean;
   }): void;
-  captureClip(opts: { wantVideo: boolean; maxFrames: number }): Promise<RollingClipResult>;
+  captureClip(opts: { wantVideo: boolean; maxFrames: number; targetEndAt?: number; bookmarkId?: string }): Promise<RollingClipResult>;
+  pinBookmark?(opts: { id: string; anchorAt: number; ttlMs?: number }): void;
+  clearBookmark?(id?: string): void;
   onStateChange?(listener: (state: VisionRecorderStateEvent) => void): () => void;
   dispose(): void;
 }
@@ -165,6 +177,9 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
         videoBase64: typeof msg.videoBase64 === 'string' ? msg.videoBase64 : undefined,
         videoMime: typeof msg.videoMime === 'string' ? msg.videoMime : undefined,
         durationSec: typeof msg.durationSec === 'number' ? msg.durationSec : undefined,
+        clipStartAt: typeof msg.clipStartAt === 'number' ? msg.clipStartAt : undefined,
+        clipEndAt: typeof msg.clipEndAt === 'number' ? msg.clipEndAt : undefined,
+        historySpanSec: typeof msg.historySpanSec === 'number' ? msg.historySpanSec : undefined,
         frames: Array.isArray(msg.frames) ? (msg.frames as Array<{ jpegBase64: string; offsetSec: number }>) : undefined,
         error: typeof msg.error === 'string' ? msg.error : undefined,
       });
@@ -221,6 +236,20 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
           resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
         }
       });
+    },
+
+    pinBookmark(opts) {
+      if (disposed || !process.send) return;
+      try {
+        process.send({ type: 'companion:vision-bookmark', action: 'pin', ...opts });
+      } catch { /* channel closing */ }
+    },
+
+    clearBookmark(id) {
+      if (disposed || !process.send) return;
+      try {
+        process.send({ type: 'companion:vision-bookmark', action: 'clear', ...(id ? { id } : {}) });
+      } catch { /* channel closing */ }
     },
 
     onStateChange(listener) {
@@ -288,6 +317,7 @@ export class ScreenVisionController {
           snapshotIntervalSec: clampInt(parsed.snapshotIntervalSec, 10, 600, def.snapshotIntervalSec),
           snapshotMaxCount: clampInt(parsed.snapshotMaxCount, 10, 500, def.snapshotMaxCount),
           videoDurationSec: clampInt(parsed.videoDurationSec, 10, 30, def.videoDurationSec),
+          videoRetentionSec: clampInt(parsed.videoRetentionSec, VIDEO_RETENTION_MIN, VIDEO_RETENTION_MAX, def.videoRetentionSec),
           videoFps: clampInt(parsed.videoFps, VIDEO_FPS_MIN, VIDEO_FPS_MAX, def.videoFps),
           maxWidth: clampInt(parsed.maxWidth, 640, 1920, def.maxWidth),
           maxHeight: clampInt(parsed.maxHeight, 360, 1080, def.maxHeight),
@@ -329,6 +359,7 @@ export class ScreenVisionController {
       this.transport.configureRecorder({
         enabled: false,
         durationSec: this.config.videoDurationSec,
+        retentionSec: this.config.videoRetentionSec,
         fps: this.config.videoFps,
         maxWidth: this.config.maxWidth,
         maxHeight: this.config.maxHeight,
@@ -407,6 +438,7 @@ export class ScreenVisionController {
       snapshotIntervalSec: clampInt(patch.snapshotIntervalSec, 10, 600, this.config.snapshotIntervalSec),
       snapshotMaxCount: clampInt(patch.snapshotMaxCount, 10, 500, this.config.snapshotMaxCount),
       videoDurationSec: clampInt(patch.videoDurationSec, 10, 30, this.config.videoDurationSec),
+      videoRetentionSec: clampInt(patch.videoRetentionSec, VIDEO_RETENTION_MIN, VIDEO_RETENTION_MAX, this.config.videoRetentionSec),
       videoFps: clampInt(patch.videoFps, VIDEO_FPS_MIN, VIDEO_FPS_MAX, this.config.videoFps),
       maxWidth: clampInt(patch.maxWidth, 640, 1920, this.config.maxWidth),
       maxHeight: clampInt(patch.maxHeight, 360, 1080, this.config.maxHeight),
@@ -468,6 +500,7 @@ export class ScreenVisionController {
         this.transport.configureRecorder({
           enabled: false,
           durationSec: this.config.videoDurationSec,
+          retentionSec: this.config.videoRetentionSec,
           fps: this.config.videoFps,
           maxWidth: this.config.maxWidth,
           maxHeight: this.config.maxHeight,
@@ -493,6 +526,7 @@ export class ScreenVisionController {
     const payload = {
       enabled: shouldRun,
       durationSec: this.config.videoDurationSec,
+      retentionSec: this.config.videoRetentionSec,
       fps: this.config.videoFps,
       maxWidth: this.config.maxWidth,
       maxHeight: this.config.maxHeight,
@@ -571,11 +605,22 @@ export class ScreenVisionController {
     };
   }
 
+  pinBookmark(id: string, anchorAt: number, ttlMs?: number): void {
+    if (!this.worldEnabled || !this.config.rollingVideoEnabled) return;
+    this.transport.pinBookmark?.({ id, anchorAt, ttlMs });
+  }
+
+  clearBookmark(id?: string): void {
+    this.transport.clearBookmark?.(id);
+  }
+
   async captureRecentReplay(opts: {
     windowInfo: ForegroundWindowInfo;
     privacyMode: boolean;
     modelAcceptsVideo: boolean;
     maxFrames?: number;
+    targetEndAt?: number;
+    bookmarkId?: string;
     visibleWindows?: readonly ForegroundWindowInfo[];
   }): Promise<{
     ok: boolean;
@@ -583,6 +628,9 @@ export class ScreenVisionController {
     videoBytes?: Buffer;
     videoMime?: string;
     durationSec?: number;
+    clipStartAt?: number;
+    clipEndAt?: number;
+    historySpanSec?: number;
     frames?: Array<{ bytes: Buffer; offsetSec: number }>;
     error?: string;
   }> {
@@ -602,6 +650,8 @@ export class ScreenVisionController {
     const res = await this.transport.captureClip({
       wantVideo: opts.modelAcceptsVideo,
       maxFrames: opts.maxFrames ?? 5,
+      ...(typeof opts.targetEndAt === 'number' && Number.isFinite(opts.targetEndAt) ? { targetEndAt: opts.targetEndAt } : {}),
+      ...(opts.bookmarkId ? { bookmarkId: opts.bookmarkId } : {}),
     });
     if (!res.ok) {
       return { ok: false, error: res.error ?? '读取环形录屏失败' };
@@ -613,6 +663,9 @@ export class ScreenVisionController {
         videoBytes: Buffer.from(res.videoBase64, 'base64'),
         videoMime: res.videoMime || 'video/webm',
         durationSec: res.durationSec ?? this.config.videoDurationSec,
+        clipStartAt: res.clipStartAt,
+        clipEndAt: res.clipEndAt,
+        historySpanSec: res.historySpanSec,
       };
     }
     const frames = (res.frames ?? []).map((f) => ({
@@ -632,6 +685,9 @@ export class ScreenVisionController {
       ok: true,
       mode: 'keyframes',
       durationSec: res.durationSec ?? actualSpanSec,
+      clipStartAt: res.clipStartAt,
+      clipEndAt: res.clipEndAt,
+      historySpanSec: res.historySpanSec,
       frames,
     };
   }
@@ -645,6 +701,7 @@ export class ScreenVisionController {
     this.transport.configureRecorder({
       enabled: false,
       durationSec: this.config.videoDurationSec,
+      retentionSec: this.config.videoRetentionSec,
       fps: this.config.videoFps,
       maxWidth: this.config.maxWidth,
       maxHeight: this.config.maxHeight,

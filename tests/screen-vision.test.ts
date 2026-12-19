@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import vm from 'node:vm';
 import type { ToolDef, WorldHost } from 'cortico/core/types.ts';
 import { AuxiliaryModelClient, CompanionEnvStore, FileWriteQueue, TierSettingsStore } from 'companion-runtime';
 import { ExpressionGuard } from 'companion-expression';
@@ -13,7 +14,15 @@ import { ExpressionWorld } from '../core/plugins/expression-world.ts';
 import { MemoryWorld } from '../core/plugins/memory-world.ts';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
 import { TtsWorld, ttsWorldDefinition } from '../core/plugins/tts-world.ts';
-import { isSensitiveWindow, ScreenVisionController, VIDEO_FPS_MAX, type ScreenVisionTransport } from '../core/screen-vision.ts';
+import {
+  isSensitiveWindow,
+  ScreenVisionController,
+  VIDEO_FPS_MAX,
+  VIDEO_RETENTION_DEFAULT,
+  VIDEO_RETENTION_MAX,
+  VIDEO_RETENTION_MIN,
+  type ScreenVisionTransport,
+} from '../core/screen-vision.ts';
 import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 import { TtsEngine, type TtsPlaybackTransport } from '../core/tts-engine.ts';
@@ -767,5 +776,262 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       delete req.cache[capturePath];
       Module._load = origLoad;
     }
+  });
+
+  it('clamps videoRetentionSec, forwards bookmark & targetEndAt IPC, and verifies segmented history + freeze bookmarks in vision-recorder.html', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-vid-ret-'));
+    dirs.push(dir);
+    const seenConfigs: Array<Record<string, unknown>> = [];
+    const seenClips: Array<Record<string, unknown>> = [];
+    const seenBookmarks: Array<Record<string, unknown>> = [];
+    const ctrl = new ScreenVisionController(dir, {
+      captureScreenshot: async () => ({ ok: false }),
+      configureRecorder: (c) => { seenConfigs.push({ ...c }); },
+      captureClip: async (o) => {
+        seenClips.push({ ...o });
+        return { ok: true, videoBase64: Buffer.from('V').toString('base64'), videoMime: 'video/webm', durationSec: 12, clipStartAt: 1000, clipEndAt: 13000, historySpanSec: 60 };
+      },
+      pinBookmark: (b) => { seenBookmarks.push({ action: 'pin', ...b }); },
+      clearBookmark: (id) => { seenBookmarks.push({ action: 'clear', id }); },
+      dispose: () => {},
+    });
+    expect(ctrl.getConfig().videoRetentionSec).toBe(VIDEO_RETENTION_DEFAULT);
+    expect(ctrl.updateConfig({ videoRetentionSec: 5 }).config.videoRetentionSec).toBe(VIDEO_RETENTION_MIN);
+    expect(ctrl.updateConfig({ videoRetentionSec: 999 }).config.videoRetentionSec).toBe(VIDEO_RETENTION_MAX);
+    ctrl.updateConfig({ rollingVideoEnabled: true, videoDurationSec: 12, videoRetentionSec: 60 });
+    ctrl.syncRecorderState({
+      privacyMode: false,
+      isAway: false,
+      windowInfo: { title: 'Game', processName: 'game.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    expect(seenConfigs.at(-1)?.retentionSec).toBe(60);
+    ctrl.pinBookmark('speech_1', 10_000, 180_000);
+    ctrl.clearBookmark('speech_1');
+    expect(seenBookmarks).toEqual([
+      { action: 'pin', id: 'speech_1', anchorAt: 10_000, ttlMs: 180_000 },
+      { action: 'clear', id: 'speech_1' },
+    ]);
+    await ctrl.captureRecentReplay({
+      windowInfo: { title: 'Game', processName: 'game.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      privacyMode: false,
+      modelAcceptsVideo: true,
+      targetEndAt: 15_000,
+      bookmarkId: 'turn_2',
+    });
+    expect(seenClips.at(-1)).toMatchObject({ wantVideo: true, targetEndAt: 15_000, bookmarkId: 'turn_2' });
+    ctrl.stop();
+    await ctrl.flush();
+
+    // Verify vision-capture.cjs forwards targetEndAt, bookmarkId, and bookmark IPC messages
+    const req = createRequire(import.meta.url);
+    const ipcMain = new EventEmitter();
+    const sent: Array<{ ch: string; payload: Record<string, unknown> }> = [];
+    class FakeBrowserWindow extends EventEmitter {
+      destroyed = false;
+      webContents: EventEmitter & { send: (ch: string, payload: Record<string, unknown>) => void; setWindowOpenHandler: () => void };
+      constructor() {
+        super();
+        const wc = Object.assign(new EventEmitter(), {
+          setWindowOpenHandler: () => {},
+          send: (ch: string, payload: Record<string, unknown>) => {
+            sent.push({ ch, payload });
+            if (ch === 'vision:config') {
+              ipcMain.emit('vision:state', { sender: wc }, { running: true, error: null });
+            } else if (ch === 'vision:capture-clip') {
+              ipcMain.emit('vision:clip-reply', { sender: wc }, { id: payload.id, ok: true, clipStartAt: 1000, clipEndAt: 11000, historySpanSec: 40, frames: [] });
+            }
+          },
+        });
+        this.webContents = wc;
+      }
+      isDestroyed() { return this.destroyed; }
+      destroy() { this.destroyed = true; }
+      async loadFile() { queueMicrotask(() => this.webContents.emit('did-finish-load')); }
+    }
+    const Module = req('node:module');
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request: string, parent: unknown, isMain: boolean) {
+      if (request === 'electron') {
+        return {
+          BrowserWindow: FakeBrowserWindow,
+          ipcMain,
+          desktopCapturer: { getSources: async () => [{ id: 'screen:0', display_id: '1', thumbnail: { isEmpty: () => false, getSize: () => ({ width: 1280, height: 720 }), toJPEG: () => Buffer.from('J') } }] },
+          screen: { getCursorScreenPoint: () => ({ x: 0, y: 0 }), getDisplayNearestPoint: () => ({ id: 1 }), getPrimaryDisplay: () => ({ id: 1 }), getAllDisplays: () => [{ id: 1 }] },
+        };
+      }
+      return origLoad.call(this, request, parent, isMain);
+    };
+    const capturePath = req.resolve('../app/vision-capture.cjs');
+    delete req.cache[capturePath];
+    let vc: { configureRecorder: (c: Record<string, unknown>) => Promise<unknown>; captureClip: (o: Record<string, unknown>) => Promise<Record<string, unknown>>; bookmark: (b: Record<string, unknown>) => boolean; dispose: () => void } | null = null;
+    try {
+      const { createVisionCapture } = req(capturePath);
+      vc = createVisionCapture();
+      await vc!.configureRecorder({ enabled: true, durationSec: 10, retentionSec: 60, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 75, recordVideo: true });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(vc!.bookmark({ action: 'pin', id: 'bm1', anchorAt: 5000, ttlMs: 120000 })).toBe(true);
+      await vc!.captureClip({ wantVideo: true, maxFrames: 5, targetEndAt: 8000, bookmarkId: 'bm1' });
+      expect(sent.find((m) => m.ch === 'vision:bookmark')?.payload).toMatchObject({ action: 'pin', id: 'bm1', anchorAt: 5000, ttlMs: 120000 });
+      expect(sent.find((m) => m.ch === 'vision:capture-clip')?.payload).toMatchObject({ targetEndAt: 8000, bookmarkId: 'bm1' });
+    } finally {
+      vc?.dispose();
+      delete req.cache[capturePath];
+      Module._load = origLoad;
+    }
+
+    // Evaluate real app/vision-recorder.html script with controllable clock & fake MediaRecorder
+    const html = readFileSync(join(process.cwd(), 'app', 'vision-recorder.html'), 'utf8');
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    let now = 1_000_000;
+    let onConfigCb: ((cfg: Record<string, unknown>) => void) | null = null;
+    let onBookmarkCb: ((req: Record<string, unknown>) => void) | null = null;
+    let onCaptureClipCb: ((req: Record<string, unknown>) => void) | null = null;
+    const replies: Array<{ id: number; payload: Record<string, unknown> }> = [];
+    const intervals: Array<{ fn: () => void; ms: number }> = [];
+    const timeouts: Array<{ fn: () => void; ms: number; at: number; fired?: boolean }> = [];
+    let activeRecorders = 0;
+    let recStopCount = 0;
+    let frameSeq = 0;
+
+    class FakeBlob {
+      bytes: Uint8Array;
+      size: number;
+      type: string;
+      constructor(parts: FakeBlob[] = [], opts: { type?: string } = {}) {
+        const bufs = parts.map((p) => p.bytes);
+        const total = bufs.reduce((s, b) => s + b.byteLength, 0);
+        this.bytes = new Uint8Array(total);
+        let off = 0;
+        for (const b of bufs) { this.bytes.set(b, off); off += b.byteLength; }
+        this.size = total;
+        this.type = opts.type || 'video/webm';
+      }
+      async arrayBuffer() { return this.bytes.buffer.slice(this.bytes.byteOffset, this.bytes.byteOffset + this.bytes.byteLength); }
+    }
+    class FakeMediaRecorder {
+      static isTypeSupported = () => true;
+      state = 'inactive';
+      mimeType = 'video/webm';
+      ondataavailable: ((ev: { data: FakeBlob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      label: string;
+      constructor() {
+        this.label = `clip@${now}`;
+      }
+      start() {
+        this.state = 'recording';
+        activeRecorders += 1;
+      }
+      stop() {
+        if (this.state === 'inactive') return;
+        this.state = 'inactive';
+        activeRecorders -= 1;
+        recStopCount += 1;
+        const b = new FakeBlob();
+        b.bytes = new TextEncoder().encode(this.label);
+        b.size = b.bytes.byteLength;
+        this.ondataavailable?.({ data: b });
+        this.onstop?.();
+      }
+    }
+
+    const fakeDate = Object.assign(function FakeDate() { return new Date(now); }, { now: () => now });
+    const fakeTrack = { readyState: 'live', onended: null, stop: () => { fakeTrack.readyState = 'ended'; } };
+    const fakeStream = { getTracks: () => [fakeTrack], getVideoTracks: () => [fakeTrack] };
+    const sandbox = {
+      Date: fakeDate,
+      Blob: FakeBlob,
+      MediaRecorder: FakeMediaRecorder,
+      Uint8Array,
+      btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+      setTimeout: (fn: () => void, ms = 0) => { const t = { fn, ms, at: now + ms }; timeouts.push(t); return t; },
+      clearTimeout: (t: { fired?: boolean }) => { if (t) t.fired = true; },
+      setInterval: (fn: () => void, ms = 1000) => { const e = { fn, ms }; intervals.push(e); return e; },
+      clearInterval: (e: { fn: () => void; ms: number }) => { const i = intervals.indexOf(e); if (i >= 0) intervals.splice(i, 1); },
+      document: {
+        body: { appendChild: () => {} },
+        createElement: (tag: string) => (tag === 'canvas'
+          ? { width: 0, height: 0, getContext: () => ({ drawImage: () => {} }), toDataURL: () => `data:image/jpeg;base64,${Buffer.from(`F${++frameSeq}@${now}`).toString('base64')}` }
+          : { muted: false, playsInline: false, autoplay: false, style: {}, readyState: 4, videoWidth: 1280, videoHeight: 720, srcObject: null, play: async () => {}, remove: () => {} }),
+      },
+      navigator: { mediaDevices: { getUserMedia: async () => fakeStream } },
+      window: {
+        visionRecorder: {
+          onConfig: (cb: (cfg: Record<string, unknown>) => void) => { onConfigCb = cb; },
+          onBookmark: (cb: (req: Record<string, unknown>) => void) => { onBookmarkCb = cb; },
+          onCaptureClip: (cb: (req: Record<string, unknown>) => void) => { onCaptureClipCb = cb; },
+          replyClip: (id: number, payload: Record<string, unknown>) => { replies.push({ id, payload }); },
+          reportState: () => {},
+        },
+      },
+    };
+    vm.runInNewContext(scriptMatch![1]!, sandbox);
+
+    const flush = async () => { for (let i = 0; i < 20; i++) await Promise.resolve(); };
+    const advanceTo = async (target: number) => {
+      now = target;
+      for (const t of timeouts) {
+        if (!t.fired && t.at <= now) { t.fired = true; t.fn(); }
+      }
+      for (const iv of intervals.slice()) { iv.fn(); }
+      await flush();
+    };
+
+    // Start recorder: 10s clips, 30s retention
+    onConfigCb!({ enabled: true, sourceId: 'screen:0', durationSec: 10, retentionSec: 30, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 75, recordVideo: true, hostSeq: 1 });
+    await flush();
+
+    // Advance in 5s steps: rotate segments and capture frames across 70s
+    await advanceTo(1_005_000); // stagger slot 1 starts
+    await advanceTo(1_010_000); // slot 0 rotates -> saves clip@1_000_000 (0..10s)
+    const anchorAt = 1_008_000;
+    onBookmarkCb!({ action: 'pin', id: 'speech_1', anchorAt, ttlMs: 180_000 });
+    await flush();
+    // Upgrade bookmark speech_1 -> turn_2 must carry over clip@1_000_000
+    await advanceTo(1_015_000); // slot 1 rotates -> saves clip@1_005_000 (5..15s)
+    onBookmarkCb!({ action: 'pin', id: 'turn_2', anchorAt, ttlMs: 180_000 });
+    await flush();
+    // Roll forward past 30s retention so clipHistory drops clip@1_000_000 completely
+    for (let t = 1_020_000; t <= 1_060_000; t += 5_000) {
+      await advanceTo(t);
+    }
+
+    // Historical capture using bookmarkId=turn_2 recovers clip@1_000_000 WITHOUT stopping any live recorder slot!
+    const stopsBefore = recStopCount;
+    onCaptureClipCb!({ id: 1, wantVideo: true, maxFrames: 4, targetEndAt: anchorAt + 3_000, bookmarkId: 'turn_2' });
+    await flush();
+    expect(recStopCount).toBe(stopsBefore); // live recording untouched
+    const histReply = replies.find((r) => r.id === 1)!.payload;
+    expect(histReply.ok).toBe(true);
+    expect(Buffer.from(String(histReply.videoBase64), 'base64').toString()).toBe('clip@1000000');
+    expect(histReply.clipStartAt).toBe(1_000_000);
+    expect(histReply.clipEndAt).toBe(1_010_000);
+    expect(Number(histReply.historySpanSec)).toBeGreaterThanOrEqual(50);
+
+    // Keyframe-only fallback filters around targetEndAt
+    onCaptureClipCb!({ id: 2, wantVideo: false, maxFrames: 3, targetEndAt: anchorAt + 3_000, bookmarkId: 'turn_2' });
+    await flush();
+    const kfReply = replies.find((r) => r.id === 2)!.payload;
+    const kfOffsets = (kfReply.frames as Array<{ offsetSec: number }>).map((f) => f.offsetSec);
+    expect(kfOffsets.length).toBeGreaterThan(0);
+    expect(Math.max(...kfOffsets)).toBeGreaterThanOrEqual(45);
+
+    // Live edge capture (no targetEndAt) still reads active slot
+    onCaptureClipCb!({ id: 3, wantVideo: true, maxFrames: 4 });
+    await flush();
+    expect(recStopCount).toBe(stopsBefore + 1);
+    const liveReply = replies.find((r) => r.id === 3)!.payload;
+    expect(liveReply.ok).toBe(true);
+    expect(Number(liveReply.clipEndAt)).toBe(now);
+
+    // Disabling clears clipHistory, keyframes, and activeBookmark immediately
+    onConfigCb!({ enabled: false, hostSeq: 2 });
+    await flush();
+    onCaptureClipCb!({ id: 4, wantVideo: true, maxFrames: 4, targetEndAt: anchorAt + 3_000, bookmarkId: 'turn_2' });
+    await flush();
+    expect(replies.find((r) => r.id === 4)!.payload.ok).toBe(false);
+    expect(activeRecorders).toBe(0);
   });
 });

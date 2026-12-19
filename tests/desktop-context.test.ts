@@ -1506,4 +1506,119 @@ describe('EnvironmentWorld integration', () => {
       await world.stop();
     }
   });
+
+  it('anchors look_recent_video to user speech start by default, pins/clears freeze bookmarks, and honors explicit secondsAgo', async () => {
+    const dir = makeTempDir('coo-anchor-test-');
+    dirs.push(dir);
+    const sensorState: { fg: ForegroundWindowInfo; input: { idleMs: number } } = {
+      fg: { title: 'Dungeon Level 3', processName: 'game.exe', processPath: null, fullscreen: true, fullscreenKind: 'borderless' },
+      input: { idleMs: 200 },
+    };
+    const sensors = makeFakeSensors(sensorState);
+    const { guardrails, cfg: gCfg } = makeTestGuardrails({ privacyMode: false });
+    const engine = new DesktopContextEngine({ dir: join(dir, 'context'), sensors, isPrivacyMode: () => guardrails.isPrivacyMode() });
+    const capturedCalls: Array<{ targetEndAt?: number; bookmarkId?: string }> = [];
+    const bookmarkOps: Array<{ action: string; id?: string; anchorAt?: number }> = [];
+    const fakeVideo = Buffer.from('WEBM').toString('base64');
+    const vision = new ScreenVisionController(join(dir, 'vision'), {
+      captureScreenshot: async () => ({ ok: false }),
+      configureRecorder: () => {},
+      captureClip: async (o) => {
+        capturedCalls.push({ targetEndAt: o.targetEndAt, bookmarkId: o.bookmarkId });
+        const ref = o.targetEndAt ?? Date.now();
+        return {
+          ok: true,
+          videoBase64: fakeVideo,
+          videoMime: 'video/webm',
+          durationSec: 15,
+          clipStartAt: ref - 15_000,
+          clipEndAt: ref,
+          historySpanSec: 60,
+        };
+      },
+      pinBookmark: (b) => { bookmarkOps.push({ action: 'pin', id: b.id, anchorAt: b.anchorAt }); },
+      clearBookmark: (id) => { bookmarkOps.push({ action: 'clear', id }); },
+      dispose: () => {},
+    }, { getSensitivePatterns: () => engine.policy.getConfig().sensitivePatterns });
+    let prefixReloads = 0;
+    const world = new EnvironmentWorld({
+      deployDir: dir,
+      engine,
+      vision,
+      sensors,
+      guardrails,
+      canDeliverWatch: () => true,
+      reloadPrefix: async () => { prefixReloads += 1; },
+    });
+    const host = {
+      pushDeferred: () => {},
+      modelFacts: { accepts: (m: string) => m === 'video/webm' || m === 'image/jpeg' },
+    } as unknown as WorldHost;
+
+    await world.start(host);
+    try {
+      await vision.saveConfig({ rollingVideoEnabled: true, videoDurationSec: 15, videoRetentionSec: 60 });
+      const invoke = world.webUi().invoke!;
+      const reloadsBefore = prefixReloads;
+      await invoke('environment', 'saveVision', [{ videoRetentionSec: 90 }]);
+      expect(prefixReloads).toBe(reloadsBefore + 1);
+      expect(world.envPromptVars()!['environment.vision']).toContain('90s');
+
+      // Simulate user starting to complain via voice 18s ago, then ASR delivers desktop-pet.speech
+      const speechStart = Date.now() - 18_000;
+      world.markUserSpeechStart(speechStart);
+      expect(bookmarkOps.at(-1)).toMatchObject({ action: 'pin', anchorAt: speechStart });
+      expect(bookmarkOps.at(-1)!.id).toMatch(/^speech_/);
+
+      await world.handleDelivery([{
+        cursor: 1,
+        type: 'desktop-pet.speech',
+        ts: new Date(Date.now() - 12_000).toISOString(),
+        source: 'desktop-pet.voice',
+        origin: 'internal',
+        text: '机关怎么没反应？',
+      }], () => {});
+      expect(bookmarkOps.at(-1)).toMatchObject({ action: 'pin', anchorAt: speechStart });
+      expect(bookmarkOps.at(-1)!.id).toMatch(/^turn_/);
+
+      const videoTool = world.tools().find((t) => t.name === 'look_recent_video')!;
+
+      // 1. Default (no args) anchors to speechStart + 3s and passes turn bookmarkId
+      const defRes = await videoTool.handler({}, {} as never) as { text: string };
+      expect(capturedCalls[0]!.bookmarkId).toBe(bookmarkOps.at(-1)!.id);
+      expect(Math.abs((capturedCalls[0]!.targetEndAt ?? 0) - (speechStart + 3_000))).toBeLessThan(1_000);
+      expect(defRes.text).toContain('已自动对齐至用户发言时刻');
+      expect(defRes.text).toContain('secondsAgo');
+
+      // 2. Explicit secondsAgo: 0 queries live edge
+      const beforeLive = Date.now();
+      const liveRes = await videoTool.handler({ secondsAgo: 0 }, {} as never) as { text: string };
+      expect(capturedCalls[1]!.bookmarkId).toBeUndefined();
+      expect(capturedCalls[1]!.targetEndAt).toBeGreaterThanOrEqual(beforeLive);
+      expect(liveRes.text).toContain('实时最新');
+
+      // 3. Explicit secondsAgo: 35 requests 35s ago
+      const beforeBack = Date.now();
+      const backRes = await videoTool.handler({ secondsAgo: 35 }, {} as never) as { text: string };
+      expect(capturedCalls[2]!.bookmarkId).toBeUndefined();
+      expect(Math.abs((capturedCalls[2]!.targetEndAt ?? 0) - (beforeBack - 35_000))).toBeLessThan(1_000);
+      expect(backRes.text).toContain('回溯至约 35 秒前');
+
+      // 4. Turn returning to idle clears turn anchor & bookmark
+      world.onRunPhase({ state: 'running' } as never);
+      world.onRunPhase({ state: 'idle' } as never);
+      expect(bookmarkOps.at(-1)?.action).toBe('clear');
+      await videoTool.handler({}, {} as never);
+      expect(capturedCalls[3]!.targetEndAt).toBeUndefined();
+
+      // 5. Privacy mode clears pending speech anchor & bookmark
+      world.markUserSpeechStart(Date.now());
+      gCfg.privacyMode = true;
+      world.onGuardrailsChanged();
+      expect(bookmarkOps.at(-1)?.action).toBe('clear');
+      gCfg.privacyMode = false;
+    } finally {
+      await world.stop();
+    }
+  });
 });
