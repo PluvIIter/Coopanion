@@ -182,10 +182,14 @@ export interface DesktopWatch {
   /** Human-readable reason / note shown in settings UI and handed back when triggered. */
   reason: string;
   once: boolean;
+  /** When true, watch never expires across days or restarts (counted against `maxPermanentWatches`). */
+  permanent?: boolean;
+  /** Optional delay in seconds (0–600) between matching the condition and firing/capturing screenshot. */
+  delaySeconds?: number;
   attachScreenshot: boolean;
   cooldownSec: number;
   createdAt: number;
-  expiresAt: number;
+  expiresAt: number | null;
   triggeredCount: number;
   lastTriggeredAt: number | null;
 }
@@ -196,6 +200,8 @@ export interface CreateWatchInput {
   match: DesktopWatchMatch;
   reason: string;
   once?: boolean;
+  permanent?: boolean;
+  delaySeconds?: number;
   ttlHours?: number;
   attachScreenshot?: boolean;
   cooldownSec?: number;
@@ -226,6 +232,7 @@ export interface DesktopContextConfig {
   watchesEnabled: boolean;
   allowSelfInitiatedWatches: boolean;
   maxActiveWatches: number;
+  maxPermanentWatches: number;
   defaultWatchTtlHours: number;
   watchAttachScreenshot: boolean;
   watchCooldownSec: number;

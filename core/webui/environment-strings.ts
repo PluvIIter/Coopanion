@@ -51,6 +51,16 @@ export interface EnvironmentStrings {
   videoDurationLabel: string;
   videoFpsLabel: string;
   jpegQualityLabel: string;
+  snapshotArchiveLabel: string;
+  snapshotArchiveCheck: string;
+  snapshotIntervalLabel: string;
+  snapshotMaxCountLabel: string;
+  snapshotArchiveCountLabel: string;
+  snapshotArchiveStats: (count: number, mb: string) => string;
+  snapshotArchiveEmpty: string;
+  clearSnapshotsBtn: string;
+  clearSnapshotsConfirm: string;
+  imagesUnit: string;
   recorderStateLabel: string;
   recorderRunning: string;
   recorderPaused: (reason: string) => string;
@@ -100,6 +110,7 @@ export interface EnvironmentStrings {
   watchShotLabel: string;
   watchShotCheck: string;
   maxWatchesLabel: string;
+  maxPermanentWatchesLabel: string;
   defaultTtlLabel: string;
   watchCooldownLabel: string;
   clearWatchesBtn: string;
@@ -109,6 +120,8 @@ export interface EnvironmentStrings {
   watchOriginSelf: string;
   watchOnce: string;
   watchRepeat: string;
+  watchPermanent: string;
+  watchDelayBadge: (sec: number) => string;
   watchShotBadge: string;
   watchExpiresIn: (min: number) => string;
   watchFired: (n: number) => string;
@@ -173,6 +186,16 @@ const zh: EnvironmentStrings = {
   videoDurationLabel: '缓冲时长',
   videoFpsLabel: '采集帧率',
   jpegQualityLabel: '画面质量',
+  snapshotArchiveLabel: '定时截图留档',
+  snapshotArchiveCheck: '按间隔保存屏幕截图到本地（排除出云备份）',
+  snapshotIntervalLabel: '采集间隔',
+  snapshotMaxCountLabel: '最大留存',
+  snapshotArchiveCountLabel: '留档状态',
+  snapshotArchiveStats: (count, mb) => `已留档 ${count} 张 · ${mb} MB`,
+  snapshotArchiveEmpty: '暂无留档截图',
+  clearSnapshotsBtn: '清空留档',
+  clearSnapshotsConfirm: '确认删除本地全部定时截图留档吗？',
+  imagesUnit: '张',
   recorderStateLabel: '录屏状态',
   recorderRunning: '正在录制到内存',
   recorderPaused: (reason) => `已暂停：${reason}`,
@@ -220,6 +243,7 @@ const zh: EnvironmentStrings = {
   watchShotLabel: '触发附图',
   watchShotCheck: '允许事件触发时按需附带一张当前截屏',
   maxWatchesLabel: '活跃上限',
+  maxPermanentWatchesLabel: '长期订阅上限',
   defaultTtlLabel: '默认有效期',
   watchCooldownLabel: '自主触发冷却',
   clearWatchesBtn: '清空全部订阅',
@@ -229,6 +253,8 @@ const zh: EnvironmentStrings = {
   watchOriginSelf: 'Coo 自主',
   watchOnce: '一次性',
   watchRepeat: '重复',
+  watchPermanent: '长期',
+  watchDelayBadge: (sec) => `延时 ${sec} 秒`,
   watchShotBadge: '附图',
   watchExpiresIn: (min) => `剩余 ${min} 分钟`,
   watchFired: (n) => `已触发 ${n} 次`,

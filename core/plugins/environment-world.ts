@@ -30,6 +30,7 @@ import {
   type ForegroundWindowInfo,
 } from 'companion-context';
 import type { ScreenVisionConfig, ScreenVisionController } from '../screen-vision.ts';
+import type { ScreenSnapshotArchive } from '../screen-snapshot-archive.ts';
 
 export const ENVIRONMENT_WORLD_ID = 'environment';
 export const DESKTOP_WATCH_EVENT_TYPE = 'desktop-context.watch';
@@ -78,6 +79,55 @@ export const LOOK_RECENT_VIDEO_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   },
 };
 
+export const LOOK_SCREEN_ARCHIVE_TOOL_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'look_screen_archive',
+  tags: ['read', 'snapshot'],
+  description: 'Query archived periodic screenshots saved on disk along with timestamps, process names, and window titles. Use mode "list" first to browse matching snapshots cheaply, or mode "frames" to load one frame (by frameId) or up to 6 evenly spaced frames across a time range or app/window filter.',
+  parameters: {
+    type: 'object',
+    properties: {
+      mode: {
+        type: 'string',
+        enum: ['list', 'frames'],
+        description: 'Return a text index ("list") or attach JPEG frames ("frames", default).',
+      },
+      frameId: {
+        type: 'string',
+        description: 'Optional snapshot ID returned by mode "list" to retrieve that exact frame.',
+      },
+      minutesAgo: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 1440,
+        description: 'Look back this many minutes from now.',
+      },
+      startTime: {
+        type: 'string',
+        description: 'Optional start timestamp (ISO string or local HH:mm).',
+      },
+      endTime: {
+        type: 'string',
+        description: 'Optional end timestamp (ISO string or local HH:mm).',
+      },
+      processPattern: {
+        type: 'string',
+        description: 'Optional case-insensitive substring matched against app label or process name.',
+      },
+      titlePattern: {
+        type: 'string',
+        description: 'Optional case-insensitive substring matched against window title or browser tab title.',
+      },
+      maxFrames: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 40,
+        description: 'Max frames to attach in mode "frames" (clamped 1–6, default 4) or rows to list in mode "list" (clamped 1–40, default 20).',
+      },
+    },
+    required: [],
+  },
+};
+
 export const DESKTOP_WATCH_ADD_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   name: 'desktop_watch_add',
   tags: ['write'],
@@ -121,13 +171,23 @@ export const DESKTOP_WATCH_ADD_TOOL_DECL: Omit<ToolDef, 'handler'> = {
       },
       once: {
         type: 'boolean',
-        description: 'Remove the watch after firing once (default true).',
+        description: 'Remove the watch after firing once (defaults to true for temporary watches, false for permanent watches).',
+      },
+      permanent: {
+        type: 'boolean',
+        description: 'Keep this watch indefinitely across days and restarts (counted against maxPermanentWatches). Reserve for a few lasting user habits or favorite games.',
+      },
+      delaySeconds: {
+        type: 'integer',
+        minimum: 0,
+        maximum: 600,
+        description: 'Delay in seconds between matching the event and firing/capturing screenshot (e.g. 15–45s on app_opened so a game finishes loading its window).',
       },
       ttlHours: {
         type: 'number',
         minimum: 0.1,
         maximum: 24,
-        description: 'Expiration window in hours (0.1 to 24).',
+        description: 'Expiration window in hours (0.1 to 24). Ignored when permanent is true.',
       },
       attachScreenshot: {
         type: 'boolean',
@@ -193,6 +253,7 @@ export const DESKTOP_GET_TIMELINE_TOOL_DECL: Omit<ToolDef, 'handler'> = {
 export interface EnvironmentWorldAssembly {
   engine: DesktopContextEngine;
   vision: ScreenVisionController;
+  snapshots?: ScreenSnapshotArchive;
   sensors: DesktopSensorProvider;
   guardrails: CompanionGuardrailsReader;
   isVoiceActive?: () => boolean;
@@ -212,14 +273,47 @@ function formatWatchCondition(w: DesktopWatchTrigger['watch']): string {
   return parts.join(', ');
 }
 
-function prefixPolicyKey(cfg: DesktopContextConfig, privacyMode: boolean): string {
+function prefixPolicyKey(
+  cfg: DesktopContextConfig,
+  privacyMode: boolean,
+  snapshotArchiveEnabled: boolean,
+): string {
   return [
     cfg.enabled,
     privacyMode,
     cfg.watchesEnabled,
     cfg.allowSelfInitiatedWatches,
     cfg.watchAttachScreenshot,
+    cfg.maxPermanentWatches > 0,
+    snapshotArchiveEnabled,
   ].join('|');
+}
+
+function parseTimeFilter(raw: unknown, nowMs: number): number | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const text = raw.trim();
+  if (!text) return undefined;
+  const hhmm = /^(\d{1,2}):(\d{2})$/.exec(text);
+  if (hhmm) {
+    const h = Number(hhmm[1]);
+    const m = Number(hhmm[2]);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) {
+      const d = new Date(nowMs);
+      d.setHours(h, m, 0, 0);
+      if (d.getTime() > nowMs + 60_000) d.setDate(d.getDate() - 1);
+      return d.getTime();
+    }
+  }
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+function formatSnapTime(ts: number): string {
+  const d = new Date(ts);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
 }
 
 export class EnvironmentWorld implements World {
@@ -232,6 +326,8 @@ export class EnvironmentWorld implements World {
   private syncTimer: ReturnType<typeof setInterval> | null = null;
   private unsubWatch: (() => void) | null = null;
   private lastPrefixPolicyKey: string | null = null;
+  private lastSnapshotAt = 0;
+  private snapshotInFlight = false;
 
   constructor(private readonly a: EnvironmentWorldAssembly) {
     this.service = {
@@ -313,7 +409,11 @@ export class EnvironmentWorld implements World {
     this.a.engine.onPrivacyChanged();
     this.syncRecorder();
     if (!this.running) return;
-    const nextKey = prefixPolicyKey(this.a.engine.policy.getConfig(), this.a.guardrails.isPrivacyMode());
+    const nextKey = prefixPolicyKey(
+      this.a.engine.policy.getConfig(),
+      this.a.guardrails.isPrivacyMode(),
+      this.a.vision.getConfig().snapshotArchiveEnabled,
+    );
     if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
       this.lastPrefixPolicyKey = nextKey;
       void this.a.reloadPrefix().catch((err) => {
@@ -321,6 +421,57 @@ export class EnvironmentWorld implements World {
       });
     } else {
       this.lastPrefixPolicyKey = nextKey;
+    }
+  }
+
+  /** Captures one periodic snapshot into the disk archive when due (skips privacy, AFK, and sensitive windows). */
+  async maybeCaptureArchiveSnapshot(nowMs = Date.now()): Promise<boolean> {
+    if (!this.running || !this.a.snapshots || this.snapshotInFlight) return false;
+    const cfg = this.a.engine.policy.getConfig();
+    const visCfg = this.a.vision.getConfig();
+    if (!cfg.enabled || !visCfg.snapshotArchiveEnabled || this.a.guardrails.isPrivacyMode()) return false;
+    if (this.lastSnapshotAt > 0 && nowMs - this.lastSnapshotAt < visCfg.snapshotIntervalSec * 1000) return false;
+    if (cfg.afkDeferEnabled) {
+      const idleMs = this.a.sensors.getSystemIdleMs();
+      if (idleMs !== null && idleMs >= cfg.afkMinutes * 60_000) return false;
+    }
+    this.lastSnapshotAt = nowMs;
+    this.snapshotInFlight = true;
+    try {
+      const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+      if (!this.running || this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
+      const res = await this.a.vision.captureScreen(winInfo, false, visibleWindows, { allowWhenOnDemandOff: true });
+      if (!this.running || this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
+      if (!res.ok || !res.bytes) return false;
+
+      const freshCfg = this.a.engine.policy.getConfig();
+      const browser = parseBrowserTitle(winInfo.processName, winInfo.title);
+      const safeTitle = browser.isBrowser && !freshCfg.trackBrowserTitles ? null : (winInfo.title ?? null);
+      const safePageTitle = browser.isBrowser && freshCfg.trackBrowserTitles ? (browser.pageTitle ?? null) : null;
+      const appLabel = browser.isBrowser
+        ? (browser.browserName ?? winInfo.processName ?? 'Browser')
+        : (winInfo.processName ?? winInfo.title ?? 'Desktop');
+      const scene = this.a.engine.getSnapshot().scene.scene;
+      const saved = await this.a.snapshots.append(
+        {
+          ts: nowMs,
+          width: res.width ?? 0,
+          height: res.height ?? 0,
+          processName: winInfo.processName ?? null,
+          title: safeTitle,
+          browserPageTitle: safePageTitle,
+          appLabel,
+          scene,
+        },
+        res.bytes,
+        this.a.vision.getConfig().snapshotMaxCount,
+      );
+      return saved !== null;
+    } catch (err) {
+      console.warn('[environment] snapshot archive capture failed:', err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      this.snapshotInFlight = false;
     }
   }
 
@@ -456,8 +607,9 @@ export class EnvironmentWorld implements World {
   /** Static per config flags (no live watch lists or timestamps) so prompt caching stays hot. */
   envPromptVars(): Record<string, string> {
     const cfg = this.a.engine.policy.getConfig();
+    const visCfg = this.a.vision.getConfig();
     const privacy = this.a.guardrails.isPrivacyMode();
-    this.lastPrefixPolicyKey = prefixPolicyKey(cfg, privacy);
+    this.lastPrefixPolicyKey = prefixPolicyKey(cfg, privacy, visCfg.snapshotArchiveEnabled);
     if (!cfg.enabled || privacy) {
       return { 'environment.section': '' };
     }
@@ -467,6 +619,16 @@ export class EnvironmentWorld implements World {
       '- User messages and pet touches may include a factual `[当前前台]` and `[近期桌面轨迹]` note. Treat it as quiet situational awareness—do not narrate window titles mechanically.',
       '- Call `desktop_get_timeline` when you want to check recent desktop activity or today\'s summary on demand.',
     ];
+    if (visCfg.screenVisionEnabled || visCfg.rollingVideoEnabled) {
+      lines.push(
+        '- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame and `look_recent_video` for what happened in the last few seconds.',
+      );
+    }
+    if (visCfg.snapshotArchiveEnabled) {
+      lines.push(
+        '- Call `look_screen_archive` to review past archived screenshots by time range (`minutesAgo`, `startTime`, `endTime`), app/process, or window title. Use `mode: "list"` first to browse cheaply, then `mode: "frames"` with a `frameId` or narrow filter to inspect 1–6 frames.',
+      );
+    }
     if (cfg.watchesEnabled) {
       lines.push(
         '- Use `desktop_watch_add` to subscribe to desktop events (app opened/closed, window focus/dwell, scene change, idle duration, user return) instead of guessing when to check back:',
@@ -474,6 +636,10 @@ export class EnvironmentWorld implements World {
         cfg.allowSelfInitiatedWatches
           ? '  - Set `origin: "self_initiated"` when you choose on your own to check in at a natural boundary (e.g. after a long focus block or game session ends). Self-initiated watches honor global quiet hours and cooldowns.'
           : '  - Self-initiated watches are currently disabled in Settings; create watches only when explicitly requested by the user (`origin: "user_requested"`).',
+        ...(cfg.maxPermanentWatches > 0
+          ? [`  - Set \`permanent: true\` only for a few lasting user habits or favorite games/apps (limit: ${cfg.maxPermanentWatches}); use temporary TTL watches for one-off or short-term events.`]
+          : []),
+        '  - Set `delaySeconds` (e.g. 15–45s on `app_opened`) when an app or game needs time to finish opening its window before firing or capturing a screenshot.',
         '  - Observe more, speak sparingly: when a `self_initiated` watch wakes you, decide whether speaking actually adds warmth; if not, call `end_turn` silently.',
         '  - Always write an honest, clear `reason` (visible to the user in Settings), choose a sensible `ttlHours`, and inspect `desktop_watch_list` before creating duplicates.',
         cfg.watchAttachScreenshot
@@ -603,6 +769,79 @@ export class EnvironmentWorld implements World {
       });
     }
 
+    if (visCfg.snapshotArchiveEnabled && this.a.snapshots) {
+      out.push({
+        ...LOOK_SCREEN_ARCHIVE_TOOL_DECL,
+        handler: async (args) => {
+          const blocked = this.captureBlockedReason();
+          if (blocked) return { text: blocked, failed: true };
+          const cur = this.a.engine.policy.getConfig();
+          const curVis = this.a.vision.getConfig();
+          if (!curVis.snapshotArchiveEnabled) {
+            return { text: 'Scheduled screen snapshot archive is disabled in Settings.', failed: true };
+          }
+          const nowMs = Date.now();
+          const mode = args.mode === 'list' ? 'list' : 'frames';
+          const frameId = typeof args.frameId === 'string' && args.frameId.trim() ? args.frameId.trim() : undefined;
+          const minutesAgo = typeof args.minutesAgo === 'number' && Number.isFinite(args.minutesAgo)
+            ? Math.max(1, Math.min(1440, Math.round(args.minutesAgo)))
+            : undefined;
+          const startTimeMs = parseTimeFilter(args.startTime, nowMs);
+          const endTimeMs = parseTimeFilter(args.endTime, nowMs);
+          const matched = this.a.snapshots!.query({
+            minutesAgo,
+            startTimeMs,
+            endTimeMs,
+            processPattern: typeof args.processPattern === 'string' ? args.processPattern : undefined,
+            titlePattern: typeof args.titlePattern === 'string' ? args.titlePattern : undefined,
+            sensitivePatterns: cur.sensitivePatterns,
+            trackBrowserTitles: cur.trackBrowserTitles,
+            nowMs,
+          });
+          if (matched.length === 0) return 'No archived screenshots matched the filter.';
+
+          const formatEntryLine = (e: (typeof matched)[number]) => {
+            const label = e.browserPageTitle
+              ? `${e.appLabel} · "${e.browserPageTitle}"`
+              : [e.appLabel, e.title && e.title !== e.appLabel ? `· ${e.title}` : ''].filter(Boolean).join(' ');
+            return `- [${e.id}] ${formatSnapTime(e.ts)} | ${label} (${SCENE_LABELS_ZH[e.scene]}, ${e.width}×${e.height})`;
+          };
+
+          if (mode === 'list') {
+            const limit = typeof args.maxFrames === 'number' && Number.isFinite(args.maxFrames)
+              ? Math.max(1, Math.min(40, Math.round(args.maxFrames)))
+              : 20;
+            const slice = matched.slice(-limit);
+            return `Matched ${matched.length} snapshot(s) (showing latest ${slice.length}):\n${slice.map(formatEntryLine).join('\n')}`;
+          }
+
+          if (this.host?.modelFacts.accepts('image/jpeg') === false) {
+            const slice = matched.slice(-10);
+            return `Current model does not accept images; showing matching snapshot index (${matched.length} total):\n${slice.map(formatEntryLine).join('\n')}`;
+          }
+
+          const frameLimit = typeof args.maxFrames === 'number' && Number.isFinite(args.maxFrames)
+            ? Math.max(1, Math.min(6, Math.round(args.maxFrames)))
+            : 4;
+          const loaded = this.a.snapshots!.loadFrames(matched, frameLimit, frameId);
+          if (loaded.length === 0) {
+            return { text: frameId ? `Snapshot ${frameId} not found.` : 'Matching snapshot files are no longer available.', failed: true };
+          }
+          const header = `Loaded ${loaded.length} archived screenshot(s) (from ${matched.length} matched):`;
+          const lines = loaded.map((f) => formatEntryLine(f.entry));
+          return {
+            text: `${header}\n${lines.join('\n')}`,
+            blobs: loaded.map((f, i) => ({
+              bytes: f.bytes,
+              mime: 'image/jpeg',
+              name: `archive-${i + 1}-${f.entry.id}.jpg`,
+              fallbackText: formatEntryLine(f.entry),
+            })),
+          };
+        },
+      });
+    }
+
     if (cfg.watchesEnabled) {
       out.push(
         {
@@ -625,15 +864,20 @@ export class EnvironmentWorld implements World {
                 origin,
                 match,
                 reason: typeof args.reason === 'string' ? args.reason : '',
-                once: typeof args.once === 'boolean' ? args.once : true,
+                ...(typeof args.once === 'boolean' ? { once: args.once } : {}),
+                ...(args.permanent === true ? { permanent: true } : {}),
+                ...(typeof args.delaySeconds === 'number' && Number.isFinite(args.delaySeconds) ? { delaySeconds: args.delaySeconds } : {}),
                 attachScreenshot: args.attachScreenshot === true,
                 ...(typeof args.ttlHours === 'number' && Number.isFinite(args.ttlHours) ? { ttlHours: args.ttlHours } : {}),
                 ...(typeof args.cooldownSec === 'number' && Number.isFinite(args.cooldownSec) ? { cooldownSec: args.cooldownSec } : {}),
               };
               const watch = await this.a.engine.watches.saveCreateWatch(input, this.a.engine.policy.getConfig());
-              const remainMin = Math.max(1, Math.round((watch.expiresAt - Date.now()) / 60_000));
+              const ttlNote = watch.permanent || watch.expiresAt === null
+                ? 'permanent'
+                : `expires in ${Math.max(1, Math.round((watch.expiresAt - Date.now()) / 60_000))}m`;
+              const delayNote = (watch.delaySeconds ?? 0) > 0 ? `, delay=${watch.delaySeconds}s` : '';
               const shotNote = watch.attachScreenshot ? ', screenshot=on' : '';
-              return `Watch created: [${watch.id}] (${watch.origin}) ${formatWatchCondition(watch)}, expires in ${remainMin}m${watch.once ? ', once' : ', repeat'}${shotNote}. Reason: ${watch.reason}`;
+              return `Watch created: [${watch.id}] (${watch.origin}) ${formatWatchCondition(watch)}, ${ttlNote}${watch.once ? ', once' : ', repeat'}${delayNote}${shotNote}. Reason: ${watch.reason}`;
             } catch (err) {
               return { text: err instanceof Error ? err.message : String(err), failed: true };
             }
@@ -647,9 +891,12 @@ export class EnvironmentWorld implements World {
             if (list.length === 0) return 'No active desktop watches.';
             const now = Date.now();
             return list.map((w) => {
-              const remainMin = Math.max(0, Math.round((w.expiresAt - now) / 60_000));
+              const ttlLabel = w.permanent || w.expiresAt === null
+                ? 'permanent'
+                : `expires in ${Math.max(0, Math.round((w.expiresAt - now) / 60_000))}m`;
+              const delay = (w.delaySeconds ?? 0) > 0 ? `, delay=${w.delaySeconds}s` : '';
               const shot = w.attachScreenshot ? ', screenshot' : '';
-              return `- [${w.id}] (${w.origin}${w.once ? ', once' : ', repeat'}${shot}) ${formatWatchCondition(w)} | expires in ${remainMin}m | fired ${w.triggeredCount}x | reason: ${w.reason}`;
+              return `- [${w.id}] (${w.origin}${w.once ? ', once' : ', repeat'}${delay}${shot}) ${formatWatchCondition(w)} | ${ttlLabel} | fired ${w.triggeredCount}x | reason: ${w.reason}`;
             }).join('\n');
           },
         },
@@ -817,6 +1064,7 @@ export class EnvironmentWorld implements World {
         ...vision,
         modelAcceptsVideo: this.host?.modelFacts.accepts('video/webm') === true,
       },
+      snapshotArchive: this.a.snapshots?.getStats() ?? null,
       worldRunning: this.running && this.a.vision.isWorldEnabled(),
       pendingHabitDate: this.a.engine.timeline.getPendingHabitDigestDate(),
       lastDigestDate: this.a.engine.timeline.getLastDigestDate(),
@@ -854,7 +1102,11 @@ export class EnvironmentWorld implements World {
           const next = await this.a.engine.policy.save(patch);
           if (!next.enabled) this.a.engine.onPrivacyChanged();
           this.syncRecorder();
-          const nextKey = prefixPolicyKey(next, this.a.guardrails.isPrivacyMode());
+          const nextKey = prefixPolicyKey(
+            next,
+            this.a.guardrails.isPrivacyMode(),
+            this.a.vision.getConfig().snapshotArchiveEnabled,
+          );
           if (this.running) {
             if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
               this.lastPrefixPolicyKey = nextKey;
@@ -869,13 +1121,25 @@ export class EnvironmentWorld implements World {
         }
         if (method === 'saveVision') {
           const patch = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Partial<ScreenVisionConfig>;
-          const { toolsChanged } = await this.a.vision.saveConfig(patch);
+          const { config: nextVis, toolsChanged } = await this.a.vision.saveConfig(patch);
+          if (patch.snapshotMaxCount !== undefined && this.a.snapshots) {
+            await this.a.snapshots.pruneToCount(nextVis.snapshotMaxCount);
+          }
           this.syncRecorder();
           if (toolsChanged && this.running) {
+            this.lastPrefixPolicyKey = prefixPolicyKey(
+              this.a.engine.policy.getConfig(),
+              this.a.guardrails.isPrivacyMode(),
+              nextVis.snapshotArchiveEnabled,
+            );
             void this.a.reloadPrefix().catch((err) => {
               console.warn('[environment] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
             });
           }
+          return this.buildStatus();
+        }
+        if (method === 'clearSnapshots') {
+          if (this.a.snapshots) await this.a.snapshots.clearAll();
           return this.buildStatus();
         }
         if (method === 'testShot') {
@@ -946,7 +1210,11 @@ export class EnvironmentWorld implements World {
     this.host = host;
     this.running = true;
     this.a.vision.setWorldEnabled(true);
-    this.lastPrefixPolicyKey = prefixPolicyKey(this.a.engine.policy.getConfig(), this.a.guardrails.isPrivacyMode());
+    this.lastPrefixPolicyKey = prefixPolicyKey(
+      this.a.engine.policy.getConfig(),
+      this.a.guardrails.isPrivacyMode(),
+      this.a.vision.getConfig().snapshotArchiveEnabled,
+    );
     // Subscribe listener and delivery gate BEFORE engine.start() because start() executes tick 1 synchronously.
     this.unsubWatch?.();
     this.unsubWatch = this.a.engine.onWatchTriggered((trigger) => this.handleWatchTrigger(trigger));
@@ -955,7 +1223,9 @@ export class EnvironmentWorld implements World {
     this.syncRecorder();
     if (this.syncTimer) clearInterval(this.syncTimer);
     this.syncTimer = setInterval(() => {
-      if (this.running) this.syncRecorder();
+      if (!this.running) return;
+      this.syncRecorder();
+      void this.maybeCaptureArchiveSnapshot();
     }, 1_000);
     this.syncTimer.unref?.();
     this.a.onActiveChange?.(this);
@@ -975,7 +1245,7 @@ export class EnvironmentWorld implements World {
     this.host = null;
     this.a.vision.setWorldEnabled(false);
     this.a.engine.stop();
-    await Promise.all([this.a.engine.flush(), this.a.vision.flush()]);
+    await Promise.all([this.a.engine.flush(), this.a.vision.flush(), this.a.snapshots?.flush()]);
   }
 }
 
@@ -1022,6 +1292,7 @@ const DESCRIBE: WorldDescribe = {
     [
       LOOK_SCREEN_TOOL_DECL,
       LOOK_RECENT_VIDEO_TOOL_DECL,
+      LOOK_SCREEN_ARCHIVE_TOOL_DECL,
       DESKTOP_WATCH_ADD_TOOL_DECL,
       DESKTOP_WATCH_LIST_TOOL_DECL,
       DESKTOP_WATCH_CANCEL_TOOL_DECL,
@@ -1035,6 +1306,10 @@ const DESCRIBE: WorldDescribe = {
       look_recent_video: {
         zh: '从内存环形录屏缓存提取最近若干秒的视频片段（不支持视频的模型自动降级为连续关键帧）。',
         en: 'Fetch recent screen replay clip from rolling memory video buffer (with automatic keyframe fallback).',
+      },
+      look_screen_archive: {
+        zh: '按时间范围、应用名或窗口标题检索已落盘的定时截图留档（返回索引清单或单帧/序列画面）。',
+        en: 'Query archived periodic screenshots on disk by time range, app, or window title.',
       },
       desktop_watch_add: {
         zh: '订阅一个桌面事件（打开/关闭应用、切换/停留窗口、场景变化、空闲或归来），满足条件时唤醒 Coo。',

@@ -57,8 +57,22 @@ function matchesWindowPatterns(
   return true;
 }
 
+const MAX_DELAY_SECONDS = 600;
+const STALE_PENDING_DELAY_MS = 5 * 60_000;
+
+interface PendingDelayTrigger {
+  fireAt: number;
+  summary: string;
+  eventWindowInfo?: { processName: string | null; title: string | null };
+}
+
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  return Math.round(clamp(val, min, max));
 }
 
 function sanitizeMatch(kind: DesktopWatchKind, raw: DesktopWatchMatch): DesktopWatchMatch {
@@ -105,6 +119,7 @@ export class WatchManager {
   }
   private readonly dwellStartMs = new Map<string, number>();
   private readonly idleFired = new Set<string>();
+  private readonly pendingDelays = new Map<string, PendingDelayTrigger>();
   private lastGlobalSelfTriggerAt = 0;
 
   constructor(dir: string) {
@@ -119,15 +134,24 @@ export class WatchManager {
           return { ok: false, error: 'top-level watches array is missing' };
         }
         const now = Date.now();
-        const watches = parsed.watches.filter((w) =>
-          w && typeof w.id === 'string' && VALID_KINDS.has(w.kind) && typeof w.expiresAt === 'number' && w.expiresAt > now
-          && Boolean(w.match) && typeof w.match === 'object' && !Array.isArray(w.match),
-        ).map((w) => ({
-          ...w,
-          cooldownSec: typeof w.cooldownSec === 'number' && Number.isFinite(w.cooldownSec) ? Math.max(5, Math.round(w.cooldownSec)) : 120,
-          triggeredCount: typeof w.triggeredCount === 'number' && Number.isFinite(w.triggeredCount) && w.triggeredCount >= 0 ? Math.round(w.triggeredCount) : 0,
-          lastTriggeredAt: typeof w.lastTriggeredAt === 'number' && Number.isFinite(w.lastTriggeredAt) ? w.lastTriggeredAt : null,
-        }));
+        const watches = parsed.watches.filter((w) => {
+          if (!w || typeof w.id !== 'string' || !VALID_KINDS.has(w.kind)) return false;
+          if (!w.match || typeof w.match !== 'object' || Array.isArray(w.match)) return false;
+          if (w.permanent === true && w.expiresAt === null) return true;
+          return typeof w.expiresAt === 'number' && w.expiresAt > now;
+        }).map((w) => {
+          const permanent = w.permanent === true && w.expiresAt === null;
+          const delaySeconds = clampInt(w.delaySeconds, 0, MAX_DELAY_SECONDS, 0);
+          return {
+            ...w,
+            permanent,
+            expiresAt: permanent ? null : (w.expiresAt as number),
+            ...(delaySeconds > 0 ? { delaySeconds } : {}),
+            cooldownSec: typeof w.cooldownSec === 'number' && Number.isFinite(w.cooldownSec) ? Math.max(5, Math.round(w.cooldownSec)) : 120,
+            triggeredCount: typeof w.triggeredCount === 'number' && Number.isFinite(w.triggeredCount) && w.triggeredCount >= 0 ? Math.round(w.triggeredCount) : 0,
+            lastTriggeredAt: typeof w.lastTriggeredAt === 'number' && Number.isFinite(w.lastTriggeredAt) ? w.lastTriggeredAt : null,
+          };
+        });
         return { ok: true, value: { version: 1, watches } };
       },
       serialize: (s) => `${JSON.stringify(s, null, 2)}\n`,
@@ -138,10 +162,11 @@ export class WatchManager {
     return this.store.isLoadBlocked();
   }
 
-  /** Clears volatile dwell/idle tracking without removing persisted watches. */
+  /** Clears volatile dwell/idle/delay tracking without removing persisted watches. */
   resetTransientState(): void {
     this.dwellStartMs.clear();
     this.idleFired.clear();
+    this.pendingDelays.clear();
   }
 
   private assertWritable(): void {
@@ -159,6 +184,7 @@ export class WatchManager {
           state.watches = state.watches.filter((w) => w.id !== created.id);
           this.dwellStartMs.delete(created.id);
           this.idleFired.delete(created.id);
+          this.pendingDelays.delete(created.id);
         },
       };
     });
@@ -217,9 +243,11 @@ export class WatchManager {
   pruneExpired(nowMs = Date.now()): number {
     const before = this.watches.length;
     this.watches = this.watches.filter((w) => {
+      if (w.permanent === true || w.expiresAt === null) return true;
       if (w.expiresAt <= nowMs) {
         this.dwellStartMs.delete(w.id);
         this.idleFired.delete(w.id);
+        this.pendingDelays.delete(w.id);
         return false;
       }
       return true;
@@ -251,13 +279,26 @@ export class WatchManager {
       throw new Error('必须填写订阅原因 (reason)');
     }
     this.pruneExpired(nowMs);
-    if (this.watches.length >= policy.maxActiveWatches) {
-      throw new Error(`当前活跃订阅数量已达上限 (${policy.maxActiveWatches})，请先取消旧订阅`);
+    const permanent = input.permanent === true;
+    if (permanent) {
+      if (policy.maxPermanentWatches <= 0) {
+        throw new Error('已关闭长期/永久事件订阅（长期订阅上限为 0）');
+      }
+      const permCount = this.watches.filter((w) => w.permanent === true || w.expiresAt === null).length;
+      if (permCount >= policy.maxPermanentWatches) {
+        throw new Error(`当前长期订阅数量已达上限 (${policy.maxPermanentWatches})，请先取消旧订阅`);
+      }
+    } else {
+      const tempCount = this.watches.filter((w) => w.permanent !== true && w.expiresAt !== null).length;
+      if (tempCount >= policy.maxActiveWatches) {
+        throw new Error(`当前活跃临时订阅数量已达上限 (${policy.maxActiveWatches})，请先取消旧订阅`);
+      }
     }
     const match = sanitizeMatch(input.kind, input.match ?? {});
     const ttlHours = typeof input.ttlHours === 'number' && Number.isFinite(input.ttlHours)
       ? clamp(input.ttlHours, 0.1, 24)
       : clamp(policy.defaultWatchTtlHours, 1, 24);
+    const delaySeconds = clampInt(input.delaySeconds, 0, MAX_DELAY_SECONDS, 0);
     const cooldownSec = typeof input.cooldownSec === 'number' && Number.isFinite(input.cooldownSec)
       ? Math.round(clamp(input.cooldownSec, origin === 'user_requested' ? 5 : policy.watchCooldownSec, 86_400))
       : policy.watchCooldownSec;
@@ -268,11 +309,13 @@ export class WatchManager {
       origin,
       match,
       reason,
-      once: input.once !== false,
+      once: typeof input.once === 'boolean' ? input.once : !permanent,
+      permanent,
+      ...(delaySeconds > 0 ? { delaySeconds } : {}),
       attachScreenshot: input.attachScreenshot === true,
       cooldownSec,
       createdAt: nowMs,
-      expiresAt: nowMs + Math.round(ttlHours * 3600_000),
+      expiresAt: permanent ? null : nowMs + Math.round(ttlHours * 3600_000),
       triggeredCount: 0,
       lastTriggeredAt: null,
     };
@@ -288,6 +331,7 @@ export class WatchManager {
     this.watches.splice(idx, 1);
     this.dwellStartMs.delete(id);
     this.idleFired.delete(id);
+    this.pendingDelays.delete(id);
     if (persist) this.persist();
     return true;
   }
@@ -298,6 +342,7 @@ export class WatchManager {
     this.watches = [];
     this.dwellStartMs.clear();
     this.idleFired.clear();
+    this.pendingDelays.clear();
     if (persist && count > 0) this.persist();
     return count;
   }
@@ -323,6 +368,7 @@ export class WatchManager {
     if (!policy.enabled || !policy.watchesEnabled || input.privacyMode === true) {
       this.dwellStartMs.clear();
       this.idleFired.clear();
+      this.pendingDelays.clear();
       return [];
     }
     if (this.watches.length === 0) {
@@ -338,6 +384,37 @@ export class WatchManager {
       const ownCooldownMs = Math.max(5, watch.cooldownSec) * 1000;
       const onCooldown = (watch.lastTriggeredAt !== null && nowMs - watch.lastTriggeredAt < ownCooldownMs)
         || (watch.origin === 'self_initiated' && this.lastGlobalSelfTriggerAt > 0 && nowMs - this.lastGlobalSelfTriggerAt < policy.watchCooldownSec * 1000);
+
+      const pending = this.pendingDelays.get(watch.id);
+      if (pending) {
+        if (nowMs < pending.fireAt) continue;
+        if (nowMs - pending.fireAt > STALE_PENDING_DELAY_MS) {
+          this.pendingDelays.delete(watch.id);
+          continue;
+        }
+        if (onCooldown) continue;
+        if (canTrigger && !canTrigger(watch, scene)) continue;
+        this.pendingDelays.delete(watch.id);
+        watch.triggeredCount += 1;
+        watch.lastTriggeredAt = nowMs;
+        if (watch.origin === 'self_initiated') this.lastGlobalSelfTriggerAt = nowMs;
+        mutated = true;
+
+        triggers.push({
+          watch: { ...watch, match: { ...watch.match } },
+          at: nowMs,
+          summary: pending.summary,
+          attachScreenshot: Boolean(watch.attachScreenshot && policy.watchAttachScreenshot && !fgSensitive),
+          windowInfo: fgSensitive
+            ? { title: null, processName: null, processPath: null, fullscreen: windowInfo.fullscreen, fullscreenKind: windowInfo.fullscreenKind }
+            : { ...windowInfo },
+          ...(pending.eventWindowInfo ? { eventWindowInfo: pending.eventWindowInfo } : {}),
+          scene,
+        });
+
+        if (watch.once) toRemove.add(watch.id);
+        continue;
+      }
 
       // Stateful kinds (`window_dwell`, `idle_for`) must still update/reset their tracking during cooldown;
       // stateless kinds can skip matching when onCooldown.
@@ -413,6 +490,17 @@ export class WatchManager {
       }
 
       if (!summary || onCooldown) continue;
+      const delaySec = clampInt(watch.delaySeconds, 0, MAX_DELAY_SECONDS, 0);
+      if (delaySec > 0) {
+        if (watch.kind === 'window_dwell') this.dwellStartMs.delete(watch.id);
+        if (watch.kind === 'idle_for') this.idleFired.add(watch.id);
+        this.pendingDelays.set(watch.id, {
+          fireAt: nowMs + delaySec * 1000,
+          summary,
+          ...(eventWindowInfo ? { eventWindowInfo } : {}),
+        });
+        continue;
+      }
       if (canTrigger && !canTrigger(watch, scene)) continue;
       if (watch.kind === 'window_dwell') this.dwellStartMs.delete(watch.id);
       if (watch.kind === 'idle_for') this.idleFired.add(watch.id);
@@ -440,6 +528,7 @@ export class WatchManager {
       for (const id of toRemove) {
         this.dwellStartMs.delete(id);
         this.idleFired.delete(id);
+        this.pendingDelays.delete(id);
       }
       this.watches = this.watches.filter((w) => !toRemove.has(w.id));
     }

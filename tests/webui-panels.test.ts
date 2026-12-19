@@ -179,6 +179,7 @@ function sampleEnvironmentStatus(overrides: Record<string, unknown> = {}) {
       watchesEnabled: true,
       allowSelfInitiatedWatches: true,
       maxActiveWatches: 6,
+      maxPermanentWatches: 3,
       defaultWatchTtlHours: 6,
       watchAttachScreenshot: true,
       watchCooldownSec: 120,
@@ -191,6 +192,9 @@ function sampleEnvironmentStatus(overrides: Record<string, unknown> = {}) {
       config: {
         screenVisionEnabled: true,
         rollingVideoEnabled: false,
+        snapshotArchiveEnabled: false,
+        snapshotIntervalSec: 60,
+        snapshotMaxCount: 120,
         videoDurationSec: 15,
         videoFps: 2,
         maxWidth: 1280,
@@ -205,6 +209,12 @@ function sampleEnvironmentStatus(overrides: Record<string, unknown> = {}) {
       sensitivePatternCount: 1,
       policyManagedExternally: true,
       modelAcceptsVideo: false,
+    },
+    snapshotArchive: {
+      count: 0,
+      totalBytes: 0,
+      oldestAt: null,
+      newestAt: null,
     },
     scene: {
       scene: 'deep_work' as const,
@@ -268,6 +278,22 @@ function sampleEnvironmentStatus(overrides: Record<string, unknown> = {}) {
         cooldownSec: 120,
         createdAt: now - 60_000,
         expiresAt: now + 3_600_000,
+        triggeredCount: 0,
+        lastTriggeredAt: null,
+      },
+      {
+        id: 'w_perm',
+        kind: 'app_opened' as const,
+        origin: 'self_initiated' as const,
+        match: { processPattern: 'favgame' },
+        reason: 'Always greet on favorite game',
+        once: false,
+        permanent: true,
+        delaySeconds: 25,
+        attachScreenshot: true,
+        cooldownSec: 120,
+        createdAt: now - 60_000,
+        expiresAt: null,
         triggeredCount: 0,
         lastTriggeredAt: null,
       },
@@ -442,6 +468,8 @@ describe('environment-client', () => {
       expect(root.textContent).toContain(t.rulesTitle);
       liveTab.click();
       expect(root.textContent).toContain(t.watchesTitle);
+      expect(root.textContent).toContain(t.watchPermanent);
+      expect(root.textContent).toContain(t.watchDelayBadge(25));
       unmount();
     }
   });
@@ -1129,7 +1157,7 @@ describe('environment-client tabs, rules, and watches', () => {
     expect(root.textContent).toContain('Check in when gaming starts');
 
     const cancelBtns = [...root.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.textContent === t.cancelWatchBtn);
-    expect(cancelBtns).toHaveLength(2);
+    expect(cancelBtns).toHaveLength(3);
     cancelBtns[0]!.click();
     await vi.waitFor(() => expect(calls.some((c) => c.method === 'cancelWatch' && c.args[0] === 'w_self')).toBe(true));
 

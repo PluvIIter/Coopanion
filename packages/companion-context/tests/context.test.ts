@@ -371,4 +371,202 @@ describe('companion-context', () => {
     expect(delivery).toContain('[近期桌面轨迹');
     await engine.flush();
   });
+
+  it('supports permanent watches with independent quota and persistence across reloads', async () => {
+    const dir = makeDir();
+    const policy = { ...defaultDesktopContextConfig(), maxActiveWatches: 1, maxPermanentWatches: 2 };
+    const t0 = Date.now();
+    const wm = new WatchManager(dir);
+
+    const p1 = await wm.saveCreateWatch({
+      kind: 'app_opened',
+      origin: 'self_initiated',
+      match: { processPattern: 'favorite-game' },
+      reason: 'Track favorite game launch',
+      permanent: true,
+    }, policy, t0);
+    expect(p1.permanent).toBe(true);
+    expect(p1.expiresAt).toBeNull();
+    expect(p1.once).toBe(false);
+
+    await wm.saveCreateWatch({
+      kind: 'app_closed',
+      origin: 'self_initiated',
+      match: { processPattern: 'favorite-game' },
+      reason: 'Track favorite game close',
+      permanent: true,
+    }, policy, t0);
+
+    // 3rd permanent watch rejected by maxPermanentWatches=2
+    expect(() => wm.createWatch({
+      kind: 'app_opened',
+      origin: 'self_initiated',
+      match: { processPattern: 'other' },
+      reason: 'Overflow permanent',
+      permanent: true,
+    }, policy, t0)).toThrow(/长期订阅/);
+
+    // Temporary quota (maxActiveWatches=1) is independent of permanent watches
+    const temp = await wm.saveCreateWatch({
+      kind: 'app_opened',
+      origin: 'user_requested',
+      match: { processPattern: 'temp-app' },
+      reason: 'Temporary watch',
+    }, policy, t0);
+    expect(temp.permanent).toBe(false);
+    expect(temp.expiresAt).toBeGreaterThan(t0);
+
+    // Far in the future, permanent watches survive while temporary watch expires
+    expect(wm.listWatches(t0 + 365 * 24 * 3600_000)).toHaveLength(2);
+    await wm.flush();
+
+    // Reload from disk preserves permanent watches
+    const wmReloaded = new WatchManager(dir);
+    const loaded = wmReloaded.listWatches(t0 + 365 * 24 * 3600_000);
+    expect(loaded).toHaveLength(2);
+    expect(loaded.every((w) => w.permanent && w.expiresAt === null)).toBe(true);
+    await wmReloaded.flush();
+  });
+
+  it('delays watch firing by delaySeconds, uses fresh window/sensitivity on fire, supports cancel and stale discard', async () => {
+    const dir = makeDir();
+    const policy = { ...defaultDesktopContextConfig(), watchCooldownSec: 60 };
+    const t0 = Date.now();
+    const wm = new WatchManager(dir);
+
+    const w = wm.createWatch({
+      kind: 'app_opened',
+      origin: 'user_requested',
+      match: { processPattern: 'eldenring' },
+      reason: 'Check screen after launch splash',
+      delaySeconds: 30,
+      attachScreenshot: true,
+    }, policy, t0);
+
+    // Initial match arms pending delay instead of firing immediately
+    expect(wm.evaluate({
+      nowMs: t0,
+      windowInfo: makeWin({ processName: 'steam.exe', title: 'Steam' }),
+      scene: 'entertainment_game',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [{ kind: 'app_opened', ts: t0, processName: 'eldenring.exe', title: 'ELDEN RING' }],
+      policy,
+    })).toEqual([]);
+    expect(wm.listWatches(t0 + 1_000)).toHaveLength(1);
+
+    // Before delay elapses -> still waiting
+    expect(wm.evaluate({
+      nowMs: t0 + 29_000,
+      windowInfo: makeWin({ processName: 'eldenring.exe', title: 'Loading' }),
+      scene: 'entertainment_game',
+      prevScene: 'entertainment_game',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [],
+      policy,
+    })).toEqual([]);
+
+    // At delay maturity -> fires with FRESH foreground window & scene
+    const fired = wm.evaluate({
+      nowMs: t0 + 30_000,
+      windowInfo: makeWin({ processName: 'eldenring.exe', title: 'ELDEN RING - Main Menu', fullscreen: true }),
+      scene: 'entertainment_game',
+      prevScene: 'entertainment_game',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [],
+      policy,
+    });
+    expect(fired).toHaveLength(1);
+    expect(fired[0]!.watch.id).toBe(w.id);
+    expect(fired[0]!.windowInfo.title).toBe('ELDEN RING - Main Menu');
+    expect(fired[0]!.attachScreenshot).toBe(true);
+    expect(wm.listWatches(t0 + 31_000)).toHaveLength(0);
+
+    // Sensitivity re-check at fire time suppresses screenshot & scrubs foreground window
+    wm.createWatch({
+      kind: 'app_opened',
+      origin: 'user_requested',
+      match: { processPattern: 'launcher' },
+      reason: 'Check launcher after login',
+      delaySeconds: 10,
+      attachScreenshot: true,
+    }, policy, t0 + 40_000);
+    expect(wm.evaluate({
+      nowMs: t0 + 41_000,
+      windowInfo: makeWin({ processName: 'launcher.exe', title: 'Launcher' }),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [{ kind: 'app_opened', ts: t0 + 41_000, processName: 'launcher.exe', title: 'Launcher' }],
+      policy,
+    })).toEqual([]);
+    const sensFired = wm.evaluate({
+      nowMs: t0 + 51_000,
+      windowInfo: makeWin({ processName: 'bitwarden.exe', title: 'Bitwarden Vault' }),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [],
+      policy,
+    });
+    expect(sensFired).toHaveLength(1);
+    expect(sensFired[0]!.attachScreenshot).toBe(false);
+    expect(sensFired[0]!.windowInfo.title).toBeNull();
+
+    // Cancel clears pending delay before it fires; stale (>5m past fireAt) delay is discarded
+    const wCancel = wm.createWatch({
+      kind: 'app_opened',
+      origin: 'user_requested',
+      match: { processPattern: 'foo' },
+      reason: 'Will cancel',
+      delaySeconds: 10,
+    }, policy, t0 + 60_000);
+    wm.evaluate({
+      nowMs: t0 + 61_000,
+      windowInfo: makeWin(),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [{ kind: 'app_opened', ts: t0 + 61_000, processName: 'foo.exe', title: 'Foo' }],
+      policy,
+    });
+    expect(wm.cancelWatch(wCancel.id)).toBe(true);
+
+    wm.createWatch({
+      kind: 'app_opened',
+      origin: 'user_requested',
+      match: { processPattern: 'bar' },
+      reason: 'Will go stale',
+      delaySeconds: 10,
+    }, policy, t0 + 70_000);
+    wm.evaluate({
+      nowMs: t0 + 71_000,
+      windowInfo: makeWin(),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [{ kind: 'app_opened', ts: t0 + 71_000, processName: 'bar.exe', title: 'Bar' }],
+      policy,
+    });
+    // Jump 6 minutes past fireAt -> discarded cleanly
+    expect(wm.evaluate({
+      nowMs: t0 + 71_000 + 6 * 60_000,
+      windowInfo: makeWin(),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 500,
+      prevIdleMs: 500,
+      sensorEvents: [],
+      policy,
+    })).toEqual([]);
+
+    await wm.flush();
+  });
 });

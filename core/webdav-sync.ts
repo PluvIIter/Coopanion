@@ -238,6 +238,7 @@ export function isSettingsRelPath(relPosix: string): boolean {
     return false;
   }
   if (lower.startsWith('companion/data/')) return false;
+  if (lower === 'companion/context/snapshots' || lower.startsWith('companion/context/snapshots/')) return false;
   if (lower === 'companion/config.json' || lower === 'companion/tiers.json') return true;
   if (lower === 'companion/.env' || lower === 'companion/.env.companion') return true;
   if (/^providers\/[^/]+\/(?:config\.json|\.env(?:\.[^/]+)?)$/.test(lower)) return true;
@@ -953,6 +954,7 @@ export class WebdavSyncEngine {
       if (!cfg.includeChatHistory && (lower === 'companion/data/runs' || lower.startsWith('companion/data/runs/'))) return true;
       // Tier-2 assets are stored incrementally under remote `assets/` rather than re-packed into every state tar
       if (lower === 'companion/data/media' || lower.startsWith('companion/data/media/')) return true;
+      if (lower === 'companion/context/snapshots' || lower.startsWith('companion/context/snapshots/')) return true;
       if (lower.startsWith('companion/data/figures/')) return true;
       return false;
     };

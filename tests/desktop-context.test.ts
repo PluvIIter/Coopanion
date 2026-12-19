@@ -18,6 +18,7 @@ import {
 } from '../core/plugins/environment-world.ts';
 import { MemoryWorld } from '../core/plugins/memory-world.ts';
 import { ScreenVisionController, type ScreenVisionTransport } from '../core/screen-vision.ts';
+import { ScreenSnapshotArchive } from '../core/screen-snapshot-archive.ts';
 
 function makeTempDir(prefix = 'coo-dc-test-'): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -1261,6 +1262,130 @@ describe('EnvironmentWorld integration', () => {
       expect(closedEvents[0]!.processName).toBe('chrome.exe');
       expect(closedEvents[0]!.title).toBeNull();
       expect(pushed).toHaveLength(0);
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it('archives periodic screenshots to disk, enforces eviction & retroactive privacy, serves look_screen_archive, and exposes permanent+delayed watch params', async () => {
+    const dir = makeTempDir('coo-snap-test-');
+    dirs.push(dir);
+    const snapDir = join(dir, 'context', 'snapshots');
+    const archive = new ScreenSnapshotArchive(snapDir);
+    let now = Date.now() - 10 * 60_000;
+    const sensorState: { fg: ForegroundWindowInfo; input: { idleMs: number } } = {
+      fg: { title: 'Boss Arena - Game', processName: 'game.exe', processPath: null, fullscreen: true, fullscreenKind: 'borderless' },
+      input: { idleMs: 500 },
+    };
+    const sensors = makeFakeSensors(sensorState);
+    const { guardrails, cfg: gCfg } = makeTestGuardrails({ privacyMode: false });
+    const engine = new DesktopContextEngine({ dir: join(dir, 'context'), sensors, isPrivacyMode: () => guardrails.isPrivacyMode(), now: () => now });
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02, 0x03]).toString('base64');
+    const vision = new ScreenVisionController(join(dir, 'vision'), {
+      captureScreenshot: async () => ({ ok: true, jpegBase64: fakeJpeg, width: 1280, height: 720 }),
+      configureRecorder: () => {},
+      captureClip: async () => ({ ok: false }),
+      dispose: () => {},
+    }, { getSensitivePatterns: () => engine.policy.getConfig().sensitivePatterns });
+    const world = new EnvironmentWorld({
+      engine,
+      vision,
+      snapshots: archive,
+      sensors,
+      guardrails,
+      canDeliverWatch: () => true,
+      reloadPrefix: async () => {},
+    });
+    const host = {
+      pushDeferred: () => {},
+      modelFacts: { accepts: () => true },
+    } as unknown as WorldHost;
+
+    await world.start(host);
+    try {
+      await vision.saveConfig({ snapshotArchiveEnabled: true, snapshotIntervalSec: 30, snapshotMaxCount: 10 });
+      expect(world.tools().some((t) => t.name === 'look_screen_archive')).toBe(true);
+      expect(world.envPromptVars()['environment.section']).toContain('look_screen_archive');
+      expect(world.envPromptVars()['environment.section']).toContain('permanent: true');
+      expect(world.envPromptVars()['environment.section']).toContain('delaySeconds');
+
+      // Capture 1st snapshot
+      expect(await world.maybeCaptureArchiveSnapshot(now)).toBe(true);
+      // Within interval -> skipped
+      expect(await world.maybeCaptureArchiveSnapshot(now + 10_000)).toBe(false);
+      // AFK -> skipped
+      sensorState.input.idleMs = 20 * 60_000;
+      expect(await world.maybeCaptureArchiveSnapshot(now + 60_000)).toBe(false);
+      sensorState.input.idleMs = 500;
+      // Privacy -> skipped
+      gCfg.privacyMode = true;
+      expect(await world.maybeCaptureArchiveSnapshot(now + 60_000)).toBe(false);
+      gCfg.privacyMode = false;
+
+      // Capture a browser snapshot and sensitive snapshot
+      now += 60_000;
+      sensorState.fg = { title: 'Docs - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      expect(await world.maybeCaptureArchiveSnapshot(now)).toBe(true);
+      now += 60_000;
+      sensorState.fg = { title: 'SecretBank Login', processName: 'bank.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      expect(await world.maybeCaptureArchiveSnapshot(now)).toBe(true);
+
+      // Query via look_screen_archive (list + frames + single frameId)
+      const archiveTool = world.tools().find((t) => t.name === 'look_screen_archive')!;
+      const listText = await archiveTool.handler({ mode: 'list', processPattern: 'game' }, {} as never) as string;
+      expect(listText).toContain('game.exe');
+      expect(listText).not.toContain('chrome.exe');
+
+      const framesRes = await archiveTool.handler({ mode: 'frames', maxFrames: 2 }, {} as never) as { text: string; blobs?: BlobInput[] };
+      expect(framesRes.blobs).toHaveLength(2);
+      const firstBlob = framesRes.blobs![0]!;
+      expect('mime' in firstBlob && firstBlob.mime).toBe('image/jpeg');
+
+      // Retroactive sensitivePatterns hides bank.exe from archive queries
+      engine.policy.update({ sensitivePatterns: ['secretbank'] });
+      const afterSens = await archiveTool.handler({ mode: 'list', processPattern: 'bank' }, {} as never) as string;
+      expect(afterSens).toContain('No archived screenshots matched');
+
+      // Retroactive trackBrowserTitles=false scrubs Chrome page title
+      engine.policy.update({ trackBrowserTitles: false });
+      const chromeList = await archiveTool.handler({ mode: 'list', processPattern: 'chrome' }, {} as never) as string;
+      expect(chromeList).not.toContain('Docs');
+
+      // desktop_watch_add accepts permanent + delaySeconds
+      const addTool = world.tools().find((t) => t.name === 'desktop_watch_add')!;
+      const addRes = await addTool.handler({
+        kind: 'app_opened',
+        origin: 'self_initiated',
+        processPattern: 'game.exe',
+        permanent: true,
+        delaySeconds: 25,
+        reason: 'User loves this game',
+      }, {} as never) as string;
+      expect(addRes).toContain('permanent');
+      expect(addRes).toContain('delay=25s');
+
+      // Eviction cap & reload persistence
+      for (let i = 0; i < 12; i++) {
+        await archive.append({
+          ts: now + (i + 1) * 1000,
+          width: 1280,
+          height: 720,
+          processName: 'game.exe',
+          title: `Frame ${i}`,
+          browserPageTitle: null,
+          appLabel: 'game.exe',
+          scene: 'entertainment_game',
+        }, Buffer.from([0xff, 0xd8, i]), 10);
+      }
+      expect(archive.getStats().count).toBe(10);
+      await archive.flush();
+      const reloaded = new ScreenSnapshotArchive(snapDir);
+      expect(reloaded.getStats().count).toBe(10);
+
+      // clearSnapshots RPC removes all files and resets stats on disk
+      const cleared = await world.webUi().invoke!('environment', 'clearSnapshots', []) as { snapshotArchive: { count: number } };
+      expect(cleared.snapshotArchive.count).toBe(0);
+      expect(new ScreenSnapshotArchive(snapDir).query()).toHaveLength(0);
     } finally {
       await world.stop();
     }

@@ -776,4 +776,27 @@ describe('WebDAV Sync plugin: tar.gz, client, engine, World & host safe-restore'
       server.close();
     }
   });
+
+  it('excludes companion/context/snapshots from WebDAV backups and settings triggers', async () => {
+    expect(isSettingsRelPath('companion/context/snapshots/index.json')).toBe(false);
+    expect(isSettingsRelPath('companion/context/snapshots/snap-123-abc.jpg')).toBe(false);
+
+    const root = mkdtempSync(join(tmpdir(), 'coop-webdav-snaps-'));
+    dirs.push(root);
+    const home = join(root, 'home');
+    const deploy = join(home, 'companion');
+    const snapDir = join(deploy, 'context', 'snapshots');
+    mkdirSync(snapDir, { recursive: true });
+    writeFileSync(join(deploy, 'config.json'), JSON.stringify({ displayName: 'Coo' }), 'utf8');
+    writeFileSync(join(snapDir, 'index.json'), JSON.stringify({ version: 1, entries: [] }), 'utf8');
+    writeFileSync(join(snapDir, 'snap-1-abc.jpg'), Buffer.from([0xff, 0xd8, 0xff]), 'utf8');
+
+    const envStore = new CompanionEnvStore(deploy);
+    const eng = new WebdavSyncEngine({ homeDir: home, deployDir: deploy, envStore, appVersion: 'dev' });
+    const packed = (eng as unknown as { collectHomeEntries(): { entries: Array<{ relPath: string }> } }).collectHomeEntries();
+    const paths = packed.entries.map((e) => e.relPath);
+    expect(paths).toContain('home/companion/config.json');
+    expect(paths.some((p) => p.includes('context/snapshots'))).toBe(false);
+    await eng.flush();
+  });
 });

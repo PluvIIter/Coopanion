@@ -15,6 +15,7 @@ import type {
 import type { CompanionGuardrailsSnapshot } from 'companion-runtime';
 import type { WebUiClientBundle, WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import type { ScreenVisionConfig } from '../screen-vision.ts';
+import type { SnapshotArchiveStats } from '../screen-snapshot-archive.ts';
 import './companion-brain/styles.css';
 import { ENVIRONMENT_TEXT } from './environment-strings.ts';
 import { errText, makeRow, pickText } from './panel-helpers.ts';
@@ -33,6 +34,7 @@ export interface EnvironmentVisionStatus {
 export interface EnvironmentStatusView extends DesktopContextSnapshot {
   guardrails: CompanionGuardrailsSnapshot;
   vision: EnvironmentVisionStatus;
+  snapshotArchive?: SnapshotArchiveStats | null;
   worldRunning: boolean;
   pendingHabitDate: string | null;
   lastDigestDate: string | null;
@@ -230,9 +232,30 @@ export const environmentPanel: WebUiPanel = {
     const visionSheet = ui.sheet({ title: t.visionTitle, desc: t.visionDesc });
     const screenVisionSw = ui.checkbox(t.screenVisionCheck, { onChange: (on) => void callSaveVision({ screenVisionEnabled: on }, [screenVisionSw.input]) });
     const rollingVideoSw = ui.checkbox(t.rollingVideoCheck, { onChange: (on) => void callSaveVision({ rollingVideoEnabled: on }, [rollingVideoSw.input]) });
+    const snapArchiveSw = ui.checkbox(t.snapshotArchiveCheck, { onChange: (on) => void callSaveVision({ snapshotArchiveEnabled: on }, [snapArchiveSw.input]) });
     const vidDur = makeNumInput(10, 30, t.secondsUnit, (v, el) => void callSaveVision({ videoDurationSec: v }, [el]));
     const vidFps = makeNumInput(1, 15, t.fpsUnit, (v, el) => void callSaveVision({ videoFps: v }, [el]));
     const jpgQual = makeNumInput(40, 95, '%', (v, el) => void callSaveVision({ jpegQuality: v }, [el]));
+    const snapInterval = makeNumInput(10, 600, t.secondsUnit, (v, el) => void callSaveVision({ snapshotIntervalSec: v }, [el]));
+    const snapMax = makeNumInput(10, 500, t.imagesUnit, (v, el) => void callSaveVision({ snapshotMaxCount: v }, [el]));
+    const snapStatsText = ui.h('span', 'home-note', t.snapshotArchiveEmpty);
+    const clearSnapsBtn = ui.button(t.clearSnapshotsBtn, {
+      size: 'sm',
+      onClick: () => {
+        void ui.confirm({ title: t.clearSnapshotsBtn, body: t.clearSnapshotsConfirm }).then((ok) => {
+          if (!ok) return;
+          void callRpc<EnvironmentStatusView>(
+            () => ctx.invoke<EnvironmentStatusView>('clearSnapshots', []),
+            [clearSnapsBtn],
+            (next) => applyStatus(next, true),
+          );
+        });
+      },
+    });
+    clearSnapsBtn.disabled = true;
+    const snapStatsBar = ui.rowbar();
+    snapStatsBar.style.marginBottom = '0';
+    snapStatsBar.append(snapStatsText, clearSnapsBtn);
     const recorderStateText = ui.h('span', 'home-note', t.recorderIdle);
     const videoCapNote = ui.h('p', 'home-note', t.videoCapabilityKeyframes);
     const testResultLine = ui.msgline('');
@@ -279,6 +302,10 @@ export const environmentPanel: WebUiPanel = {
       row(t.videoDurationLabel, vidDur.box),
       row(t.videoFpsLabel, vidFps.box),
       row(t.jpegQualityLabel, jpgQual.box),
+      row(t.snapshotArchiveLabel, snapArchiveSw.el),
+      row(t.snapshotIntervalLabel, snapInterval.box),
+      row(t.snapshotMaxCountLabel, snapMax.box),
+      row(t.snapshotArchiveCountLabel, snapStatsBar),
       row(t.recorderStateLabel, recorderStateText),
       testBar,
       testResultLine,
@@ -356,6 +383,7 @@ export const environmentPanel: WebUiPanel = {
     const selfWatchesSw = ui.checkbox(t.selfWatchesCheck, { onChange: (on) => void callSavePolicy({ allowSelfInitiatedWatches: on }, [selfWatchesSw.input]) });
     const watchShotSw = ui.checkbox(t.watchShotCheck, { onChange: (on) => void callSavePolicy({ watchAttachScreenshot: on }, [watchShotSw.input]) });
     const maxWatches = makeNumInput(1, 16, t.entriesUnit, (v, el) => void callSavePolicy({ maxActiveWatches: v }, [el]));
+    const maxPermWatches = makeNumInput(0, 20, t.entriesUnit, (v, el) => void callSavePolicy({ maxPermanentWatches: v }, [el]));
     const defaultTtl = makeNumInput(1, 24, t.hoursUnit, (v, el) => void callSavePolicy({ defaultWatchTtlHours: v }, [el]));
     const watchCd = makeNumInput(15, 1800, t.secondsUnit, (v, el) => void callSavePolicy({ watchCooldownSec: v }, [el]));
 
@@ -379,6 +407,7 @@ export const environmentPanel: WebUiPanel = {
       row(t.selfWatchesLabel, selfWatchesSw.el, t.selfWatchesHint),
       row(t.watchShotLabel, watchShotSw.el),
       row(t.maxWatchesLabel, maxWatches.box),
+      row(t.maxPermanentWatchesLabel, maxPermWatches.box),
       row(t.defaultTtlLabel, defaultTtl.box),
       row(t.watchCooldownLabel, watchCd.box),
       clearWatchesBtn,
@@ -416,11 +445,15 @@ export const environmentPanel: WebUiPanel = {
       const tags = [
         w.origin === 'user_requested' ? t.watchOriginUser : t.watchOriginSelf,
         w.once ? t.watchOnce : t.watchRepeat,
+        ...(w.permanent || w.expiresAt === null ? [t.watchPermanent] : []),
+        ...((w.delaySeconds ?? 0) > 0 ? [t.watchDelayBadge(w.delaySeconds!)] : []),
         ...(w.attachScreenshot ? [t.watchShotBadge] : []),
       ];
       head.append(ui.h('strong', null, `${w.kind} · ${tags.join(' / ')}`));
-      const remainMin = Math.max(0, Math.round((w.expiresAt - Date.now()) / 60_000));
-      head.append(ui.h('span', 'home-note', `${t.watchExpiresIn(remainMin)} · ${t.watchFired(w.triggeredCount)}`));
+      const ttlText = w.permanent || w.expiresAt === null
+        ? t.watchPermanent
+        : t.watchExpiresIn(Math.max(0, Math.round((w.expiresAt - Date.now()) / 60_000)));
+      head.append(ui.h('span', 'home-note', `${ttlText} · ${t.watchFired(w.triggeredCount)}`));
       const cancelBtn = ui.button(t.cancelWatchBtn, {
         size: 'sm',
         onClick: () => void callRpc<EnvironmentStatusView>(
@@ -441,6 +474,7 @@ export const environmentPanel: WebUiPanel = {
         st.guardrails,
         st.policy,
         st.vision,
+        st.snapshotArchive,
         st.scene,
         st.watches,
         st.recentSessions.length,
@@ -498,9 +532,18 @@ export const environmentPanel: WebUiPanel = {
       const v = st.vision;
       screenVisionSw.setChecked(v.config.screenVisionEnabled);
       rollingVideoSw.setChecked(v.config.rollingVideoEnabled);
+      snapArchiveSw.setChecked(v.config.snapshotArchiveEnabled);
       syncNum(vidDur.inp, v.config.videoDurationSec);
       syncNum(vidFps.inp, v.config.videoFps);
       syncNum(jpgQual.inp, v.config.jpegQuality);
+      syncNum(snapInterval.inp, v.config.snapshotIntervalSec);
+      syncNum(snapMax.inp, v.config.snapshotMaxCount);
+      const arch = st.snapshotArchive;
+      const archCount = arch?.count ?? 0;
+      snapStatsText.textContent = archCount > 0
+        ? t.snapshotArchiveStats(archCount, ((arch?.totalBytes ?? 0) / (1024 * 1024)).toFixed(1))
+        : t.snapshotArchiveEmpty;
+      clearSnapsBtn.disabled = archCount === 0;
       testShotBtn.disabled = !st.worldRunning || privacy || !p.enabled || !v.config.screenVisionEnabled;
       testClipBtn.disabled = !st.worldRunning || privacy || !p.enabled || !v.config.rollingVideoEnabled;
       sensAddBtn.disabled = false;
@@ -545,6 +588,7 @@ export const environmentPanel: WebUiPanel = {
       selfWatchesSw.setChecked(p.allowSelfInitiatedWatches);
       watchShotSw.setChecked(p.watchAttachScreenshot);
       syncNum(maxWatches.inp, p.maxActiveWatches);
+      syncNum(maxPermWatches.inp, p.maxPermanentWatches);
       syncNum(defaultTtl.inp, p.defaultWatchTtlHours);
       syncNum(watchCd.inp, p.watchCooldownSec);
       clearWatchesBtn.disabled = st.watches.length === 0;
@@ -567,8 +611,8 @@ export const environmentPanel: WebUiPanel = {
     const hydratedControls: Array<{ disabled: boolean }> = [
       enabledSw.input, trackWinSw.input, trackBrowserSw.input, fgInjSw.input, touchVisSw.input, habitSumSw.input, afkDeferSw.input,
       minDwell.inp, tlWindow.inp, maxEntries.inp, afkMin.inp,
-      screenVisionSw.input, rollingVideoSw.input, vidDur.inp, vidFps.inp, jpgQual.inp,
-      watchesEnabledSw.input, selfWatchesSw.input, watchShotSw.input, maxWatches.inp, defaultTtl.inp, watchCd.inp,
+      screenVisionSw.input, rollingVideoSw.input, snapArchiveSw.input, vidDur.inp, vidFps.inp, jpgQual.inp, snapInterval.inp, snapMax.inp,
+      watchesEnabledSw.input, selfWatchesSw.input, watchShotSw.input, maxWatches.inp, maxPermWatches.inp, defaultTtl.inp, watchCd.inp,
     ];
     const setHydratedControlsEnabled = (enabled: boolean) => {
       for (const el of hydratedControls) el.disabled = !enabled;

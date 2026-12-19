@@ -28,6 +28,12 @@ export interface ScreenVisionConfig {
   screenVisionEnabled: boolean;
   /** Master switch for background RAM rolling video ring buffer (`look_recent_video`). */
   rollingVideoEnabled: boolean;
+  /** Master switch for disk-backed periodic screen snapshot archive (`look_screen_archive`). */
+  snapshotArchiveEnabled: boolean;
+  /** Interval in seconds between archived screenshots (10–600). */
+  snapshotIntervalSec: number;
+  /** Maximum number of archived screenshots kept on disk (10–500). */
+  snapshotMaxCount: number;
   /** Rolling buffer duration in seconds (10–30). */
   videoDurationSec: number;
   /** Rolling buffer frame rate in fps (1–15). */
@@ -55,6 +61,9 @@ export function defaultScreenVisionConfig(): ScreenVisionConfig {
   return {
     screenVisionEnabled: false,
     rollingVideoEnabled: false,
+    snapshotArchiveEnabled: false,
+    snapshotIntervalSec: 60,
+    snapshotMaxCount: 120,
     videoDurationSec: 15,
     videoFps: 2,
     maxWidth: 1280,
@@ -273,6 +282,9 @@ export class ScreenVisionController {
         return {
           screenVisionEnabled: typeof parsed.screenVisionEnabled === 'boolean' ? parsed.screenVisionEnabled : def.screenVisionEnabled,
           rollingVideoEnabled: typeof parsed.rollingVideoEnabled === 'boolean' ? parsed.rollingVideoEnabled : def.rollingVideoEnabled,
+          snapshotArchiveEnabled: typeof parsed.snapshotArchiveEnabled === 'boolean' ? parsed.snapshotArchiveEnabled : def.snapshotArchiveEnabled,
+          snapshotIntervalSec: clampInt(parsed.snapshotIntervalSec, 10, 600, def.snapshotIntervalSec),
+          snapshotMaxCount: clampInt(parsed.snapshotMaxCount, 10, 500, def.snapshotMaxCount),
           videoDurationSec: clampInt(parsed.videoDurationSec, 10, 30, def.videoDurationSec),
           videoFps: clampInt(parsed.videoFps, VIDEO_FPS_MIN, VIDEO_FPS_MAX, def.videoFps),
           maxWidth: clampInt(parsed.maxWidth, 640, 1920, def.maxWidth),
@@ -377,10 +389,10 @@ export class ScreenVisionController {
       console.error('[screen-vision] refused to overwrite vision_config.json because startup read failed');
       return { config: this.getConfig(), toolsChanged: false };
     }
-    const prevTools = `${this.config.screenVisionEnabled}|${this.config.rollingVideoEnabled}`;
+    const prevTools = `${this.config.screenVisionEnabled}|${this.config.rollingVideoEnabled}|${this.config.snapshotArchiveEnabled}`;
     const next = this.applyNormalizedConfig(patch);
     void this.cfgStore.enqueueSave(next).catch(() => {});
-    const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}`;
+    const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}|${next.snapshotArchiveEnabled}`;
     return { config: this.getConfig(), toolsChanged: prevTools !== nextTools };
   }
 
@@ -389,6 +401,9 @@ export class ScreenVisionController {
       ...this.config,
       ...(typeof patch.screenVisionEnabled === 'boolean' ? { screenVisionEnabled: patch.screenVisionEnabled } : {}),
       ...(typeof patch.rollingVideoEnabled === 'boolean' ? { rollingVideoEnabled: patch.rollingVideoEnabled } : {}),
+      ...(typeof patch.snapshotArchiveEnabled === 'boolean' ? { snapshotArchiveEnabled: patch.snapshotArchiveEnabled } : {}),
+      snapshotIntervalSec: clampInt(patch.snapshotIntervalSec, 10, 600, this.config.snapshotIntervalSec),
+      snapshotMaxCount: clampInt(patch.snapshotMaxCount, 10, 500, this.config.snapshotMaxCount),
       videoDurationSec: clampInt(patch.videoDurationSec, 10, 30, this.config.videoDurationSec),
       videoFps: clampInt(patch.videoFps, VIDEO_FPS_MIN, VIDEO_FPS_MAX, this.config.videoFps),
       maxWidth: clampInt(patch.maxWidth, 640, 1920, this.config.maxWidth),
@@ -411,13 +426,13 @@ export class ScreenVisionController {
   saveConfig(patch: Partial<ScreenVisionConfig>): Promise<{ config: ScreenVisionConfig; toolsChanged: boolean }> {
     return this.cfgStore.transact((cur) => {
       const prev = { ...cur, sensitivePatterns: [...cur.sensitivePatterns] };
-      const prevTools = `${cur.screenVisionEnabled}|${cur.rollingVideoEnabled}`;
+      const prevTools = `${cur.screenVisionEnabled}|${cur.rollingVideoEnabled}|${cur.snapshotArchiveEnabled}`;
       const prevRecorderKey = this.lastRecorderKey;
       const prevConsecutiveErrors = this.consecutiveErrors;
       const prevRetryAfterMs = this.retryAfterMs;
       const prevRecorderError = this.recorderError;
       const next = this.applyNormalizedConfig(patch);
-      const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}`;
+      const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}|${next.snapshotArchiveEnabled}`;
       return {
         result: { config: this.getConfig(), toolsChanged: prevTools !== nextTools },
         snapshot: () => next,
@@ -517,6 +532,7 @@ export class ScreenVisionController {
     windowInfo: ForegroundWindowInfo,
     privacyMode: boolean,
     visibleWindows?: readonly ForegroundWindowInfo[],
+    opts?: { allowWhenOnDemandOff?: boolean },
   ): Promise<{
     ok: boolean;
     bytes?: Buffer;
@@ -527,7 +543,7 @@ export class ScreenVisionController {
     if (!this.worldEnabled) {
       return { ok: false, error: WORLD_DISABLED_REASON };
     }
-    if (!this.config.screenVisionEnabled) {
+    if (!this.config.screenVisionEnabled && !opts?.allowWhenOnDemandOff) {
       return { ok: false, error: '屏幕视觉感知开关未开启' };
     }
     if (privacyMode) {

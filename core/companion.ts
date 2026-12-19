@@ -124,6 +124,7 @@ import { lookupSystemProxy, setManualProxy } from './system-proxy.ts';
 import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
 import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
+import { ScreenSnapshotArchive } from './screen-snapshot-archive.ts';
 import { createElectronTtsTransport, TtsEngine } from './tts-engine.ts';
 import { POMODORO_WORLD_ID, pomodoroWorldDefinition } from 'cortico-world-pomodoro';
 import { PROACTIVE_WORLD_ID, proactiveWorldDefinition, type ProactiveWorld } from './plugins/proactive-world.ts';
@@ -627,6 +628,7 @@ export async function main(): Promise<void> {
   const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport(), {
     getSensitivePatterns: () => desktopContextEngine.policy.getConfig().sensitivePatterns,
   });
+  const screenSnapshots = new ScreenSnapshotArchive(join(contextDir, 'snapshots'));
   const ttsEngine = new TtsEngine({ deployDir, envStore, transport: createElectronTtsTransport() });
   type SayCue = { sayId: string; beatTexts: string[] };
   type SaySlot = { cue: SayCue | null };
@@ -715,6 +717,7 @@ export async function main(): Promise<void> {
   const ENVIRONMENT = environmentWorldDefinition({
     engine: desktopContextEngine,
     vision: screenVision,
+    snapshots: screenSnapshots,
     sensors: desktopSensors,
     guardrails,
     isVoiceActive,
@@ -809,6 +812,7 @@ export async function main(): Promise<void> {
   flushRegistry.register('tiers', () => tierStore.flush());
   flushRegistry.register('environment-context', () => desktopContextEngine.flush());
   flushRegistry.register('environment-vision', () => screenVision.flush());
+  flushRegistry.register('environment-snapshots', () => screenSnapshots.flush());
   flushRegistry.register('env', () => envStore.flush());
   flushRegistry.register('memory', () => memoryWorld?.memory.store.flush());
   flushRegistry.register('expression', () => expressionWorld?.expression.flush());
