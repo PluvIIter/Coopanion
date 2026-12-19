@@ -165,8 +165,7 @@ export class ProactiveWorld implements World {
         });
         if (method === 'status') return statusView();
         if (method === 'save') {
-          this.proactive.updateConfig((args[0] ?? {}) as Partial<ProactiveConfig>);
-          await this.proactive.flushStrict();
+          await this.proactive.saveConfig((args[0] ?? {}) as Partial<ProactiveConfig>);
           this.a.onConfigChange?.();
           return statusView();
         }

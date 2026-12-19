@@ -115,6 +115,9 @@ export class WatchManager {
             this.watches = parsed.watches.filter((w) =>
               w && typeof w.id === 'string' && VALID_KINDS.has(w.kind) && typeof w.expiresAt === 'number' && w.expiresAt > now,
             );
+          } else {
+            this.loadBlocked = true;
+            console.warn(`[companion-context] refused to overwrite ${this.filePath} because top-level watches array is missing`);
           }
         } catch {
           this.loadBlocked = true;
@@ -227,10 +230,17 @@ export class WatchManager {
     prevIdleMs: number | null;
     sensorEvents: readonly DesktopSensorEvent[];
     policy: DesktopContextConfig;
+    /** Optional delivery-gate predicate; returning false keeps the watch armed instead of consuming/deleting it. */
+    canTrigger?: (watch: DesktopWatch, scene: ActivityScene) => boolean;
   }): DesktopWatchTrigger[] {
-    const { nowMs, windowInfo, scene, prevScene, idleMs, prevIdleMs, sensorEvents, policy } = input;
+    const { nowMs, windowInfo, scene, prevScene, idleMs, prevIdleMs, sensorEvents, policy, canTrigger } = input;
     this.pruneExpired(nowMs);
-    if (!policy.enabled || !policy.watchesEnabled || policy.privacyMode || this.watches.length === 0) {
+    if (!policy.enabled || !policy.watchesEnabled || policy.privacyMode) {
+      this.dwellStartMs.clear();
+      this.idleFired.clear();
+      return [];
+    }
+    if (this.watches.length === 0) {
       return [];
     }
 
@@ -289,7 +299,8 @@ export class WatchManager {
         }
       } else if (watch.kind === 'scene_change') {
         if (
-          prevScene !== null
+          !fgSensitive
+          && prevScene !== null
           && scene !== prevScene
           && scene === watch.match.scene
           && (!watch.match.fromScene || prevScene === watch.match.fromScene)
@@ -300,7 +311,6 @@ export class WatchManager {
         const requiredMs = Math.max(30, watch.match.dwellSeconds ?? 300) * 1000;
         if (idleMs !== null && idleMs >= requiredMs) {
           if (!this.idleFired.has(watch.id)) {
-            this.idleFired.add(watch.id);
             summary = `用户已连续 ${Math.round(idleMs / 60_000)} 分钟没有键鼠或手柄操作`;
           }
         } else if (idleMs !== null && idleMs < 15_000) {
@@ -314,6 +324,8 @@ export class WatchManager {
       }
 
       if (!summary) continue;
+      if (canTrigger && !canTrigger(watch, scene)) continue;
+      if (watch.kind === 'idle_for') this.idleFired.add(watch.id);
       watch.triggeredCount += 1;
       watch.lastTriggeredAt = nowMs;
       if (watch.origin === 'self_initiated') this.lastGlobalSelfTriggerAt = nowMs;

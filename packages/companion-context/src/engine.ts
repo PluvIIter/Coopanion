@@ -17,6 +17,7 @@ import type {
   DesktopSensorEvent,
   DesktopSensorProvider,
   DesktopTransitionEvent,
+  DesktopWatch,
   DesktopWatchTrigger,
   ForegroundWindowInfo,
   InputActivitySnapshot,
@@ -46,6 +47,7 @@ export class DesktopContextEngine {
   private readonly watchListeners = new Set<(trigger: DesktopWatchTrigger) => void>();
   private readonly transitionListeners = new Set<(ev: DesktopTransitionEvent) => void>();
   private readonly sensorListeners = new Set<(ev: DesktopSensorEvent) => void>();
+  private watchDeliveryGate: ((watch: DesktopWatch, scene: ActivityScene) => boolean) | null = null;
 
   private timer: ReturnType<typeof setInterval> | null = null;
   private tickCount = 0;
@@ -90,6 +92,48 @@ export class DesktopContextEngine {
     return () => { this.sensorListeners.delete(listener); };
   }
 
+  /** Registers a pre-fire delivery gate so blocked watches stay armed instead of being consumed. */
+  setWatchDeliveryGate(gate: ((watch: DesktopWatch, scene: ActivityScene) => boolean) | null): void {
+    this.watchDeliveryGate = gate;
+  }
+
+  private sanitizeWindowForPolicy(raw: ForegroundWindowInfo, cfg: DesktopContextConfig): {
+    windowInfo: ForegroundWindowInfo;
+    sensitive: boolean;
+  } {
+    const includeTitle = !cfg.privacyMode;
+    const sensitive = !includeTitle || isSensitiveWindow(raw, cfg.sensitivePatterns) !== null;
+    if (sensitive) {
+      return {
+        windowInfo: { title: null, processName: null, processPath: null, fullscreen: raw.fullscreen, fullscreenKind: raw.fullscreenKind },
+        sensitive: true,
+      };
+    }
+    if (!cfg.trackBrowserTitles && parseBrowserTitle(raw.processName, raw.title).isBrowser) {
+      return {
+        windowInfo: { ...raw, title: null },
+        sensitive: false,
+      };
+    }
+    return { windowInfo: raw, sensitive: false };
+  }
+
+  private clearTransientState(nowMs = this.now()): void {
+    this.prevFgKey = '';
+    this.prevProc = null;
+    this.prevTitle = null;
+    this.prevFullscreen = false;
+    this.prevScene = null;
+    this.prevIdleMs = null;
+    this.hasVisibleBaseline = false;
+    this.prevVisibleApps.clear();
+    this.lastWindowInfo = {
+      title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none',
+    };
+    this.timeline.closeActiveNow(nowMs);
+    this.transitions.reset();
+  }
+
   start(): void {
     if (this.timer) return;
     this.sensors.start();
@@ -103,23 +147,22 @@ export class DesktopContextEngine {
       clearInterval(this.timer);
       this.timer = null;
     }
-    this.hasVisibleBaseline = false;
-    this.prevVisibleApps.clear();
+    this.clearTransientState();
   }
 
   /** Runs one deterministic observation tick (also callable directly in unit tests). */
   tick(nowMs = this.now()): void {
     this.tickCount += 1;
     const cfg = this.policy.getConfig();
-    if (!cfg.enabled) return;
+    if (!cfg.enabled) {
+      this.clearTransientState(nowMs);
+      return;
+    }
 
     const includeTitle = !cfg.privacyMode;
     const rawWin = this.sensors.readForegroundWindow(includeTitle);
     const input = this.sensors.readInputActivity(30);
-    const sensitive = includeTitle && isSensitiveWindow(rawWin, cfg.sensitivePatterns) !== null;
-    const windowInfo: ForegroundWindowInfo = sensitive || !includeTitle
-      ? { title: null, processName: null, processPath: null, fullscreen: rawWin.fullscreen, fullscreenKind: rawWin.fullscreenKind }
-      : rawWin;
+    const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(rawWin, cfg);
 
     this.lastWindowInfo = windowInfo;
     this.lastInput = input;
@@ -129,7 +172,7 @@ export class DesktopContextEngine {
       input,
       afkDeferEnabled: cfg.afkDeferEnabled,
       afkMinutes: cfg.afkMinutes,
-      privacyMode: cfg.privacyMode || sensitive,
+      privacyMode: sensitive,
       rules: cfg.sceneRules,
       focusLock: this.focusBus.getActiveLock(nowMs),
       nowMs,
@@ -179,8 +222,11 @@ export class DesktopContextEngine {
           const nextApps = new Map<string, { processName: string; title: string | null }>();
           for (const w of visible) {
             if (!w.processName || isSensitiveWindow(w, cfg.sensitivePatterns)) continue;
+            const safeTitle = !cfg.trackBrowserTitles && parseBrowserTitle(w.processName, w.title).isBrowser
+              ? null
+              : w.title;
             const k = w.processName.toLowerCase();
-            if (!nextApps.has(k)) nextApps.set(k, { processName: w.processName, title: w.title });
+            if (!nextApps.has(k)) nextApps.set(k, { processName: w.processName, title: safeTitle });
           }
           if (this.hasVisibleBaseline) {
             for (const [k, info] of nextApps) {
@@ -202,6 +248,8 @@ export class DesktopContextEngine {
       this.prevFgKey = '';
       this.prevProc = null;
       this.prevTitle = null;
+      this.hasVisibleBaseline = false;
+      this.prevVisibleApps.clear();
     }
 
     for (const ev of events) {
@@ -241,6 +289,7 @@ export class DesktopContextEngine {
       prevIdleMs: this.prevIdleMs,
       sensorEvents: events,
       policy: cfg,
+      canTrigger: this.watchDeliveryGate ?? undefined,
     });
     for (const trig of triggers) {
       for (const fn of this.watchListeners) {
@@ -248,7 +297,9 @@ export class DesktopContextEngine {
       }
     }
 
-    this.prevScene = sceneInfo.scene;
+    if (!sensitive) {
+      this.prevScene = sceneInfo.scene;
+    }
     this.prevIdleMs = input.idleMs;
   }
 
@@ -270,8 +321,10 @@ export class DesktopContextEngine {
           : '日常';
 
     if (snap.scene.processName || snap.scene.title) {
-      const label = snap.browser.isBrowser && snap.browser.pageTitle && cfg.trackBrowserTitles
-        ? `${snap.browser.browserName} · 网页「${snap.browser.pageTitle.slice(0, 60)}」`
+      const label = snap.browser.isBrowser
+        ? (cfg.trackBrowserTitles && snap.browser.pageTitle
+            ? `${snap.browser.browserName} · 网页「${snap.browser.pageTitle.slice(0, 60)}」`
+            : (snap.browser.browserName || snap.scene.processName || '浏览器'))
         : [snap.scene.title, snap.scene.processName ? `(${snap.scene.processName})` : ''].filter(Boolean).join(' ');
       parts.push(`[当前前台] ${label} · 场景：${sceneText}${snap.input.gamepadActive ? ' · 手柄活跃' : ''}${lockSuffix}`);
     } else if (focusLock?.locked || snap.input.gamepadActive) {
@@ -290,10 +343,7 @@ export class DesktopContextEngine {
 
   getSnapshot(nowMs = this.now()): DesktopContextSnapshot {
     const cfg = this.policy.getConfig();
-    const sensitive = cfg.privacyMode || isSensitiveWindow(this.lastWindowInfo, cfg.sensitivePatterns) !== null;
-    const windowInfo: ForegroundWindowInfo = sensitive
-      ? { title: null, processName: null, processPath: null, fullscreen: this.lastWindowInfo.fullscreen, fullscreenKind: this.lastWindowInfo.fullscreenKind }
-      : this.lastWindowInfo;
+    const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(this.lastWindowInfo, cfg);
     const scene = classifyScene({
       windowInfo,
       input: this.lastInput,
@@ -307,12 +357,17 @@ export class DesktopContextEngine {
     const browser = sensitive
       ? { isBrowser: false, browserName: null, pageTitle: null }
       : parseBrowserTitle(windowInfo.processName, windowInfo.title);
-    const recentSessions = cfg.privacyMode ? [] : this.timeline.getRecentSessions(cfg.timelineWindowMinutes, cfg.maxTimelineEntries, nowMs);
-    const timelineText = cfg.privacyMode ? null : this.timeline.formatRecentTimeline({
-      windowMinutes: cfg.timelineWindowMinutes,
-      maxEntries: cfg.maxTimelineEntries,
-      nowMs,
-    });
+    const showTimeline = cfg.enabled && !cfg.privacyMode && cfg.trackWindows;
+    const recentSessions = showTimeline
+      ? this.timeline.getRecentSessions(cfg.timelineWindowMinutes, cfg.maxTimelineEntries, nowMs)
+      : [];
+    const timelineText = showTimeline
+      ? this.timeline.formatRecentTimeline({
+          windowMinutes: cfg.timelineWindowMinutes,
+          maxEntries: cfg.maxTimelineEntries,
+          nowMs,
+        })
+      : null;
     return {
       policy: cfg,
       scene,

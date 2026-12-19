@@ -207,8 +207,7 @@ export class ScreenVisionWorld implements World {
         if (panel !== 'vision') throw new Error(`no panel ${panel}`);
         if (method === 'status') return this.buildStatus();
         if (method === 'save') {
-          const { toolsChanged } = this.a.vision.updateConfig((args[0] ?? {}) as Partial<ScreenVisionConfig>);
-          await this.a.vision.flushStrict();
+          const { toolsChanged } = await this.a.vision.saveConfig((args[0] ?? {}) as Partial<ScreenVisionConfig>);
           this.syncRecorder();
           if (toolsChanged) {
             void this.a.reloadPrefix().catch((err) => {

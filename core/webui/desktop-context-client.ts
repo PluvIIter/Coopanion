@@ -388,7 +388,7 @@ export const desktopContextPanel: WebUiPanel = {
           : [s.appLabel, s.title].filter(Boolean).join(' · ');
         head.append(ui.h('div', 'companion-item-title', label || s.appLabel));
         const meta = ui.h('div', 'companion-item-meta');
-        const endLabel = i === 0 ? t.timelineNow : formatClock(s.endedAt);
+        const endLabel = s.isActive ? t.timelineNow : formatClock(s.endedAt);
         const durLabel = s.durationSec >= 60 ? t.timelineDurMin(Math.max(1, Math.round(s.durationSec / 60))) : t.timelineDurSec(Math.max(1, s.durationSec));
         meta.append(
           ui.h('span', null, `${formatClock(s.startedAt)}–${endLabel}`),
@@ -566,8 +566,10 @@ export const desktopContextPanel: WebUiPanel = {
 
       if (p.privacyMode || (!st.scene.processName && !st.scene.title)) {
         fgStat.textContent = t.statNone;
-      } else if (st.browser.isBrowser && st.browser.pageTitle && p.trackBrowserTitles) {
-        fgStat.textContent = st.browser.pageTitle.slice(0, 26);
+      } else if (st.browser.isBrowser) {
+        fgStat.textContent = p.trackBrowserTitles && st.browser.pageTitle
+          ? st.browser.pageTitle.slice(0, 26)
+          : (st.browser.browserName || st.scene.processName || t.statNone).slice(0, 26);
       } else {
         fgStat.textContent = (st.scene.title || st.scene.processName || t.statNone).slice(0, 26);
       }

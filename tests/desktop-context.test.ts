@@ -530,4 +530,187 @@ describe('DesktopContextWorld integration', () => {
     await proactive.flush();
     await engine.flush();
   });
+
+  it('prevents raw browser titles leaking when trackBrowserTitles is false (P1-1)', async () => {
+    const { world, engine, host, pushed, sensorState, advanceMs } = setup({
+      fg: {
+        title: 'Private Medical Article - Google Chrome',
+        processName: 'chrome.exe',
+        processPath: 'C:\\Chrome\\chrome.exe',
+        fullscreen: false,
+        fullscreenKind: 'none',
+      },
+    });
+    engine.policy.update({ trackBrowserTitles: false, minDwellSec: 2 });
+    await world.start(host);
+    try {
+      engine.watches.createWatch({
+        kind: 'window_focus',
+        origin: 'self_initiated',
+        match: { titlePattern: 'medical' },
+        reason: 'Should never match when browser titles are disabled',
+      }, engine.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+
+      advanceMs(3000);
+      sensorState.fg = {
+        title: 'Another Medical Page - Google Chrome',
+        processName: 'chrome.exe',
+        processPath: 'C:\\Chrome\\chrome.exe',
+        fullscreen: false,
+        fullscreenKind: 'none',
+      };
+      engine.tick();
+      expect(pushed).toHaveLength(0);
+
+      const snap = engine.getSnapshot();
+      expect(snap.scene.title).toBeNull();
+      const ctxText = engine.formatDeliveryContext();
+      expect(ctxText).toContain('Chrome');
+      expect(ctxText).not.toContain('Medical');
+
+      const tlTool = world.tools().find((t) => t.name === 'desktop_get_timeline')!;
+      const tlOut = String(await tlTool.handler({}, {} as never));
+      expect(tlOut).toContain('Chrome');
+      expect(tlOut).not.toContain('Medical');
+    } finally {
+      await world.stop();
+    }
+  });
+
+  it('allows returned_from_away transition even while isUserBusy() is true (P1-2)', async () => {
+    const dir = makeTempDir();
+    dirs.push(dir);
+    let nowMs = Date.parse('2026-12-19T14:00:00');
+    let voiceActive = false;
+    const delivered: string[] = [];
+    const proactive = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client: makeFakeClient(),
+      now: () => nowMs,
+      canDeliver: () => true,
+      isUserBusy: () => true, // user just moved mouse/keyboard on return
+      isVoiceActive: () => voiceActive,
+      readForegroundWindow: () => ({ title: 'Desktop', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
+      readInputActivity: () => ({
+        idleMs: 200,
+        keyboardMouseIdleMs: 200,
+        gamepadIdleMs: null,
+        gamepadActive: false,
+        intensity: 'low',
+        activeTicksInWindow: 1,
+        windowSec: 30,
+      }),
+      deliver: (payload) => {
+        delivered.push(payload.topicKey);
+        return true;
+      },
+    });
+    nowMs += 20 * 60_000;
+    const ev = {
+      kind: 'returned_from_away' as const,
+      at: nowMs,
+      summary: '用户离席约 15 分钟后刚刚回到电脑前',
+      durationMinutes: 15,
+      fromScene: 'away' as const,
+      toScene: 'casual' as const,
+      processName: 'explorer.exe',
+      title: 'Desktop',
+    };
+
+    const okRes = await proactive.triggerFromTransition(ev);
+    expect(okRes.ok).toBe(true);
+    expect(delivered).toEqual(['transition:returned_from_away']);
+
+    // Voice activity still blocks transition triggers
+    nowMs += 3 * 3600_000;
+    voiceActive = true;
+    const blockedRes = await proactive.triggerFromTransition(ev);
+    expect(blockedRes).toEqual({ ok: false, reasonCode: 'user_busy', scene: 'casual' });
+    await proactive.flush();
+  });
+
+  it('keeps once watches armed when delivery gates block firing (P1-3) and guards sensitive/privacy/mixed batches (P2)', async () => {
+    let quiet = true;
+    const { world, engine, host, pushed, sensorState, advanceMs } = setup({
+      isQuietHours: () => quiet,
+      fg: { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      visible: [{ title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }],
+    });
+    engine.policy.update({ minDwellSec: 2 });
+    await world.start(host);
+    try {
+      // 1. P1-3: once self_initiated watch must stay armed during quiet hours
+      const wOnce = engine.watches.createWatch({
+        kind: 'app_opened',
+        origin: 'self_initiated',
+        match: { processPattern: 'eldenring' },
+        reason: 'Greet after quiet hours',
+        once: true,
+      }, engine.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+
+      advanceMs(3000);
+      sensorState.visible = [
+        { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+        { title: 'ELDEN RING', processName: 'eldenring.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' },
+      ];
+      for (let i = 0; i < 5; i++) engine.tick();
+      expect(pushed).toHaveLength(0);
+      expect(engine.watches.listWatches().some((w) => w.id === wOnce.id)).toBe(true);
+
+      // Once quiet hours end, closing & reopening eldenring fires and consumes it
+      quiet = false;
+      advanceMs(3000);
+      sensorState.visible = [{ title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }];
+      for (let i = 0; i < 5; i++) engine.tick();
+      advanceMs(3000);
+      sensorState.visible = [
+        { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+        { title: 'ELDEN RING', processName: 'eldenring.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' },
+      ];
+      for (let i = 0; i < 5; i++) engine.tick();
+      expect(pushed).toHaveLength(1);
+      expect(engine.watches.listWatches().some((w) => w.id === wOnce.id)).toBe(false);
+
+      // 2. P2-4: switching to a sensitive window must NOT fire scene_change watch
+      engine.watches.createWatch({
+        kind: 'scene_change',
+        origin: 'self_initiated',
+        match: { fromScene: 'deep_work', scene: 'casual' },
+        reason: 'Must not fire on 1Password',
+      }, engine.policy.getConfig(), Date.parse('2026-12-19T14:05:00'));
+      sensorState.fg = { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      advanceMs(2000);
+      engine.tick();
+      sensorState.fg = { title: 'Vault - 1Password', processName: '1password.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      advanceMs(2000);
+      engine.tick();
+      expect(pushed).toHaveLength(1);
+
+      // 3. P2-10: mixed user_requested + self_initiated watch batch is NOT pure self-watch
+      const selfEv = {
+        type: DESKTOP_WATCH_EVENT_TYPE,
+        origin: 'internal',
+        ts: new Date().toISOString(),
+        meta: { watchId: 'w1', origin: 'self_initiated', attachScreenshot: false },
+      } as unknown as EventEnvelope;
+      const userEv = {
+        type: DESKTOP_WATCH_EVENT_TYPE,
+        origin: 'internal',
+        ts: new Date().toISOString(),
+        meta: { watchId: 'w2', origin: 'user_requested', attachScreenshot: false },
+      } as unknown as EventEnvelope;
+      await world.handleDelivery([selfEv, userEv], () => {});
+      expect(world.isPureSelfWatchBatch()).toBe(false);
+
+      // 4. P2-9: trackWindows: false hides recentSessions and timelineText
+      engine.policy.update({ trackWindows: false });
+      expect(engine.getSnapshot().recentSessions).toEqual([]);
+      expect(engine.getSnapshot().timelineText).toBeNull();
+    } finally {
+      await world.stop();
+    }
+    // 5. P2-8: after stop(), lastWindowInfo is cleared
+    expect(engine.getSnapshot().scene.processName).toBeNull();
+    expect(engine.getSnapshot().scene.title).toBeNull();
+  });
 });

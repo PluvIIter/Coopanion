@@ -120,12 +120,15 @@ export class ActivityTimeline {
       } else if (read.content !== null) {
         try {
           const parsed = JSON.parse(read.content) as Partial<PersistedDailyStatsFile>;
-          if (parsed && typeof parsed === 'object' && parsed.days && typeof parsed.days === 'object') {
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && parsed.days && typeof parsed.days === 'object' && !Array.isArray(parsed.days)) {
             this.persisted = {
               version: 1,
               lastDigestDate: typeof parsed.lastDigestDate === 'string' ? parsed.lastDigestDate : null,
               days: { ...parsed.days },
             };
+          } else {
+            this.loadBlocked = true;
+            console.warn(`[companion-context] refused to overwrite ${this.statsFile} because top-level schema is invalid`);
           }
         } catch {
           this.loadBlocked = true;
@@ -216,6 +219,12 @@ export class ActivityTimeline {
     this.accumulateStats(this.active, nowMs);
     this.pruneSessions(nowMs);
     this.maybePersist(nowMs);
+  }
+
+  /** Closes the currently active session immediately (used on stop / disable / privacy transition). */
+  closeActiveNow(nowMs = Date.now()): void {
+    this.closeActive(nowMs);
+    this.pending = null;
   }
 
   private closeActive(endMs: number): void {
@@ -345,6 +354,7 @@ export class ActivityTimeline {
         browserPageTitle: this.active.browserPageTitle,
         scene: this.active.scene,
         intensity: this.active.intensity,
+        isActive: true,
       });
     }
     const cap = Math.max(1, maxEntries);
@@ -371,6 +381,10 @@ export class ActivityTimeline {
   getTodayStats(nowMs = Date.now()): DailyHabitStats | null {
     const day = this.persisted.days[localDateKey(nowMs)];
     return day ? structuredClone(day) : null;
+  }
+
+  getLastDigestDate(): string | null {
+    return this.persisted.lastDigestDate;
   }
 
   getPendingHabitDigestDate(nowMs = Date.now()): string | null {

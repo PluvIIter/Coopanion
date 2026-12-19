@@ -388,9 +388,14 @@ export class ProactiveEngine {
       const parsed = JSON.parse(res.content) as Partial<ProactiveConfig>;
       return this.sanitizeConfig(def, parsed);
     } catch (err) {
-      console.warn('[companion-proactive] failed to load proactive_config.json; using defaults:', err instanceof Error ? err.message : String(err));
+      this.configLoadBlocked = true;
+      console.error('[companion-proactive] failed to parse proactive_config.json; blocking overwrite:', err instanceof Error ? err.message : String(err));
       return def;
     }
+  }
+
+  isConfigLoadBlocked(): boolean {
+    return this.configLoadBlocked;
   }
 
   getConfig(): ProactiveConfig {
@@ -421,10 +426,15 @@ export class ProactiveEngine {
     const next = this.sanitizeConfig(this.config, patch);
     if (this.configLoadBlocked) {
       console.error('[companion-proactive] refused to overwrite proactive_config.json because startup read failed');
-    } else {
-      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`);
+      return this.getConfig();
     }
+    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`);
     this.config = next;
+    this.applyConfigSideEffects(prev, next);
+    return this.getConfig();
+  }
+
+  private applyConfigSideEffects(prev: ProactiveConfig, next: ProactiveConfig): void {
     if (
       (!prev.naturalRhythm && next.naturalRhythm)
       || (next.naturalRhythm && (
@@ -439,7 +449,30 @@ export class ProactiveEngine {
     } else if (this.recoveryHoldUntil > 0 && next.recoveryBufferMaxSeconds !== prev.recoveryBufferMaxSeconds) {
       this.recoveryHoldUntil = Math.min(this.recoveryHoldUntil, this.now() + next.recoveryBufferMaxSeconds * 1000);
     }
-    return this.getConfig();
+  }
+
+  /** Rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
+  async saveConfig(patch: Partial<ProactiveConfig>): Promise<ProactiveConfig> {
+    if (this.configLoadBlocked) {
+      throw new Error('主动陪伴配置文件启动读取失败，已阻止覆盖以保护原有数据');
+    }
+    const prev = this.config;
+    const next = this.sanitizeConfig(this.config, patch);
+    const mark = this.writer.markSeq();
+    this.config = next;
+    this.applyConfigSideEffects(prev, next);
+    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
+    try {
+      await this.writer.flushStrictSince(mark);
+      return this.getConfig();
+    } catch (err) {
+      this.config = prev;
+      this.applyConfigSideEffects(next, prev);
+      const rbMark = this.writer.markSeq();
+      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
+      await this.writer.flushStrictSince(rbMark).catch(() => {});
+      throw err;
+    }
   }
 
   /** Flushes pending async config & ledger writes to disk (non-throwing, for shutdown). */
@@ -1105,6 +1138,8 @@ export class ProactiveEngine {
     if (this.deps.canDeliver && !this.deps.canDeliver()) {
       return { ok: false, reasonCode: 'delivery_failed', scene: scene.scene };
     }
+    // Transitions such as `returned_from_away` or app-exit happen precisely when the user just touched
+    // mouse/keyboard, so gate on voice activity & fullscreen rather than the 5s `isUserBusy()` check.
     if (this.config.sceneAwareEnabled) {
       if (scene.scene === 'deep_work' && this.config.workQuietEnabled) {
         return { ok: false, reasonCode: 'deep_work_quiet', scene: 'deep_work' };
@@ -1117,7 +1152,7 @@ export class ProactiveEngine {
         if (windowInfo.fullscreen) {
           return { ok: false, reasonCode: 'fullscreen_active', scene: scene.scene };
         }
-        if (this.deps.isVoiceActive?.() || this.deps.isUserBusy?.()) {
+        if (this.deps.isVoiceActive?.()) {
           return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
         }
       }
@@ -1125,7 +1160,7 @@ export class ProactiveEngine {
       if (windowInfo.fullscreen) {
         return { ok: false, reasonCode: 'fullscreen_active', scene: scene.scene };
       }
-      if (this.deps.isVoiceActive?.() || this.deps.isUserBusy?.()) {
+      if (this.deps.isVoiceActive?.()) {
         return { ok: false, reasonCode: 'user_busy', scene: scene.scene };
       }
     }

@@ -110,6 +110,8 @@ export interface ActivitySession {
   browserPageTitle: string | null;
   scene: ActivityScene;
   intensity: InputIntensityLevel;
+  /** True only when this entry represents the currently open foreground session. */
+  isActive?: boolean;
 }
 
 export interface DailyAppStat {

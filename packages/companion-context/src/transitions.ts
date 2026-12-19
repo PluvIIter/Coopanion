@@ -60,8 +60,8 @@ export class TransitionDetector {
       return [];
     }
 
-    const proc = sample.processName?.trim() || null;
-    const title = sample.title?.trim() || null;
+    const proc = policy.trackWindows ? (sample.processName?.trim() || null) : null;
+    const title = policy.trackWindows ? (sample.title?.trim() || null) : null;
     const out: DesktopTransitionEvent[] = [];
 
     if (this.currentScene === null) {
@@ -80,12 +80,13 @@ export class TransitionDetector {
       const fromScene = this.currentScene;
       const fromDurationMs = Math.max(0, nowMs - this.sceneEnteredAt);
 
-      // Returning from away triggers immediately once user activity resumes
+      // Returning from away triggers immediately once user activity resumes.
+      // `fromDurationMs` starts AFTER entering `away` (already idle >= afkMinutes), so floor extra away time to 1..5m.
       if (fromScene === 'away' && scene !== 'away' && (idleMs === null || idleMs < 15_000)) {
-        const minAwayMs = Math.max(5, policy.afkMinutes) * 60_000;
-        if (fromDurationMs >= minAwayMs && nowMs - this.lastReturnAt >= TRANSITION_COOLDOWN_MS) {
+        const extraAwayMs = Math.max(1, Math.min(5, policy.afkMinutes)) * 60_000;
+        if (fromDurationMs >= extraAwayMs && nowMs - this.lastReturnAt >= TRANSITION_COOLDOWN_MS) {
           this.lastReturnAt = nowMs;
-          const mins = Math.max(1, Math.round(fromDurationMs / 60_000));
+          const mins = Math.max(1, Math.round(fromDurationMs / 60_000) + policy.afkMinutes);
           out.push({
             kind: 'returned_from_away',
             at: nowMs,
@@ -111,7 +112,7 @@ export class TransitionDetector {
         if (fromScene === 'deep_work' && scene === 'casual' && confirmedDur >= LONG_FOCUS_MIN_MS && nowMs - this.lastFocusEndAt >= TRANSITION_COOLDOWN_MS) {
           this.lastFocusEndAt = nowMs;
           const mins = Math.round(confirmedDur / 60_000);
-          const label = this.lastFocusProc ? `（${this.lastFocusProc.replace(/\.exe$/i, '')}）` : '';
+          const label = policy.trackWindows && this.lastFocusProc ? `（${this.lastFocusProc.replace(/\.exe$/i, '')}）` : '';
           out.push({
             kind: 'long_focus_ended',
             at: nowMs,
@@ -130,7 +131,7 @@ export class TransitionDetector {
         ) {
           this.lastGameEndAt = nowMs;
           const mins = Math.round(confirmedDur / 60_000);
-          const label = this.lastGameProc ? `（${this.lastGameProc.replace(/\.exe$/i, '')}）` : '';
+          const label = policy.trackWindows && this.lastGameProc ? `（${this.lastGameProc.replace(/\.exe$/i, '')}）` : '';
           out.push({
             kind: 'game_session_ended',
             at: nowMs,

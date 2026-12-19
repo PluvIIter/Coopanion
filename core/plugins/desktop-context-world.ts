@@ -18,6 +18,7 @@ import type {
   CreateWatchInput,
   DesktopContextConfig,
   DesktopContextEngine,
+  DesktopWatch,
   DesktopWatchKind,
   DesktopWatchOrigin,
   DesktopWatchTrigger,
@@ -169,7 +170,6 @@ export interface DesktopContextWorldAssembly {
   canDeliverWatch?: (origin: DesktopWatchOrigin) => boolean;
   isScreenshotAvailable?: () => boolean;
   captureScreenshot?: (captionPrefix: string) => Promise<{ text: string; blobs: BlobInput[] } | null>;
-  onPolicySaved?: (next: DesktopContextConfig) => void;
   reloadPrefix: () => Promise<void>;
   language?: () => Language;
   onActiveChange?: (world: DesktopContextWorld | null) => void;
@@ -205,7 +205,6 @@ export class DesktopContextWorld implements World {
   private habitInitTimer: ReturnType<typeof setTimeout> | null = null;
   private habitTimer: ReturnType<typeof setInterval> | null = null;
   private activeSelfWatchBatch = false;
-  private lastDigestDate: string | null = null;
 
   constructor(private readonly a: DesktopContextWorldAssembly) {}
 
@@ -261,8 +260,10 @@ export class DesktopContextWorld implements World {
           const lines: string[] = [];
           const sceneName = SCENE_LABELS_ZH[snap.scene.scene];
           if (snap.scene.processName || snap.scene.title) {
-            const label = snap.browser.isBrowser && snap.browser.pageTitle && cur.trackBrowserTitles
-              ? `${snap.browser.browserName} · "${snap.browser.pageTitle}"`
+            const label = snap.browser.isBrowser
+              ? (cur.trackBrowserTitles && snap.browser.pageTitle
+                  ? `${snap.browser.browserName} · "${snap.browser.pageTitle}"`
+                  : (snap.browser.browserName || snap.scene.processName || 'Browser'))
               : [snap.scene.title, snap.scene.processName ? `(${snap.scene.processName})` : ''].filter(Boolean).join(' ');
             lines.push(`Current foreground: ${label} [scene: ${sceneName}]`);
           } else {
@@ -352,20 +353,27 @@ export class DesktopContextWorld implements World {
     return out;
   }
 
-  handleWatchTrigger(trigger: DesktopWatchTrigger): void {
-    if (!this.running || !this.host) return;
+  private canTriggerWatch(watch: DesktopWatch): boolean {
+    if (!this.running || !this.host) return false;
     const cfg = this.a.engine.policy.getConfig();
-    if (!cfg.enabled || cfg.privacyMode) return;
+    if (!cfg.enabled || cfg.privacyMode) return false;
 
-    const origin = trigger.watch.origin;
+    const origin = watch.origin;
     if (origin === 'self_initiated') {
-      if (!this.loopIdle) return;
-      if (this.a.isQuietHours?.() === true) return;
-      if (this.a.isVoiceActive?.() === true) return;
-      if (this.a.canDeliverWatch && !this.a.canDeliverWatch('self_initiated')) return;
-    } else {
-      if (this.a.canDeliverWatch && !this.a.canDeliverWatch('user_requested')) return;
+      if (!this.loopIdle) return false;
+      if (this.a.isQuietHours?.() === true) return false;
+      if (this.a.isVoiceActive?.() === true) return false;
+      if (this.a.canDeliverWatch && !this.a.canDeliverWatch('self_initiated')) return false;
+      return true;
     }
+    if (this.a.canDeliverWatch && !this.a.canDeliverWatch('user_requested')) return false;
+    return true;
+  }
+
+  handleWatchTrigger(trigger: DesktopWatchTrigger): void {
+    if (!this.canTriggerWatch(trigger.watch) || !this.host) return;
+    const cfg = this.a.engine.policy.getConfig();
+    const origin = trigger.watch.origin;
 
     const wantShot = trigger.attachScreenshot
       && cfg.watchAttachScreenshot
@@ -413,6 +421,7 @@ export class DesktopContextWorld implements World {
     let sawTouch = false;
     let sawUserInput = false;
     let sawSelfWatch = false;
+    let sawUserWatch = false;
     let wantWatchShot = false;
 
     for (const ev of events) {
@@ -426,11 +435,12 @@ export class DesktopContextWorld implements World {
         sawUserInput = true;
       } else if (ev.type === DESKTOP_WATCH_EVENT_TYPE) {
         if (ev.meta?.origin === 'self_initiated') sawSelfWatch = true;
+        else if (ev.meta?.origin === 'user_requested') sawUserWatch = true;
         if (ev.meta?.attachScreenshot === true) wantWatchShot = true;
       }
     }
 
-    this.activeSelfWatchBatch = sawSelfWatch && !sawUserInput && !sawTouch;
+    this.activeSelfWatchBatch = sawSelfWatch && !sawUserWatch && !sawUserInput && !sawTouch;
 
     const cfg = this.a.engine.policy.getConfig();
     if (!cfg.enabled || cfg.privacyMode) return;
@@ -485,7 +495,6 @@ export class DesktopContextWorld implements World {
     if (!digest) return false;
     mem.ingestHabitDigest(digest, pendingDate);
     this.a.engine.timeline.markHabitDigestConsumed(pendingDate);
-    this.lastDigestDate = pendingDate;
     return true;
   }
 
@@ -496,7 +505,7 @@ export class DesktopContextWorld implements World {
       visionAvailable: this.a.isScreenshotAvailable?.() === true,
       memoryAvailable: Boolean(this.a.getMemory?.()),
       pendingHabitDate: this.a.engine.timeline.getPendingHabitDigestDate(),
-      lastDigestDate: this.lastDigestDate,
+      lastDigestDate: this.a.engine.timeline.getLastDigestDate(),
     };
   }
 
@@ -530,7 +539,6 @@ export class DesktopContextWorld implements World {
           const prevKey = prefixPolicyKey(this.a.engine.policy.getConfig());
           const patch = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Partial<DesktopContextConfig>;
           const next = await this.a.engine.policy.save(patch);
-          this.a.onPolicySaved?.(next);
           if (prefixPolicyKey(next) !== prevKey) {
             void this.a.reloadPrefix().catch((err) => {
               console.warn('[desktop-context] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
@@ -540,15 +548,18 @@ export class DesktopContextWorld implements World {
         }
         if (method === 'cancelWatch') {
           this.a.engine.watches.cancelWatch(String(args[0] ?? ''));
+          await this.a.engine.watches.flushStrict();
           return this.buildStatus();
         }
         if (method === 'clearWatches') {
           this.a.engine.watches.clearAll();
+          await this.a.engine.watches.flushStrict();
           return this.buildStatus();
         }
         if (method === 'createWatch') {
           const input = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as CreateWatchInput;
           const watch = this.a.engine.watches.createWatch(input, this.a.engine.policy.getConfig());
+          await this.a.engine.watches.flushStrict();
           return { watch, status: this.buildStatus() };
         }
         throw new Error(`no method ${method}`);
@@ -563,6 +574,7 @@ export class DesktopContextWorld implements World {
     }
     this.host = host;
     this.running = true;
+    this.a.engine.setWatchDeliveryGate((watch) => this.canTriggerWatch(watch));
     this.a.engine.start();
     this.unsubWatch?.();
     this.unsubWatch = this.a.engine.onWatchTriggered((trigger) => this.handleWatchTrigger(trigger));
@@ -583,6 +595,7 @@ export class DesktopContextWorld implements World {
   async stop(): Promise<void> {
     this.running = false;
     this.activeSelfWatchBatch = false;
+    this.a.engine.setWatchDeliveryGate(null);
     this.unsubWatch?.();
     this.unsubWatch = null;
     if (this.habitInitTimer) {

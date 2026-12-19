@@ -712,7 +712,6 @@ export async function main(): Promise<void> {
         ? visionWorld.captureDirectScreenshot(captionPrefix)
         : null
     ),
-    onPolicySaved: () => visionWorld?.syncRecorder(),
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     language,
     onActiveChange: (world) => { desktopContextWorld = world; },
@@ -729,6 +728,7 @@ export async function main(): Promise<void> {
     },
     getSceneRules: () => desktopContextEngine.policy.getConfig().sceneRules,
     readTimelineSummary: () => {
+      if (!desktopContextWorld?.isRunning) return null;
       const p = desktopContextEngine.policy.getConfig();
       if (!p.enabled || p.privacyMode || !p.trackWindows) return null;
       return desktopContextEngine.timeline.formatRecentTimeline({
@@ -1078,8 +1078,7 @@ export async function main(): Promise<void> {
     stopping = true;
     try {
       if (reason === '应用退出') {
-        await Promise.all([tierStore.flush(), screenVision.flush(), envStore.flush()]);
-        await coo?.flushCommits(3_000);
+        await flushRegistry.flushAll(5_000);
         await webdavWorld?.backupIfAutoOnShutdown(12_000);
       }
       // Stop all Worlds & their timers FIRST so 1 Hz vision sync can never respawn the hidden recorder mid-shutdown
@@ -1088,8 +1087,8 @@ export async function main(): Promise<void> {
       desktopSensors.stop();
       screenVision.stop();
       await ttsEngine.stop();
-      await Promise.all([tierStore.flush(), desktopContextEngine.flush(), screenVision.flush(), envStore.flush(), webdavEngine.flush()]);
-      await coo?.flushCommits(5_000);
+      await flushRegistry.flushAll(5_000);
+      await webdavEngine.flush();
       process.exit(report.complete ? 0 : 1);
     } catch (error) {
       console.error(error);

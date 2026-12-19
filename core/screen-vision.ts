@@ -235,6 +235,7 @@ export class ScreenVisionController {
   private readonly cfgFile: string;
   private readonly writer = new FileWriteQueue();
   private config: ScreenVisionConfig;
+  private configLoadBlocked = false;
   private legacyPolicyFlags: LegacyVisionPolicyFlags = {};
   private lastRecorderKey = '';
   private pausedReason: string | null = null;
@@ -276,7 +277,8 @@ export class ScreenVisionController {
     const res = readFileSafe(this.cfgFile);
     if (!res.exists) return def;
     if (res.readError || res.content === null) {
-      console.warn(`[screen-vision] failed to read ${this.cfgFile}:`, res.readError);
+      this.configLoadBlocked = true;
+      console.error(`[screen-vision] failed to read ${this.cfgFile}; blocking overwrite:`, res.readError);
       return def;
     }
     try {
@@ -297,9 +299,14 @@ export class ScreenVisionController {
         sensitivePatterns: sanitizePatterns(parsed.sensitivePatterns),
       };
     } catch (err) {
-      console.warn(`[screen-vision] invalid JSON in ${this.cfgFile}, using defaults:`, err);
+      this.configLoadBlocked = true;
+      console.error(`[screen-vision] invalid JSON in ${this.cfgFile}; blocking overwrite:`, err);
       return def;
     }
+  }
+
+  isConfigLoadBlocked(): boolean {
+    return this.configLoadBlocked;
   }
 
   /** Tracks whether the owning `world:screen-vision` plugin is active; disabling immediately destroys the recorder. */
@@ -373,6 +380,10 @@ export class ScreenVisionController {
   }
 
   updateConfig(patch: Partial<ScreenVisionConfig>): { config: ScreenVisionConfig; toolsChanged: boolean } {
+    if (this.configLoadBlocked) {
+      console.error('[screen-vision] refused to overwrite vision_config.json because startup read failed');
+      return { config: this.getConfig(), toolsChanged: false };
+    }
     const prevTools = `${this.config.screenVisionEnabled}|${this.config.rollingVideoEnabled}`;
     const next: ScreenVisionConfig = {
       ...this.config,
@@ -397,6 +408,28 @@ export class ScreenVisionController {
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
     const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}`;
     return { config: this.getConfig(), toolsChanged: prevTools !== nextTools };
+  }
+
+  /** Rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
+  async saveConfig(patch: Partial<ScreenVisionConfig>): Promise<{ config: ScreenVisionConfig; toolsChanged: boolean }> {
+    if (this.configLoadBlocked) {
+      throw new Error('屏幕视觉配置文件启动读取失败，已阻止覆盖以保护原有数据');
+    }
+    const prev = this.config;
+    const prevRecorderKey = this.lastRecorderKey;
+    const mark = this.writer.markSeq();
+    const res = this.updateConfig(patch);
+    try {
+      await this.writer.flushStrictSince(mark);
+      return res;
+    } catch (err) {
+      this.config = prev;
+      this.lastRecorderKey = prevRecorderKey;
+      const rbMark = this.writer.markSeq();
+      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
+      await this.writer.flushStrictSince(rbMark).catch(() => {});
+      throw err;
+    }
   }
 
   /** Synchronizes background rolling recorder with AFK, privacy, and sensitive-window state. */
