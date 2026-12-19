@@ -8,6 +8,7 @@ import { get, post } from '../../../base/api.ts';
 import type { Lifecycle } from '../../../base/lifecycle.ts';
 import { S } from './strings.ts';
 import { sharedTemplate } from './titles.ts';
+import { unknownTemplateVars } from './variables.ts';
 import type { EnvPromptOrigin } from 'cortico/core/prefix.ts';
 
 /** 一个占位符:声明 + 此刻的实际展开值。 */
@@ -64,10 +65,9 @@ function usedVarNames(template: string): string[] {
  * 明确取舍;框架只把事实摆出来。
  */
 function varWarnings(template: string, vars: readonly PromptVar[]): string[] {
-  const declared = new Set(vars.map((v) => v.name));
   const used = new Set(usedVarNames(template));
   const out: string[] = [];
-  const unknown = [...used].filter((n) => !declared.has(n));
+  const unknown = unknownTemplateVars(used, vars);
   if (unknown.length) out.push(S.warnUnknownVars(unknown.map((n) => `{{${n}}}`).join(S.listSep)));
   const unused = vars.filter((v) => !used.has(v.name)).map((v) => v.name);
   if (unused.length) out.push(S.warnUnusedVars(unused.join(S.listSep)));
