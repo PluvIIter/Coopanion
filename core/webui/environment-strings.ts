@@ -50,6 +50,9 @@ export interface EnvironmentStrings {
   visionSensingOffNote: string;
   screenVisionLabel: string;
   screenVisionCheck: string;
+  smartVisualAttachLabel: string;
+  smartVisualAttachCheck: string;
+  smartVisualAttachHint: string;
   rollingVideoLabel: string;
   rollingVideoCheck: string;
   videoDurationLabel: string;
@@ -191,6 +194,9 @@ const zh: EnvironmentStrings = {
   visionSensingOffNote: '感知总开关已关闭，画面采集暂不生效。',
   screenVisionLabel: '按需截屏',
   screenVisionCheck: '允许 Coo 通过 look_screen 读取当前屏幕画面',
+  smartVisualAttachLabel: '对话智能附图',
+  smartVisualAttachCheck: '发消息时用决策模型判断是否直附截图或回放',
+  smartVisualAttachHint: '需在下方选择决策模型。',
   rollingVideoLabel: '环形录屏',
   rollingVideoCheck: '在内存中保留最近若干秒的画面缓存（look_recent_video）',
   videoDurationLabel: '单段时长',
@@ -304,6 +310,9 @@ const en: EnvironmentStrings = {
   visionAdvTitle: 'Capture & storage parameters',
   visionTestLabel: 'Capture test',
   visionSensingOffNote: 'Desktop sensing is off; screen capture is paused.',
+  smartVisualAttachLabel: 'Smart visual attach',
+  smartVisualAttachCheck: 'Use the Decision model to attach screenshot/replay on user messages',
+  smartVisualAttachHint: 'Select a Decision model below.',
   sensitiveTitle: 'Sensitive Window Keywords',
   rulesTitle: 'Scene Classification Rules',
   liveTitle: 'Live Status',

@@ -742,6 +742,16 @@ export async function main(): Promise<void> {
     }
   });
 
+  const recentDialogue: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  const pushDialogueLine = (role: 'user' | 'assistant', raw: string) => {
+    const clean = raw.replace(/【[^】]*】|<[^>]*>|＜[^＞]*＞/g, ' ').replace(/\s+/g, ' ').trim();
+    if (!clean) return;
+    recentDialogue.push({ role, text: clean.slice(0, 200) });
+    if (recentDialogue.length > 6) recentDialogue.splice(0, recentDialogue.length - 6);
+  };
+  const readRecentDialogue = (limit: number): string[] =>
+    recentDialogue.slice(-Math.max(1, limit)).map((e) => `${e.role === 'user' ? 'User' : 'Bot'}: ${e.text}`);
+
   const ENVIRONMENT = environmentWorldDefinition({
     deployDir,
     engine: desktopContextEngine,
@@ -759,6 +769,8 @@ export async function main(): Promise<void> {
     },
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     modelSlots: createModelSlotsBridge(modelPool, ['environment.visualAttach']),
+    client: auxClient,
+    readRecentDialogue,
     language,
     onActiveChange: (world) => { environmentWorld = world; },
   });
@@ -970,7 +982,17 @@ export async function main(): Promise<void> {
         id: ENVIRONMENT_WORLD_ID,
         priority: 20,
         isActive: () => Boolean(environmentWorld?.isRunning && (!core || core.isWorldVisible(ENVIRONMENT_WORLD_ID))),
-        onDelivery: (events, inject) => environmentWorld?.handleDelivery(events, inject),
+        onDelivery: (events, inject) => {
+          for (const ev of events) {
+            if (ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true)) {
+              if (typeof ev.text === 'string') pushDialogueLine('user', ev.text);
+            }
+          }
+          return environmentWorld?.handleDelivery(events, inject);
+        },
+        onAfterSpeak: (ctx) => {
+          if (ctx.displayText.trim()) pushDialogueLine('assistant', ctx.displayText);
+        },
       });
       persona.registerHook({
         id: PROACTIVE_WORLD_ID,

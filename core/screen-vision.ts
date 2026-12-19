@@ -84,7 +84,31 @@ export interface ScreenshotCaptureResult {
   jpegBase64?: string;
   width?: number;
   height?: number;
+  lumaGridBase64?: string;
   error?: string;
+}
+
+export interface VisualPulseFrame {
+  at: number;
+  jpegBase64: string;
+  width: number;
+  height: number;
+}
+
+/**
+ * Computes mean normalized absolute luma difference (`0..1`) between two
+ * base64-encoded grayscale grids. Returns `1` when either grid is absent or mismatched.
+ */
+export function computeLumaDelta(prevBase64: string | undefined, nextBase64: string | undefined): number {
+  if (!prevBase64 || !nextBase64) return 1;
+  const a = Buffer.from(prevBase64, 'base64');
+  const b = Buffer.from(nextBase64, 'base64');
+  if (a.length === 0 || a.length !== b.length) return 1;
+  let sum = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    sum += Math.abs(a[i]! - b[i]!);
+  }
+  return sum / (a.length * 255);
 }
 
 export interface RollingClipResult {
@@ -105,7 +129,7 @@ export interface VisionRecorderStateEvent {
 }
 
 export interface ScreenVisionTransport {
-  captureScreenshot(opts: { maxWidth: number; maxHeight: number; quality: number }): Promise<ScreenshotCaptureResult>;
+  captureScreenshot(opts: { maxWidth: number; maxHeight: number; quality: number; includeLumaGrid?: boolean }): Promise<ScreenshotCaptureResult>;
   configureRecorder(cfg: {
     enabled: boolean;
     durationSec: number;
@@ -288,6 +312,8 @@ export class ScreenVisionController {
   private retryAfterMs = 0;
   private worldEnabled = true;
   private unsubState: (() => void) | null = null;
+  private pulseRing: VisualPulseFrame[] = [];
+  private lastPulseLuma: string | undefined;
 
   private readonly getExternalSensitivePatterns?: () => string[];
 
@@ -605,6 +631,57 @@ export class ScreenVisionController {
     };
   }
 
+  /**
+   * Captures a low-resolution RAM-only pulse frame (never written to disk),
+   * updates a 3-frame rolling ring, and returns normalized frame-to-frame luma delta.
+   */
+  async sampleVisualPulse(opts: {
+    windowInfo: ForegroundWindowInfo;
+    privacyMode: boolean;
+    visibleWindows?: readonly ForegroundWindowInfo[];
+    nowMs?: number;
+  }): Promise<{ ok: true; frames: VisualPulseFrame[]; visualDelta: number } | { ok: false; error: string }> {
+    if (!this.worldEnabled) return { ok: false, error: WORLD_DISABLED_REASON };
+    if (!this.config.screenVisionEnabled) return { ok: false, error: '屏幕视觉感知开关未开启' };
+    if (opts.privacyMode) return { ok: false, error: '隐私模式已开启，已拒绝采样' };
+    const sensitive = findSensitiveWindow(opts.windowInfo, this.resolveSensitivePatterns(), opts.visibleWindows);
+    if (sensitive) {
+      return { ok: false, error: `当前检测到敏感窗口（命中「${sensitive}」）` };
+    }
+    const res = await this.transport.captureScreenshot({
+      maxWidth: 640,
+      maxHeight: 360,
+      quality: 65,
+      includeLumaGrid: true,
+    });
+    if (!res.ok || !res.jpegBase64) {
+      return { ok: false, error: res.error ?? '采样截屏失败' };
+    }
+    const delta = computeLumaDelta(this.lastPulseLuma, res.lumaGridBase64);
+    this.lastPulseLuma = res.lumaGridBase64;
+    const frame: VisualPulseFrame = {
+      at: opts.nowMs ?? Date.now(),
+      jpegBase64: res.jpegBase64,
+      width: res.width ?? 640,
+      height: res.height ?? 360,
+    };
+    this.pulseRing.push(frame);
+    if (this.pulseRing.length > 3) {
+      this.pulseRing = this.pulseRing.slice(-3);
+    }
+    return {
+      ok: true,
+      frames: this.pulseRing.map((f) => ({ ...f })),
+      visualDelta: delta,
+    };
+  }
+
+  /** Clears the RAM-only visual pulse ring (e.g. on privacy toggle or stop). */
+  clearVisualPulse(): void {
+    this.pulseRing = [];
+    this.lastPulseLuma = undefined;
+  }
+
   pinBookmark(id: string, anchorAt: number, ttlMs?: number): void {
     if (!this.worldEnabled || !this.config.rollingVideoEnabled) return;
     this.transport.pinBookmark?.({ id, anchorAt, ttlMs });
@@ -698,6 +775,7 @@ export class ScreenVisionController {
     this.lastRecorderKey = '';
     this.recorderRunning = false;
     this.recorderError = null;
+    this.clearVisualPulse();
     this.transport.configureRecorder({
       enabled: false,
       durationSec: this.config.videoDurationSec,

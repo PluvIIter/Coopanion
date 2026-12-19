@@ -15,6 +15,7 @@ import { MemoryWorld } from '../core/plugins/memory-world.ts';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
 import { TtsWorld, ttsWorldDefinition } from '../core/plugins/tts-world.ts';
 import {
+  computeLumaDelta,
   isSensitiveWindow,
   ScreenVisionController,
   VIDEO_FPS_MAX,
@@ -1098,5 +1099,57 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     await flush();
     expect(replies.find((r) => r.id === 4)!.payload.ok).toBe(false);
     expect(activeRecorders).toBe(0);
+  });
+
+  it('computes luma delta, maintains a RAM-only 3-frame pulse ring, and clears it on stop', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-pulse-ring-'));
+    dirs.push(dir);
+    const gridA = Buffer.alloc(16 * 9, 10).toString('base64');
+    const gridB = Buffer.alloc(16 * 9, 10).toString('base64');
+    const gridC = Buffer.alloc(16 * 9, 138).toString('base64');
+    expect(computeLumaDelta(undefined, gridA)).toBe(1);
+    expect(computeLumaDelta(gridA, gridB)).toBe(0);
+    expect(computeLumaDelta(gridA, gridC)).toBeCloseTo(128 / 255, 4);
+
+    const grids = [gridA, gridB, gridC, gridA];
+    let idx = 0;
+    const vision = new ScreenVisionController(join(dir, 'v'), {
+      captureScreenshot: async (opts) => {
+        expect(opts.includeLumaGrid).toBe(true);
+        const cur = idx++;
+        return {
+          ok: true,
+          jpegBase64: Buffer.from([0xff, 0xd8, cur]).toString('base64'),
+          width: 640,
+          height: 360,
+          lumaGridBase64: grids[cur],
+        };
+      },
+      configureRecorder: () => {},
+      captureClip: async () => ({ ok: false }),
+      dispose: () => {},
+    });
+    vision.updateConfig({ screenVisionEnabled: true });
+    const win: ForegroundWindowInfo = { title: 'Game', processName: 'game.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' };
+
+    const s1 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 1000 });
+    expect(s1.ok && s1.visualDelta).toBe(1);
+    expect(s1.ok && s1.frames).toHaveLength(1);
+
+    const s2 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 2000 });
+    expect(s2.ok && s2.visualDelta).toBe(0);
+    expect(s2.ok && s2.frames).toHaveLength(2);
+
+    const s3 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 3000 });
+    expect(s3.ok && s3.visualDelta).toBeCloseTo(128 / 255, 4);
+    expect(s3.ok && s3.frames).toHaveLength(3);
+
+    const s4 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 4000 });
+    expect(s4.ok && s4.frames.map((f) => f.at)).toEqual([2000, 3000, 4000]);
+
+    vision.stop();
+    const s5 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 5000 });
+    expect(s5.ok && s5.frames).toHaveLength(1);
+    expect(s5.ok && s5.visualDelta).toBe(1);
   });
 });

@@ -375,15 +375,34 @@ export const environmentPanel: WebUiPanel = {
     snapStatsRow.hidden = true;
 
     const isZh = language === 'zh' || language === 'zh-Hant';
+    const smartVisualAttachSw = ui.checkbox(t.smartVisualAttachCheck, {
+      onChange: (on) => void callSavePolicy({ smartVisualAttachEnabled: on }, [smartVisualAttachSw.input]),
+    });
+    const smartVisualAttachRow = row(t.smartVisualAttachLabel, smartVisualAttachSw.el, t.smartVisualAttachHint);
     const visualAttachSlotRow = createModelSlotRow(ctx, {
       slot: 'environment.visualAttach',
       capability: 'decision',
       label: isZh ? '对话附图决策模型' : 'Visual attach model',
     });
+    let lastSlotsView: PluginModelSlotsView | null = null;
+    const syncVisualAttachVisibility = () => {
+      const st = lastStatus;
+      const visionOn = Boolean(st && (st.vision.config.screenVisionEnabled || st.vision.config.rollingVideoEnabled));
+      smartVisualAttachRow.hidden = !visionOn;
+      visualAttachSlotRow.refresh(lastSlotsView);
+      if (!st || !visionOn || !st.policy.smartVisualAttachEnabled) {
+        visualAttachSlotRow.el.hidden = true;
+      }
+    };
     const syncModelSlots = () => {
       void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
-        if (!signal.aborted) visualAttachSlotRow.refresh(view);
-      }).catch(() => visualAttachSlotRow.refresh(null));
+        if (signal.aborted) return;
+        lastSlotsView = view;
+        syncVisualAttachVisibility();
+      }).catch(() => {
+        lastSlotsView = null;
+        syncVisualAttachVisibility();
+      });
     };
 
     visionSheet.body.append(
@@ -393,6 +412,7 @@ export const environmentPanel: WebUiPanel = {
       recorderStateRow,
       row(t.snapshotArchiveLabel, snapArchiveSw.el),
       snapStatsRow,
+      smartVisualAttachRow,
       visualAttachSlotRow.el,
       visionTestRow,
     );
@@ -684,6 +704,8 @@ export const environmentPanel: WebUiPanel = {
       screenVisionSw.setChecked(v.config.screenVisionEnabled);
       rollingVideoSw.setChecked(v.config.rollingVideoEnabled);
       snapArchiveSw.setChecked(v.config.snapshotArchiveEnabled);
+      smartVisualAttachSw.setChecked(p.smartVisualAttachEnabled);
+      syncVisualAttachVisibility();
       syncNum(vidDur.inp, v.config.videoDurationSec);
       syncNum(vidRet.inp, v.config.videoRetentionSec);
       syncNum(vidFps.inp, v.config.videoFps);
@@ -787,7 +809,7 @@ export const environmentPanel: WebUiPanel = {
     const hydratedControls: Array<{ disabled: boolean }> = [
       enabledSw.input, trackWinSw.input, trackBrowserSw.input, fgInjSw.input, touchVisSw.input, habitSumSw.input, afkDeferSw.input,
       minDwell.inp, tlWindow.inp, maxEntries.inp, afkMin.inp,
-      screenVisionSw.input, rollingVideoSw.input, snapArchiveSw.input, vidDur.inp, vidRet.inp, vidFps.inp, jpgQual.inp, snapInterval.inp, snapMax.inp,
+      screenVisionSw.input, rollingVideoSw.input, snapArchiveSw.input, smartVisualAttachSw.input, vidDur.inp, vidRet.inp, vidFps.inp, jpgQual.inp, snapInterval.inp, snapMax.inp,
       watchesEnabledSw.input, selfWatchesSw.input, watchShotSw.input, maxWatches.inp, maxPermWatches.inp, defaultTtl.inp, watchCd.inp,
     ];
     const setHydratedControlsEnabled = (enabled: boolean) => {

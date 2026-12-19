@@ -1738,4 +1738,103 @@ describe('EnvironmentWorld integration', () => {
       await world.stop();
     }
   });
+
+  it('attaches screenshot/recent_video automatically via Decisions smartVisualAttachEnabled and guards confidence/privacy', async () => {
+    const dir = makeTempDir('coo-smart-vis-');
+    dirs.push(dir);
+    const sensorState: { fg: ForegroundWindowInfo; input: { idleMs: number } } = {
+      fg: { title: 'Boss Arena', processName: 'game.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' },
+      input: { idleMs: 500 },
+    };
+    const sensors = makeFakeSensors(sensorState);
+    const { guardrails, cfg: gCfg } = makeTestGuardrails({ privacyMode: false });
+    const engine = new DesktopContextEngine({ dir: join(dir, 'context'), sensors, isPrivacyMode: () => guardrails.isPrivacyMode() });
+    engine.policy.update({ smartVisualAttachEnabled: true, foregroundInjection: false });
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2]).toString('base64');
+    const vision = new ScreenVisionController(join(dir, 'vision'), {
+      captureScreenshot: async () => ({ ok: true, jpegBase64: fakeJpeg, width: 1280, height: 720 }),
+      configureRecorder: () => {},
+      captureClip: async () => ({ ok: false, error: 'no clip' }),
+      dispose: () => {},
+    });
+    vision.updateConfig({ screenVisionEnabled: true, rollingVideoEnabled: false });
+
+    let nextDecision: { choice: string; confidence: number } = { choice: 'screenshot', confidence: 0.9 };
+    let flipPrivacyDuringDecide = false;
+    const fakeClient = {
+      hasSlot: (slot: string) => slot === 'environment.visualAttach',
+      decide: vi.fn(async () => {
+        if (flipPrivacyDuringDecide) gCfg.privacyMode = true;
+        return {
+          model: 'gemini-decision-2',
+          profileId: 'dec',
+          inputTokens: 120,
+          answers: {
+            visual_need: { type: 'choice' as const, choice: nextDecision.choice, probabilities: {}, confidence: nextDecision.confidence },
+          },
+        };
+      }),
+    } as unknown as AuxiliaryModelClient;
+
+    const world = new EnvironmentWorld({
+      engine,
+      vision,
+      sensors,
+      guardrails,
+      client: fakeClient,
+      readRecentDialogue: () => ['User: 我在打 Boss'],
+      reloadPrefix: async () => {},
+    });
+    await world.start({
+      pushDeferred: () => {},
+      modelFacts: { accepts: (m: string) => m.startsWith('image/') },
+    } as unknown as WorldHost);
+
+    try {
+      const makeMsg = (text: string): EventEnvelope => ({
+        cursor: 1,
+        type: 'desktop-pet.message',
+        ts: new Date().toISOString(),
+        source: 'desktop-pet',
+        origin: 'external',
+        text,
+      });
+
+      // 1. High-confidence screenshot attaches directly
+      const inj1: Array<{ text: string; kind?: string; blobs?: BlobInput[] }> = [];
+      await world.handleDelivery([makeMsg('看看这个界面')], (t, k, b) => inj1.push({ text: t, kind: k, blobs: b }));
+      expect(inj1.find((i) => i.kind === 'smart_visual')?.blobs).toHaveLength(1);
+
+      // 2. recent_video degrades cleanly to screenshot when rolling video is off
+      nextDecision = { choice: 'recent_video', confidence: 0.85 };
+      const inj2: Array<{ text: string; kind?: string; blobs?: BlobInput[] }> = [];
+      await world.handleDelivery([makeMsg('刚才那波太离谱了')], (t, k, b) => inj2.push({ text: t, kind: k, blobs: b }));
+      expect(inj2.find((i) => i.kind === 'smart_visual')?.blobs).toHaveLength(1);
+
+      // 3. Low confidence / none skips attachment
+      nextDecision = { choice: 'screenshot', confidence: 0.3 };
+      const inj3: Array<{ kind?: string }> = [];
+      await world.handleDelivery([makeMsg('随便聊聊')], (_t, k) => inj3.push({ kind: k }));
+      expect(inj3).toHaveLength(0);
+
+      nextDecision = { choice: 'none', confidence: 0.99 };
+      const inj4: Array<{ kind?: string }> = [];
+      await world.handleDelivery([makeMsg('今天吃啥')], (_t, k) => inj4.push({ kind: k }));
+      expect(inj4).toHaveLength(0);
+
+      // 4. Privacy flipped mid-flight blocks attachment
+      nextDecision = { choice: 'screenshot', confidence: 0.95 };
+      flipPrivacyDuringDecide = true;
+      const inj5: Array<{ kind?: string }> = [];
+      await world.handleDelivery([makeMsg('帮我看下')], (_t, k) => inj5.push({ kind: k }));
+      expect(inj5).toHaveLength(0);
+      flipPrivacyDuringDecide = false;
+      gCfg.privacyMode = false;
+
+      // 5. Prefix notes smart visual attach when active
+      expect(world.envPromptVars()?.['environment.vision']).toContain('already include');
+    } finally {
+      await world.stop();
+    }
+  });
 });

@@ -225,6 +225,8 @@ export interface DesktopContextConfig {
   trackBrowserTitles: boolean;
   foregroundInjection: boolean;
   touchAttachVisual: boolean;
+  /** Use the bound Decision model to attach screenshot/recent replay automatically on user messages. */
+  smartVisualAttachEnabled: boolean;
   minDwellSec: number;
   timelineWindowMinutes: number;
   maxTimelineEntries: number;

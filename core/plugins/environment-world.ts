@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import type { CompanionGuardrailsReader, DailyHabitDigest, ModelSlotId } from 'companion-runtime';
+import type { AuxiliaryModelClient, CompanionGuardrailsReader, DailyHabitDigest, ModelSlotId } from 'companion-runtime';
 import type { PluginModelSlotsBridge } from './model-slots-bridge.ts';
 import {
   findSensitiveWindow,
@@ -31,7 +31,7 @@ import {
   type EnvironmentService,
   type ForegroundWindowInfo,
 } from 'companion-context';
-import type { ScreenVisionConfig, ScreenVisionController } from '../screen-vision.ts';
+import type { ScreenVisionConfig, ScreenVisionController, VisualPulseFrame } from '../screen-vision.ts';
 import type { ScreenSnapshotArchive } from '../screen-snapshot-archive.ts';
 
 import { readPromptFile, resolvePromptFile } from './prompt-files.ts';
@@ -269,6 +269,8 @@ export interface EnvironmentWorldAssembly {
   canDeliverWatch?: (origin: DesktopWatchOrigin) => boolean;
   reloadPrefix: () => Promise<void>;
   modelSlots?: PluginModelSlotsBridge;
+  client?: AuxiliaryModelClient;
+  readRecentDialogue?: (limit: number) => string[];
   language?: () => Language;
   onActiveChange?: (world: EnvironmentWorld | null) => void;
 }
@@ -287,12 +289,15 @@ function prefixPolicyKey(
   cfg: DesktopContextConfig,
   visCfg: ScreenVisionConfig,
   privacyMode: boolean,
+  smartVisualActive = false,
 ): string {
   return [
     cfg.enabled,
     cfg.foregroundInjection,
     cfg.trackWindows,
     cfg.touchAttachVisual,
+    cfg.smartVisualAttachEnabled,
+    smartVisualActive,
     cfg.watchesEnabled,
     cfg.allowSelfInitiatedWatches,
     cfg.maxPermanentWatches,
@@ -484,6 +489,7 @@ export class EnvironmentWorld implements World {
   onGuardrailsChanged(): void {
     if (this.a.guardrails.isPrivacyMode()) {
       this.clearReplayAnchor(true);
+      this.a.vision.clearVisualPulse();
     }
     this.a.engine.onPrivacyChanged();
     this.syncRecorder();
@@ -492,6 +498,7 @@ export class EnvironmentWorld implements World {
       this.a.engine.policy.getConfig(),
       this.a.vision.getConfig(),
       this.a.guardrails.isPrivacyMode(),
+      this.isSmartVisualSlotActive(),
     );
     if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
       this.lastPrefixPolicyKey = nextKey;
@@ -692,12 +699,84 @@ export class EnvironmentWorld implements World {
     return null;
   }
 
+  private isSmartVisualSlotActive(): boolean {
+    return Boolean(this.a.client?.hasSlot('environment.visualAttach'));
+  }
+
+  /**
+   * Captures a RAM-only low-res pulse frame for `world:proactive` visual watch.
+   * Returns `null` when disabled, in privacy mode, or on a sensitive window.
+   */
+  async sampleProactivePulseFrames(nowMs = Date.now()): Promise<{ frames: VisualPulseFrame[]; visualDelta: number } | null> {
+    if (!this.running || !this.a.vision.isWorldEnabled() || !this.a.engine.policy.getConfig().enabled) return null;
+    if (this.a.guardrails.isPrivacyMode() || !this.a.vision.getConfig().screenVisionEnabled) return null;
+    try {
+      const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+      if (this.captureBlockedReason()) return null;
+      const res = await this.a.vision.sampleVisualPulse({
+        windowInfo: winInfo,
+        visibleWindows,
+        privacyMode: this.a.guardrails.isPrivacyMode(),
+        nowMs,
+      });
+      if (!res.ok) return null;
+      return { frames: res.frames, visualDelta: res.visualDelta };
+    } catch {
+      return null;
+    }
+  }
+
+  private async captureRecentReplayAttachment(captionPrefix: string): Promise<{ text: string; blobs: BlobInput[] } | null> {
+    const cfg = this.a.vision.getConfig();
+    if (!cfg.rollingVideoEnabled || !this.running || !this.a.vision.isWorldEnabled()) return null;
+    const acceptsVideo = this.host?.modelFacts?.accepts?.('video/webm') === true;
+    const acceptsImage = this.host?.modelFacts?.accepts?.('image/jpeg') !== false;
+    if (!acceptsVideo && !acceptsImage) return null;
+    try {
+      const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+      if (this.captureBlockedReason()) return null;
+      const clip = await this.a.vision.captureRecentReplay({
+        windowInfo: winInfo,
+        visibleWindows,
+        privacyMode: this.a.guardrails.isPrivacyMode(),
+        modelAcceptsVideo: acceptsVideo,
+        maxFrames: 4,
+        ...(this.turnAnchor?.anchorAt ? { targetEndAt: this.turnAnchor.anchorAt } : {}),
+        ...(this.turnAnchor?.bookmarkId ? { bookmarkId: this.turnAnchor.bookmarkId } : {}),
+      });
+      if (this.captureBlockedReason()) return null;
+      if (clip.ok && clip.mode === 'video' && clip.videoBytes && acceptsVideo) {
+        const text = `${captionPrefix}（约 ${clip.durationSec ?? cfg.videoDurationSec} 秒屏幕录像片段）。`;
+        return {
+          text,
+          blobs: [{ bytes: clip.videoBytes, mime: clip.videoMime ?? 'video/webm', name: 'recent_screen.webm', fallbackText: text }],
+        };
+      }
+      if (clip.ok && clip.frames && clip.frames.length > 0 && acceptsImage) {
+        const text = `${captionPrefix}（约 ${clip.durationSec ?? cfg.videoDurationSec} 秒的 ${clip.frames.length} 张连续关键帧）。`;
+        return {
+          text,
+          blobs: clip.frames.map((frame, i) => ({
+            bytes: frame.bytes,
+            mime: 'image/jpeg',
+            name: `frame_${i + 1}.jpg`,
+            fallbackText: `关键帧 ${i + 1} (${frame.offsetSec}s)`,
+          })),
+        };
+      }
+    } catch (err) {
+      console.warn('[environment] smart visual replay capture failed:', err instanceof Error ? err.message : String(err));
+    }
+    return null;
+  }
+
   /** Static per config flags (no live watch lists or timestamps) so prompt caching stays hot. */
   envPromptVars(): Record<string, string> | null {
     const cfg = this.a.engine.policy.getConfig();
     const visCfg = this.a.vision.getConfig();
     const privacy = this.a.guardrails.isPrivacyMode();
-    this.lastPrefixPolicyKey = prefixPolicyKey(cfg, visCfg, privacy);
+    const smartActive = this.isSmartVisualSlotActive();
+    this.lastPrefixPolicyKey = prefixPolicyKey(cfg, visCfg, privacy, smartActive);
     if (!cfg.enabled || privacy) {
       return null;
     }
@@ -724,6 +803,9 @@ export class EnvironmentWorld implements World {
       vision = '\n- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame.';
     } else if (visCfg.rollingVideoEnabled) {
       vision = `\n- Use \`look_recent_video\` when you want to see recent screen replay (retains up to ${visCfg.videoRetentionSec}s; on user turns it defaults to when the user started speaking/typing, or pass \`secondsAgo\` to inspect another offset).`;
+    }
+    if (cfg.smartVisualAttachEnabled && smartActive && (visCfg.screenVisionEnabled || visCfg.rollingVideoEnabled)) {
+      vision += '\n- User messages referencing the screen may already include a `[当前屏幕画面]` or `[近期屏幕回放]` attachment; use it directly instead of calling `look_screen` again unless you need a fresh view.';
     }
 
     const archive = visCfg.snapshotArchiveEnabled && this.a.snapshots
@@ -1225,6 +1307,72 @@ export class EnvironmentWorld implements World {
         const ctxText = this.a.engine.formatDeliveryContext();
         if (ctxText) injectInternal(ctxText, 'foreground_context');
       }
+      if (sawUserInput && cfg.smartVisualAttachEnabled && this.isAnyVisualAvailable() && this.isSmartVisualSlotActive()) {
+        try {
+          const userLines = events
+            .filter((ev) => ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true))
+            .map((ev) => (typeof ev.text === 'string' ? ev.text.trim() : ''))
+            .filter(Boolean);
+          const recent = this.a.readRecentDialogue?.(4) ?? [];
+          const fg = this.a.engine.policy.getConfig().trackWindows ? this.a.sensors.readForegroundWindow(true) : null;
+          const promptText = [
+            recent.length > 0 ? `Recent dialogue:\n${recent.join('\n')}` : '',
+            fg?.processName || fg?.title ? `Foreground: ${fg.processName ?? ''} ${fg.title ?? ''}`.trim() : '',
+            userLines.length > 0 ? `Latest user message:\n${userLines.join('\n')}` : '',
+          ].filter(Boolean).join('\n\n');
+          if (promptText) {
+            const decided = await this.a.client!.decide({
+              slot: 'environment.visualAttach',
+              input: [{ type: 'text', text: promptText }],
+              questions: {
+                visual_need: {
+                  type: 'choice',
+                  instructions: 'Does answering the latest user message benefit from seeing the user\'s screen or recent screen replay?',
+                  criteria: {
+                    none: 'Casual chat or question unrelated to what is on screen.',
+                    screenshot: 'Refers to what is currently shown on screen (UI, error, code, page, image).',
+                    recent_video: 'Refers to something that just happened over the last few seconds (play, death, glitch, animation, clip).',
+                  },
+                },
+              },
+              timeoutMs: 3_000,
+            });
+            const afterDecCfg = this.a.engine.policy.getConfig();
+            const ans = decided?.answers.visual_need;
+            if (
+              this.running
+              && afterDecCfg.enabled
+              && !this.a.guardrails.isPrivacyMode()
+              && afterDecCfg.smartVisualAttachEnabled
+              && ans?.type === 'choice'
+              && ans.confidence >= 0.55
+            ) {
+              let attachment: { text: string; blobs: BlobInput[] } | null = null;
+              if (ans.choice === 'recent_video') {
+                attachment = await this.captureRecentReplayAttachment('[近期屏幕回放] 已随本次对话自动附带');
+                if (!attachment && this.isScreenshotAvailable()) {
+                  attachment = await this.captureDirectScreenshot('[当前屏幕画面] 已随本次对话自动附带当前屏幕截图');
+                }
+              } else if (ans.choice === 'screenshot' && this.isScreenshotAvailable()) {
+                attachment = await this.captureDirectScreenshot('[当前屏幕画面] 已随本次对话自动附带当前屏幕截图');
+              }
+              const postCfg = this.a.engine.policy.getConfig();
+              if (
+                this.running
+                && postCfg.enabled
+                && !this.a.guardrails.isPrivacyMode()
+                && postCfg.smartVisualAttachEnabled
+                && attachment
+                && attachment.blobs.length > 0
+              ) {
+                injectInternal(attachment.text, 'smart_visual', attachment.blobs);
+              }
+            }
+          }
+        } catch (err) {
+          console.warn('[environment] smart visual attach failed:', err instanceof Error ? err.message : String(err));
+        }
+      }
       if (sawTouch && !sawUserInput && cfg.touchAttachVisual && this.isScreenshotAvailable()) {
         try {
           const shot = await this.captureDirectScreenshot('[当前屏幕画面] 已附带互动时的当前屏幕截图');
@@ -1329,6 +1477,7 @@ export class EnvironmentWorld implements World {
           const next = await this.a.engine.policy.save(patch);
           if (!next.enabled) {
             this.clearReplayAnchor(true);
+            this.a.vision.clearVisualPulse();
             this.a.engine.onPrivacyChanged();
           }
           this.syncRecorder();
@@ -1336,6 +1485,7 @@ export class EnvironmentWorld implements World {
             next,
             this.a.vision.getConfig(),
             this.a.guardrails.isPrivacyMode(),
+            this.isSmartVisualSlotActive(),
           );
           if (this.running) {
             if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
@@ -1363,6 +1513,7 @@ export class EnvironmentWorld implements World {
             this.a.engine.policy.getConfig(),
             nextVis,
             this.a.guardrails.isPrivacyMode(),
+            this.isSmartVisualSlotActive(),
           );
           if (this.running && (toolsChanged || (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey))) {
             this.lastPrefixPolicyKey = nextKey;
@@ -1442,6 +1593,7 @@ export class EnvironmentWorld implements World {
             this.a.engine.policy.getConfig(),
             this.a.vision.getConfig(),
             this.a.guardrails.isPrivacyMode(),
+            this.isSmartVisualSlotActive(),
           );
           if (this.running && this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
             this.lastPrefixPolicyKey = nextKey;
@@ -1467,6 +1619,7 @@ export class EnvironmentWorld implements World {
       this.a.engine.policy.getConfig(),
       this.a.vision.getConfig(),
       this.a.guardrails.isPrivacyMode(),
+      this.isSmartVisualSlotActive(),
     );
     // Subscribe listener and delivery gate BEFORE engine.start() because start() executes tick 1 synchronously.
     this.unsubWatch?.();
