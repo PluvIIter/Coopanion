@@ -1,0 +1,174 @@
+/**
+ * High-signal desktop state transition detector.
+ *
+ * Emits meaningful inflection points (leaving a long focus stretch, ending a game session,
+ * returning after AFK, sustained late-night activity) rather than raw alt-tab churn.
+ */
+import type { ActivityScene, DesktopContextConfig, DesktopTransitionEvent } from './types.ts';
+
+const LONG_FOCUS_MIN_MS = 45 * 60_000;
+const GAME_SESSION_MIN_MS = 15 * 60_000;
+const LEAVE_CONFIRM_MS = 15_000;
+const LATE_NIGHT_ACTIVE_MS = 20 * 60_000;
+const TRANSITION_COOLDOWN_MS = 20 * 60_000;
+
+function localDateKey(ms: number): string {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+export class TransitionDetector {
+  private currentScene: ActivityScene | null = null;
+  private sceneEnteredAt = 0;
+  private pendingExit: {
+    fromScene: ActivityScene;
+    fromDurationMs: number;
+    toScene: ActivityScene;
+    sinceMs: number;
+    processName: string | null;
+    title: string | null;
+  } | null = null;
+
+  private lastFocusProc: string | null = null;
+  private lastGameProc: string | null = null;
+  private lastFocusEndAt = 0;
+  private lastGameEndAt = 0;
+  private lastReturnAt = 0;
+  private lateNightStartAt: number | null = null;
+  private lastLateNightDate: string | null = null;
+
+  reset(): void {
+    this.currentScene = null;
+    this.sceneEnteredAt = 0;
+    this.pendingExit = null;
+    this.lastFocusProc = null;
+    this.lastGameProc = null;
+    this.lateNightStartAt = null;
+  }
+
+  observe(sample: {
+    nowMs: number;
+    scene: ActivityScene;
+    idleMs: number | null;
+    processName: string | null;
+    title: string | null;
+    policy: DesktopContextConfig;
+  }): DesktopTransitionEvent[] {
+    const { nowMs, scene, idleMs, policy } = sample;
+    if (!policy.enabled || policy.privacyMode) {
+      this.reset();
+      return [];
+    }
+
+    const proc = sample.processName?.trim() || null;
+    const title = sample.title?.trim() || null;
+    const out: DesktopTransitionEvent[] = [];
+
+    if (this.currentScene === null) {
+      this.currentScene = scene;
+      this.sceneEnteredAt = nowMs;
+      if (scene === 'deep_work') this.lastFocusProc = proc;
+      if (scene === 'entertainment_game') this.lastGameProc = proc;
+      return out;
+    }
+
+    if (scene === this.currentScene) {
+      this.pendingExit = null;
+      if (scene === 'deep_work' && proc) this.lastFocusProc = proc;
+      if (scene === 'entertainment_game' && proc) this.lastGameProc = proc;
+    } else {
+      const fromScene = this.currentScene;
+      const fromDurationMs = Math.max(0, nowMs - this.sceneEnteredAt);
+
+      // Returning from away triggers immediately once user activity resumes
+      if (fromScene === 'away' && scene !== 'away' && (idleMs === null || idleMs < 15_000)) {
+        const minAwayMs = Math.max(5, policy.afkMinutes) * 60_000;
+        if (fromDurationMs >= minAwayMs && nowMs - this.lastReturnAt >= TRANSITION_COOLDOWN_MS) {
+          this.lastReturnAt = nowMs;
+          const mins = Math.max(1, Math.round(fromDurationMs / 60_000));
+          out.push({
+            kind: 'returned_from_away',
+            at: nowMs,
+            summary: `用户离席约 ${mins} 分钟后刚刚回到电脑前`,
+            durationMinutes: mins,
+            fromScene,
+            toScene: scene,
+            processName: proc,
+            title,
+          });
+        }
+        this.currentScene = scene;
+        this.sceneEnteredAt = nowMs;
+        this.pendingExit = null;
+      } else if (!this.pendingExit || this.pendingExit.toScene !== scene || this.pendingExit.fromScene !== fromScene) {
+        this.pendingExit = { fromScene, fromDurationMs, toScene: scene, sinceMs: nowMs, processName: proc, title };
+      } else if (nowMs - this.pendingExit.sinceMs >= LEAVE_CONFIRM_MS) {
+        const { fromDurationMs: confirmedDur } = this.pendingExit;
+        this.pendingExit = null;
+        this.currentScene = scene;
+        this.sceneEnteredAt = nowMs;
+
+        if (fromScene === 'deep_work' && scene === 'casual' && confirmedDur >= LONG_FOCUS_MIN_MS && nowMs - this.lastFocusEndAt >= TRANSITION_COOLDOWN_MS) {
+          this.lastFocusEndAt = nowMs;
+          const mins = Math.round(confirmedDur / 60_000);
+          const label = this.lastFocusProc ? `（${this.lastFocusProc.replace(/\.exe$/i, '')}）` : '';
+          out.push({
+            kind: 'long_focus_ended',
+            at: nowMs,
+            summary: `用户刚刚结束了持续约 ${mins} 分钟的专注工作${label}，切换到日常状态`,
+            durationMinutes: mins,
+            fromScene,
+            toScene: scene,
+            processName: proc,
+            title,
+          });
+        } else if (
+          fromScene === 'entertainment_game'
+          && (scene === 'casual' || scene === 'deep_work')
+          && confirmedDur >= GAME_SESSION_MIN_MS
+          && nowMs - this.lastGameEndAt >= TRANSITION_COOLDOWN_MS
+        ) {
+          this.lastGameEndAt = nowMs;
+          const mins = Math.round(confirmedDur / 60_000);
+          const label = this.lastGameProc ? `（${this.lastGameProc.replace(/\.exe$/i, '')}）` : '';
+          out.push({
+            kind: 'game_session_ended',
+            at: nowMs,
+            summary: `用户刚刚结束了持续约 ${mins} 分钟的游戏/娱乐${label}`,
+            durationMinutes: mins,
+            fromScene,
+            toScene: scene,
+            processName: proc,
+            title,
+          });
+        }
+      }
+    }
+
+    // Late-night continuous activity check (00:00–04:59, >= 20 min active, once per night)
+    const hour = new Date(nowMs).getHours();
+    const todayKey = localDateKey(nowMs);
+    if (hour >= 0 && hour < 5 && scene !== 'away') {
+      if (this.lateNightStartAt === null) {
+        this.lateNightStartAt = nowMs;
+      } else if (nowMs - this.lateNightStartAt >= LATE_NIGHT_ACTIVE_MS && this.lastLateNightDate !== todayKey) {
+        this.lastLateNightDate = todayKey;
+        const mins = Math.round((nowMs - this.lateNightStartAt) / 60_000);
+        out.push({
+          kind: 'late_night_active',
+          at: nowMs,
+          summary: `现在是深夜 ${hour} 点多，用户已连续活跃约 ${mins} 分钟`,
+          durationMinutes: mins,
+          fromScene: scene,
+          toScene: scene,
+          processName: proc,
+          title,
+        });
+      }
+    } else {
+      this.lateNightStartAt = null;
+    }
+
+    return out;
+  }
+}

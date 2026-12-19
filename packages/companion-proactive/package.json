@@ -12,6 +12,7 @@
     ".": "./src/index.ts"
   },
   "dependencies": {
+    "companion-context": "workspace:*",
     "companion-expression": "workspace:*",
     "companion-memory": "workspace:*",
     "companion-runtime": "workspace:*"

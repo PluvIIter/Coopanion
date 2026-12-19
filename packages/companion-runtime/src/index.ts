@@ -54,3 +54,5 @@ export {
 } from './queue.ts';
 
 export { CompanionEnvStore } from './env-store.ts';
+
+export { FlushRegistry } from './flush-registry.ts';

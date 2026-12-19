@@ -66,6 +66,7 @@ const WORKSPACE = [
   'cortico-world-web-search',
   'cortico-provider-coo',
   'companion-runtime',
+  'companion-context',
   'companion-memory',
   'companion-expression',
   'companion-proactive',

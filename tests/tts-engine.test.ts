@@ -520,28 +520,28 @@ describe('Phase 2D: Streaming TTS Engine', () => {
     const persona = new TestPersona({ memoryDir: join(dir, 'ws'), model: 'test', language: 'zh' } as ConstructorParameters<typeof PersonaCls>[0]);
     const validatedTexts: string[] = [];
     let blockKeyword = '';
-    persona.setProactiveBridge(() => ({
+    persona.registerHook({
       id: 'proactive',
-      isRunning: true,
-      handleDelivery: async () => {},
-      isPureProactiveBatch: () => false,
-      validateProactiveSpeech: (text) => {
+      priority: 30,
+      validateSpeech: (text) => {
         validatedTexts.push(text);
         return blockKeyword && text.includes(blockKeyword) ? '[blocked] directive hit' : null;
       },
-      onAssistantSpeechDelivered: () => {},
-      onBatchOrTurnEnded: () => {},
-    }));
-    persona.setBrainBridge(() => ({
+    });
+    persona.registerHook({
       id: 'companion-brain',
-      isRunning: true,
-      handleDelivery: async () => {},
-      onAssistantSpeechDelivered: (text) => { recordedForBrain.push(text); },
-      onBatchOrTurnEnded: () => {},
-    }));
-    persona.setSpeechHooks({
-      onSpoken: (text) => { spokenForTts.push(text); },
+      priority: 40,
+      onAfterSpeak: (ctx) => {
+        if (ctx.displayText.trim()) recordedForBrain.push(ctx.displayText);
+      },
+    });
+    persona.registerHook({
+      id: 'tts-speech',
+      priority: 10,
       crossLanguageSpeech: () => engine.getCrossLanguageSpeech(),
+      onAfterSpeak: (ctx) => {
+        if (ctx.hasDisplayText && ctx.speechText.trim()) spokenForTts.push(ctx.speechText);
+      },
     });
 
     const ioToolsOf = () => persona.exposedIoTools();

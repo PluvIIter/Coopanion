@@ -24,7 +24,6 @@ import {
   type ProactiveReasonCode,
 } from 'companion-proactive';
 import type { AuxiliaryModelClient } from 'companion-runtime';
-import type { ProactiveBridge } from '../persona.ts';
 
 export const PROACTIVE_WORLD_ID = 'proactive';
 export const PROACTIVE_EVENT_TYPE = 'proactive.outreach';
@@ -64,7 +63,7 @@ export interface ProactiveWorldAssembly {
   onActiveChange?: (world: ProactiveWorld | null) => void;
 }
 
-export class ProactiveWorld implements World, ProactiveBridge {
+export class ProactiveWorld implements World {
   readonly id = PROACTIVE_WORLD_ID;
   readonly proactive: ProactiveEngine;
 

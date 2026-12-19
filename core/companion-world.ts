@@ -23,7 +23,6 @@ import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSect
 import { BackgroundQueue, type AuxiliaryModelClient } from 'companion-runtime';
 import { ExpressionGuard, type ExpressionConfig } from 'companion-expression';
 import { MemoryEngine, type PinnedCategory, type PinnedLifetimeDays, type WorkshopAction } from 'companion-memory';
-import type { CompanionBrainBridge } from './persona.ts';
 
 export const COMPANION_BRAIN_ID = 'companion-brain';
 
@@ -129,7 +128,7 @@ export function extractUserEventText(raw: string): string {
   return '';
 }
 
-export class CompanionBrainWorld implements World, CompanionBrainBridge {
+export class CompanionBrainWorld implements World {
   readonly id = COMPANION_BRAIN_ID;
   readonly memory: MemoryEngine;
   readonly expression: ExpressionGuard;

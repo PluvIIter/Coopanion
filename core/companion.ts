@@ -87,6 +87,7 @@ import {
   atomicWriteFile,
   AuxiliaryModelClient,
   CompanionEnvStore,
+  FlushRegistry,
   TierSettingsStore,
   type ChatTierDraftOverride,
   type EmbeddingTierDraftOverride,
@@ -738,22 +739,20 @@ export async function main(): Promise<void> {
     isVisible: () => (core ? core.isWorldVisible(TTS_WORLD_ID) : true),
     onConfigChange: () => (pet as DesktopPetWorld | null)?.refresh(),
   });
+  const flushRegistry = new FlushRegistry();
+  flushRegistry.register('tiers', () => tierStore.flush());
+  flushRegistry.register('screen-vision', () => screenVision.flush());
+  flushRegistry.register('env', () => envStore.flush());
+  flushRegistry.register('companion-brain', () => brain?.memory.store.flush());
+  flushRegistry.register('expression', () => brain?.expression.flush());
+  flushRegistry.register('proactive', () => proactiveWorld?.proactive.flush());
+  flushRegistry.register('workspace-git', () => coo?.flushCommits(3_000));
   const webdavEngine = new WebdavSyncEngine({
     homeDir: home,
     deployDir,
     envStore,
     appVersion: APP_VERSION,
-    beforeBackup: async () => {
-      await Promise.all([
-        tierStore.flush(),
-        screenVision.flush(),
-        envStore.flush(),
-        brain?.memory.store.flush() ?? Promise.resolve(),
-        brain?.expression.flush() ?? Promise.resolve(),
-        proactiveWorld?.proactive.flush() ?? Promise.resolve(),
-        coo?.flushCommits(3_000) ?? Promise.resolve(),
-      ]);
-    },
+    beforeBackup: () => flushRegistry.flushAll(),
     requestRestart: () => requestRestartFn?.() ?? false,
   });
   const WEBDAV_SYNC = webdavSyncWorldDefinition({
@@ -819,93 +818,131 @@ export async function main(): Promise<void> {
         tickDelayMs: () => (cfg.tick.intervalMinutes === null ? null : cfg.tick.intervalMinutes * 60_000),
       });
       persona.snapshot(APP_VERSION);
-      persona.setBrainBridge(
-        () => brain,
-        () => (core ? core.isWorldVisible(COMPANION_BRAIN_ID) : true),
-      );
-      persona.setProactiveBridge(
-        () => proactiveWorld,
-        () => (core ? core.isWorldVisible(PROACTIVE_WORLD_ID) : true),
-      );
-      persona.setSpeechHooks({
-        beginSay: () => {
+      persona.registerHook({
+        id: 'tts-speech',
+        priority: 10,
+        crossLanguageSpeech: () => (!core || core.isWorldVisible(TTS_WORLD_ID) ? ttsEngine.getCrossLanguageSpeech() : null),
+        onDelivery: (events) => {
+          const interacted = events.some((ev) =>
+            ev.type === 'desktop-pet.touch'
+            || ev.type === 'desktop-pet.message'
+            || ev.type === 'desktop-pet.speech'
+            || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true),
+          );
+          if (interacted) {
+            for (const slot of activeSaySlots) slot.cue = null;
+            orphanSayCues.length = 0;
+            ttsEngine.interrupt();
+          }
+        },
+        onBeforeSpeak: (ctx) => {
+          if (ctx.tool !== 'pet_say') return undefined;
           const slot: SaySlot = { cue: null };
           if (activeSaySlots.length >= 16) activeSaySlots.shift();
           activeSaySlots.push(slot);
           return slot;
         },
-        onSpoken: (script, meta) => {
-          const slot = meta?.tool === 'pet_say' ? takeSaySlot(meta.sayToken) : null;
-          const cue = slot?.cue ?? (meta?.tool === 'pet_say' ? orphanSayCues.shift() : undefined);
-          ttsEngine.speak(script, { append: true, ...(cue ? { cue } : {}) });
+        onAfterSpeak: (ctx) => {
+          if (!ctx.hasDisplayText || !ctx.speechText.trim()) return;
+          const slot = ctx.tool === 'pet_say' ? takeSaySlot(ctx.tokens.get('tts-speech')) : null;
+          const cue = slot?.cue ?? (ctx.tool === 'pet_say' ? orphanSayCues.shift() : undefined);
+          ttsEngine.speak(ctx.speechText, { append: true, ...(cue ? { cue } : {}) });
         },
-        onSayUnspoken: (sayToken) => {
-          const slot = takeSaySlot(sayToken);
+        onSpeakFinally: (ctx, dispatchedSpoken) => {
+          if (ctx.tool !== 'pet_say' || dispatchedSpoken) return;
+          const slot = takeSaySlot(ctx.tokens.get('tts-speech'));
           if (slot?.cue) {
             (pet as DesktopPetWorld | null)?.sendExternalTtsCue({ sayId: slot.cue.sayId, beatIndex: 0, phase: 'fallback' });
           }
         },
-        onUserInteracted: () => {
-          for (const slot of activeSaySlots) slot.cue = null;
-          orphanSayCues.length = 0;
-          ttsEngine.interrupt();
-        },
-        crossLanguageSpeech: () => (!core || core.isWorldVisible(TTS_WORLD_ID) ? ttsEngine.getCrossLanguageSpeech() : null),
       });
       // Desktop behavior delivery hook: injects pure-text foreground context (independent of screen-vision)
       // and opt-in touch screenshot (only when `world:screen-vision` is active with screenshot enabled).
-      persona.setVisionDeliveryHook(async (events, inject) => {
-        if (events.length === 0 || isGlobalPrivacy()) return;
-        let sawTouch = false;
-        let sawUserInput = false;
-        for (const ev of events) {
-          if (ev.type === 'desktop-pet.touch') sawTouch = true;
-          else if (ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true)) sawUserInput = true;
-        }
-        if (!sawTouch && !sawUserInput) return;
-
-        if (isForegroundContextOn()) {
-          const winInfo = process.platform !== 'win32' && desktopSensors.readForegroundWindowFresh
-            ? await desktopSensors.readForegroundWindowFresh(true)
-            : desktopSensors.readForegroundWindow(true);
-          if (isGlobalPrivacy()) return;
-          let target = winInfo;
-          if (!target.processName && !target.title) {
-            const visible = desktopSensors.readVisibleWindows?.(true) ?? [];
-            const top = visible.find((w) => w.processName || w.title);
-            if (top) target = top;
+      persona.registerHook({
+        id: 'desktop-vision-delivery',
+        priority: 20,
+        onDelivery: async (events, inject) => {
+          if (events.length === 0 || isGlobalPrivacy()) return;
+          let sawTouch = false;
+          let sawUserInput = false;
+          for (const ev of events) {
+            if (ev.type === 'desktop-pet.touch') sawTouch = true;
+            else if (ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true)) sawUserInput = true;
           }
-          const sensitivePatterns = screenVision.getConfig().sensitivePatterns;
-          if (!isSensitiveWindow({ title: target.title, processName: target.processName }, sensitivePatterns)) {
-            const input: InputActivitySnapshot = desktopSensors.readInputActivity(30);
-            const focusLock = focusBus.getActiveLock();
-            const classified = classifyScene({
-              windowInfo: target,
-              input,
-              focusLock,
-              rules: proactiveWorld?.proactive.getConfig().sceneRules ?? [],
-              privacyMode: false,
-              afkDeferEnabled: false,
-              afkMinutes: 0,
-            });
-            const lockSuffix = focusLock?.locked ? (focusLock.label ? ` · ${focusLock.label}` : ' · 专注中') : '';
-            if (target.processName || target.title) {
-              const sceneText = classified.scene === 'entertainment_game' ? '游戏/娱乐' : classified.scene === 'deep_work' ? '工作/专注' : '日常';
-              const appLabel = [target.title, target.processName ? `(${target.processName})` : ''].filter(Boolean).join(' ');
-              inject(`[当前前台] ${appLabel} · 场景：${sceneText}${input.gamepadActive ? ' · 手柄活跃' : ''}${lockSuffix}`, 'foreground_context');
-            } else if (focusLock?.locked || input.gamepadActive) {
-              const parts: string[] = [];
-              if (input.gamepadActive) parts.push('手柄活跃');
-              if (focusLock?.locked) parts.push(focusLock.label || '专注中');
-              inject(`[当前环境] ${parts.join(' · ')}`, 'foreground_context');
+          if (!sawTouch && !sawUserInput) return;
+
+          if (isForegroundContextOn()) {
+            const winInfo = process.platform !== 'win32' && desktopSensors.readForegroundWindowFresh
+              ? await desktopSensors.readForegroundWindowFresh(true)
+              : desktopSensors.readForegroundWindow(true);
+            if (isGlobalPrivacy()) return;
+            let target = winInfo;
+            if (!target.processName && !target.title) {
+              const visible = desktopSensors.readVisibleWindows?.(true) ?? [];
+              const top = visible.find((w) => w.processName || w.title);
+              if (top) target = top;
+            }
+            const sensitivePatterns = screenVision.getConfig().sensitivePatterns;
+            if (!isSensitiveWindow({ title: target.title, processName: target.processName }, sensitivePatterns)) {
+              const input: InputActivitySnapshot = desktopSensors.readInputActivity(30);
+              const focusLock = focusBus.getActiveLock();
+              const classified = classifyScene({
+                windowInfo: target,
+                input,
+                focusLock,
+                rules: proactiveWorld?.proactive.getConfig().sceneRules ?? [],
+                privacyMode: false,
+                afkDeferEnabled: false,
+                afkMinutes: 0,
+              });
+              const lockSuffix = focusLock?.locked ? (focusLock.label ? ` · ${focusLock.label}` : ' · 专注中') : '';
+              if (target.processName || target.title) {
+                const sceneText = classified.scene === 'entertainment_game' ? '游戏/娱乐' : classified.scene === 'deep_work' ? '工作/专注' : '日常';
+                const appLabel = [target.title, target.processName ? `(${target.processName})` : ''].filter(Boolean).join(' ');
+                inject(`[当前前台] ${appLabel} · 场景：${sceneText}${input.gamepadActive ? ' · 手柄活跃' : ''}${lockSuffix}`, 'foreground_context');
+              } else if (focusLock?.locked || input.gamepadActive) {
+                const parts: string[] = [];
+                if (input.gamepadActive) parts.push('手柄活跃');
+                if (focusLock?.locked) parts.push(focusLock.label || '专注中');
+                inject(`[当前环境] ${parts.join(' · ')}`, 'foreground_context');
+              }
             }
           }
-        }
 
-        if (sawTouch && !sawUserInput && isTouchAttachVisualOn() && visionWorld && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID))) {
-          const shot = await visionWorld.captureDirectScreenshot('[当前屏幕画面] 已附带互动时的当前屏幕截图');
-          if (shot) inject(shot.text, 'touch_visual', shot.blobs);
-        }
+          if (sawTouch && !sawUserInput && isTouchAttachVisualOn() && visionWorld && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID))) {
+            const shot = await visionWorld.captureDirectScreenshot('[当前屏幕画面] 已附带互动时的当前屏幕截图');
+            if (shot) inject(shot.text, 'touch_visual', shot.blobs);
+          }
+        },
+      });
+      persona.registerHook({
+        id: PROACTIVE_WORLD_ID,
+        priority: 30,
+        isActive: () => Boolean(proactiveWorld?.isRunning && (!core || core.isWorldVisible(PROACTIVE_WORLD_ID))),
+        onDelivery: (events, inject) => proactiveWorld?.handleDelivery(events, inject),
+        validateSpeech: (text) => proactiveWorld?.validateProactiveSpeech(text) ?? null,
+        onAfterSpeak: (ctx) => {
+          if (ctx.displayText.trim()) proactiveWorld?.onAssistantSpeechDelivered(ctx.displayText);
+        },
+        onBatchOrTurnEnd: () => proactiveWorld?.onBatchOrTurnEnded(),
+      });
+      persona.registerHook({
+        id: COMPANION_BRAIN_ID,
+        priority: 40,
+        isActive: () => Boolean(brain?.isRunning && (!core || core.isWorldVisible(COMPANION_BRAIN_ID))),
+        onDelivery: (events, inject) => brain?.handleDelivery(events, inject),
+        onAfterSpeak: (ctx) => {
+          if (!ctx.displayText.trim()) return;
+          const isPureProactive = proactiveWorld?.isRunning && (!core || core.isWorldVisible(PROACTIVE_WORLD_ID))
+            ? proactiveWorld.isPureProactiveBatch()
+            : false;
+          brain?.onAssistantSpeechDelivered(ctx.displayText, ctx.tool, { engaged: !isPureProactive });
+        },
+        onBatchOrTurnEnd: (complete) => {
+          if (brain?.isRunning && (!core || core.isWorldVisible(COMPANION_BRAIN_ID))) {
+            brain.onBatchOrTurnEnded(complete);
+          }
+        },
       });
       coo = persona;
       const primaryLlm: ResponseClient = {

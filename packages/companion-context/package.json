@@ -1,0 +1,17 @@
+{
+  "name": "companion-context",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Unified desktop context hub: privacy policy SSOT, scene classification, FocusSignalBus, debounced activity timeline, habit digest, transitions, and autonomous watch subscriptions",
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "companion-runtime": "workspace:*"
+  }
+}

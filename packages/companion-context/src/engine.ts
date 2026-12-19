@@ -1,0 +1,335 @@
+/**
+ * Unified desktop context engine (`companion-context`).
+ *
+ * Single owner of desktop polling/diffing, privacy gate, scene assessment,
+ * FocusSignalBus, debounced activity timeline, high-signal transitions,
+ * and LLM autonomous event watches.
+ */
+import { parseBrowserTitle } from './browser.ts';
+import { DesktopContextPolicyStore, isSensitiveWindow } from './policy.ts';
+import { classifyScene, FocusSignalBus } from './scene.ts';
+import { ActivityTimeline } from './timeline.ts';
+import { TransitionDetector } from './transitions.ts';
+import type {
+  ActivityScene,
+  DesktopContextConfig,
+  DesktopContextSnapshot,
+  DesktopSensorEvent,
+  DesktopSensorProvider,
+  DesktopTransitionEvent,
+  DesktopWatchTrigger,
+  ForegroundWindowInfo,
+  InputActivitySnapshot,
+} from './types.ts';
+import { WatchManager } from './watch.ts';
+
+const TICK_MS = 500;
+const VISIBLE_DIFF_EVERY_TICKS = 5;
+
+export interface DesktopContextEngineOptions {
+  dir: string;
+  sensors: DesktopSensorProvider;
+  focusBus?: FocusSignalBus;
+  legacySeed?: Partial<DesktopContextConfig>;
+  now?: () => number;
+}
+
+export class DesktopContextEngine {
+  readonly policy: DesktopContextPolicyStore;
+  readonly focusBus: FocusSignalBus;
+  readonly timeline: ActivityTimeline;
+  readonly transitions: TransitionDetector;
+  readonly watches: WatchManager;
+
+  private readonly sensors: DesktopSensorProvider;
+  private readonly now: () => number;
+  private readonly watchListeners = new Set<(trigger: DesktopWatchTrigger) => void>();
+  private readonly transitionListeners = new Set<(ev: DesktopTransitionEvent) => void>();
+  private readonly sensorListeners = new Set<(ev: DesktopSensorEvent) => void>();
+
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private tickCount = 0;
+  private prevFgKey = '';
+  private prevProc: string | null = null;
+  private prevTitle: string | null = null;
+  private prevFullscreen = false;
+  private prevScene: ActivityScene | null = null;
+  private prevIdleMs: number | null = null;
+  private prevVisibleApps = new Map<string, { processName: string; title: string | null }>();
+  private hasVisibleBaseline = false;
+
+  private lastWindowInfo: ForegroundWindowInfo = {
+    title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none',
+  };
+  private lastInput: InputActivitySnapshot = {
+    idleMs: null, keyboardMouseIdleMs: null, gamepadIdleMs: null, gamepadActive: false, intensity: 'idle', activeTicksInWindow: 0, windowSec: 30,
+  };
+
+  constructor(opts: DesktopContextEngineOptions) {
+    this.policy = new DesktopContextPolicyStore(opts.dir, opts.legacySeed);
+    this.focusBus = opts.focusBus ?? new FocusSignalBus();
+    this.timeline = new ActivityTimeline(opts.dir);
+    this.transitions = new TransitionDetector();
+    this.watches = new WatchManager(opts.dir);
+    this.sensors = opts.sensors;
+    this.now = opts.now ?? Date.now;
+  }
+
+  onWatchTriggered(listener: (trigger: DesktopWatchTrigger) => void): () => void {
+    this.watchListeners.add(listener);
+    return () => { this.watchListeners.delete(listener); };
+  }
+
+  onTransition(listener: (ev: DesktopTransitionEvent) => void): () => void {
+    this.transitionListeners.add(listener);
+    return () => { this.transitionListeners.delete(listener); };
+  }
+
+  onSensorEvent(listener: (ev: DesktopSensorEvent) => void): () => void {
+    this.sensorListeners.add(listener);
+    return () => { this.sensorListeners.delete(listener); };
+  }
+
+  start(): void {
+    if (this.timer) return;
+    this.sensors.start();
+    this.tick();
+    this.timer = setInterval(() => this.tick(), TICK_MS);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.hasVisibleBaseline = false;
+    this.prevVisibleApps.clear();
+  }
+
+  /** Runs one deterministic observation tick (also callable directly in unit tests). */
+  tick(nowMs = this.now()): void {
+    this.tickCount += 1;
+    const cfg = this.policy.getConfig();
+    if (!cfg.enabled) return;
+
+    const includeTitle = !cfg.privacyMode;
+    const rawWin = this.sensors.readForegroundWindow(includeTitle);
+    const input = this.sensors.readInputActivity(30);
+    const sensitive = includeTitle && isSensitiveWindow(rawWin, cfg.sensitivePatterns) !== null;
+    const windowInfo: ForegroundWindowInfo = sensitive || !includeTitle
+      ? { title: null, processName: null, processPath: null, fullscreen: rawWin.fullscreen, fullscreenKind: rawWin.fullscreenKind }
+      : rawWin;
+
+    this.lastWindowInfo = windowInfo;
+    this.lastInput = input;
+
+    const sceneInfo = classifyScene({
+      windowInfo,
+      input,
+      afkDeferEnabled: cfg.afkDeferEnabled,
+      afkMinutes: cfg.afkMinutes,
+      privacyMode: cfg.privacyMode || sensitive,
+      rules: cfg.sceneRules,
+      focusLock: this.focusBus.getActiveLock(nowMs),
+      nowMs,
+    });
+
+    const events: DesktopSensorEvent[] = [];
+    if (includeTitle && !sensitive && cfg.trackWindows) {
+      const fgKey = `${(windowInfo.processName ?? '').toLowerCase()}||${windowInfo.title ?? ''}`;
+      if (this.prevFgKey && fgKey !== this.prevFgKey) {
+        if ((windowInfo.processName ?? '').toLowerCase() !== (this.prevProc ?? '').toLowerCase()) {
+          events.push({
+            kind: 'window_switched',
+            ts: nowMs,
+            processName: windowInfo.processName,
+            title: windowInfo.title,
+            prevProcessName: this.prevProc,
+            prevTitle: this.prevTitle,
+          });
+        } else if (windowInfo.title !== this.prevTitle) {
+          events.push({
+            kind: 'title_changed',
+            ts: nowMs,
+            processName: windowInfo.processName,
+            title: windowInfo.title,
+            prevProcessName: this.prevProc,
+            prevTitle: this.prevTitle,
+          });
+        }
+      }
+      if (windowInfo.fullscreen !== this.prevFullscreen) {
+        events.push({
+          kind: 'fullscreen_changed',
+          ts: nowMs,
+          processName: windowInfo.processName,
+          title: windowInfo.title,
+          fullscreen: windowInfo.fullscreen,
+        });
+      }
+      this.prevFgKey = fgKey;
+      this.prevProc = windowInfo.processName;
+      this.prevTitle = windowInfo.title;
+      this.prevFullscreen = windowInfo.fullscreen;
+
+      if (this.tickCount === 1 || this.tickCount % VISIBLE_DIFF_EVERY_TICKS === 0) {
+        const visible = this.sensors.readVisibleWindows?.(true);
+        if (Array.isArray(visible)) {
+          const nextApps = new Map<string, { processName: string; title: string | null }>();
+          for (const w of visible) {
+            if (!w.processName || isSensitiveWindow(w, cfg.sensitivePatterns)) continue;
+            const k = w.processName.toLowerCase();
+            if (!nextApps.has(k)) nextApps.set(k, { processName: w.processName, title: w.title });
+          }
+          if (this.hasVisibleBaseline) {
+            for (const [k, info] of nextApps) {
+              if (!this.prevVisibleApps.has(k)) {
+                events.push({ kind: 'app_opened', ts: nowMs, processName: info.processName, title: info.title });
+              }
+            }
+            for (const [k, info] of this.prevVisibleApps) {
+              if (!nextApps.has(k)) {
+                events.push({ kind: 'app_closed', ts: nowMs, processName: info.processName, title: info.title });
+              }
+            }
+          }
+          this.prevVisibleApps = nextApps;
+          this.hasVisibleBaseline = true;
+        }
+      }
+    } else if (cfg.privacyMode || sensitive) {
+      this.prevFgKey = '';
+      this.prevProc = null;
+      this.prevTitle = null;
+    }
+
+    for (const ev of events) {
+      for (const fn of this.sensorListeners) {
+        try { fn(ev); } catch { /* isolate listener error */ }
+      }
+    }
+
+    this.timeline.observe({
+      nowMs,
+      windowInfo,
+      scene: sceneInfo.scene,
+      intensity: input.intensity,
+      policy: cfg,
+    });
+
+    const transitionEvents = this.transitions.observe({
+      nowMs,
+      scene: sceneInfo.scene,
+      idleMs: input.idleMs,
+      processName: windowInfo.processName,
+      title: windowInfo.title,
+      policy: cfg,
+    });
+    for (const tr of transitionEvents) {
+      for (const fn of this.transitionListeners) {
+        try { fn(tr); } catch { /* isolate listener error */ }
+      }
+    }
+
+    const triggers = this.watches.evaluate({
+      nowMs,
+      windowInfo,
+      scene: sceneInfo.scene,
+      prevScene: this.prevScene,
+      idleMs: input.idleMs,
+      prevIdleMs: this.prevIdleMs,
+      sensorEvents: events,
+      policy: cfg,
+    });
+    for (const trig of triggers) {
+      for (const fn of this.watchListeners) {
+        try { fn(trig); } catch { /* isolate listener error */ }
+      }
+    }
+
+    this.prevScene = sceneInfo.scene;
+    this.prevIdleMs = input.idleMs;
+  }
+
+  /** Builds a concise factual foreground + recent-timeline hint for piggyback delivery injection. */
+  formatDeliveryContext(nowMs = this.now()): string | null {
+    const cfg = this.policy.getConfig();
+    if (!cfg.enabled || cfg.privacyMode || !cfg.foregroundInjection) return null;
+
+    const snap = this.getSnapshot(nowMs);
+    const parts: string[] = [];
+    const focusLock = this.focusBus.getActiveLock(nowMs);
+    const lockSuffix = focusLock?.locked ? (focusLock.label ? ` · ${focusLock.label}` : ' · 专注中') : '';
+    const sceneText = snap.scene.scene === 'entertainment_game'
+      ? '游戏/娱乐'
+      : snap.scene.scene === 'deep_work'
+        ? '工作/专注'
+        : snap.scene.scene === 'away'
+          ? '离席'
+          : '日常';
+
+    if (snap.scene.processName || snap.scene.title) {
+      const label = snap.browser.isBrowser && snap.browser.pageTitle && cfg.trackBrowserTitles
+        ? `${snap.browser.browserName} · 网页「${snap.browser.pageTitle.slice(0, 60)}」`
+        : [snap.scene.title, snap.scene.processName ? `(${snap.scene.processName})` : ''].filter(Boolean).join(' ');
+      parts.push(`[当前前台] ${label} · 场景：${sceneText}${snap.input.gamepadActive ? ' · 手柄活跃' : ''}${lockSuffix}`);
+    } else if (focusLock?.locked || snap.input.gamepadActive) {
+      const envBits: string[] = [];
+      if (snap.input.gamepadActive) envBits.push('手柄活跃');
+      if (focusLock?.locked) envBits.push(focusLock.label || '专注中');
+      parts.push(`[当前环境] ${envBits.join(' · ')}`);
+    }
+
+    if (cfg.trackWindows && snap.timelineText) {
+      parts.push(`[近期桌面轨迹（最近${cfg.timelineWindowMinutes}分钟）]\n${snap.timelineText}`);
+    }
+
+    return parts.length > 0 ? parts.join('\n') : null;
+  }
+
+  getSnapshot(nowMs = this.now()): DesktopContextSnapshot {
+    const cfg = this.policy.getConfig();
+    const sensitive = cfg.privacyMode || isSensitiveWindow(this.lastWindowInfo, cfg.sensitivePatterns) !== null;
+    const windowInfo: ForegroundWindowInfo = sensitive
+      ? { title: null, processName: null, processPath: null, fullscreen: this.lastWindowInfo.fullscreen, fullscreenKind: this.lastWindowInfo.fullscreenKind }
+      : this.lastWindowInfo;
+    const scene = classifyScene({
+      windowInfo,
+      input: this.lastInput,
+      afkDeferEnabled: cfg.afkDeferEnabled,
+      afkMinutes: cfg.afkMinutes,
+      privacyMode: sensitive,
+      rules: cfg.sceneRules,
+      focusLock: this.focusBus.getActiveLock(nowMs),
+      nowMs,
+    });
+    const browser = sensitive
+      ? { isBrowser: false, browserName: null, pageTitle: null }
+      : parseBrowserTitle(windowInfo.processName, windowInfo.title);
+    const recentSessions = cfg.privacyMode ? [] : this.timeline.getRecentSessions(cfg.timelineWindowMinutes, cfg.maxTimelineEntries, nowMs);
+    const timelineText = cfg.privacyMode ? null : this.timeline.formatRecentTimeline({
+      windowMinutes: cfg.timelineWindowMinutes,
+      maxEntries: cfg.maxTimelineEntries,
+      nowMs,
+    });
+    return {
+      policy: cfg,
+      scene,
+      browser,
+      input: { ...this.lastInput },
+      recentSessions,
+      timelineText,
+      watches: this.watches.listWatches(nowMs),
+      todayStats: this.timeline.getTodayStats(nowMs),
+    };
+  }
+
+  async flush(): Promise<void> {
+    await Promise.all([
+      this.policy.flush(),
+      this.timeline.flush(),
+      this.watches.flush(),
+    ]);
+  }
+}

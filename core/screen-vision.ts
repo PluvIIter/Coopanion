@@ -14,7 +14,14 @@
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { FileWriteQueue, readFileSafe } from 'companion-runtime';
-import type { ForegroundWindowInfo } from 'companion-proactive';
+import {
+  findSensitiveWindow,
+  isSensitiveWindow,
+  sanitizeSensitivePatterns,
+  type ForegroundWindowInfo,
+} from 'companion-context';
+
+export { findSensitiveWindow, isSensitiveWindow };
 
 export interface ScreenVisionConfig {
   /** Master switch for read-only on-demand screen perception (`look_screen`). */
@@ -96,8 +103,6 @@ export interface ScreenVisionTransport {
   dispose(): void;
 }
 
-const BUILTIN_SENSITIVE_RE = /(?:1password|bitwarden|keepass|lastpass|dashlane|enpass|keychain|authenticator|two-factor|\b2fa\b|one-time password|钥匙串|密码管理|密码输入|登录验证|安全验证|身份验证|支付宝|微信支付|网银|银行|网上银行|收银台|付款|支付页面|checkout|billing|inprivate|incognito|无痕浏览|隐私窗口|私人浏览)/i;
-
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {
   const n = typeof val === 'number' ? val : Number(val);
   if (!Number.isFinite(n)) return fallback;
@@ -105,44 +110,7 @@ function clampInt(val: unknown, min: number, max: number, fallback: number): num
 }
 
 function sanitizePatterns(raw: unknown): string[] {
-  if (!Array.isArray(raw)) return [];
-  return [...new Set(
-    raw
-      .filter((x): x is string => typeof x === 'string')
-      .map((s) => s.trim().slice(0, 60))
-      .filter(Boolean),
-  )].slice(0, 40);
-}
-
-/** Checks whether a window matches built-in or user-defined sensitive privacy patterns. */
-export function isSensitiveWindow(info: Pick<ForegroundWindowInfo, 'title' | 'processName'>, extraPatterns: readonly string[] = []): string | null {
-  const hay = `${info.processName ?? ''} ${info.title ?? ''}`.trim();
-  if (!hay) return null;
-  const hit = BUILTIN_SENSITIVE_RE.exec(hay);
-  if (hit) return hit[0];
-  const lower = hay.toLowerCase();
-  for (const pat of extraPatterns) {
-    const needle = pat.trim().toLowerCase();
-    if (needle && lower.includes(needle)) return pat;
-  }
-  return null;
-}
-
-/** Checks the foreground window plus any visible top-level windows (behind pet/settings or on other monitors) for sensitive patterns. */
-export function findSensitiveWindow(
-  primary: Pick<ForegroundWindowInfo, 'title' | 'processName'>,
-  extraPatterns: readonly string[] = [],
-  visibleWindows?: readonly Pick<ForegroundWindowInfo, 'title' | 'processName'>[],
-): string | null {
-  const hit = isSensitiveWindow(primary, extraPatterns);
-  if (hit) return hit;
-  if (visibleWindows) {
-    for (const win of visibleWindows) {
-      const visHit = isSensitiveWindow(win, extraPatterns);
-      if (visHit) return visHit;
-    }
-  }
-  return null;
+  return sanitizeSensitivePatterns(raw);
 }
 
 /** Electron parent-process IPC transport for screenshots & rolling video capture. */

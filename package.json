@@ -28,6 +28,7 @@
     "typecheck:worlds": "tsc -p tsconfig.worlds.json"
   },
   "dependencies": {
+    "companion-context": "workspace:*",
     "companion-expression": "workspace:*",
     "companion-memory": "workspace:*",
     "companion-proactive": "workspace:*",

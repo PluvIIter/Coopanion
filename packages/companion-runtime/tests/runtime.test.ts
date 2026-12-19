@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -10,6 +10,7 @@ import {
   estimateTokens,
   extractJson,
   FileWriteQueue,
+  FlushRegistry,
   l2Normalize,
   stripThinkingBlocks,
   TierSettingsStore,
@@ -447,6 +448,31 @@ describe('BackgroundQueue', () => {
       await expect(q.flushStrictSince(markC)).resolves.toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('FlushRegistry runs flushers concurrently, isolates errors, respects unregister, and bounds timeouts', async () => {
+    const registry = new FlushRegistry();
+    const called: string[] = [];
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const offA = registry.register('a', () => { called.push('a'); });
+      registry.register('b', async () => { called.push('b'); throw new Error('boom'); });
+      expect(registry.size()).toBe(2);
+      offA();
+      offA();
+      expect(registry.size()).toBe(1);
+
+      await registry.flushAll(2_000);
+      expect(called).toEqual(['b']);
+      expect(warnSpy).toHaveBeenCalled();
+
+      registry.register('stuck', () => new Promise<void>(() => {}));
+      const start = Date.now();
+      await registry.flushAll(60);
+      expect(Date.now() - start).toBeLessThan(1_000);
+    } finally {
+      warnSpy.mockRestore();
     }
   });
 });

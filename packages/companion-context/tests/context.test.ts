@@ -1,0 +1,375 @@
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  ActivityTimeline,
+  defaultDesktopContextConfig,
+  DesktopContextEngine,
+  DesktopContextPolicyStore,
+  findSensitiveWindow,
+  isSensitiveWindow,
+  parseBrowserTitle,
+  TransitionDetector,
+  WatchManager,
+  type DesktopSensorEvent,
+  type DesktopSensorProvider,
+  type DesktopTransitionEvent,
+  type DesktopWatchTrigger,
+  type ForegroundWindowInfo,
+  type InputActivitySnapshot,
+} from '../src/index.ts';
+
+function makeWin(patch: Partial<ForegroundWindowInfo> = {}): ForegroundWindowInfo {
+  return {
+    title: null,
+    processName: null,
+    processPath: null,
+    fullscreen: false,
+    fullscreenKind: 'none',
+    ...patch,
+  };
+}
+
+function makeInput(patch: Partial<InputActivitySnapshot> = {}): InputActivitySnapshot {
+  return {
+    idleMs: 1_000,
+    keyboardMouseIdleMs: 1_000,
+    gamepadIdleMs: null,
+    gamepadActive: false,
+    intensity: 'medium',
+    activeTicksInWindow: 10,
+    windowSec: 30,
+    ...patch,
+  };
+}
+
+describe('companion-context', () => {
+  const dirs: string[] = [];
+  const makeDir = () => {
+    const d = mkdtempSync(join(tmpdir(), 'companion-ctx-'));
+    dirs.push(d);
+    return d;
+  };
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('parses browser window titles cleanly without leaking suffix noise', () => {
+    expect(parseBrowserTitle('msedge.exe', '(3) TypeScript Handbook - 个人 - Microsoft Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: 'TypeScript Handbook',
+    });
+    expect(parseBrowserTitle('chrome.exe', 'Documentation - Google Chrome')).toEqual({
+      isBrowser: true,
+      browserName: 'Chrome',
+      pageTitle: 'Documentation',
+    });
+    expect(parseBrowserTitle('msedge.exe', 'Reading Notes 和另外 4 个页面 - Microsoft Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: 'Reading Notes',
+    });
+    expect(parseBrowserTitle('Code.exe', 'engine.ts - Coopanion')).toEqual({
+      isBrowser: false,
+      browserName: null,
+      pageTitle: null,
+    });
+  });
+
+  it('validates unified policy store, seeds legacy flags once, guards startup readError, and checks sensitivity', async () => {
+    const dir = makeDir();
+    const store = new DesktopContextPolicyStore(dir, {
+      privacyMode: true,
+      afkMinutes: 15,
+      sensitivePatterns: ['工资表', '工资表', '  '],
+    });
+    expect(store.getConfig().privacyMode).toBe(true);
+    expect(store.getConfig().afkMinutes).toBe(15);
+    expect(store.getConfig().sensitivePatterns).toEqual(['工资表']);
+
+    // Strict boolean + numeric clamping
+    await store.save({
+      privacyMode: 'yes' as unknown as boolean,
+      maxActiveWatches: 99,
+      minDwellSec: 0,
+    });
+    expect(store.getConfig().privacyMode).toBe(true);
+    expect(store.getConfig().maxActiveWatches).toBe(16);
+    expect(store.getConfig().minDwellSec).toBe(2);
+    await store.flush();
+
+    expect(isSensitiveWindow({ processName: 'msedge.exe', title: 'InPrivate 浏览' })).toBeTruthy();
+    expect(isSensitiveWindow({ processName: 'excel.exe', title: '2026年工资表.xlsx' }, ['工资表'])).toBe('工资表');
+    expect(findSensitiveWindow(
+      { processName: 'Code.exe', title: 'main.ts' },
+      ['机密'],
+      [{ processName: 'notepad.exe', title: '项目机密备忘' }],
+    )).toBe('机密');
+
+    // Startup readError prevents overwrite
+    const blockedDir = join(dir, 'blocked');
+    mkdirSync(join(blockedDir, 'context_config.json'), { recursive: true });
+    const blockedStore = new DesktopContextPolicyStore(blockedDir);
+    expect(blockedStore.isLoadBlocked()).toBe(true);
+    await expect(blockedStore.save({ privacyMode: true })).rejects.toThrow(/启动读取失败/);
+    expect(statSync(join(blockedDir, 'context_config.json')).isDirectory()).toBe(true);
+  });
+
+  it('debounces short window switches, excludes sensitive windows, and builds daily habit digest', async () => {
+    const dir = makeDir();
+    const policy = defaultDesktopContextConfig();
+    policy.minDwellSec = 5;
+    const timeline = new ActivityTimeline(dir);
+    const t0 = new Date(2026, 11, 18, 10, 0, 0).getTime();
+
+    // Dwell on VS Code for 20 minutes
+    for (let s = 0; s <= 1200; s += 10) {
+      timeline.observe({
+        nowMs: t0 + s * 1000,
+        windowInfo: makeWin({ processName: 'Code.exe', title: 'index.ts - Coopanion' }),
+        scene: 'deep_work',
+        intensity: 'medium',
+        policy,
+      });
+    }
+    // Brief 3-second Alt+Tab flicker must NOT create a session
+    timeline.observe({
+      nowMs: t0 + 1203_000,
+      windowInfo: makeWin({ processName: 'explorer.exe', title: 'Downloads' }),
+      scene: 'casual',
+      intensity: 'low',
+      policy,
+    });
+    // Back to VS Code
+    timeline.observe({
+      nowMs: t0 + 1206_000,
+      windowInfo: makeWin({ processName: 'Code.exe', title: 'index.ts - Coopanion' }),
+      scene: 'deep_work',
+      intensity: 'medium',
+      policy,
+    });
+    // Sensitive window closes active session and records nothing
+    timeline.observe({
+      nowMs: t0 + 1210_000,
+      windowInfo: makeWin({ processName: '1password.exe', title: 'Vault' }),
+      scene: 'casual',
+      intensity: 'low',
+      policy,
+    });
+
+    const text = timeline.formatRecentTimeline({ windowMinutes: 30, maxEntries: 10, nowMs: t0 + 1220_000 });
+    expect(text).toContain('Code');
+    expect(text).not.toContain('Downloads');
+    expect(text).not.toContain('Vault');
+
+    await timeline.flush();
+    const rawStats = readFileSync(join(dir, 'daily_stats.json'), 'utf8');
+    expect(rawStats).not.toContain('Vault');
+    expect(rawStats).not.toContain('1password');
+
+    const yesterdayKey = '2026-12-18';
+    const nextDayNoon = new Date(2026, 11, 19, 12, 0, 0).getTime();
+    expect(timeline.getPendingHabitDigestDate(nextDayNoon)).toBe(yesterdayKey);
+    const digest = timeline.buildDailyHabitDigest(yesterdayKey);
+    expect(digest).toContain('桌面行为摘要');
+    expect(digest).toContain('专注');
+    timeline.markHabitDigestConsumed(yesterdayKey);
+    expect(timeline.getPendingHabitDigestDate(nextDayNoon)).toBeNull();
+  });
+
+  it('detects long focus end, game session end, return from away, and late-night active transitions', () => {
+    const policy = defaultDesktopContextConfig();
+    policy.afkMinutes = 10;
+    const detector = new TransitionDetector();
+    const base = new Date(2026, 11, 19, 10, 0, 0).getTime();
+
+    expect(detector.observe({ nowMs: base, scene: 'deep_work', idleMs: 1_000, processName: 'Code.exe', title: 'a.ts', policy })).toEqual([]);
+    // Leave after 50 minutes -> pending exit not yet confirmed at 5s
+    expect(detector.observe({ nowMs: base + 50 * 60_000, scene: 'casual', idleMs: 1_000, processName: 'explorer.exe', title: 'Desktop', policy })).toEqual([]);
+    const focusEnd = detector.observe({ nowMs: base + 50 * 60_000 + 20_000, scene: 'casual', idleMs: 1_000, processName: 'explorer.exe', title: 'Desktop', policy });
+    expect(focusEnd.map((e) => e.kind)).toEqual(['long_focus_ended']);
+
+    // Away for 12 minutes, then return
+    detector.observe({ nowMs: base + 60 * 60_000, scene: 'away', idleMs: 12 * 60_000, processName: null, title: null, policy });
+    detector.observe({ nowMs: base + 60 * 60_000 + 20_000, scene: 'away', idleMs: 12 * 60_000, processName: null, title: null, policy });
+    const returned = detector.observe({ nowMs: base + 75 * 60_000, scene: 'casual', idleMs: 500, processName: 'explorer.exe', title: 'Desktop', policy });
+    expect(returned.map((e) => e.kind)).toEqual(['returned_from_away']);
+
+    // Late night activity (01:00 -> 01:25)
+    const nightDetector = new TransitionDetector();
+    const night = new Date(2026, 11, 19, 1, 0, 0).getTime();
+    expect(nightDetector.observe({ nowMs: night, scene: 'casual', idleMs: 1_000, processName: 'Code.exe', title: 'n.ts', policy })).toEqual([]);
+    expect(nightDetector.observe({ nowMs: night + 10_000, scene: 'casual', idleMs: 1_000, processName: 'Code.exe', title: 'n.ts', policy })).toEqual([]);
+    const late = nightDetector.observe({ nowMs: night + 25 * 60_000, scene: 'casual', idleMs: 1_000, processName: 'Code.exe', title: 'n.ts', policy });
+    expect(late.map((e) => e.kind)).toEqual(['late_night_active']);
+  });
+
+  it('evaluates all 7 watch kinds with TTL, cap, privacy blackout, and self-initiated toggle', async () => {
+    const dir = makeDir();
+    const policy = defaultDesktopContextConfig();
+    policy.maxActiveWatches = 3;
+    const wm = new WatchManager(dir);
+    const t0 = 1_700_000_000_000;
+
+    // Self-initiated blocked when allowSelfInitiatedWatches is false
+    expect(() => wm.createWatch({
+      kind: 'app_closed',
+      origin: 'self_initiated',
+      match: { processPattern: 'game' },
+      reason: 'check after game',
+    }, { ...policy, allowSelfInitiatedWatches: false }, t0)).toThrow(/自主创建/);
+
+    const wOpen = wm.createWatch({
+      kind: 'app_opened',
+      origin: 'user_requested',
+      match: { processPattern: 'editor' },
+      reason: 'remind on open',
+    }, policy, t0);
+    const wDwell = wm.createWatch({
+      kind: 'window_dwell',
+      origin: 'user_requested',
+      match: { titlePattern: 'video', dwellSeconds: 10 },
+      reason: 'remind after 10s video',
+      attachScreenshot: true,
+    }, policy, t0);
+    wm.createWatch({
+      kind: 'scene_change',
+      origin: 'self_initiated',
+      match: { fromScene: 'deep_work', scene: 'casual' },
+      reason: 'greet after work',
+      ttlHours: 1,
+    }, policy, t0);
+
+    // Cap enforcement
+    expect(() => wm.createWatch({
+      kind: 'idle_for',
+      match: { dwellSeconds: 120 },
+      reason: 'over cap',
+    }, policy, t0)).toThrow(/上限/);
+
+    // Privacy blackout blocks all triggers
+    expect(wm.evaluate({
+      nowMs: t0 + 1_000,
+      windowInfo: makeWin({ processName: 'editor.exe', title: 'notes' }),
+      scene: 'casual',
+      prevScene: 'deep_work',
+      idleMs: 1_000,
+      prevIdleMs: 1_000,
+      sensorEvents: [{ kind: 'app_opened', ts: t0 + 1_000, processName: 'editor.exe', title: 'notes' }],
+      policy: { ...policy, privacyMode: true },
+    })).toEqual([]);
+
+    // Matching app_opened + scene_change fires both; once watches are removed
+    const trig1 = wm.evaluate({
+      nowMs: t0 + 2_000,
+      windowInfo: makeWin({ processName: 'msedge.exe', title: 'fun video - Microsoft Edge' }),
+      scene: 'casual',
+      prevScene: 'deep_work',
+      idleMs: 1_000,
+      prevIdleMs: 1_000,
+      sensorEvents: [{ kind: 'app_opened', ts: t0 + 2_000, processName: 'editor.exe', title: 'notes' }],
+      policy,
+    });
+    expect(trig1.map((t) => t.watch.id)).toContain(wOpen.id);
+    expect(trig1.some((t) => t.watch.kind === 'scene_change')).toBe(true);
+
+    // Dwell accumulates and fires after >= 10s with attachScreenshot=true
+    expect(wm.evaluate({
+      nowMs: t0 + 13_000,
+      windowInfo: makeWin({ processName: 'msedge.exe', title: 'fun video - Microsoft Edge' }),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 1_000,
+      prevIdleMs: 1_000,
+      sensorEvents: [],
+      policy,
+    }).map((t) => t.watch.id)).toContain(wDwell.id);
+    expect(wm.listWatches(t0 + 14_000)).toHaveLength(0);
+
+    // Remaining kinds: app_closed, window_focus, idle_for, user_return
+    wm.createWatch({ kind: 'app_closed', origin: 'user_requested', match: { processPattern: 'runner' }, reason: 'done' }, { ...policy, maxActiveWatches: 6 }, t0 + 20_000);
+    wm.createWatch({ kind: 'window_focus', origin: 'user_requested', match: { titlePattern: 'build log' }, reason: 'focus' }, { ...policy, maxActiveWatches: 6 }, t0 + 20_000);
+    wm.createWatch({ kind: 'idle_for', origin: 'user_requested', match: { dwellSeconds: 60 }, reason: 'idle' }, { ...policy, maxActiveWatches: 6 }, t0 + 20_000);
+    wm.createWatch({ kind: 'user_return', origin: 'user_requested', match: { dwellSeconds: 120 }, reason: 'back' }, { ...policy, maxActiveWatches: 6 }, t0 + 20_000);
+
+    const trig2 = wm.evaluate({
+      nowMs: t0 + 25_000,
+      windowInfo: makeWin({ processName: 'term.exe', title: 'build log' }),
+      scene: 'casual',
+      prevScene: 'casual',
+      idleMs: 90_000,
+      prevIdleMs: 1_000,
+      sensorEvents: [
+        { kind: 'app_closed', ts: t0 + 25_000, processName: 'runner.exe', title: 'task' },
+        { kind: 'window_switched', ts: t0 + 25_000, processName: 'term.exe', title: 'build log' },
+      ],
+      policy: { ...policy, maxActiveWatches: 6 },
+    });
+    expect(trig2.map((t) => t.watch.kind).sort()).toEqual(['app_closed', 'idle_for', 'window_focus']);
+
+    const trig3 = wm.evaluate({
+      nowMs: t0 + 30_000,
+      windowInfo: makeWin({ processName: 'term.exe', title: 'shell' }),
+      scene: 'casual',
+      prevScene: 'away',
+      idleMs: 500,
+      prevIdleMs: 180_000,
+      sensorEvents: [],
+      policy: { ...policy, maxActiveWatches: 6 },
+    });
+    expect(trig3.map((t) => t.watch.kind)).toEqual(['user_return']);
+
+    await wm.flush();
+  });
+
+  it('DesktopContextEngine wires sensor diffs, timeline formatting, transitions, and watch callbacks', async () => {
+    const dir = makeDir();
+    let curWin = makeWin({ processName: 'Code.exe', title: 'app.ts - Coopanion' });
+    let curVisible = [curWin];
+    const sensors: DesktopSensorProvider = {
+      start() {},
+      stop() {},
+      readForegroundWindow: (inc) => (inc ? curWin : makeWin()),
+      readVisibleWindows: (inc) => (inc ? curVisible : []),
+      isFullscreenActive: () => false,
+      getSystemIdleMs: () => 500,
+      readInputActivity: () => makeInput(),
+    };
+    const engine = new DesktopContextEngine({ dir, sensors });
+    const seenSensor: DesktopSensorEvent[] = [];
+    const seenWatches: DesktopWatchTrigger[] = [];
+    const seenTransitions: DesktopTransitionEvent[] = [];
+    engine.onSensorEvent((e) => seenSensor.push(e));
+    engine.onWatchTriggered((w) => seenWatches.push(w));
+    engine.onTransition((t) => seenTransitions.push(t));
+
+    const t0 = 1_700_000_100_000;
+    engine.watches.createWatch({
+      kind: 'app_opened',
+      origin: 'user_requested',
+      match: { processPattern: 'player' },
+      reason: 'notify when player launches',
+    }, engine.policy.getConfig(), t0);
+
+    // Baseline tick 1
+    engine.tick(t0);
+    // Tick 2..4 keep VS Code so timeline commits it
+    for (let i = 1; i <= 3; i++) engine.tick(t0 + i * 2_000);
+    // Switch foreground + open player.exe on tick 5 (visible diff runs every 5 ticks)
+    curWin = makeWin({ processName: 'player.exe', title: 'Now Playing' });
+    curVisible = [makeWin({ processName: 'Code.exe', title: 'app.ts - Coopanion' }), curWin];
+    engine.tick(t0 + 8_000);
+
+    expect(seenSensor.some((e) => e.kind === 'window_switched')).toBe(true);
+    expect(seenSensor.some((e) => e.kind === 'app_opened' && e.processName === 'player.exe')).toBe(true);
+    expect(seenWatches).toHaveLength(1);
+    expect(seenTransitions).toEqual([]);
+
+    const delivery = engine.formatDeliveryContext(t0 + 10_000);
+    expect(delivery).toContain('[当前前台]');
+    expect(delivery).toContain('[近期桌面轨迹');
+    await engine.flush();
+  });
+});
