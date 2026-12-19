@@ -1,6 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { renderWorldEnvPrompt } from 'cortico/core/prefix.ts';
 import type { BlobInput, EventEnvelope, WorldHost } from 'cortico/core/types.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -1328,8 +1329,20 @@ describe('EnvironmentWorld integration', () => {
       const videoOnly = world.envPromptVars()!;
       expect(videoOnly['environment.vision']).toContain('look_recent_video');
       expect(videoOnly['environment.vision']).not.toContain('look_screen');
-      await invoke('environment', 'saveVision', [{ screenVisionEnabled: false, rollingVideoEnabled: false }]);
+      await invoke('environment', 'saveVision', [{ screenVisionEnabled: false, rollingVideoEnabled: false, snapshotArchiveEnabled: false }]);
+      const contextAndWatchesOnly = (await renderWorldEnvPrompt(world)).text;
+      expect(contextAndWatchesOnly).not.toContain('\n\n\n');
+      expect(contextAndWatchesOnly).toContain('\n\n### Desktop Event Watches');
+      expect(contextAndWatchesOnly).not.toContain('look_screen');
+      expect(contextAndWatchesOnly).not.toContain('look_screen_archive');
 
+      await invoke('environment', 'saveVision', [{ screenVisionEnabled: true, rollingVideoEnabled: false, snapshotArchiveEnabled: true }]);
+      const allSections = (await renderWorldEnvPrompt(world)).text;
+      expect(allSections).not.toContain('\n\n\n');
+      expect(allSections).toMatch(/look_screen[\s\S]*\n- Call `look_screen_archive`[\s\S]*\n\n### Desktop Event Watches/);
+      await invoke('environment', 'saveVision', [{ screenVisionEnabled: false, rollingVideoEnabled: false, snapshotArchiveEnabled: true }]);
+
+      const reloadsBeforePolicy = prefixReloads;
       await invoke('environment', 'savePolicy', [{
         foregroundInjection: false,
         trackWindows: false,
@@ -1338,6 +1351,7 @@ describe('EnvironmentWorld integration', () => {
         maxPermanentWatches: 0,
         watchAttachScreenshot: true,
       }]);
+      expect(prefixReloads).toBe(reloadsBeforePolicy + 1);
       const restricted = world.envPromptVars()!;
       expect(restricted['environment.context']).not.toContain('[当前前台]');
       expect(restricted['environment.context']).not.toContain('[近期桌面轨迹]');
@@ -1347,6 +1361,7 @@ describe('EnvironmentWorld integration', () => {
       expect(restricted['environment.watches']).toContain('Automatic screenshots on watch triggers are currently disabled');
 
       await invoke('environment', 'savePolicy', [{ watchesEnabled: false }]);
+      expect(prefixReloads).toBe(reloadsBeforePolicy + 2);
       expect(world.envPromptVars()!['environment.watches']).toBe('');
 
       // Deployment override for watch-user.md & empty-file omission

@@ -105,9 +105,9 @@ export class ExpressionWorld implements World {
     const parts = this.expression.renderPrefixParts();
     if (!parts.directives && !parts.habitual && !parts.behavior) return null;
     return {
-      'expression.directives': parts.directives,
-      'expression.habitual': parts.habitual,
-      'expression.behavior': parts.behavior,
+      'expression.directives': parts.directives ? `\n\n${parts.directives}` : '',
+      'expression.habitual': parts.habitual ? `\n\n${parts.habitual}` : '',
+      'expression.behavior': parts.behavior ? `\n\n${parts.behavior}` : '',
     };
   }
 

@@ -1,4 +1,1 @@
-{{environment.context}}
-{{environment.vision}}
-{{environment.archive}}
-{{environment.watches}}
+{{environment.context}}{{environment.vision}}{{environment.archive}}{{environment.watches}}

@@ -653,15 +653,15 @@ export class EnvironmentWorld implements World {
 
     let vision = '';
     if (visCfg.screenVisionEnabled && visCfg.rollingVideoEnabled) {
-      vision = '- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame and `look_recent_video` for what happened in the last few seconds.';
+      vision = '\n- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame and `look_recent_video` for what happened in the last few seconds.';
     } else if (visCfg.screenVisionEnabled) {
-      vision = '- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame.';
+      vision = '\n- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame.';
     } else if (visCfg.rollingVideoEnabled) {
-      vision = '- Use `look_recent_video` when you want to see what happened on screen over the last few seconds (e.g. during casual chat or when the user talks about a game/video/task).';
+      vision = '\n- Use `look_recent_video` when you want to see what happened on screen over the last few seconds (e.g. during casual chat or when the user talks about a game/video/task).';
     }
 
     const archive = visCfg.snapshotArchiveEnabled
-      ? '- Call `look_screen_archive` to review past archived screenshots by time range (`minutesAgo`, `startTime`, `endTime`), app/process, or window title. Use `mode: "list"` first to browse cheaply, then `mode: "frames"` with a `frameId` or narrow filter to inspect 1–6 frames.'
+      ? '\n- Call `look_screen_archive` to review past archived screenshots by time range (`minutesAgo`, `startTime`, `endTime`), app/process, or window title. Use `mode: "list"` first to browse cheaply, then `mode: "frames"` with a `frameId` or narrow filter to inspect 1–6 frames.'
       : '';
 
     let watches = '';
@@ -694,7 +694,7 @@ export class EnvironmentWorld implements World {
           ? '  - Set `attachScreenshot: true` only when seeing the screen at trigger time genuinely helps.'
           : '  - Automatic screenshots on watch triggers are currently disabled in Settings.',
       );
-      watches = `\n${watchLines.join('\n')}`;
+      watches = `\n\n${watchLines.join('\n')}`;
     }
 
     return {

@@ -267,6 +267,14 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     ]);
     expect(expressionWorld.envPromptVars()).toBeNull();
 
+    // Multi-part expression-env.md rendering keeps exact blank lines between ### sections
+    mkdirSync(join(dir, 'expression-guard'), { recursive: true });
+    expressionWorld.expression.directives.addManual('不要提加班', ['加班']);
+    await expressionWorld.expression.habitual.saveOverride('嗯呐', 'ban');
+    const expMulti = (await renderWorldEnvPrompt(expressionWorld)).text;
+    expect(expMulti).not.toContain('\n\n\n');
+    expect(expMulti).toMatch(/## 表达守则\n\n###[\s\S]*\n\n### 近期高频口头禅规避/);
+
     const proDocs = proactiveWorld.webUi().promptDocs ?? [];
     const proDoc = proDocs.find((d) => d.role === 'envPrompt');
     expect(proDoc?.key).toBe('proactive.envPrompt');
