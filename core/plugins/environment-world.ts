@@ -12,7 +12,8 @@ import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import type { CompanionGuardrailsReader, DailyHabitDigest } from 'companion-runtime';
+import type { CompanionGuardrailsReader, DailyHabitDigest, ModelSlotId } from 'companion-runtime';
+import type { PluginModelSlotsBridge } from './model-slots-bridge.ts';
 import {
   findSensitiveWindow,
   isSensitiveWindow,
@@ -267,6 +268,7 @@ export interface EnvironmentWorldAssembly {
   isVoiceActive?: () => boolean;
   canDeliverWatch?: (origin: DesktopWatchOrigin) => boolean;
   reloadPrefix: () => Promise<void>;
+  modelSlots?: PluginModelSlotsBridge;
   language?: () => Language;
   onActiveChange?: (world: EnvironmentWorld | null) => void;
 }
@@ -1317,7 +1319,7 @@ export class EnvironmentWorld implements World {
         },
       ],
       panels: [
-        { id: 'environment', title: ui.title, getMethods: ['status'] },
+        { id: 'environment', title: ui.title, getMethods: ['status', 'modelSlots'] },
       ],
       invoke: async (panel, method, args) => {
         if (panel !== 'environment') throw new Error(`no panel ${panel}`);
@@ -1430,6 +1432,22 @@ export class EnvironmentWorld implements World {
           const input = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as CreateWatchInput;
           const watch = await this.a.engine.watches.saveCreateWatch(input, this.a.engine.policy.getConfig());
           return { watch, status: this.buildStatus() };
+        }
+        if (method === 'modelSlots') return this.a.modelSlots?.get() ?? null;
+        if (method === 'bindModelSlot') {
+          if (!this.a.modelSlots) throw new Error('模型槽位未就绪');
+          const arg = (args[0] ?? {}) as { slot?: string; profileId?: string | null };
+          const res = await this.a.modelSlots.bind(String(arg.slot ?? '') as ModelSlotId, typeof arg.profileId === 'string' ? arg.profileId : null);
+          const nextKey = prefixPolicyKey(
+            this.a.engine.policy.getConfig(),
+            this.a.vision.getConfig(),
+            this.a.guardrails.isPrivacyMode(),
+          );
+          if (this.running && this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
+            this.lastPrefixPolicyKey = nextKey;
+            void this.a.reloadPrefix().catch(() => {});
+          }
+          return res;
         }
         throw new Error(`no method ${method}`);
       },

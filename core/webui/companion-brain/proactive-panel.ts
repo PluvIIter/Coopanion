@@ -2,7 +2,7 @@
  * `proactive` panel of `world:proactive`: Proactive Companion Engine,
  * 4-state scene rules, AFK deferral, and live gate test.
  */
-import type { CompanionGuardrailsSnapshot } from 'companion-runtime';
+import type { CompanionGuardrailsSnapshot, PluginModelSlotsView } from 'companion-runtime';
 import type {
   OutreachRecord,
   ProactiveConfig,
@@ -16,6 +16,7 @@ import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import { actionProblem } from '../../../shared/ui/problem.ts';
 import {
   createDeactivatedNotice,
+  createModelSlotRow,
   emptyInline,
   errText,
   fmtTime,
@@ -309,6 +310,28 @@ export const proactivePanel: WebUiPanel = {
       privacyNote,
     );
 
+    const isZh = language === 'zh' || language === 'zh-Hant';
+    const watchSlotRow = createModelSlotRow(ctx, {
+      slot: 'proactive.watch',
+      capability: 'decision',
+      label: isZh ? '实时注视模型' : 'Visual watch model',
+    });
+    const sceneSlotRow = createModelSlotRow(ctx, {
+      slot: 'proactive.scene',
+      capability: 'chat',
+      label: isZh ? '场景分类模型' : 'Scene classifier model',
+    });
+    const syncModelSlots = () => {
+      void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
+        if (signal.aborted) return;
+        watchSlotRow.refresh(view);
+        sceneSlotRow.refresh(view);
+      }).catch(() => {
+        watchSlotRow.refresh(null);
+        sceneSlotRow.refresh(null);
+      });
+    };
+
     const strategySheet = ui.sheet({ title: t.proStrategyTitle });
     strategySheet.body.append(
       enabledRow,
@@ -319,6 +342,8 @@ export const proactivePanel: WebUiPanel = {
       transitionTriggersRow,
       greetRow,
       breakToggleRow,
+      watchSlotRow.el,
+      sceneSlotRow.el,
       unifiedPolicyRow,
     );
     tabOverviewWrap.append(overviewSheet.el, strategySheet.el);
@@ -762,7 +787,8 @@ export const proactivePanel: WebUiPanel = {
     }
 
     void sync();
-    ctx.interval(() => { if (!doc.hidden) void sync(); }, 10_000);
+    syncModelSlots();
+    ctx.interval(() => { if (!doc.hidden) { void sync(); syncModelSlots(); } }, 10_000);
     ctx.interval(() => { if (!doc.hidden) renderLiveCountdown(); }, 500);
     doc.addEventListener('visibilitychange', () => {
       if (!doc.hidden) {

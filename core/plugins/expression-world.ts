@@ -19,7 +19,8 @@ import { pick } from 'cortico/core/language.ts';
 import type { EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import type { WorldDefinition, WorldDescribe, WorldSection } from 'cortico/world.ts';
-import { BackgroundQueue, type AuxiliaryModelClient } from 'companion-runtime';
+import { BackgroundQueue, type AuxiliaryModelClient, type ModelSlotId } from 'companion-runtime';
+import type { PluginModelSlotsBridge } from './model-slots-bridge.ts';
 import { ExpressionGuard, type ExpressionConfig } from 'companion-expression';
 import type { PersonaSpeechContext } from '../persona.ts';
 
@@ -56,6 +57,7 @@ export interface ExpressionWorldAssembly {
   getWorkspaceDir: () => string | null;
   client: AuxiliaryModelClient;
   reloadPrefix: () => Promise<void>;
+  modelSlots?: PluginModelSlotsBridge;
   getSystemIdleMs?: () => number | null;
   language?: () => Language;
   onActiveChange?: (world: ExpressionWorld | null) => void;
@@ -254,7 +256,7 @@ export class ExpressionWorld implements World {
         },
       ],
       panels: [
-        { id: 'expression', title: ui.panel, getMethods: ['snapshot'] },
+        { id: 'expression', title: ui.panel, getMethods: ['snapshot', 'modelSlots'] },
       ],
       invoke: async (panel, method, args) => {
         if (panel !== 'expression') throw new Error(`no panel ${panel}`);
@@ -313,6 +315,12 @@ export class ExpressionWorld implements World {
           await this.runExpressionReviewNow();
           await this.expression.flushStrict();
           return exprSnap();
+        }
+        if (method === 'modelSlots') return this.a.modelSlots?.get() ?? null;
+        if (method === 'bindModelSlot') {
+          if (!this.a.modelSlots) throw new Error('模型槽位未就绪');
+          const arg = (args[0] ?? {}) as { slot?: string; profileId?: string | null };
+          return this.a.modelSlots.bind(String(arg.slot ?? '') as ModelSlotId, typeof arg.profileId === 'string' ? arg.profileId : null);
         }
         throw new Error(`no method ${method}`);
       },

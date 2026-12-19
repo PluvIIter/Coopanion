@@ -769,10 +769,11 @@ describe('web-search-client and atomic companion panel bundles', () => {
       const tiers = mountPanel(auxModelsBundle.panels.tiers, {
         language: lang,
         invoke: async () => ({
-          primary: { available: false, model: '', providerName: '' },
-          memory: { mode: 'inherit', baseUrl: '', model: '', thinking: false, hasApiKey: false },
-          recognition: { mode: 'inherit', baseUrl: '', model: '', thinking: false, hasApiKey: false },
-          embedding: { enabled: false, baseUrl: '', model: '', dimensions: null, hasApiKey: false },
+          primary: { available: false, model: '', kind: '', providerName: '', hasGeminiKey: false },
+          primaryThinking: false,
+          profiles: [],
+          bindings: {},
+          slots: [],
         }),
       });
       await vi.waitFor(() => expect(tiers.root.textContent).toContain(TIERS_STRINGS[lang].title));

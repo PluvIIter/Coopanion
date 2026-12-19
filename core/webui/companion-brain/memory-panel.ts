@@ -3,9 +3,11 @@
  * and Workspace Git Snapshots drawer.
  */
 import type { MemoryWorkshopSnapshot, PinnedCategory, PinnedLifetimeDays } from 'companion-memory';
+import type { PluginModelSlotsView } from 'companion-runtime';
 import type { Disposable, WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import {
   createDeactivatedNotice,
+  createModelSlotRow,
   emptyInline,
   errText,
   fmtTime,
@@ -203,11 +205,43 @@ export const memoryPanel: WebUiPanel = {
     const contraRow = row(t.memContraLabel, contraList, t.memContraHint);
     contraRow.hidden = true;
 
+    const isZh = language === 'zh' || language === 'zh-Hant';
+    const synSlotRow = createModelSlotRow(ctx, {
+      slot: 'memory.synthesis',
+      capability: 'chat',
+      label: isZh ? '归纳整理模型' : 'Synthesis model',
+    });
+    const chkSlotRow = createModelSlotRow(ctx, {
+      slot: 'memory.check',
+      capability: 'chat',
+      label: isZh ? '语义校验模型' : 'Check model',
+    });
+    const embSlotRow = createModelSlotRow(ctx, {
+      slot: 'memory.embedding',
+      capability: 'embedding',
+      label: isZh ? '向量检索模型' : 'Embedding model',
+    });
+    const syncModelSlots = () => {
+      void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
+        if (signal.aborted) return;
+        synSlotRow.refresh(view);
+        chkSlotRow.refresh(view);
+        embSlotRow.refresh(view);
+      }).catch(() => {
+        synSlotRow.refresh(null);
+        chkSlotRow.refresh(null);
+        embSlotRow.refresh(null);
+      });
+    };
+
     mainSheet.body.append(
       statGrid,
       row(t.memEnabledLabel, memEnabled.el),
       row(t.memPowerfulLabel, memPowerful.el),
       row(t.memPassiveLabel, memPassive.el),
+      synSlotRow.el,
+      chkSlotRow.el,
+      embSlotRow.el,
       row(t.memMaintLabel, maintBar, timesNote),
       row(t.memPinnedLabel, pinnedBox, t.memPinnedHint),
       contraRow,
@@ -755,6 +789,7 @@ export const memoryPanel: WebUiPanel = {
     }
 
     void sync();
-    ctx.interval(() => { if (!doc.hidden) void sync(); }, 10_000);
+    syncModelSlots();
+    ctx.interval(() => { if (!doc.hidden) { void sync(); syncModelSlots(); } }, 10_000);
   },
 };

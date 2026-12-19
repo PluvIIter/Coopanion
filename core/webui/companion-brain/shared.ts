@@ -1,6 +1,7 @@
 /** Shared browser-safe UI helpers for companion World panels. */
+import type { ModelCapability, ModelSlotId, PluginModelSlotsView } from 'companion-runtime';
 import type { Language } from 'cortico/core/language.ts';
-import type { WebUi } from 'cortico/web/shared/client-panel.ts';
+import type { WebUi, WebUiPanelContext } from 'cortico/web/shared/client-panel.ts';
 import { errText } from '../panel-helpers.ts';
 import type { CompanionStrings } from './strings.ts';
 
@@ -110,4 +111,114 @@ export async function runLocked<T>(
   } finally {
     lock.dispose();
   }
+}
+
+export interface ModelSlotRowHandle {
+  el: HTMLElement;
+  refresh(view: PluginModelSlotsView | null): void;
+  setDisabled(disabled: boolean): void;
+}
+
+/** Navigates the settings window to the Auxiliary Models pool page. */
+export function openAuxModelsPage(doc: Document): void {
+  const win = doc.defaultView;
+  if (win) win.location.hash = '#/provider/world%3Aaux-models';
+}
+
+/**
+ * In-place capability-filtered model binding row shared by all companion panels.
+ * Automatically stays hidden if the host does not provide `modelSlots` RPC.
+ */
+export function createModelSlotRow(
+  ctx: WebUiPanelContext,
+  opts: {
+    slot: ModelSlotId;
+    capability: ModelCapability;
+    label: string;
+    primaryOptionLabel?: string;
+    noneOptionLabel?: string;
+    manageLabel?: string;
+    hint?: string;
+    onBound?: (view: PluginModelSlotsView) => void;
+  },
+): ModelSlotRowHandle {
+  const { ui, signal, language } = ctx;
+  const doc = ctx.root.ownerDocument;
+  const isZh = language === 'zh' || language === 'zh-Hant';
+  const row = makeRowBuilder(ui);
+  const select = ui.select({
+    value: '',
+    options: [],
+    onChange: (val) => {
+      if (hydrating) return;
+      const profileId = val === '__none__' ? null : val;
+      msg.classList.remove('bad');
+      msg.textContent = '';
+      void runLocked(ui, [select], () =>
+        ctx.invoke<PluginModelSlotsView>('bindModelSlot', [{ slot: opts.slot, profileId }]),
+      ).then((next) => {
+        if (signal.aborted) return;
+        refresh(next);
+        opts.onBound?.(next);
+      }).catch((e) => {
+        if (signal.aborted) return;
+        msg.classList.add('bad');
+        msg.textContent = errText(e);
+        if (lastView) refresh(lastView);
+      });
+    },
+  });
+  const manageBtn = outlineButton(ui, opts.manageLabel ?? (isZh ? '管理模型' : 'Manage models'), () => openAuxModelsPage(doc));
+  const msg = ui.msgline('');
+  const bar = ui.rowbar();
+  bar.style.marginBottom = '0';
+  bar.append(select, manageBtn, msg);
+  const el = row(opts.label, bar, opts.hint);
+  el.hidden = true;
+
+  let hydrating = false;
+  let lastView: PluginModelSlotsView | null = null;
+
+  const refresh = (view: PluginModelSlotsView | null) => {
+    lastView = view;
+    if (!view) { el.hidden = true; return; }
+    el.hidden = false;
+    hydrating = true;
+    try {
+      const options: Array<{ value: string; label: string }> = [];
+      if (opts.capability === 'chat') {
+        const pLabel = opts.primaryOptionLabel
+          ?? (isZh
+            ? `跟随主模型${view.primary.model ? `（${view.primary.model}）` : ''}`
+            : `Follow primary${view.primary.model ? ` (${view.primary.model})` : ''}`);
+        options.push({ value: 'primary', label: pLabel });
+      } else {
+        options.push({ value: '__none__', label: opts.noneOptionLabel ?? (isZh ? '不使用（关闭）' : 'None (off)') });
+      }
+      for (const p of view.profiles) {
+        if (p.capability !== opts.capability || !p.enabled) continue;
+        options.push({ value: p.id, label: p.name === p.model ? p.model : `${p.name}（${p.model}）` });
+      }
+      select.replaceChildren();
+      for (const opt of options) {
+        const o = doc.createElement('option');
+        o.value = opt.value;
+        o.textContent = opt.label;
+        select.append(o);
+      }
+      const bound = view.bindings[opts.slot];
+      const targetVal = opts.capability === 'chat' ? (bound || 'primary') : (bound || '__none__');
+      select.value = options.some((o) => o.value === targetVal)
+        ? targetVal
+        : (opts.capability === 'chat' ? 'primary' : '__none__');
+    } finally {
+      hydrating = false;
+    }
+  };
+
+  return {
+    el,
+    refresh,
+    setDisabled: (disabled: boolean) => { select.disabled = disabled; },
+  };
 }

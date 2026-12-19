@@ -1,16 +1,25 @@
 /**
- * `tiers` panel of `world:aux-models`: Auxiliary Models
- * (Memory maintenance, Lightweight check, and optional Remote Embeddings).
+ * `tiers` panel of `world:aux-models`: Unified Model Pool.
+ *
+ * Manages named connection profiles across `chat`, `decision`, and `embedding`,
+ * shows live reverse references (`usedBy`) per profile, and tests connectivity
+ * for saved or draft profiles.
  */
 import type {
-  ChatTierDraftOverride,
   ConnectivityResult,
-  EmbeddingTierDraftOverride,
-  TierPublicView,
+  DecisionImageResolution,
+  ModelCapability,
+  ModelPoolPublicView,
+  ModelProfilePublicView,
+  ModelProfileUpsertInput,
 } from 'companion-runtime';
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import { errText, makeRowBuilder, outlineButton, runLocked } from './shared.ts';
 import { tiersText, type TiersStrings } from './tiers-strings.ts';
+
+const PRIMARY_CHAT_PROFILE_ID = 'primary';
+const DEFAULT_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
+const DEFAULT_DECISION_MODEL = 'gemini-decision-2';
 
 function validateUrl(raw: string, t: TiersStrings): string | null {
   const trimmed = raw.trim();
@@ -19,6 +28,7 @@ function validateUrl(raw: string, t: TiersStrings): string | null {
     const u = new URL(trimmed);
     if (u.protocol !== 'http:' && u.protocol !== 'https:') return t.urlScheme;
     if (u.username || u.password) return t.urlCredentials;
+    if (u.search || u.hash) return t.urlInvalid;
     return null;
   } catch {
     return t.urlInvalid;
@@ -34,440 +44,419 @@ export const tiersPanel: WebUiPanel = {
 
     const wrap = ui.h('div', 'companion-section-group companion-wide-inputs');
 
+    let latestView: ModelPoolPublicView | null = null;
+    let syncSeq = 0;
+    let inFlightOps = 0;
+    let editingCap: ModelCapability | null = null;
+    let editingProfileId: string | null = null;
+    let formDirty = false;
+    let confirmDeleteId: string | null = null;
+    const probeResults = new Map<string, { ok: boolean; text: string }>();
+
+    /* ---------- 1. Primary Overview ---------- */
     const overviewSheet = ui.sheet({ title: t.title, desc: t.desc });
     const primaryPill = ui.pill(t.primaryLoading, 'off');
     overviewSheet.el.querySelector(':scope > h3')?.append(primaryPill);
     const primaryNote = ui.h('p', 'home-note');
-    overviewSheet.body.append(primaryNote);
+    const primaryMsg = ui.msgline('');
+    const primaryThinkingSw = ui.checkbox(t.primaryThinkingCheck, {
+      onChange: (on) => void savePrimaryThinking(on),
+    });
+    const testPrimaryBtn = outlineButton(ui, t.primaryTestBtn, () => void testTarget(PRIMARY_CHAT_PROFILE_ID, primaryMsg, [testPrimaryBtn]));
+    const primaryActBar = ui.rowbar();
+    primaryActBar.style.marginBottom = '0';
+    primaryActBar.append(testPrimaryBtn, primaryMsg);
+    overviewSheet.body.append(
+      primaryNote,
+      row(t.primaryThinkingLabel, primaryThinkingSw.el),
+      row(t.primaryBuiltIn, primaryActBar),
+    );
 
-    let latestView: TierPublicView | null = null;
-    let syncSeq = 0;
-    let inFlightSaves = 0;
+    const savePrimaryThinking = async (on: boolean) => {
+      primaryMsg.classList.remove('bad');
+      primaryMsg.textContent = t.saving;
+      inFlightOps += 1;
+      syncSeq += 1;
+      try {
+        const next = await runLocked(ui, [primaryThinkingSw.input], () =>
+          ctx.invoke<ModelPoolPublicView>('savePrimaryThinking', [on]),
+        );
+        if (signal.aborted) return;
+        syncSeq += 1;
+        primaryMsg.textContent = t.saved;
+        applyView(next);
+      } catch (e) {
+        if (!signal.aborted) {
+          primaryMsg.classList.add('bad');
+          primaryMsg.textContent = t.saveFailed(errText(e));
+          if (latestView) primaryThinkingSw.setChecked(latestView.primaryThinking);
+        }
+      } finally {
+        inFlightOps = Math.max(0, inFlightOps - 1);
+      }
+    };
 
-    /* ---------- Chat Tier Sheet Builder (memory / recognition) ---------- */
-    const buildChatTierSheet = (
-      tierKey: 'memory' | 'recognition',
-      title: string,
-      desc: string,
-      thinkingHint: string,
+    const formatProbe = (cap: ModelCapability, res: ConnectivityResult): { ok: boolean; text: string } => {
+      if (!res.ok) return { ok: false, text: t.testFailed(res.error || t.unknownError) };
+      if (cap === 'embedding') {
+        return { ok: true, text: t.testEmbOk(res.latencyMs, res.dimensions ?? '?', Boolean(res.dimensionsMismatch)) };
+      }
+      return { ok: true, text: t.testOk(res.latencyMs, res.model) };
+    };
+
+    const testTarget = async (
+      target: string | ModelProfileUpsertInput,
+      msgEl: HTMLElement,
+      lockEls: Array<{ disabled: boolean }>,
+      cap: ModelCapability = 'chat',
+      cacheKey?: string,
     ) => {
+      msgEl.classList.remove('bad');
+      msgEl.textContent = t.testing;
+      try {
+        const res = await runLocked(ui, lockEls, () =>
+          ctx.invoke<ConnectivityResult>('testProfile', [target]),
+        );
+        if (signal.aborted) return;
+        const formatted = formatProbe(cap, res);
+        msgEl.classList.toggle('bad', !formatted.ok);
+        msgEl.textContent = formatted.text;
+        if (cacheKey) probeResults.set(cacheKey, formatted);
+      } catch (e) {
+        if (!signal.aborted) {
+          const text = t.testFailed(errText(e));
+          msgEl.classList.add('bad');
+          msgEl.textContent = text;
+          if (cacheKey) probeResults.set(cacheKey, { ok: false, text });
+        }
+      }
+    };
+
+    /* ---------- 2. Capability Sections ---------- */
+    const sections: Record<ModelCapability, {
+      sheet: ReturnType<typeof ui.sheet>;
+      listEl: HTMLElement;
+      formHost: HTMLElement;
+      addBtn: HTMLButtonElement;
+    }> = {
+      chat: makeCapSection('chat', t.capChatTitle, t.capChatDesc),
+      decision: makeCapSection('decision', t.capDecisionTitle, t.capDecisionDesc),
+      embedding: makeCapSection('embedding', t.capEmbeddingTitle, t.capEmbeddingDesc),
+    };
+
+    function makeCapSection(cap: ModelCapability, title: string, desc: string) {
       const sheet = ui.sheet({ title, desc });
-      let dirty = false;
+      const listEl = ui.h('div', 'companion-card-list');
+      const formHost = ui.h('div');
+      const addBtn = outlineButton(ui, `+ ${t.addProfileBtn}`, () => openForm(cap, null));
+      const bar = ui.rowbar();
+      bar.style.marginBottom = '0';
+      bar.append(addBtn);
+      sheet.body.append(listEl, formHost, bar);
+      return { sheet, listEl, formHost, addBtn };
+    }
+
+    const closeForm = () => {
+      editingCap = null;
+      editingProfileId = null;
+      formDirty = false;
+      for (const s of Object.values(sections)) s.formHost.replaceChildren();
+    };
+
+    const openForm = (cap: ModelCapability, existing: ModelProfilePublicView | null) => {
+      closeForm();
+      editingCap = cap;
+      editingProfileId = existing?.id ?? null;
+      formDirty = false;
+
       let clearApiKey = false;
-      let currentMode: 'inherit' | 'custom' = 'inherit';
-
-      const modeSeg = ui.segmented([
-        { value: 'inherit', label: t.sourceInherit },
-        { value: 'custom', label: t.sourceCustom },
-      ], {
-        size: 'sm',
-        onSelect: (v) => {
-          currentMode = v === 'custom' ? 'custom' : 'inherit';
-          markDirty();
-          updateCustomVisibility();
-        },
+      const nameIn = ui.input({
+        value: existing?.name ?? '',
+        placeholder: t.namePlaceholder,
+        onInput: () => { formDirty = true; },
       });
-      modeSeg.setValue('inherit');
-
-      const thinkingSw = ui.checkbox(t.thinkingCheck, {
-        onChange: () => markDirty(),
+      const urlIn = ui.input({
+        value: existing?.baseUrl ?? (cap === 'decision' ? DEFAULT_DECISION_BASE_URL : ''),
+        placeholder: cap === 'decision' ? t.urlPlaceholderDecision : t.urlPlaceholderChat,
+        onInput: () => { formDirty = true; },
       });
-
-      let defaultKeyPlaceholder = t.apiKeyPlaceholder;
-      const baseUrlIn = ui.input({ placeholder: t.urlPlaceholder, onInput: () => markDirty() });
-      const modelIn = ui.input({ placeholder: t.modelPlaceholder, onInput: () => markDirty() });
-      const apiKeyIn = ui.input({
+      const modelIn = ui.input({
+        value: existing?.model ?? (cap === 'decision' ? DEFAULT_DECISION_MODEL : ''),
+        placeholder: cap === 'decision' ? t.modelPlaceholderDecision : t.modelPlaceholderChat,
+        onInput: () => { formDirty = true; },
+      });
+      const hasSavedKey = Boolean(existing?.hasApiKey && !existing.reusePrimaryGeminiKey);
+      const defaultKeyPlaceholder = hasSavedKey ? t.apiKeySavedPlaceholder : t.apiKeyPlaceholder;
+      const keyIn = ui.input({
         type: 'password',
         placeholder: defaultKeyPlaceholder,
         onInput: () => {
           if (clearApiKey) {
             clearApiKey = false;
-            apiKeyIn.placeholder = defaultKeyPlaceholder;
+            keyIn.placeholder = defaultKeyPlaceholder;
           }
-          markDirty();
+          formDirty = true;
         },
       });
-      const clearKeyBtn = ui.button(t.clearKey, {
-        size: 'sm',
-        variant: 'danger',
-        onClick: () => {
-          clearApiKey = true;
-          apiKeyIn.value = '';
-          apiKeyIn.placeholder = t.apiKeyClearedPlaceholder;
-          markDirty();
+      const clearKeyBtn = outlineButton(ui, t.clearKeyBtn, () => {
+        clearApiKey = true;
+        keyIn.value = '';
+        keyIn.placeholder = t.apiKeyClearedPlaceholder;
+        formDirty = true;
+      });
+      clearKeyBtn.hidden = !hasSavedKey;
+      const keyBar = ui.rowbar();
+      keyBar.style.marginBottom = '0';
+      keyIn.style.flex = '1 1 200px';
+      keyBar.append(keyIn, clearKeyBtn);
+      const keyRow = row(t.apiKeyLabel, keyBar);
+
+      const thinkingSw = ui.checkbox(t.thinkingCheck, {
+        checked: Boolean(existing?.thinking),
+        onChange: () => { formDirty = true; },
+      });
+      const dimsIn = ui.input({
+        value: existing?.dimensions ? String(existing.dimensions) : '',
+        placeholder: t.dimsPlaceholder,
+        onInput: () => { formDirty = true; },
+      });
+      const resSel = ui.select({
+        value: existing?.imageResolution ?? 'low',
+        options: [
+          { value: 'low', label: t.resLow },
+          { value: 'medium', label: t.resMedium },
+        ],
+        onChange: () => { formDirty = true; },
+      });
+      const canReuseGemini = cap === 'decision' && Boolean(latestView?.primary.hasGeminiKey);
+      const reuseKeySw = ui.checkbox(t.reuseKeyCheck, {
+        checked: Boolean(existing?.reusePrimaryGeminiKey && canReuseGemini),
+        onChange: (on) => {
+          formDirty = true;
+          keyRow.hidden = on;
         },
       });
-      clearKeyBtn.hidden = true;
-
-      const keyRow = ui.rowbar();
-      keyRow.style.marginBottom = '0';
-      apiKeyIn.style.flex = '1 1 220px';
-      keyRow.append(apiKeyIn, clearKeyBtn);
-
-      const urlFieldRow = row(t.urlLabel, baseUrlIn, t.urlHint);
-      const modelFieldRow = row(t.modelLabel, modelIn);
-      const keyFieldRow = row(t.apiKeyLabel, keyRow, t.apiKeyHint);
+      if (cap === 'decision' && reuseKeySw.checked) keyRow.hidden = true;
 
       const msgLine = ui.msgline('');
-      const saveBtn = ui.button(t.saveConfig, {
+      const saveBtn = ui.button(t.saveBtn, {
         size: 'sm',
         variant: 'primary',
-        onClick: () => void doSave(),
+        onClick: () => void submit(),
       });
-      saveBtn.hidden = true;
-
-      const testBtn = outlineButton(ui, t.testConn, () => void doTest());
-
+      const testBtn = outlineButton(ui, t.testBtn, () => {
+        const err = validate();
+        if (err) { msgLine.classList.add('bad'); msgLine.textContent = err; return; }
+        void testTarget(buildDraft(), msgLine, [testBtn, saveBtn], cap);
+      });
+      const cancelBtn = outlineButton(ui, t.cancelBtn, () => closeForm());
       const actBar = ui.rowbar();
       actBar.style.marginBottom = '0';
-      actBar.append(saveBtn, testBtn, msgLine);
+      actBar.append(saveBtn, testBtn, cancelBtn, msgLine);
 
-      sheet.body.append(
-        row(t.sourceLabel, modeSeg.el, t.sourceHint),
-        row(t.thinkingLabel, thinkingSw.el, thinkingHint),
-        urlFieldRow,
-        modelFieldRow,
-        keyFieldRow,
-        row(t.saveTestLabel, actBar, t.saveTestHint),
-      );
-
-      const updateCustomVisibility = () => {
-        const isCustom = currentMode === 'custom';
-        urlFieldRow.hidden = !isCustom;
-        modelFieldRow.hidden = !isCustom;
-        keyFieldRow.hidden = !isCustom;
-      };
-      updateCustomVisibility();
-
-      const markDirty = () => {
-        dirty = true;
-        saveBtn.hidden = false;
-      };
-
-      const buildDraft = (): ChatTierDraftOverride => {
-        const draft: ChatTierDraftOverride = {
-          mode: currentMode,
-          thinking: thinkingSw.checked,
-        };
-        if (currentMode === 'custom') {
-          draft.baseUrl = baseUrlIn.value.trim();
-          draft.model = modelIn.value.trim();
-          if (clearApiKey) draft.clearApiKey = true;
-          else if (apiKeyIn.value.trim()) draft.apiKey = apiKeyIn.value.trim();
-        }
-        return draft;
-      };
-
-      const validateDraft = (): string | null => {
-        if (currentMode === 'custom') {
-          const urlErr = validateUrl(baseUrlIn.value, t);
-          if (urlErr) return urlErr;
-          if (!modelIn.value.trim()) return t.modelRequired;
+      const validate = (): string | null => {
+        const urlErr = validateUrl(urlIn.value, t);
+        if (urlErr) return urlErr;
+        if (!modelIn.value.trim()) return t.modelRequired;
+        if (cap === 'embedding' && dimsIn.value.trim()) {
+          const n = Number(dimsIn.value.trim());
+          if (!Number.isInteger(n) || n <= 0 || n > 16384) return t.dimsInvalid;
         }
         return null;
       };
 
-      const doSave = async () => {
-        const err = validateDraft();
+      const buildDraft = (): ModelProfileUpsertInput => {
+        const draft: ModelProfileUpsertInput = {
+          ...(existing ? { id: existing.id } : {}),
+          name: nameIn.value.trim() || modelIn.value.trim(),
+          capability: cap,
+          enabled: existing?.enabled ?? true,
+          baseUrl: urlIn.value.trim(),
+          model: modelIn.value.trim(),
+        };
+        if (cap === 'chat') {
+          draft.thinking = thinkingSw.checked;
+        } else if (cap === 'embedding') {
+          draft.dimensions = dimsIn.value.trim() ? Number(dimsIn.value.trim()) : null;
+        } else {
+          draft.imageResolution = (resSel.value === 'medium' ? 'medium' : 'low') as DecisionImageResolution;
+          draft.reusePrimaryGeminiKey = reuseKeySw.checked;
+        }
+        if (clearApiKey) draft.clearApiKey = true;
+        else if (keyIn.value.trim()) draft.apiKey = keyIn.value.trim();
+        return draft;
+      };
+
+      const submit = async () => {
+        const err = validate();
         if (err) { msgLine.classList.add('bad'); msgLine.textContent = err; return; }
         msgLine.classList.remove('bad');
         msgLine.textContent = t.saving;
-        inFlightSaves += 1;
+        inFlightOps += 1;
         syncSeq += 1;
         try {
-          const next = await runLocked(ui, [saveBtn, testBtn], () =>
-            ctx.invoke<TierPublicView>('save', [{ [tierKey]: buildDraft() }]),
+          const res = await runLocked(ui, [saveBtn, testBtn, cancelBtn], () =>
+            ctx.invoke<{ view: ModelPoolPublicView }>('upsertProfile', [buildDraft()]),
           );
           if (signal.aborted) return;
           syncSeq += 1;
-          dirty = false;
-          clearApiKey = false;
-          apiKeyIn.value = '';
-          saveBtn.hidden = true;
-          msgLine.textContent = t.saved;
-          // Only this sheet cleared `dirty = false`; preserve unsaved drafts on sibling sheets.
-          applyView(next);
+          closeForm();
+          applyView(res.view);
         } catch (e) {
-          if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
+          if (!signal.aborted) {
+            msgLine.classList.add('bad');
+            msgLine.textContent = t.saveFailed(errText(e));
+          }
         } finally {
-          inFlightSaves = Math.max(0, inFlightSaves - 1);
+          inFlightOps = Math.max(0, inFlightOps - 1);
         }
       };
 
-      const doTest = async () => {
-        const err = validateDraft();
-        if (err) { msgLine.classList.add('bad'); msgLine.textContent = err; return; }
-        msgLine.classList.remove('bad');
-        msgLine.textContent = dirty ? t.testingDraft : t.testing;
-        try {
-          const testArgs = dirty ? [tierKey, buildDraft()] : [tierKey];
-          const res = await runLocked(ui, [testBtn, saveBtn], () =>
-            ctx.invoke<ConnectivityResult>('test', testArgs),
-          );
-          if (signal.aborted) return;
-          msgLine.classList.toggle('bad', !res.ok);
-          msgLine.textContent = res.ok
-            ? t.testOk(res.latencyMs, res.model)
-            : t.testFailed(res.error ?? t.unknownError);
-        } catch (e) {
-          if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.testError(errText(e)); }
-        }
-      };
-
-      const syncFromView = (v: TierPublicView, force = false) => {
-        if (dirty && !force) return;
-        const cfg = v[tierKey];
-        currentMode = cfg.mode;
-        modeSeg.setValue(cfg.mode);
-        thinkingSw.setChecked(cfg.thinking);
-        baseUrlIn.value = cfg.baseUrl;
-        modelIn.value = cfg.model;
-        defaultKeyPlaceholder = cfg.hasApiKey ? t.apiKeySavedPlaceholder : t.apiKeyPlaceholder;
-        apiKeyIn.placeholder = defaultKeyPlaceholder;
-        clearKeyBtn.hidden = !cfg.hasApiKey;
-        updateCustomVisibility();
-        saveBtn.hidden = !dirty;
-      };
-
-      return { el: sheet.el, syncFromView, isDirty: () => dirty };
+      const box = ui.h('div', 'companion-item-card');
+      box.append(
+        row(t.nameLabel, nameIn),
+        row(t.urlLabel, urlIn),
+        row(t.modelLabel, modelIn),
+      );
+      if (canReuseGemini || existing?.reusePrimaryGeminiKey) {
+        box.append(row(t.reuseKeyLabel, reuseKeySw.el));
+      }
+      box.append(keyRow);
+      if (cap === 'chat') box.append(row(t.thinkingLabel, thinkingSw.el));
+      if (cap === 'embedding') box.append(row(t.dimsLabel, dimsIn));
+      if (cap === 'decision') box.append(row(t.resLabel, resSel));
+      box.append(actBar);
+      sections[cap].formHost.replaceChildren(box);
     };
 
-    /* ---------- Embedding Tier Sheet (Optional Remote OpenAI-Compatible Embeddings) ---------- */
-    const buildEmbeddingSheet = () => {
-      const sheet = ui.sheet({
-        title: t.embTitle,
-        desc: t.embDesc,
-      });
+    const renderProfileCard = (p: ModelProfilePublicView): HTMLElement => {
+      const card = ui.h('div', 'companion-item-card');
+      const head = ui.rowbar();
+      head.style.marginBottom = '4px';
+      const titleEl = ui.h('strong', null, p.name);
+      const pill = !p.enabled
+        ? ui.pill(t.statusDisabled, 'off')
+        : p.reusePrimaryGeminiKey
+          ? ui.pill(p.hasApiKey ? t.statusReuseGemini : t.statusNoKey, p.hasApiKey ? 'on' : 'off')
+          : ui.pill(t.statusEnabled, 'on');
+      head.append(titleEl, pill);
 
-      let dirty = false;
-      let clearApiKey = false;
-
-      const enabledSw = ui.checkbox(t.embEnableCheck, {
-        onChange: () => { markDirty(); updateFieldsVisibility(); },
-      });
-      const baseUrlIn = ui.input({ placeholder: t.urlPlaceholder, onInput: () => markDirty() });
-      const modelIn = ui.input({ placeholder: t.embModelPlaceholder, onInput: () => markDirty() });
-      const dimsIn = ui.input({ type: 'number', placeholder: t.embDimsPlaceholder, onInput: () => markDirty() });
-      dimsIn.min = '1';
-      dimsIn.max = '16384';
-      dimsIn.step = '1';
-      const dimsBox = ui.h('div', 'companion-rangebox');
-      dimsBox.append(dimsIn, ui.h('span', 'companion-rangeval', t.embDimsUnit));
-
-      let defaultEmbKeyPlaceholder = t.embKeyPlaceholder;
-      const apiKeyIn = ui.input({
-        type: 'password',
-        placeholder: defaultEmbKeyPlaceholder,
-        onInput: () => {
-          if (clearApiKey) {
-            clearApiKey = false;
-            apiKeyIn.placeholder = defaultEmbKeyPlaceholder;
-          }
-          markDirty();
-        },
-      });
-      const clearKeyBtn = ui.button(t.clearKey, {
-        size: 'sm',
-        variant: 'danger',
-        onClick: () => {
-          clearApiKey = true;
-          apiKeyIn.value = '';
-          apiKeyIn.placeholder = t.apiKeyClearedPlaceholder;
-          markDirty();
-        },
-      });
-      clearKeyBtn.hidden = true;
-      const keyRow = ui.rowbar();
-      keyRow.style.marginBottom = '0';
-      apiKeyIn.style.flex = '1 1 220px';
-      keyRow.append(apiKeyIn, clearKeyBtn);
-
-      const urlRow = row(t.urlLabel, baseUrlIn, t.embUrlHint);
-      const modelRow = row(t.embModelLabel, modelIn);
-      const dimsRow = row(t.embDimsLabel, dimsBox, t.embDimsHint);
-      const keyRowWrap = row(t.apiKeyLabel, keyRow);
+      const meta = ui.h('p', 'home-note', `${p.model} · ${p.baseUrl}`);
+      const usedText = p.usedBy.length > 0
+        ? t.usedByLabel(p.usedBy.map((s) => t.slotNames[s] ?? s).join('、'))
+        : t.usedByNone;
+      const usedEl = ui.h('p', 'home-note', usedText);
 
       const msgLine = ui.msgline('');
-      const saveBtn = ui.button(t.embSave, {
-        size: 'sm',
-        variant: 'primary',
-        onClick: () => void doSave(),
-      });
-      saveBtn.hidden = true;
+      const cached = probeResults.get(p.id);
+      if (cached) {
+        msgLine.classList.toggle('bad', !cached.ok);
+        msgLine.textContent = cached.text;
+      }
 
-      const testBtn = outlineButton(ui, t.embTest, () => void doTest());
+      const testBtn = outlineButton(ui, t.testBtn, () => void testTarget(p.id, msgLine, [testBtn], p.capability, p.id));
+      const editBtn = outlineButton(ui, t.editBtn, () => openForm(p.capability, p));
+      const toggleBtn = outlineButton(ui, p.enabled ? t.disableBtn : t.enableBtn, () => {
+        inFlightOps += 1;
+        syncSeq += 1;
+        void runLocked(ui, [toggleBtn], () =>
+          ctx.invoke<{ view: ModelPoolPublicView }>('upsertProfile', [{ id: p.id, capability: p.capability, enabled: !p.enabled }]),
+        ).then((res) => {
+          if (signal.aborted) return;
+          syncSeq += 1;
+          applyView(res.view);
+        }).catch((e) => {
+          if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
+        }).finally(() => { inFlightOps = Math.max(0, inFlightOps - 1); });
+      });
 
       const actBar = ui.rowbar();
       actBar.style.marginBottom = '0';
-      actBar.append(saveBtn, testBtn, msgLine);
+      if (confirmDeleteId === p.id) {
+        const warnText = ui.h('span', 'home-note', t.deleteConfirm(p.name, p.usedBy.length));
+        const yesBtn = ui.button(t.confirmYes, {
+          size: 'sm',
+          variant: 'danger',
+          onClick: () => {
+            inFlightOps += 1;
+            syncSeq += 1;
+            void runLocked(ui, [yesBtn], () =>
+              ctx.invoke<ModelPoolPublicView>('deleteProfile', [p.id]),
+            ).then((view) => {
+              if (signal.aborted) return;
+              syncSeq += 1;
+              confirmDeleteId = null;
+              probeResults.delete(p.id);
+              if (editingProfileId === p.id) closeForm();
+              applyView(view);
+            }).catch((e) => {
+              if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
+            }).finally(() => { inFlightOps = Math.max(0, inFlightOps - 1); });
+          },
+        });
+        const noBtn = outlineButton(ui, t.cancelBtn, () => {
+          confirmDeleteId = null;
+          if (latestView) applyView(latestView);
+        });
+        actBar.append(warnText, yesBtn, noBtn);
+      } else {
+        const delBtn = ui.button(t.deleteBtn, {
+          size: 'sm',
+          variant: 'danger',
+          onClick: () => {
+            confirmDeleteId = p.id;
+            if (latestView) applyView(latestView);
+          },
+        });
+        actBar.append(testBtn, editBtn, toggleBtn, delBtn, msgLine);
+      }
 
-      sheet.body.append(
-        row(t.embEnableLabel, enabledSw.el),
-        urlRow,
-        modelRow,
-        dimsRow,
-        keyRowWrap,
-        row(t.saveTestLabel, actBar),
-      );
-
-      const updateFieldsVisibility = () => {
-        const on = enabledSw.checked;
-        urlRow.hidden = !on;
-        modelRow.hidden = !on;
-        dimsRow.hidden = !on;
-        keyRowWrap.hidden = !on;
-        testBtn.hidden = !on;
-      };
-      updateFieldsVisibility();
-
-      const markDirty = () => {
-        dirty = true;
-        saveBtn.hidden = false;
-      };
-
-      const parseDims = (): { ok: true; value: number | null } | { ok: false; error: string } => {
-        const raw = dimsIn.value.trim();
-        if (!raw) return { ok: true, value: null };
-        if (!/^\d+$/.test(raw)) return { ok: false, error: t.embDimsInt };
-        const n = Number(raw);
-        if (!Number.isFinite(n) || n < 1 || n > 16384) return { ok: false, error: t.embDimsRange };
-        return { ok: true, value: n };
-      };
-
-      const buildDraft = (): { ok: true; draft: EmbeddingTierDraftOverride } | { ok: false; error: string } => {
-        if (!enabledSw.checked) {
-          return { ok: true, draft: { enabled: false } };
-        }
-        const dims = parseDims();
-        if (!dims.ok) return dims;
-        const urlErr = validateUrl(baseUrlIn.value, t);
-        if (urlErr) return { ok: false, error: urlErr };
-        if (!modelIn.value.trim()) return { ok: false, error: t.embModelRequired };
-        const draft: EmbeddingTierDraftOverride = {
-          enabled: true,
-          baseUrl: baseUrlIn.value.trim(),
-          model: modelIn.value.trim(),
-          dimensions: dims.value,
-        };
-        if (clearApiKey) draft.clearApiKey = true;
-        else if (apiKeyIn.value.trim()) draft.apiKey = apiKeyIn.value.trim();
-        return { ok: true, draft };
-      };
-
-      const doSave = async () => {
-        const built = buildDraft();
-        if (!built.ok) { msgLine.classList.add('bad'); msgLine.textContent = built.error; return; }
-        msgLine.classList.remove('bad');
-        msgLine.textContent = t.saving;
-        inFlightSaves += 1;
-        syncSeq += 1;
-        try {
-          const next = await runLocked(ui, [saveBtn, testBtn], () =>
-            ctx.invoke<TierPublicView>('save', [{ embedding: built.draft }]),
-          );
-          if (signal.aborted) return;
-          syncSeq += 1;
-          dirty = false;
-          clearApiKey = false;
-          apiKeyIn.value = '';
-          saveBtn.hidden = true;
-          msgLine.textContent = enabledSw.checked ? t.embSavedOn : t.embSavedOff;
-          applyView(next);
-        } catch (e) {
-          if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.saveFailed(errText(e)); }
-        } finally {
-          inFlightSaves = Math.max(0, inFlightSaves - 1);
-        }
-      };
-
-      const doTest = async () => {
-        const built = buildDraft();
-        if (!built.ok) { msgLine.classList.add('bad'); msgLine.textContent = built.error; return; }
-        msgLine.classList.remove('bad');
-        msgLine.textContent = dirty ? t.embTestingDraft : t.embTesting;
-        try {
-          const testArgs = dirty ? ['embedding', built.draft] : ['embedding'];
-          const res = await runLocked(ui, [testBtn, saveBtn], () =>
-            ctx.invoke<ConnectivityResult>('test', testArgs),
-          );
-          if (signal.aborted) return;
-          msgLine.classList.toggle('bad', !res.ok);
-          if (res.ok) {
-            msgLine.textContent = t.embTestOk(res.latencyMs, res.dimensions ?? '?', Boolean(res.dimensionsMismatch));
-          } else {
-            msgLine.textContent = t.embTestFailed(res.error ?? t.unknownError);
-          }
-        } catch (e) {
-          if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = t.testError(errText(e)); }
-        }
-      };
-
-      const syncFromView = (v: TierPublicView, force = false) => {
-        if (dirty && !force) return;
-        const cfg = v.embedding;
-        enabledSw.setChecked(cfg.enabled);
-        baseUrlIn.value = cfg.baseUrl;
-        modelIn.value = cfg.model;
-        dimsIn.value = cfg.dimensions !== null ? String(cfg.dimensions) : '';
-        defaultEmbKeyPlaceholder = cfg.hasApiKey ? t.embKeySavedPlaceholder : t.embKeyPlaceholder;
-        apiKeyIn.placeholder = defaultEmbKeyPlaceholder;
-        clearKeyBtn.hidden = !cfg.hasApiKey;
-        updateFieldsVisibility();
-        saveBtn.hidden = !dirty;
-      };
-
-      return { el: sheet.el, syncFromView, isDirty: () => dirty };
+      card.append(head, meta, usedEl, actBar);
+      return card;
     };
 
-    const memorySheet = buildChatTierSheet('memory', t.memoryTitle, t.memoryDesc, t.memoryThinkingHint);
-    const recognitionSheet = buildChatTierSheet('recognition', t.recognitionTitle, t.recognitionDesc, t.recognitionThinkingHint);
-    const embeddingSheet = buildEmbeddingSheet();
-
-    ctx.guardLeave(() =>
-      memorySheet.isDirty() || recognitionSheet.isDirty() || embeddingSheet.isDirty()
-        ? t.unsavedLeave
-        : null,
-    );
-
-    wrap.append(overviewSheet.el, memorySheet.el, recognitionSheet.el, embeddingSheet.el);
-    ctx.root.appendChild(wrap);
-
-    function applyView(view: TierPublicView, force = false): void {
+    const applyView = (view: ModelPoolPublicView) => {
       latestView = view;
-      if (view.primary.available) {
-        primaryPill.textContent = t.primaryReady;
-        primaryPill.className = 'pill on';
-        const providerLabel = [view.primary.providerName, view.primary.kind].filter(Boolean).join(' · ');
-        primaryNote.className = 'home-note';
-        primaryNote.textContent = t.primaryReadyNote(providerLabel, view.primary.model);
-      } else {
-        primaryPill.textContent = t.primaryMissing;
-        primaryPill.className = 'pill off';
-        primaryNote.className = 'home-note bad';
-        primaryNote.textContent = t.primaryMissingNote;
-      }
-      memorySheet.syncFromView(view, force);
-      recognitionSheet.syncFromView(view, force);
-      embeddingSheet.syncFromView(view, force);
-    }
+      primaryPill.className = `pill ${view.primary.available ? 'on' : 'off'}`;
+      primaryPill.textContent = view.primary.available ? t.primaryReady : t.primaryMissing;
+      primaryNote.textContent = view.primary.available
+        ? t.primaryReadyNote(view.primary.providerName, view.primary.model)
+        : t.primaryMissingNote;
+      primaryThinkingSw.setChecked(view.primaryThinking);
 
-    async function sync(): Promise<void> {
-      if (inFlightSaves > 0) return;
-      const seq = ++syncSeq;
-      try {
-        const view = await ctx.invoke<TierPublicView>('get');
-        if (!signal.aborted && inFlightSaves === 0 && seq === syncSeq) applyView(view);
-      } catch (err) {
-        if (!signal.aborted && seq === syncSeq && !latestView) {
-          primaryPill.textContent = t.loadFailed;
-          primaryPill.className = 'pill off';
-          primaryNote.className = 'home-note bad';
-          primaryNote.textContent = t.loadFailedNote(errText(err));
+      for (const cap of ['chat', 'decision', 'embedding'] as const) {
+        const sec = sections[cap];
+        const items = view.profiles.filter((p) => p.capability === cap);
+        sec.listEl.replaceChildren();
+        if (items.length === 0) {
+          sec.listEl.append(ui.h('div', 'companion-empty-inline', t.emptyList));
+        } else {
+          for (const p of items) sec.listEl.append(renderProfileCard(p));
         }
       }
-    }
+    };
 
-    void sync();
-    ctx.interval(() => { if (!doc.hidden) void sync(); }, 10_000);
+    wrap.append(overviewSheet.el, sections.chat.sheet.el, sections.decision.sheet.el, sections.embedding.sheet.el);
+    ctx.root.append(wrap);
+
+    ctx.guardLeave(() => (formDirty ? t.unsavedLeave : null));
+
+    const sync = () => {
+      if (inFlightOps > 0) return;
+      const mySeq = ++syncSeq;
+      void ctx.invoke<ModelPoolPublicView>('get', []).then((view) => {
+        if (signal.aborted || mySeq !== syncSeq) return;
+        applyView(view);
+      }).catch((e) => {
+        if (signal.aborted || mySeq !== syncSeq) return;
+        primaryPill.className = 'pill bad';
+        primaryPill.textContent = t.loadFailed;
+        primaryNote.textContent = t.loadFailedNote(errText(e));
+      });
+    };
+
+    void doc;
+    sync();
+    ctx.interval(() => { if (!doc.hidden) sync(); }, 15_000);
   },
 };

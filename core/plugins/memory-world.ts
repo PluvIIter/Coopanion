@@ -15,7 +15,8 @@ import type { BlobInput, EventEnvelope, ToolDef, World, WorldHost, WorldWebUiDec
 import type { Language } from 'cortico/core/language.ts';
 import { pick } from 'cortico/core/language.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import type { AuxiliaryModelClient, HabitDigestSource } from 'companion-runtime';
+import type { AuxiliaryModelClient, HabitDigestSource, ModelSlotId } from 'companion-runtime';
+import type { PluginModelSlotsBridge } from './model-slots-bridge.ts';
 import { MemoryEngine, type PinnedCategory, type PinnedLifetimeDays, type WorkshopAction } from 'companion-memory';
 import type { PersonaTurnOrigin } from '../persona.ts';
 
@@ -90,6 +91,7 @@ export interface MemoryWorldAssembly {
   listGitSnapshots?: () => Promise<GitSnapshotHistoryView> | GitSnapshotHistoryView;
   rollbackGitSnapshot?: (rev: string) => Promise<{ ok: boolean; hash?: string; error?: string }>;
   reloadPrefix: () => Promise<void>;
+  modelSlots?: PluginModelSlotsBridge;
   language?: () => Language;
   onActiveChange?: (world: MemoryWorld | null) => void;
 }
@@ -347,7 +349,7 @@ export class MemoryWorld implements World {
         },
       ],
       panels: [
-        { id: 'memory', title: ui.panel, getMethods: ['snapshot', 'gitHistory'] },
+        { id: 'memory', title: ui.panel, getMethods: ['snapshot', 'gitHistory', 'modelSlots'] },
       ],
       invoke: async (panel, method, args) => {
         if (panel !== 'memory') throw new Error(`no panel ${panel}`);
@@ -375,6 +377,12 @@ export class MemoryWorld implements World {
           }, { checkFlush: false });
           if (gitChanged) this.triggerReloadAsync();
           return res;
+        }
+        if (method === 'modelSlots') return this.a.modelSlots?.get() ?? null;
+        if (method === 'bindModelSlot') {
+          if (!this.a.modelSlots) throw new Error('模型槽位未就绪');
+          const arg = (args[0] ?? {}) as { slot?: string; profileId?: string | null };
+          return this.a.modelSlots.bind(String(arg.slot ?? '') as ModelSlotId, typeof arg.profileId === 'string' ? arg.profileId : null);
         }
         throw new Error(`no method ${method}`);
       },

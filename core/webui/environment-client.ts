@@ -12,7 +12,8 @@ import type {
   SceneAppRule,
   SceneRuleMode,
 } from 'companion-context';
-import type { CompanionGuardrailsSnapshot } from 'companion-runtime';
+import type { CompanionGuardrailsSnapshot, PluginModelSlotsView } from 'companion-runtime';
+import { createModelSlotRow } from './companion-brain/shared.ts';
 import type { WebUiClientBundle, WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import type { ScreenVisionConfig } from '../screen-vision.ts';
 import type { SnapshotArchiveStats } from '../screen-snapshot-archive.ts';
@@ -373,6 +374,18 @@ export const environmentPanel: WebUiPanel = {
     recorderStateRow.hidden = true;
     snapStatsRow.hidden = true;
 
+    const isZh = language === 'zh' || language === 'zh-Hant';
+    const visualAttachSlotRow = createModelSlotRow(ctx, {
+      slot: 'environment.visualAttach',
+      capability: 'decision',
+      label: isZh ? '对话附图决策模型' : 'Visual attach model',
+    });
+    const syncModelSlots = () => {
+      void ctx.invoke<PluginModelSlotsView | null>('modelSlots').then((view) => {
+        if (!signal.aborted) visualAttachSlotRow.refresh(view);
+      }).catch(() => visualAttachSlotRow.refresh(null));
+    };
+
     visionSheet.body.append(
       visionSensingOffNote,
       row(t.screenVisionLabel, screenVisionSw.el),
@@ -380,6 +393,7 @@ export const environmentPanel: WebUiPanel = {
       recorderStateRow,
       row(t.snapshotArchiveLabel, snapArchiveSw.el),
       snapStatsRow,
+      visualAttachSlotRow.el,
       visionTestRow,
     );
     tabVisionWrap.append(visionSheet.el);
@@ -803,7 +817,8 @@ export const environmentPanel: WebUiPanel = {
 
     ctx.root.append(wrap);
     void refresh(false);
-    ctx.interval(() => void refresh(true), 3_000);
+    syncModelSlots();
+    ctx.interval(() => { void refresh(true); if (!doc.hidden) syncModelSlots(); }, 3_000);
   },
 };
 

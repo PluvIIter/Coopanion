@@ -73,6 +73,7 @@ import {
   AUX_MODELS_WORLD_ID,
   auxModelsWorldDefinition,
 } from './plugins/aux-models-world.ts';
+import { createModelSlotsBridge } from './plugins/model-slots-bridge.ts';
 import {
   ENVIRONMENT_WORLD_ID,
   environmentWorldDefinition,
@@ -757,6 +758,7 @@ export async function main(): Promise<void> {
         && petSt?.onDesktop === true;
     },
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    modelSlots: createModelSlotsBridge(modelPool, ['environment.visualAttach']),
     language,
     onActiveChange: (world) => { environmentWorld = world; },
   });
@@ -766,6 +768,7 @@ export async function main(): Promise<void> {
     client: auxClient,
     getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    modelSlots: createModelSlotsBridge(modelPool, ['expression.analysis']),
     language,
     onActiveChange: (world) => { expressionWorld = world; },
   });
@@ -782,6 +785,7 @@ export async function main(): Promise<void> {
     listGitSnapshots: () => coo?.listGitSnapshots(30) ?? Promise.resolve({ available: false, commits: [], tags: [] }),
     rollbackGitSnapshot: (rev) => coo?.rollbackGitSnapshot(rev) ?? Promise.resolve({ ok: false, error: '工作区尚未初始化' }),
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    modelSlots: createModelSlotsBridge(modelPool, ['memory.synthesis', 'memory.check', 'memory.embedding']),
     language,
     onActiveChange: (world) => { memoryWorld = world; },
   });
@@ -822,6 +826,7 @@ export async function main(): Promise<void> {
     ),
     legacyAttachVisual: legacyContext.legacyProactiveAttachVisual,
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    modelSlots: createModelSlotsBridge(modelPool, ['proactive.watch', 'proactive.scene']),
     language,
     onActiveChange: (world) => { proactiveWorld = world; },
   });

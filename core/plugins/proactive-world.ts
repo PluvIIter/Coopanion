@@ -23,7 +23,8 @@ import {
   type ProactiveConfig,
   type ProactiveReasonCode,
 } from 'companion-proactive';
-import type { AuxiliaryModelClient, CompanionGuardrailsReader } from 'companion-runtime';
+import type { AuxiliaryModelClient, CompanionGuardrailsReader, ModelSlotId } from 'companion-runtime';
+import type { PluginModelSlotsBridge } from './model-slots-bridge.ts';
 import { readPromptFile, resolvePromptFile } from './prompt-files.ts';
 
 export const PROACTIVE_WORLD_ID = 'proactive';
@@ -118,6 +119,7 @@ export interface ProactiveWorldAssembly {
   captureProactiveVisual?: () => Promise<{ text: string; blobs: BlobInput[] } | null>;
   legacyAttachVisual?: boolean;
   reloadPrefix?: () => Promise<void>;
+  modelSlots?: PluginModelSlotsBridge;
   language?: () => Language;
   onActiveChange?: (world: ProactiveWorld | null) => void;
 }
@@ -261,7 +263,7 @@ export class ProactiveWorld implements World {
         }),
       ],
       panels: [
-        { id: 'proactive', title: ui.title, getMethods: ['status'] },
+        { id: 'proactive', title: ui.title, getMethods: ['status', 'modelSlots'] },
       ],
       invoke: async (panel, method, args) => {
         if (panel !== 'proactive') throw new Error(`no panel ${panel}`);
@@ -288,6 +290,12 @@ export class ProactiveWorld implements World {
           return statusView();
         }
         if (method === 'triggerNow') return this.proactive.maybeTrigger({ force: true });
+        if (method === 'modelSlots') return this.a.modelSlots?.get() ?? null;
+        if (method === 'bindModelSlot') {
+          if (!this.a.modelSlots) throw new Error('模型槽位未就绪');
+          const arg = (args[0] ?? {}) as { slot?: string; profileId?: string | null };
+          return this.a.modelSlots.bind(String(arg.slot ?? '') as ModelSlotId, typeof arg.profileId === 'string' ? arg.profileId : null);
+        }
         throw new Error(`no method ${method}`);
       },
     };

@@ -4,7 +4,7 @@ import type { Language } from 'cortico/core/language.ts';
 import type { WebUiPanelContext, WebUiStreamHandle } from 'cortico/web/shared/client-panel.ts';
 import type { MemoryWorkshopSnapshot } from 'companion-memory';
 import type { ExpressionSnapshot } from 'companion-expression';
-import type { TierPublicView } from 'companion-runtime';
+import { defaultBindings, MODEL_SLOTS, type ModelPoolPublicView } from 'companion-runtime';
 import { Lifecycle } from '../console/base/lifecycle.ts';
 import { unknownTemplateVars } from '../console/advanced/features/prompts/variables.ts';
 import { createConsoleUi } from '../console/base/ui/index.ts';
@@ -113,12 +113,25 @@ function makeExpressionSnapshot(worldRunning = true): ExpressionSnapshot & { wor
   };
 }
 
-function makeTierView(overrides: Partial<TierPublicView> = {}): TierPublicView {
+function makeTierView(overrides: Partial<ModelPoolPublicView> = {}): ModelPoolPublicView {
   return {
-    primary: { available: true, providerName: 'main', kind: 'chat', model: 'main-model' },
-    memory: { mode: 'custom', baseUrl: 'https://old.example.com/v1', model: 'old-model', thinking: false, hasApiKey: false },
-    recognition: { mode: 'inherit', baseUrl: '', model: '', thinking: false, hasApiKey: false },
-    embedding: { enabled: false, baseUrl: '', model: '', dimensions: null, hasApiKey: false },
+    primary: { available: true, providerName: 'main', kind: 'chat', model: 'main-model', hasGeminiKey: true },
+    primaryThinking: false,
+    profiles: [
+      {
+        id: 'old-chat',
+        name: 'Old Chat',
+        capability: 'chat',
+        enabled: true,
+        baseUrl: 'https://old.example.com/v1',
+        model: 'old-model',
+        thinking: false,
+        hasApiKey: false,
+        usedBy: ['memory.synthesis'],
+      },
+    ],
+    bindings: { ...defaultBindings(), 'memory.synthesis': 'old-chat' },
+    slots: MODEL_SLOTS,
     ...overrides,
   };
 }
@@ -851,21 +864,32 @@ describe('proactive panel', () => {
 });
 
 describe('tiers panel', () => {
-
-  it('ignores a stale sync resolving after doSave so freshly saved values are not overwritten and tracks dirty guardLeave', async () => {
+  it('renders model pool profiles with reverse refs, ignores stale poll after upsert, and tracks dirty leaveGuard', async () => {
     let getCount = 0;
-    let resolveStaleSync!: (v: TierPublicView) => void;
+    let resolveStaleSync!: (v: ModelPoolPublicView) => void;
     const savedView = makeTierView({
-      memory: { mode: 'custom', baseUrl: 'https://new.example.com/v1', model: 'new-model', thinking: true, hasApiKey: false },
+      profiles: [
+        {
+          id: 'old-chat',
+          name: 'Old Chat',
+          capability: 'chat',
+          enabled: true,
+          baseUrl: 'https://new.example.com/v1',
+          model: 'new-model',
+          thinking: false,
+          hasApiKey: false,
+          usedBy: ['memory.synthesis'],
+        },
+      ],
     });
 
     const { ctx, root, lifecycle, guards } = createPanelContext('tiers', async (method) => {
       if (method === 'get') {
         getCount += 1;
         if (getCount === 1) return makeTierView();
-        return new Promise<TierPublicView>((resolve) => { resolveStaleSync = resolve; });
+        return new Promise<ModelPoolPublicView>((resolve) => { resolveStaleSync = resolve; });
       }
-      if (method === 'save') return savedView;
+      if (method === 'upsertProfile') return { view: savedView, profile: savedView.profiles[0] };
       return {};
     }, 'zh');
     activeLifecycles.push(lifecycle);
@@ -873,46 +897,43 @@ describe('tiers panel', () => {
     const t = tiersText('zh');
     auxModelsBundle.panels.tiers!.mount(ctx);
 
-    // sheets[0] is overviewSheet; sheets[1] is memorySheet
-    const memorySheet = root.querySelectorAll('.sheet')[1]!;
-    const inputs = memorySheet.querySelectorAll<HTMLInputElement>('input:not([type="checkbox"])');
-    const urlInput = inputs[0]!;
-    const modelInput = inputs[1]!;
-    const saveBtn = [...memorySheet.querySelectorAll('button')].find((b) => b.textContent === t.saveConfig)!;
-
     await vi.waitFor(() => {
-      expect(urlInput.value).toBe('https://old.example.com/v1');
+      expect(root.textContent).toContain('old-model');
     });
+    expect(root.textContent).toContain(t.usedByLabel(t.slotNames['memory.synthesis']));
+
+    const chatSheet = root.querySelectorAll('.sheet')[1]!;
+    const editBtn = [...chatSheet.querySelectorAll('button')].find((b) => b.textContent === t.editBtn)!;
+    editBtn.click();
+
+    const inputs = chatSheet.querySelectorAll<HTMLInputElement>('input:not([type="checkbox"])');
+    const urlInput = inputs[1]!;
+    const modelInput = inputs[2]!;
+    expect(urlInput.value).toBe('https://old.example.com/v1');
     expect(modelInput.value).toBe('old-model');
 
-    // Edit fields -> marks dirty and activates leave guard
     urlInput.value = 'https://new.example.com/v1';
     urlInput.dispatchEvent(new Event('input'));
     modelInput.value = 'new-model';
     modelInput.dispatchEvent(new Event('input'));
     expect([...guards].map((g) => g()).filter(Boolean)).toEqual([t.unsavedLeave]);
 
-    // Trigger 10s background poll BEFORE saving (stays in-flight)
-    vi.advanceTimersByTime(10_000);
+    vi.advanceTimersByTime(15_000);
     expect(getCount).toBe(2);
 
-    // Save completes and clears dirty
+    const saveBtn = [...chatSheet.querySelectorAll('button')].find((b) => b.textContent === t.saveBtn)!;
     saveBtn.click();
     await vi.waitFor(() => {
-      expect(saveBtn.hidden).toBe(true);
+      expect(root.textContent).toContain('new-model');
     });
     expect([...guards].map((g) => g()).filter(Boolean)).toEqual([]);
-    expect(urlInput.value).toBe('https://new.example.com/v1');
-    expect(modelInput.value).toBe('new-model');
 
-    // Now the stale poll from BEFORE save resolves with old values
     resolveStaleSync(makeTierView());
     await Promise.resolve();
     await Promise.resolve();
 
-    // Freshly saved values must remain intact
-    expect(urlInput.value).toBe('https://new.example.com/v1');
-    expect(modelInput.value).toBe('new-model');
+    expect(root.textContent).toContain('new-model');
+    expect(root.textContent).not.toContain('old-model');
   });
 });
 
