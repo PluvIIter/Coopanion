@@ -23,6 +23,7 @@ export const contextAttachPanel: WebUiPanel = {
     const wrap = ui.h('div', 'companion-section-group');
 
     let latest: ContextAttachStatusView | null = null;
+    let lastConfirmed: ContextAttachStatusView | null = null;
     let syncSeq = 0;
     let saveInFlight = 0;
 
@@ -157,6 +158,14 @@ export const contextAttachPanel: WebUiPanel = {
 
     const apply = (st: ContextAttachStatusView) => {
       latest = st;
+      lastConfirmed = {
+        ...st,
+        config: {
+          enabled: st.config.enabled,
+          userMessage: { ...st.config.userMessage, contextBlocks: [...st.config.userMessage.contextBlocks] },
+          petTouch: { ...st.config.petTouch, contextBlocks: [...st.config.petTouch.contextBlocks] },
+        },
+      };
       privacyNote.hidden = !st.privacyMode;
       enabledSw.setChecked(st.config.enabled);
       userCard.el.hidden = !st.config.enabled;
@@ -184,6 +193,7 @@ export const contextAttachPanel: WebUiPanel = {
         if (!signal.aborted && mySeq === syncSeq) {
           msgLine.classList.add('bad');
           msgLine.textContent = e instanceof Error ? e.message : String(e);
+          if (lastConfirmed) apply(lastConfirmed);
         }
       } finally {
         saveInFlight = Math.max(0, saveInFlight - 1);

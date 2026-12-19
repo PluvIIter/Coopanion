@@ -711,6 +711,7 @@ export const proactivePanel: WebUiPanel = {
       budgetRow.inp,
       sensSelect,
       deltaRow.inp,
+      confirmDelayRow.inp,
       testBtn,
       watchTestBtn,
     ];

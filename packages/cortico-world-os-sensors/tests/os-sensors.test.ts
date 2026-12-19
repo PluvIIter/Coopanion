@@ -175,4 +175,43 @@ describe('cortico-world-os-sensors', () => {
     expect(await bus.blocks.collectOne('os.notifications', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false })).toBeNull();
     await world.stop();
   });
+
+  it('advances clipboard sequence through OsSensorsWorld privacy transitions instead of resetting to -1', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-os-priv-clip-'));
+    dirs.push(dir);
+    let privacy = false;
+    let seq = 1;
+    let text = 'before privacy';
+    const watcher = new ClipboardWatcher({ getSequence: () => seq, readText: () => text });
+    const bus = createCompanionServiceBus({
+      guardrails: {
+        isPrivacyMode: () => privacy,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    const world = new OsSensorsWorld({
+      deployDir: dir,
+      bus,
+      backends: {
+        helper: { sync: () => {}, stop: () => {}, resetForStart: () => {}, clearCache: () => {}, isRunning: () => false, getLatest: () => ({ media: null, audio: null }) },
+        clipboard: watcher,
+        readBattery: () => null,
+        readNotifications: async () => [],
+      },
+    });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    await world.saveConfig({ clipboardEnabled: true });
+    expect((await bus.blocks.collectOne('os.clipboard', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false }))?.text).toContain('before privacy');
+
+    // Copy secret while privacy mode is ON, then turn privacy OFF without any intermediate poll.
+    privacy = true;
+    bus.emitGuardrailsChanged();
+    seq = 2;
+    text = 'bare-password-copied-during-privacy';
+    privacy = false;
+    bus.emitGuardrailsChanged();
+    expect(await bus.blocks.collectOne('os.clipboard', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false })).toBeNull();
+    await world.stop();
+  });
 });

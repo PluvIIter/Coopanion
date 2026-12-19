@@ -159,10 +159,19 @@ export class ContextAttachWorld implements World {
   }
 
   async saveConfig(patch: Partial<ContextAttachConfig>): Promise<ContextAttachConfig> {
-    const cur = this.getConfig();
-    const next = sanitizeContextAttachConfig({ ...cur, ...patch }, cur);
-    this.store.set(next);
-    await this.store.flushStrict();
+    await this.store.transact((cur) => {
+      const prev: ContextAttachConfig = {
+        enabled: cur.enabled,
+        userMessage: { ...cur.userMessage, contextBlocks: [...cur.userMessage.contextBlocks] },
+        petTouch: { ...cur.petTouch, contextBlocks: [...cur.petTouch.contextBlocks] },
+      };
+      const next = sanitizeContextAttachConfig({ ...cur, ...patch }, prev);
+      Object.assign(cur, next);
+      return {
+        result: undefined,
+        rollback: (live) => { Object.assign(live, prev); },
+      };
+    });
     return this.getConfig();
   }
 

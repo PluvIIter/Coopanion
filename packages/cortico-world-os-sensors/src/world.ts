@@ -169,6 +169,7 @@ export class OsSensorsWorld implements World {
   private cachedNotifications: ToastNotificationItem[] = [];
   private lastNotifPollMs = 0;
   private notifEpoch = 0;
+  private wasPrivacy = false;
 
   constructor(private readonly a: OsSensorsWorldAssembly) {
     this.bus = a.bus ?? getSharedCompanionServiceBus();
@@ -232,15 +233,21 @@ export class OsSensorsWorld implements World {
 
   private syncHelperAndCaches(): void {
     const cfg = this.store.get();
-    const active = this.running && cfg.enabled && !this.isPrivacy();
+    const privacy = this.isPrivacy();
+    const active = this.running && cfg.enabled && !privacy;
     this.helper.sync({
       media: active && cfg.mediaEnabled,
       audio: active && cfg.hardwareEnabled,
       privacyMode: !active,
     });
-    if (!active || !cfg.clipboardEnabled) {
+    if (!this.running || !cfg.enabled || !cfg.clipboardEnabled) {
       this.clipboard.clear();
+    } else if (privacy || this.wasPrivacy) {
+      // Advance lastSequence both during privacy and on the privacy true -> false transition
+      // so secrets copied during privacy mode are never read after exiting it.
+      this.clipboard.poll({ enabled: true, privacyMode: true, sensitiveForeground: false });
     }
+    this.wasPrivacy = this.running ? privacy : false;
     if (!active || !cfg.notificationsEnabled) {
       this.notifEpoch += 1;
       this.cachedNotifications = [];
@@ -299,7 +306,10 @@ export class OsSensorsWorld implements World {
   private collectClipboard(): string | null {
     const cfg = this.store.get();
     if (!this.running || !cfg.enabled || !cfg.clipboardEnabled || this.isPrivacy()) return null;
-    if (this.bus.desktopContext?.isSensitiveForeground?.()) return null;
+    if (this.bus.desktopContext?.isSensitiveForeground?.()) {
+      this.clipboard.poll({ enabled: true, privacyMode: false, sensitiveForeground: true });
+      return null;
+    }
     const clip = this.clipboard.poll({
       enabled: true,
       privacyMode: false,
@@ -457,6 +467,7 @@ export class OsSensorsWorld implements World {
     for (const d of this.disposers.splice(0)) d();
     this.helper.stop();
     this.clipboard.clear();
+    this.wasPrivacy = false;
     this.notifEpoch += 1;
     this.cachedNotifications = [];
     this.lastNotifPollMs = 0;
