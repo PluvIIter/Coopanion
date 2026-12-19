@@ -80,6 +80,11 @@ import {
   type ContextAttachWorld,
 } from 'cortico-world-context-attach';
 import {
+  OS_SENSORS_WORLD_ID,
+  osSensorsWorldDefinition,
+  type OsSensorsWorld,
+} from 'cortico-world-os-sensors';
+import {
   DESKTOP_CONTEXT_WORLD_ID,
   desktopContextWorldDefinition,
   type DesktopContextWorld,
@@ -518,6 +523,7 @@ export async function main(): Promise<void> {
   let desktopContextWorld: DesktopContextWorld | null = null;
   let screenVisionWorld: ScreenVisionWorld | null = null;
   let contextAttachWorld: ContextAttachWorld | null = null;
+  let osSensorsWorld: OsSensorsWorld | null = null;
   let expressionWorld: ExpressionWorld | null = null;
   let proactiveWorld: ProactiveWorld | null = null;
   let webdavWorld: WebdavSyncWorld | null = null;
@@ -825,6 +831,13 @@ export async function main(): Promise<void> {
     language,
     onActiveChange: (world) => { contextAttachWorld = world; },
   });
+  const OS_SENSORS = osSensorsWorldDefinition({
+    deployDir,
+    bus: companionBus,
+    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
+    language,
+    onActiveChange: (world) => { osSensorsWorld = world; },
+  });
   const EXPRESSION = expressionWorldDefinition({
     deployDir,
     getWorkspaceDir: () => resolvedMemoryDir,
@@ -885,6 +898,7 @@ export async function main(): Promise<void> {
   flushRegistry.register('environment-vision', () => screenVision.flush());
   flushRegistry.register('environment-snapshots', () => screenSnapshots.flush());
   flushRegistry.register('context-attach', () => contextAttachWorld?.flush());
+  flushRegistry.register('os-sensors', () => osSensorsWorld?.flush());
   flushRegistry.register('env', () => envStore.flush());
   flushRegistry.register('expression', () => expressionWorld?.expression.flush());
   flushRegistry.register('proactive', () => proactiveWorld?.proactive.flush());
@@ -925,7 +939,7 @@ export async function main(): Promise<void> {
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig & { companion: CompanionAppConfig }> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, AUX_MODELS_WORLD_ID, DESKTOP_CONTEXT_WORLD_ID, SCREEN_VISION_WORLD_ID, CONTEXT_ATTACH_WORLD_ID, EXPRESSION_WORLD_ID, PROACTIVE_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, AUX_MODELS_WORLD_ID, DESKTOP_CONTEXT_WORLD_ID, SCREEN_VISION_WORLD_ID, CONTEXT_ATTACH_WORLD_ID, OS_SENSORS_WORLD_ID, EXPRESSION_WORLD_ID, PROACTIVE_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],
@@ -1094,7 +1108,7 @@ export async function main(): Promise<void> {
     language,
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
   });
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, AUX_MODELS, DESKTOP_CONTEXT, SCREEN_VISION, CONTEXT_ATTACH, EXPRESSION, PROACTIVE, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, AUX_MODELS, DESKTOP_CONTEXT, SCREEN_VISION, CONTEXT_ATTACH, OS_SENSORS, EXPRESSION, PROACTIVE, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -1107,6 +1121,7 @@ export async function main(): Promise<void> {
     { id: DESKTOP_CONTEXT_WORLD_ID, packageName: 'cortico-world-desktop-context' },
     { id: SCREEN_VISION_WORLD_ID, packageName: 'cortico-world-screen-vision' },
     { id: CONTEXT_ATTACH_WORLD_ID, packageName: 'cortico-world-context-attach' },
+    { id: OS_SENSORS_WORLD_ID, packageName: 'cortico-world-os-sensors' },
     { id: WEB_SEARCH_WORLD_ID, packageName: 'cortico-world-web-search' },
     { id: POMODORO_WORLD_ID, packageName: 'cortico-world-pomodoro' },
   ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION),

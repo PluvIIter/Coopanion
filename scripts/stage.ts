@@ -79,6 +79,7 @@ const WORLD_PACKAGES = [
   'cortico-world-desktop-context',
   'cortico-world-screen-vision',
   'cortico-world-context-attach',
+  'cortico-world-os-sensors',
 ];
 const pet = join(ROOT, 'packages', 'cortico-world-desktop-pet');
 for (const pkgName of WORLD_PACKAGES) {

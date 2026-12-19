@@ -1,0 +1,135 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { WorldHost } from 'cortico/core/types.ts';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createCompanionServiceBus } from 'companion-runtime';
+import {
+  ClipboardWatcher,
+  OsSensorsWorld,
+  parseToastXml,
+  readRecentNotifications,
+  sanitizeClipboardText,
+  scrubNotificationText,
+} from '../src/index.ts';
+
+describe('cortico-world-os-sensors', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+  });
+
+  it('scrubs OTP/passwords from Toast XML and secrets/length from clipboard', () => {
+    expect(parseToastXml('<toast><visual><binding><text>Chat</text><text>Hello &amp; welcome</text></binding></visual></toast>')).toEqual({
+      title: 'Chat',
+      body: 'Hello & welcome',
+    });
+    expect(scrubNotificationText('Bank', 'Your verification code is 123456')).toBeNull();
+    expect(scrubNotificationText('短信', '验证码 987654，请勿泄露')).toBeNull();
+    expect(scrubNotificationText('Calendar', 'Meeting at 1400')).toEqual({ title: 'Calendar', body: 'Meeting at ****' });
+
+    expect(sanitizeClipboardText('sk-proj-1234567890abcdef1234567890')).toBeNull();
+    expect(sanitizeClipboardText('password=mySecretPassword123')).toBeNull();
+    const long = sanitizeClipboardText('a'.repeat(400))!;
+    expect(long.length).toBe(301);
+  });
+
+  it('skips clipboard reads on sensitive foreground and clears RAM cache on privacy', () => {
+    let seq = 1;
+    let text = 'ordinary note';
+    const watcher = new ClipboardWatcher({
+      getSequence: () => seq,
+      readText: () => text,
+    });
+    expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: false })?.text).toBe('ordinary note');
+    seq = 2;
+    text = 'do not read while sensitive';
+    expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: true })?.text).toBe('ordinary note');
+    expect(watcher.poll({ enabled: true, privacyMode: true, sensitiveForeground: false })).toBeNull();
+    expect(watcher.getLatest()).toBeNull();
+  });
+
+  it('reads wpndatabase.db read-only via node:sqlite with blocklist & OTP filtering', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-wpn-'));
+    dirs.push(dir);
+    const dbPath = join(dir, 'wpndatabase.db');
+    const sqliteMod = await import('node:sqlite') as {
+      DatabaseSync: new (p: string) => { exec(sql: string): void; prepare(sql: string): { run(...args: unknown[]): void }; close(): void };
+    };
+    const db = new sqliteMod.DatabaseSync(dbPath);
+    db.exec(`
+      CREATE TABLE NotificationHandler (RecordId INTEGER PRIMARY KEY, PrimaryId TEXT);
+      CREATE TABLE Notification (Id INTEGER PRIMARY KEY, HandlerId INTEGER, Type TEXT, Payload TEXT, ArrivalTime INTEGER, ExpiryTime INTEGER);
+    `);
+    db.prepare('INSERT INTO NotificationHandler (RecordId, PrimaryId) VALUES (?, ?)').run(1, 'com.example.Chat');
+    db.prepare('INSERT INTO NotificationHandler (RecordId, PrimaryId) VALUES (?, ?)').run(2, 'com.example.Blocked');
+    const ins = db.prepare('INSERT INTO Notification (Id, HandlerId, Type, Payload, ArrivalTime, ExpiryTime) VALUES (?, ?, ?, ?, ?, ?)');
+    ins.run(1, 1, 'toast', '<toast><visual><binding><text>Alice</text><text>Ping!</text></binding></visual></toast>', 133800000000000000, 0);
+    ins.run(2, 1, 'toast', '<toast><visual><binding><text>Auth</text><text>您的验证码是 554433</text></binding></visual></toast>', 133800000010000000, 0);
+    ins.run(3, 2, 'toast', '<toast><visual><binding><text>Spam</text><text>Buy now</text></binding></visual></toast>', 133800000020000000, 0);
+    db.close();
+
+    const items = await readRecentNotifications({ dbPath, blocklist: ['blocked'], limit: 5 });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ appId: 'Chat', title: 'Alice', body: 'Ping!' });
+  });
+
+  it('registers blocks, kills helper on privacy/stop, omits desktop battery, and serves os_get_status', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-os-world-'));
+    dirs.push(dir);
+    let privacy = false;
+    const syncSpy = vi.fn();
+    const stopSpy = vi.fn();
+    const bus = createCompanionServiceBus({
+      guardrails: {
+        isPrivacyMode: () => privacy,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    const world = new OsSensorsWorld({
+      deployDir: dir,
+      bus,
+      backends: {
+        helper: {
+          sync: syncSpy,
+          stop: stopSpy,
+          resetForStart: () => {},
+          clearCache: () => {},
+          isRunning: () => !privacy,
+          getLatest: () => ({
+            media: { title: 'Track A', artist: 'Artist B', album: '', appId: 'music', status: 'Playing' },
+            audio: { volumePct: 42, muted: false, deviceName: 'Speakers' },
+          }),
+        },
+        clipboard: {
+          poll: () => null,
+          getLatest: () => null,
+          clear: () => {},
+        },
+        readBattery: () => null,
+        readNotifications: async () => [],
+      },
+    });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+
+    // Default config: media & hardware ON, notifications & clipboard OFF
+    expect(bus.blocks.listAvailable('text').map((b) => b.id).sort()).toEqual(['os.hardware', 'os.media']);
+    const tool = world.tools().find((t) => t.name === 'os_get_status')!;
+    const out = await tool.handler({}, {} as never) as string;
+    expect(out).toContain('Track A - Artist B');
+    expect(out).toContain('音量 42%');
+    expect(out).not.toContain('电量');
+
+    // Privacy mode pauses helper and blocks tool/blocks
+    privacy = true;
+    bus.emitGuardrailsChanged();
+    expect(syncSpy.mock.calls.at(-1)?.[0]).toMatchObject({ privacyMode: true, media: false, audio: false });
+    expect(bus.blocks.listAvailable('text')).toEqual([]);
+    expect(await tool.handler({}, {} as never)).toContain('privacy mode');
+
+    await world.stop();
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(bus.blocks.list()).toEqual([]);
+  });
+});

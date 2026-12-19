@@ -8,6 +8,8 @@
     "packages/cortico-world-desktop-context/tests/**/*.ts",
     "packages/cortico-world-desktop-pet/src/**/*.ts",
     "packages/cortico-world-desktop-pet/tests/**/*.ts",
+    "packages/cortico-world-os-sensors/src/**/*.ts",
+    "packages/cortico-world-os-sensors/tests/**/*.ts",
     "packages/cortico-world-pomodoro/src/**/*.ts",
     "packages/cortico-world-pomodoro/tests/**/*.ts",
     "packages/cortico-world-screen-vision/src/**/*.ts",

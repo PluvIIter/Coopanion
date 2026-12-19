@@ -64,6 +64,7 @@ const WORKSPACE = [
   'cortico-world-context-attach',
   'cortico-world-desktop-context',
   'cortico-world-desktop-pet',
+  'cortico-world-os-sensors',
   'cortico-world-pomodoro',
   'cortico-world-screen-vision',
   'cortico-world-web-search',

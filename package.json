@@ -36,6 +36,7 @@
     "cortico-world-context-attach": "workspace:*",
     "cortico-world-desktop-context": "workspace:*",
     "cortico-world-desktop-pet": "workspace:*",
+    "cortico-world-os-sensors": "workspace:*",
     "cortico-world-pomodoro": "workspace:*",
     "cortico-world-screen-vision": "workspace:*",
     "cortico-world-web-search": "workspace:*",

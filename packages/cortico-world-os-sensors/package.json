@@ -1,0 +1,27 @@
+{
+  "name": "cortico-world-os-sensors",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cortico World: Windows OS sensing (SMTC media, Core Audio volume/device, battery, read-only notifications, clipboard)",
+  "author": "Pal AI Lab",
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["cortico-world", "cortico", "os-sensors", "windows"],
+  "engines": { "node": ">=22" },
+  "main": "./src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "webUiClient": "dist/webui.js"
+  },
+  "files": ["src", "scripts", "dist"],
+  "scripts": {
+    "build": "node scripts/build-webui.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "companion-runtime": "workspace:*",
+    "koffi": "3.3.1"
+  }
+}
