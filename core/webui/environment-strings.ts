@@ -17,7 +17,6 @@ export interface EnvironmentStrings {
   tabLive: string;
   // Tab 1: Sensing
   sensingTitle: string;
-  sensingDesc: string;
   sensingAdvTitle: string;
   statusLoading: string;
   statusOn: string;
@@ -46,7 +45,6 @@ export interface EnvironmentStrings {
   afkMinutesLabel: string;
   // Tab 2: Vision
   visionTitle: string;
-  visionDesc: string;
   visionAdvTitle: string;
   visionTestLabel: string;
   visionSensingOffNote: string;
@@ -160,7 +158,6 @@ const zh: EnvironmentStrings = {
   tabRules: '规则与屏蔽',
   tabLive: '事件与实时',
   sensingTitle: '窗口与行为感知',
-  sensingDesc: '窗口轨迹、离席检测与对话上下文。',
   sensingAdvTitle: '高级配置',
   statusLoading: '加载中…',
   statusOn: '运行中',
@@ -188,7 +185,6 @@ const zh: EnvironmentStrings = {
   afkDeferCheck: '长时间无键鼠与手柄操作时判定为离席',
   afkMinutesLabel: '离席阈值',
   visionTitle: '画面采集能力',
-  visionDesc: '按需截屏、内存录屏缓存与定时留档。',
   visionAdvTitle: '采集与存储配置',
   visionTestLabel: '采集测试',
   visionSensingOffNote: '感知总开关已关闭，画面采集暂不生效。',

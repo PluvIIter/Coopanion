@@ -199,7 +199,12 @@ export function createTemplateView(deps: TemplateViewDeps): PromptsView {
     const updateVariables = (): void => {
       const used = new Set(references(text).map((r) => r.name));
       for (const [name, chip] of chips) chip.classList.toggle('varchip-unused', !used.has(name));
-      const unknown = [...used].filter((name) => declared().find((v) => v.name === name)?.value === undefined);
+      const list = declared();
+      const anyValue = list.some((v) => v.value !== undefined);
+      const unknown = [...used].filter((name) => {
+        const decl = list.find((v) => v.name === name);
+        return !decl || (anyValue && decl.value === undefined);
+      });
       warning.textContent = unknown.length ? S.warnUnknownVars(unknown.join(S.listSep)) : '';
     };
 

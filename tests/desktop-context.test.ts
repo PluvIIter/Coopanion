@@ -1305,9 +1305,33 @@ describe('EnvironmentWorld integration', () => {
     try {
       await vision.saveConfig({ snapshotArchiveEnabled: true, snapshotIntervalSec: 30, snapshotMaxCount: 10 });
       expect(world.tools().some((t) => t.name === 'look_screen_archive')).toBe(true);
-      expect(world.envPromptVars()['environment.section']).toContain('look_screen_archive');
-      expect(world.envPromptVars()['environment.section']).toContain('permanent: true');
-      expect(world.envPromptVars()['environment.section']).toContain('delaySeconds');
+      const envVars = world.envPromptVars()!;
+      expect(envVars['environment.archive']).toContain('look_screen_archive');
+      expect(envVars['environment.watches']).toContain('permanent: true');
+      expect(envVars['environment.watches']).toContain('delaySeconds');
+      expect(envVars['environment.vision']).toBe('');
+
+      // Per-toggle omission checks
+      await vision.saveConfig({ screenVisionEnabled: true, rollingVideoEnabled: false });
+      const shotOnly = world.envPromptVars()!;
+      expect(shotOnly['environment.vision']).toContain('look_screen');
+      expect(shotOnly['environment.vision']).not.toContain('look_recent_video');
+
+      await vision.saveConfig({ screenVisionEnabled: false, rollingVideoEnabled: true });
+      const videoOnly = world.envPromptVars()!;
+      expect(videoOnly['environment.vision']).toContain('look_recent_video');
+      expect(videoOnly['environment.vision']).not.toContain('look_screen');
+      await vision.saveConfig({ screenVisionEnabled: false, rollingVideoEnabled: false });
+
+      await engine.policy.save({ trackWindows: false, allowSelfInitiatedWatches: false });
+      const restricted = world.envPromptVars()!;
+      expect(restricted['environment.context']).not.toContain('[近期桌面轨迹]');
+      expect(restricted['environment.watches']).not.toContain('Observe more, speak sparingly');
+      await engine.policy.save({ trackWindows: true, allowSelfInitiatedWatches: true });
+
+      gCfg.privacyMode = true;
+      expect(world.envPromptVars()).toBeNull();
+      gCfg.privacyMode = false;
 
       // Capture 1st snapshot
       expect(await world.maybeCaptureArchiveSnapshot(now)).toBe(true);

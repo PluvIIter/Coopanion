@@ -101,10 +101,13 @@ export class ExpressionWorld implements World {
     });
   }
 
-  envPromptVars(): Record<string, string> {
-    const exprPart = this.expression.renderPrefixBlock();
+  envPromptVars(): Record<string, string> | null {
+    const parts = this.expression.renderPrefixParts();
+    if (!parts.directives && !parts.habitual && !parts.behavior) return null;
     return {
-      'expression.section': exprPart ? `## 表达守则\n\n${exprPart}` : '',
+      'expression.directives': parts.directives,
+      'expression.habitual': parts.habitual,
+      'expression.behavior': parts.behavior,
     };
   }
 
@@ -221,6 +224,7 @@ export class ExpressionWorld implements World {
 
   webUi(language: Language = 'zh'): WorldWebUiDecl {
     const ui = pick(language, EXPRESSION_UI_LABELS);
+    const isZh = language === 'zh' || language === 'zh-Hant';
     return {
       label: ui.label,
       promptDocs: [
@@ -232,8 +236,18 @@ export class ExpressionWorld implements World {
           role: 'envPrompt',
           vars: [
             {
-              name: 'expression.section',
-              description: ui.varDesc,
+              name: 'expression.directives',
+              description: isZh ? '用户明确提出的硬禁令条目。' : 'Explicit user boundary directives.',
+              multiline: true,
+            },
+            {
+              name: 'expression.habitual',
+              description: isZh ? '近期高频口头禅规避列表。' : 'Recent habitual phrases to avoid.',
+              multiline: true,
+            },
+            {
+              name: 'expression.behavior',
+              description: isZh ? '每周行为自省软建议。' : 'Weekly behavior review notes.',
               multiline: true,
             },
           ],

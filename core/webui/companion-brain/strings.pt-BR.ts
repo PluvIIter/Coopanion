@@ -334,7 +334,6 @@ export const S: CompanionStrings = {
   proQuietToUnit: 'h',
   proQuietHint: 'Pode cruzar a meia-noite, ex.: 23 h às 8 h.',
   proAdvTitle: 'Ritmo, regras de apps e teste de porta',
-  proAdvDesc: 'Valores numéricos salvam ao pressionar Enter ou sair do campo.',
   proAiSceneLabel: 'Classificação por IA',
   proAiSceneCheck: 'Classificar apps desconhecidos uma vez com modelo leve (cache 6 h)',
   proGreetLabel: 'Saudação ao iniciar',

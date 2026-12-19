@@ -386,24 +386,28 @@ export class ExpressionGuard {
     return this.slopFilter.rewriteSequence(assistantTexts);
   }
 
-  /** Renders active expression guardrails (user directives, habitual avoid list, behavior notes) for the system prefix. */
-  renderPrefixBlock(nowMs = Date.now()): string {
-    const parts: string[] = [];
-    if (this.config.directivesEnabled) {
-      const d = this.directives.renderPrefixBlock(nowMs);
-      if (d) parts.push(d);
-    }
+  /** Renders each active expression guardrail layer separately for template composition. */
+  renderPrefixParts(nowMs = Date.now()): { directives: string; habitual: string; behavior: string } {
+    const directives = this.config.directivesEnabled
+      ? this.directives.renderPrefixBlock(nowMs)
+      : '';
+    let habitual = '';
     if (this.config.habitualRadarEnabled) {
       const avoid = this.habitual.getAvoidList();
       if (avoid.length > 0) {
-        parts.push(`### 近期高频口头禅规避（请换更自然的表达）\n- 尽量少用：${avoid.map((p) => `「${p}」`).join('、')}`);
+        habitual = `### 近期高频口头禅规避（请换更自然的表达）\n- 尽量少用：${avoid.map((p) => `「${p}」`).join('、')}`;
       }
     }
-    if (this.config.behaviorNotesEnabled) {
-      const b = this.behavior.renderPrefixBlock(nowMs);
-      if (b) parts.push(b);
-    }
-    return parts.join('\n\n');
+    const behavior = this.config.behaviorNotesEnabled
+      ? this.behavior.renderPrefixBlock(nowMs)
+      : '';
+    return { directives, habitual, behavior };
+  }
+
+  /** Renders active expression guardrails (user directives, habitual avoid list, behavior notes) for the system prefix. */
+  renderPrefixBlock(nowMs = Date.now()): string {
+    const parts = this.renderPrefixParts(nowMs);
+    return [parts.directives, parts.habitual, parts.behavior].filter(Boolean).join('\n\n');
   }
 
   /** Hard zero-LLM directive check for proactive drafts (returns only blocked flag & hit count). */

@@ -257,31 +257,51 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     });
 
     const memDoc = memoryWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
-    expect((memDoc?.vars ?? []).map((v) => v.name)).toEqual(Object.keys(memoryWorld.envPromptVars()));
+    expect((memDoc?.vars ?? []).map((v) => v.name)).toEqual(['memory.entries']);
+    expect(memoryWorld.envPromptVars()).toBeNull();
     const expDoc = expressionWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
-    expect((expDoc?.vars ?? []).map((v) => v.name)).toEqual(Object.keys(expressionWorld.envPromptVars()));
-    const proDoc = proactiveWorld.webUi().promptDocs?.find((d) => d.role === 'envPrompt');
-    expect(proDoc?.key).toBe('proactive.envPrompt');
-    expect((proDoc?.vars ?? []).map((v) => v.name)).toEqual(Object.keys(proactiveWorld.envPromptVars()));
+    expect((expDoc?.vars ?? []).map((v) => v.name)).toEqual([
+      'expression.directives',
+      'expression.habitual',
+      'expression.behavior',
+    ]);
+    expect(expressionWorld.envPromptVars()).toBeNull();
 
-    const enabledVars = proactiveWorld.envPromptVars();
-    expect(enabledVars['proactive.section']).toContain('Proactive Companion');
+    const proDocs = proactiveWorld.webUi().promptDocs ?? [];
+    const proDoc = proDocs.find((d) => d.role === 'envPrompt');
+    expect(proDoc?.key).toBe('proactive.envPrompt');
+    expect(proDoc?.vars ?? []).toEqual([]);
+    const scenarioDocs = proDocs.filter((d) => d.role !== 'envPrompt');
+    expect(scenarioDocs.map((d) => d.key)).toEqual([
+      'proactive.prompt.startup',
+      'proactive.prompt.break',
+      'proactive.prompt.game',
+      'proactive.prompt.transition',
+      'proactive.prompt.checkin',
+    ]);
+    for (const d of scenarioDocs) {
+      expect(d.deploymentPath).toBeTruthy();
+    }
+
+    expect(proactiveWorld.envPromptVars()).toEqual({});
     const proRendered = await renderWorldEnvPrompt(proactiveWorld);
     expect(proRendered.text).toContain('Proactive Companion');
+    expect(proRendered.text).not.toContain('startup greetings');
+    expect(proRendered.text).not.toContain('break reminders');
 
     rawGuardrails.privacyMode = true;
     proactiveWorld.onGuardrailsChanged();
     expect(proactiveReloads).toBe(1);
-    expect(proactiveWorld.envPromptVars()['proactive.section']).toBe('');
+    expect(proactiveWorld.envPromptVars()).toBeNull();
 
     rawGuardrails.privacyMode = false;
     proactiveWorld.onGuardrailsChanged();
     expect(proactiveReloads).toBe(2);
-    expect(proactiveWorld.envPromptVars()['proactive.section']).toContain('Proactive Companion');
+    expect(proactiveWorld.envPromptVars()).toEqual({});
 
     await proactiveWorld.webUi().invoke!('proactive', 'save', [{ enabled: false }]);
     expect(proactiveReloads).toBe(3);
-    expect(proactiveWorld.envPromptVars()['proactive.section']).toBe('');
+    expect(proactiveWorld.envPromptVars()).toBeNull();
   });
 
   it('supports pull-based HabitDigestSource on MemoryWorld and leaves digest unconsumed when memory is disabled', async () => {
@@ -548,11 +568,20 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     expect(pushed[0]!.render()).toBeNull();
     expect(proWorld.proactive.hasPendingDelivery()).toBe(false);
     guardCfg.privacyMode = false;
+    // Override startup-greeting.md via deployment directory and verify scenario tag + override text
+    const overrideDir = join(dir, 'worlds', 'proactive');
+    mkdirSync(overrideDir, { recursive: true });
+    writeFileSync(join(overrideDir, 'startup-greeting.md'), 'CUSTOM_STARTUP_GUIDANCE', 'utf8');
+
     // Immediately re-triggering works without 5-min in_flight stall
     const trig2 = await proWorld.proactive.maybeTrigger({ force: true });
     expect(trig2.ok).toBe(true);
     expect(pushed).toHaveLength(2);
-    expect(pushed[1]!.render()).toContain('[主动陪伴时机]');
+    const rendered2 = pushed[1]!.render();
+    expect(rendered2).toMatch(/^\[(启动问候|久坐提醒|游戏陪玩|状态转折|日常陪伴)\]/);
+    if (rendered2?.startsWith('[启动问候]')) {
+      expect(rendered2).toContain('CUSTOM_STARTUP_GUIDANCE');
+    }
 
     // Forced trigger bypasses enabled: false and quiet hours (P1-B)
     proWorld.proactive.abortPendingDelivery(0);
@@ -562,7 +591,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     const trigForced = await proWorld.proactive.maybeTrigger({ force: true });
     expect(trigForced.ok).toBe(true);
     expect(pushed).toHaveLength(3);
-    expect(pushed[2]!.render()).toContain('[主动陪伴时机]');
+    expect(pushed[2]!.render()).toMatch(/^\[(启动问候|久坐提醒|游戏陪玩|状态转折|日常陪伴)\]/);
     proWorld.proactive.abortPendingDelivery(0);
     proWorld.proactive.updateConfig({ enabled: true });
     guardCfg.quietStartHour = 0;

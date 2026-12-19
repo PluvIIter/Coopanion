@@ -334,7 +334,6 @@ export const S: CompanionStrings = {
   proQuietToUnit: ':00',
   proQuietHint: 'Supporta la mezzanotte, es. 23:00 alle 8:00.',
   proAdvTitle: 'Ritmo, regole app e test gate',
-  proAdvDesc: 'I valori numerici si salvano con Invio o perdita di fuoco.',
   proAiSceneLabel: 'Classificazione IA',
   proAiSceneCheck: 'Classifica app sconosciute con modello leggero (cache 6 h)',
   proGreetLabel: 'Saluto all’avvio',

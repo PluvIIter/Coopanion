@@ -334,7 +334,6 @@ export const S: CompanionStrings = {
   proQuietToUnit: 'h',
   proQuietHint: 'Peut franchir minuit, par exemple 23 h à 8 h.',
   proAdvTitle: 'Rythme, règles d’applications et test',
-  proAdvDesc: 'Les valeurs numériques sont enregistrées sur Entrée ou perte de focus.',
   proAiSceneLabel: 'Classification IA',
   proAiSceneCheck: 'Classer une application inconnue avec un modèle léger (cache 6 h)',
   proGreetLabel: 'Accueil au démarrage',

@@ -334,7 +334,6 @@ export const S: CompanionStrings = {
   proQuietToUnit: '時',
   proQuietHint: '日付をまたぐ設定にも対応（例：23 時〜 8 時）。',
   proAdvTitle: 'ペース調整・アプリ規則・ゲートテスト',
-  proAdvDesc: '数値は Enter またはフォーカス解除で自動保存されます。',
   proAiSceneLabel: 'AI によるアプリ分類',
   proAiSceneCheck: '未知のアプリを軽量モデルで 1 回自動分類（6 時間キャッシュ）',
   proGreetLabel: '起動時のあいさつ',

@@ -334,7 +334,6 @@ export const S: CompanionStrings = {
   proQuietToUnit: '시',
   proQuietHint: '자정을 넘는 구간도 지원합니다(예: 23시 ~ 8시).',
   proAdvTitle: '주기 미세 조정, 앱 규칙 및 게이트 테스트',
-  proAdvDesc: '숫자를 수정한 뒤 Enter를 누르거나 포커스를 벗어나면 자동 저장됩니다.',
   proAiSceneLabel: 'AI 앱 분류',
   proAiSceneCheck: '낯선 앱을 경량 모델로 1회 자동 분류(6시간 캐시)',
   proGreetLabel: '시작 인사',

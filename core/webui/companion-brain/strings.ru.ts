@@ -334,7 +334,6 @@ export const S: CompanionStrings = {
   proQuietToUnit: 'ч',
   proQuietHint: 'Поддерживается переход через полночь, например с 23 до 8.',
   proAdvTitle: 'Темп, правила приложений и тест ворот',
-  proAdvDesc: 'Числа сохраняются по Enter или снятию фокуса.',
   proAiSceneLabel: 'Классификация ИИ',
   proAiSceneCheck: 'Классифицировать незнакомые приложения лёгкой моделью (кэш 6 ч)',
   proGreetLabel: 'Приветствие при запуске',

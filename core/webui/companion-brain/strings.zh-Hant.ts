@@ -334,7 +334,6 @@ export const S: CompanionStrings = {
   proQuietToUnit: '時',
   proQuietHint: '支援跨午夜，例如 23 時至 8 時。',
   proAdvTitle: '節奏微調、應用歸屬與門控測試',
-  proAdvDesc: '數值修改後按 Enter 或移開焦點自動儲存。',
   proAiSceneLabel: 'AI 輔助歸類',
   proAiSceneCheck: '陌生程式呼叫一次輕量模型自動歸類（快取 6 小時）',
   proGreetLabel: '啟動問候',

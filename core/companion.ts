@@ -715,6 +715,7 @@ export async function main(): Promise<void> {
   });
 
   const ENVIRONMENT = environmentWorldDefinition({
+    deployDir,
     engine: desktopContextEngine,
     vision: screenVision,
     snapshots: screenSnapshots,

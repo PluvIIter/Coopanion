@@ -234,7 +234,7 @@ export const environmentPanel: WebUiPanel = {
     syncTabs();
 
     /* ==================== TAB 1: Desktop Sensing ==================== */
-    const sensingSheet = ui.sheet({ title: t.sensingTitle, desc: t.sensingDesc });
+    const sensingSheet = ui.sheet({ title: t.sensingTitle });
     const statusPill = ui.pill(t.statusLoading, 'off');
     sensingSheet.el.querySelector(':scope > h3')?.append(statusPill);
 
@@ -289,7 +289,7 @@ export const environmentPanel: WebUiPanel = {
     tabSensingWrap.append(sensingAdvSheet.el);
 
     /* ==================== TAB 2: Screen Vision ==================== */
-    const visionSheet = ui.sheet({ title: t.visionTitle, desc: t.visionDesc });
+    const visionSheet = ui.sheet({ title: t.visionTitle });
     const visionSensingOffNote = ui.h('p', 'home-note bad', t.visionSensingOffNote);
     visionSensingOffNote.hidden = true;
     const screenVisionSw = ui.checkbox(t.screenVisionCheck, { onChange: (on) => void callSaveVision({ screenVisionEnabled: on }, [screenVisionSw.input]) });

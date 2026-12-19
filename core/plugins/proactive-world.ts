@@ -19,15 +19,77 @@ import {
   type FocusSignalBus,
   type ForegroundWindowInfo,
   type InputActivitySnapshot,
+  type ProactiveCandidate,
   type ProactiveConfig,
   type ProactiveReasonCode,
 } from 'companion-proactive';
 import type { AuxiliaryModelClient, CompanionGuardrailsReader } from 'companion-runtime';
+import { readPromptFile, resolvePromptFile } from './prompt-files.ts';
 
 export const PROACTIVE_WORLD_ID = 'proactive';
 export const PROACTIVE_EVENT_TYPE = 'proactive.outreach';
 const PROACTIVE_TICK_MS = 60_000;
 const ENV_PROMPT_PATH = fileURLToPath(new URL('./proactive-env.md', import.meta.url));
+
+interface ProactiveScenarioSpec {
+  tag: string;
+  key: string;
+  filename: string;
+  defaultPath: string;
+  title: { zh: string; en: string };
+  description: { zh: string; en: string };
+}
+
+const SCENARIO_SPECS: Readonly<Record<ProactiveCandidate['kind'], ProactiveScenarioSpec>> = {
+  startup_greeting: {
+    tag: '启动问候',
+    key: 'proactive.prompt.startup',
+    filename: 'startup-greeting.md',
+    defaultPath: fileURLToPath(new URL('./prompts/proactive/startup-greeting.md', import.meta.url)),
+    title: { zh: '场景：启动问候', en: 'Scenario: Startup greeting' },
+    description: { zh: '触发启动问候时随事件附带的行为提示。', en: 'Guidance appended to startup greeting events.' },
+  },
+  break_reminder: {
+    tag: '久坐提醒',
+    key: 'proactive.prompt.break',
+    filename: 'break-reminder.md',
+    defaultPath: fileURLToPath(new URL('./prompts/proactive/break-reminder.md', import.meta.url)),
+    title: { zh: '场景：久坐提醒', en: 'Scenario: Break reminder' },
+    description: { zh: '触发久坐提醒时随事件附带的行为提示。', en: 'Guidance appended to break reminder events.' },
+  },
+  game_companion: {
+    tag: '游戏陪玩',
+    key: 'proactive.prompt.game',
+    filename: 'game-companion.md',
+    defaultPath: fileURLToPath(new URL('./prompts/proactive/game-companion.md', import.meta.url)),
+    title: { zh: '场景：游戏陪玩', en: 'Scenario: Game companion' },
+    description: { zh: '触发游戏陪玩时随事件附带的行为提示。', en: 'Guidance appended to game companion events.' },
+  },
+  desktop_transition: {
+    tag: '状态转折',
+    key: 'proactive.prompt.transition',
+    filename: 'desktop-transition.md',
+    defaultPath: fileURLToPath(new URL('./prompts/proactive/desktop-transition.md', import.meta.url)),
+    title: { zh: '场景：状态转折', en: 'Scenario: State transition' },
+    description: { zh: '触发状态转折搭话时随事件附带的行为提示。', en: 'Guidance appended to state transition events.' },
+  },
+  gentle_checkin: {
+    tag: '日常陪伴',
+    key: 'proactive.prompt.checkin',
+    filename: 'gentle-checkin.md',
+    defaultPath: fileURLToPath(new URL('./prompts/proactive/gentle-checkin.md', import.meta.url)),
+    title: { zh: '场景：日常陪伴', en: 'Scenario: Gentle check-in' },
+    description: { zh: '触发日常主动陪伴时随事件附带的行为提示。', en: 'Guidance appended to gentle check-in events.' },
+  },
+};
+
+const SCENARIO_KINDS: readonly ProactiveCandidate['kind'][] = [
+  'startup_greeting',
+  'break_reminder',
+  'game_companion',
+  'desktop_transition',
+  'gentle_checkin',
+];
 
 function stripPetMarkup(raw: string): string {
   return raw.replace(/【[^】]*】|<[^>]*>|＜[^＞]*＞/g, ' ').replace(/\s+/g, ' ').trim();
@@ -121,7 +183,11 @@ export class ProactiveWorld implements World {
               this.proactive.abortPendingDelivery(0);
               return null;
             }
-            return `[主动陪伴时机] ${payload.contextHint}`;
+            const spec = SCENARIO_SPECS[payload.kind];
+            const guidance = readPromptFile(this.a.deployDir, this.id, spec.filename, spec.defaultPath);
+            return guidance
+              ? `[${spec.tag}] ${payload.contextHint}\n${guidance}`
+              : `[${spec.tag}] ${payload.contextHint}`;
           },
         }, { trigger: 'flush' });
         return 'queued';
@@ -159,24 +225,14 @@ export class ProactiveWorld implements World {
     }
   }
 
-  envPromptVars(): Record<string, string> {
+  envPromptVars(): Record<string, string> | null {
     const cfg = this.proactive.getConfig();
     const privacy = this.a.guardrails.isPrivacyMode();
     this.lastPrefixPolicyKey = `${cfg.enabled}|${privacy}`;
     if (!cfg.enabled || privacy) {
-      return { 'proactive.section': '' };
+      return null;
     }
-    return {
-      'proactive.section': [
-        '## Proactive Companion',
-        '',
-        '- Messages tagged `[主动陪伴时机]` come from the proactive companion scheduler after passing quiet-hours and scene gates.',
-        '- Decide on your own whether to speak: when it fits the moment, say 1–2 short, natural lines via `pet_say` grounded in verifiable context and memory; otherwise call `end_turn` silently.',
-        '- Match tone to the cue: keep startup greetings light (no canned greetings or customer-service tone), keep break reminders brief and gentle, keep game-time comments short and non-intrusive (especially during high input intensity), and follow natural transitions without lecturing or interrogating.',
-        '- When a `[当前屏幕画面]` or `[当前屏幕回放]` attachment accompanies the cue, comment briefly on what is actually visible or call `end_turn`.',
-        '- Respect all user directives and avoid repeating recent outreach.',
-      ].join('\n'),
-    };
+    return {};
   }
 
   tools(): ToolDef[] { return []; }
@@ -192,14 +248,17 @@ export class ProactiveWorld implements World {
           description: ui.envDesc,
           path: ENV_PROMPT_PATH,
           role: 'envPrompt',
-          vars: [
-            {
-              name: 'proactive.section',
-              description: ui.varDesc,
-              multiline: true,
-            },
-          ],
         },
+        ...SCENARIO_KINDS.map((kind) => {
+          const spec = SCENARIO_SPECS[kind];
+          const isZh = language === 'zh' || language === 'zh-Hant';
+          return {
+            key: spec.key,
+            title: isZh ? spec.title.zh : spec.title.en,
+            description: isZh ? spec.description.zh : spec.description.en,
+            ...resolvePromptFile(this.a.deployDir, this.id, spec.filename, spec.defaultPath),
+          };
+        }),
       ],
       panels: [
         { id: 'proactive', title: ui.title, getMethods: ['status'] },

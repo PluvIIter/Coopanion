@@ -334,7 +334,6 @@ export const S: CompanionStrings = {
   proQuietToUnit: 'Uhr',
   proQuietHint: 'Auch über Mitternacht hinweg, z. B. 23 bis 8 Uhr.',
   proAdvTitle: 'Taktung, App-Regeln & Gate-Test',
-  proAdvDesc: 'Zahlen werden bei Enter oder Fokusverlust automatisch gespeichert.',
   proAiSceneLabel: 'KI-App-Einordnung',
   proAiSceneCheck: 'Unbekannte Programme einmalig per Leichtmodell einordnen (6 h Cache)',
   proGreetLabel: 'Startbegrüßung',

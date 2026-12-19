@@ -33,10 +33,14 @@ import {
 import type { ScreenVisionConfig, ScreenVisionController } from '../screen-vision.ts';
 import type { ScreenSnapshotArchive } from '../screen-snapshot-archive.ts';
 
+import { readPromptFile, resolvePromptFile } from './prompt-files.ts';
+
 export const ENVIRONMENT_WORLD_ID = 'environment';
 export const DESKTOP_WATCH_EVENT_TYPE = 'desktop-context.watch';
 
 const ENV_PROMPT_PATH = fileURLToPath(new URL('./environment-env.md', import.meta.url));
+const WATCH_USER_PROMPT_PATH = fileURLToPath(new URL('./prompts/environment/watch-user.md', import.meta.url));
+const WATCH_SELF_PROMPT_PATH = fileURLToPath(new URL('./prompts/environment/watch-self.md', import.meta.url));
 
 const WATCH_KINDS: readonly DesktopWatchKind[] = [
   'app_opened',
@@ -252,6 +256,8 @@ export const DESKTOP_GET_TIMELINE_TOOL_DECL: Omit<ToolDef, 'handler'> = {
 };
 
 export interface EnvironmentWorldAssembly {
+  /** Optional deployment directory for overriding watch trigger prompt templates. */
+  deployDir?: string;
   engine: DesktopContextEngine;
   vision: ScreenVisionController;
   snapshots?: ScreenSnapshotArchive;
@@ -276,17 +282,22 @@ function formatWatchCondition(w: DesktopWatchTrigger['watch']): string {
 
 function prefixPolicyKey(
   cfg: DesktopContextConfig,
+  visCfg: ScreenVisionConfig,
   privacyMode: boolean,
-  snapshotArchiveEnabled: boolean,
 ): string {
   return [
     cfg.enabled,
-    privacyMode,
+    cfg.foregroundInjection,
+    cfg.trackWindows,
+    cfg.touchAttachVisual,
     cfg.watchesEnabled,
     cfg.allowSelfInitiatedWatches,
+    cfg.maxPermanentWatches,
     cfg.watchAttachScreenshot,
-    cfg.maxPermanentWatches > 0,
-    snapshotArchiveEnabled,
+    visCfg.screenVisionEnabled,
+    visCfg.rollingVideoEnabled,
+    visCfg.snapshotArchiveEnabled,
+    privacyMode,
   ].join('|');
 }
 
@@ -413,8 +424,8 @@ export class EnvironmentWorld implements World {
     if (!this.running) return;
     const nextKey = prefixPolicyKey(
       this.a.engine.policy.getConfig(),
+      this.a.vision.getConfig(),
       this.a.guardrails.isPrivacyMode(),
-      this.a.vision.getConfig().snapshotArchiveEnabled,
     );
     if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
       this.lastPrefixPolicyKey = nextKey;
@@ -616,49 +627,82 @@ export class EnvironmentWorld implements World {
   }
 
   /** Static per config flags (no live watch lists or timestamps) so prompt caching stays hot. */
-  envPromptVars(): Record<string, string> {
+  envPromptVars(): Record<string, string> | null {
     const cfg = this.a.engine.policy.getConfig();
     const visCfg = this.a.vision.getConfig();
     const privacy = this.a.guardrails.isPrivacyMode();
-    this.lastPrefixPolicyKey = prefixPolicyKey(cfg, privacy, visCfg.snapshotArchiveEnabled);
+    this.lastPrefixPolicyKey = prefixPolicyKey(cfg, visCfg, privacy);
     if (!cfg.enabled || privacy) {
-      return { 'environment.section': '' };
+      return null;
     }
-    const lines = [
-      '## Environment Context & Event Watches',
-      '',
-      '- User messages and pet touches may include a factual `[当前前台]` and `[近期桌面轨迹]` note. Treat it as quiet situational awareness—do not narrate window titles mechanically.',
-      '- Call `desktop_get_timeline` when you want to check recent desktop activity or today\'s summary on demand.',
-    ];
-    if (visCfg.screenVisionEnabled || visCfg.rollingVideoEnabled) {
-      lines.push(
-        '- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame and `look_recent_video` for what happened in the last few seconds.',
-      );
+
+    const contextLines = ['## Environment Context', ''];
+    if (cfg.foregroundInjection && cfg.trackWindows) {
+      contextLines.push('- User messages and pet touches may include a factual `[当前前台]` and `[近期桌面轨迹]` note. Treat it as quiet situational awareness—do not narrate window titles mechanically.');
+    } else if (cfg.foregroundInjection) {
+      contextLines.push('- User messages and pet touches may include a factual `[当前前台]` note. Treat it as quiet situational awareness—do not narrate window titles mechanically.');
     }
-    if (visCfg.snapshotArchiveEnabled) {
-      lines.push(
-        '- Call `look_screen_archive` to review past archived screenshots by time range (`minutesAgo`, `startTime`, `endTime`), app/process, or window title. Use `mode: "list"` first to browse cheaply, then `mode: "frames"` with a `frameId` or narrow filter to inspect 1–6 frames.',
-      );
+    contextLines.push(
+      cfg.trackWindows
+        ? '- Call `desktop_get_timeline` when you want to check recent desktop activity or today\'s summary on demand.'
+        : '- Call `desktop_get_timeline` when you want to check the current foreground window on demand.',
+    );
+    if (cfg.touchAttachVisual && visCfg.screenVisionEnabled) {
+      contextLines.push('- Pet touches that wake you directly may include a current screen snapshot.');
     }
+
+    let vision = '';
+    if (visCfg.screenVisionEnabled && visCfg.rollingVideoEnabled) {
+      vision = '- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame and `look_recent_video` for what happened in the last few seconds.';
+    } else if (visCfg.screenVisionEnabled) {
+      vision = '- Prefer seeing the screen when window titles alone do not tell the story (e.g. during casual chat, proactive check-ins, or when the user talks about a game/video/task): use `look_screen` for the current frame.';
+    } else if (visCfg.rollingVideoEnabled) {
+      vision = '- Use `look_recent_video` when you want to see what happened on screen over the last few seconds (e.g. during casual chat or when the user talks about a game/video/task).';
+    }
+
+    const archive = visCfg.snapshotArchiveEnabled
+      ? '- Call `look_screen_archive` to review past archived screenshots by time range (`minutesAgo`, `startTime`, `endTime`), app/process, or window title. Use `mode: "list"` first to browse cheaply, then `mode: "frames"` with a `frameId` or narrow filter to inspect 1–6 frames.'
+      : '';
+
+    let watches = '';
     if (cfg.watchesEnabled) {
-      lines.push(
+      const watchLines = [
+        '### Desktop Event Watches',
+        '',
         '- Use `desktop_watch_add` to subscribe to desktop events (app opened/closed, window focus/dwell, scene change, idle duration, user return) instead of guessing when to check back:',
         '  - Set `origin: "user_requested"` when the user explicitly asks you to watch or remind them.',
-        cfg.allowSelfInitiatedWatches
-          ? '  - Set `origin: "self_initiated"` when you choose on your own to check in at a natural boundary (e.g. after a long focus block or game session ends). Self-initiated watches honor global quiet hours and cooldowns.'
-          : '  - Self-initiated watches are currently disabled in Settings; create watches only when explicitly requested by the user (`origin: "user_requested"`).',
-        ...(cfg.maxPermanentWatches > 0
-          ? [`  - Set \`permanent: true\` only for a few lasting user habits or favorite games/apps (limit: ${cfg.maxPermanentWatches}); use temporary TTL watches for one-off or short-term events.`]
-          : []),
+      ];
+      if (cfg.allowSelfInitiatedWatches) {
+        watchLines.push(
+          '  - Set `origin: "self_initiated"` when you choose on your own to check in at a natural boundary (e.g. after a long focus block or game session ends). Self-initiated watches honor global quiet hours and cooldowns.',
+          '  - Observe more, speak sparingly: when a `self_initiated` watch wakes you, decide whether speaking actually adds warmth; if not, call `end_turn` silently.',
+        );
+      } else {
+        watchLines.push(
+          '  - Self-initiated watches are currently disabled in Settings; create watches only when explicitly requested by the user (`origin: "user_requested"`).',
+        );
+      }
+      if (cfg.maxPermanentWatches > 0) {
+        watchLines.push(
+          `  - Set \`permanent: true\` only for a few lasting user habits or favorite games/apps (limit: ${cfg.maxPermanentWatches}); use temporary TTL watches for one-off or short-term events.`,
+        );
+      }
+      watchLines.push(
         '  - Set `delaySeconds` (e.g. 15–45s on `app_opened`) when an app or game needs time to finish opening its window before firing or capturing a screenshot.',
-        '  - Observe more, speak sparingly: when a `self_initiated` watch wakes you, decide whether speaking actually adds warmth; if not, call `end_turn` silently.',
         '  - Always write an honest, clear `reason` (visible to the user in Settings), choose a sensible `ttlHours`, and inspect `desktop_watch_list` before creating duplicates.',
-        cfg.watchAttachScreenshot
+        cfg.watchAttachScreenshot && visCfg.screenVisionEnabled
           ? '  - Set `attachScreenshot: true` only when seeing the screen at trigger time genuinely helps.'
           : '  - Automatic screenshots on watch triggers are currently disabled in Settings.',
       );
+      watches = watchLines.join('\n');
     }
-    return { 'environment.section': lines.join('\n') };
+
+    return {
+      'environment.context': contextLines.join('\n'),
+      'environment.vision': vision,
+      'environment.archive': archive,
+      'environment.watches': watches,
+    };
   }
 
   tools(): ToolDef[] {
@@ -1004,11 +1048,10 @@ export class EnvironmentWorld implements World {
           });
           if (timeline) lines.push(`近期桌面轨迹：\n${timeline}`);
         }
-        lines.push(
-          origin === 'user_requested'
-            ? '这是用户明确委托你的关注事件，请自然地经 pet_say 告知或提醒对方；如果发现已无必要再调用 end_turn。'
-            : '这是你此前自主设下的观察点。请结合此刻情况判断是否值得开口：若适合，用自然简短的语气经 pet_say 说 1~2 句；若此刻不适合打扰，请直接调用 end_turn 保持安静。',
-        );
+        const guidance = origin === 'user_requested'
+          ? readPromptFile(this.a.deployDir, this.id, 'watch-user.md', WATCH_USER_PROMPT_PATH)
+          : readPromptFile(this.a.deployDir, this.id, 'watch-self.md', WATCH_SELF_PROMPT_PATH);
+        if (guidance) lines.push(guidance);
         return lines.join('\n');
       },
     }, { trigger: 'flush' });
@@ -1093,6 +1136,7 @@ export class EnvironmentWorld implements World {
 
   webUi(language: Language = 'zh'): WorldWebUiDecl {
     const ui = ENVIRONMENT_UI_TEXT[language] ?? ENVIRONMENT_UI_TEXT.en;
+    const isZh = language === 'zh' || language === 'zh-Hant';
     return {
       label: ui.label,
       promptDocs: [
@@ -1104,11 +1148,38 @@ export class EnvironmentWorld implements World {
           role: 'envPrompt',
           vars: [
             {
-              name: 'environment.section',
-              description: ui.varDesc,
+              name: 'environment.context',
+              description: isZh ? '窗口/轨迹注入与时间线工具说明（随开关动态生成）。' : 'Context injection & timeline tool guidance.',
+              multiline: true,
+            },
+            {
+              name: 'environment.vision',
+              description: isZh ? '按需截屏与环形录屏说明（按实际开启项生成）。' : 'Live screenshot & rolling video tool guidance.',
+              multiline: true,
+            },
+            {
+              name: 'environment.archive',
+              description: isZh ? '定时截图留档检索说明（开启留档时生成）。' : 'Periodic snapshot archive query guidance.',
+              multiline: true,
+            },
+            {
+              name: 'environment.watches',
+              description: isZh ? '桌面事件订阅工具与限制说明（开启订阅时生成）。' : 'Desktop event watch tool guidance.',
               multiline: true,
             },
           ],
+        },
+        {
+          key: 'environment.prompt.watchUser',
+          title: isZh ? '触发提示：用户委托订阅' : 'Watch trigger: user requested',
+          description: isZh ? '用户委托的桌面事件订阅触发时附带的提示。' : 'Guidance appended when a user-requested watch triggers.',
+          ...resolvePromptFile(this.a.deployDir, this.id, 'watch-user.md', WATCH_USER_PROMPT_PATH),
+        },
+        {
+          key: 'environment.prompt.watchSelf',
+          title: isZh ? '触发提示：自主订阅' : 'Watch trigger: self initiated',
+          description: isZh ? 'Coo 自主设置的桌面事件订阅触发时附带的提示。' : 'Guidance appended when a self-initiated watch triggers.',
+          ...resolvePromptFile(this.a.deployDir, this.id, 'watch-self.md', WATCH_SELF_PROMPT_PATH),
         },
       ],
       panels: [
@@ -1124,8 +1195,8 @@ export class EnvironmentWorld implements World {
           this.syncRecorder();
           const nextKey = prefixPolicyKey(
             next,
+            this.a.vision.getConfig(),
             this.a.guardrails.isPrivacyMode(),
-            this.a.vision.getConfig().snapshotArchiveEnabled,
           );
           if (this.running) {
             if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
@@ -1146,15 +1217,18 @@ export class EnvironmentWorld implements World {
             await this.a.snapshots.pruneToCount(nextVis.snapshotMaxCount);
           }
           this.syncRecorder();
-          if (toolsChanged && this.running) {
-            this.lastPrefixPolicyKey = prefixPolicyKey(
-              this.a.engine.policy.getConfig(),
-              this.a.guardrails.isPrivacyMode(),
-              nextVis.snapshotArchiveEnabled,
-            );
+          const nextKey = prefixPolicyKey(
+            this.a.engine.policy.getConfig(),
+            nextVis,
+            this.a.guardrails.isPrivacyMode(),
+          );
+          if (this.running && (toolsChanged || (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey))) {
+            this.lastPrefixPolicyKey = nextKey;
             void this.a.reloadPrefix().catch((err) => {
               console.warn('[environment] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
             });
+          } else if (this.running) {
+            this.lastPrefixPolicyKey = nextKey;
           }
           return this.buildStatus();
         }
@@ -1233,8 +1307,8 @@ export class EnvironmentWorld implements World {
     this.a.vision.setWorldEnabled(true);
     this.lastPrefixPolicyKey = prefixPolicyKey(
       this.a.engine.policy.getConfig(),
+      this.a.vision.getConfig(),
       this.a.guardrails.isPrivacyMode(),
-      this.a.vision.getConfig().snapshotArchiveEnabled,
     );
     // Subscribe listener and delivery gate BEFORE engine.start() because start() executes tick 1 synchronously.
     this.unsubWatch?.();

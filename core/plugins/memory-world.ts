@@ -157,18 +157,9 @@ export class MemoryWorld implements World {
   }
 
   /** Strictly read-only so WebUI prompt preview never mutates `lastRenderedIds`. */
-  envPromptVars(): Record<string, string> {
+  envPromptVars(): Record<string, string> | null {
     const memoryPart = this.memory.renderPrefixReadOnly();
-    const parts: string[] = [];
-    if (memoryPart) {
-      parts.push(
-        '> 说明：下方条目由后台自动从历史对话提炼，与工作区文件（PARTNER.md、todo.md 等）分工互补。已在此出现的条目无需重复抄写入工作区；若发现某条过时、有误或与用户刚说的内容矛盾，请直接调用 `manage_memory` 按方括号内的 ID 修正或移除。',
-        memoryPart,
-      );
-    }
-    return {
-      'memory.section': parts.length > 0 ? `## 长期记忆\n\n${parts.join('\n\n')}` : '',
-    };
+    return memoryPart ? { 'memory.entries': memoryPart } : null;
   }
 
   /** Called exclusively when Core actually updates the live session's system message. */
@@ -348,7 +339,7 @@ export class MemoryWorld implements World {
           role: 'envPrompt',
           vars: [
             {
-              name: 'memory.section',
+              name: 'memory.entries',
               description: ui.varDesc,
               multiline: true,
             },

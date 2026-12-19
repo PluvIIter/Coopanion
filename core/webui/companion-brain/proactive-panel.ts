@@ -329,7 +329,6 @@ export const proactivePanel: WebUiPanel = {
 
     const pacingSheet = ui.sheet({
       title: t.proPacingTitle,
-      desc: t.proAdvDesc,
     });
     pacingSheet.el.hidden = true;
 
