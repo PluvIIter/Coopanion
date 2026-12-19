@@ -7,6 +7,7 @@ import { defaultRegion, endpointName, firstVendor, vendorEntry } from 'cortico-p
 import { LANGUAGES, type Language } from 'cortico/core/language.ts';
 import { readTextFile } from 'cortico/core/util.ts';
 import { appLanguage } from './language.ts';
+import { DEFAULT_QUIET_END_HOUR, DEFAULT_QUIET_START_HOUR } from './guardrails.ts';
 import { EARLIER_PERSONAS } from './seed-history.ts';
 
 export const DEPLOYMENT = 'companion';
@@ -207,12 +208,14 @@ function migrateAtomicWorldsAndGuardrails(deploy: string, file: string): void {
   // Preserve legacy equal-hour quiet-hours-off state before Cortico deepMerge applies default `true`.
   if (
     typeof existingComp.quietHoursEnabled !== 'boolean'
-    && isValidHour(existingComp.quietStartHour)
-    && isValidHour(existingComp.quietEndHour)
-    && existingComp.quietStartHour === existingComp.quietEndHour
+    && (isValidHour(existingComp.quietStartHour) || isValidHour(existingComp.quietEndHour))
   ) {
-    existingComp.quietHoursEnabled = false;
-    compChanged = true;
+    const effStart = isValidHour(existingComp.quietStartHour) ? existingComp.quietStartHour : DEFAULT_QUIET_START_HOUR;
+    const effEnd = isValidHour(existingComp.quietEndHour) ? existingComp.quietEndHour : DEFAULT_QUIET_END_HOUR;
+    if (effStart === effEnd) {
+      existingComp.quietHoursEnabled = false;
+      compChanged = true;
+    }
   }
 
   if (compChanged) {

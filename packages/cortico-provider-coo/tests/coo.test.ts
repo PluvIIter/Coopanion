@@ -709,6 +709,14 @@ describe('connecting a service through the WebUI routes', () => {
       urlContext: true,
       hasSecret: true,
     });
+
+    const offCall: WebUiCall = async () => ({
+      name: 'gemini',
+      revision: 'r3',
+      secretConfigured: 'env',
+      entry: { kind: 'coo', baseUrl: 'https://oneapi.example.com/v1', spec: { model: 'gemini-4-helium', thinking: false } },
+    }) as never;
+    expect((await readVendorEndpoint(offCall, gemini, 'intl')).reasoningEffort).toBe('none');
   });
 });
 

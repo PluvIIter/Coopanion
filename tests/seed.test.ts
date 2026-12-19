@@ -226,5 +226,13 @@ describe('first-run seed', () => {
     writeFileSync(cfgNe, JSON.stringify({ companion: { quietStartHour: 23, quietEndHour: 8 }, worlds: {} }));
     seed(homeNe, 'zh');
     expect((read(cfgNe) as { companion: { quietHoursEnabled?: boolean } }).companion.quietHoursEnabled).toBeUndefined();
+
+    // Only one hour present colliding with the opposite default (quietStartHour=8 vs default quietEndHour=8)
+    const homeHalf = mkdtempSync(join(tmpdir(), 'cc-seed-'));
+    seed(homeHalf, 'zh');
+    const cfgHalf = join(homeHalf, DEPLOYMENT, 'config.json');
+    writeFileSync(cfgHalf, JSON.stringify({ companion: { quietStartHour: 8 }, worlds: {} }));
+    seed(homeHalf, 'zh');
+    expect((read(cfgHalf) as { companion: { quietHoursEnabled?: boolean } }).companion.quietHoursEnabled).toBe(false);
   });
 });

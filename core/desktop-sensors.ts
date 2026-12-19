@@ -612,7 +612,7 @@ export function createDesktopSensors(): DesktopSensors {
     const cutoff = nowMs - clampedSec * 1000;
     const totalSlots = Math.round(clampedSec * SLOTS_PER_SECOND);
     const hitSlots = activeSlots.filter((t) => t >= cutoff).length;
-    const activeSecEquivalent = hitSlots === 0 ? 0 : Math.max(1, Math.round(hitSlots / SLOTS_PER_SECOND));
+    const activeSecEquivalent = hitSlots === 0 ? 0 : Math.min(clampedSec, Math.max(1, Math.round(hitSlots / SLOTS_PER_SECOND)));
     return {
       idleMs,
       keyboardMouseIdleMs: kbIdle,

@@ -162,7 +162,7 @@ export async function readVendorEndpoint(call: WebUiCall, vendor: Vendor, region
     const specModel = typeof spec.model === 'string' ? spec.model.trim() : '';
     let reasoningEffort: ReasoningLevel = defaultLevel;
     if (spec.thinking === false) {
-      reasoningEffort = 'off';
+      reasoningEffort = 'none';
     } else if (typeof spec.reasoningEffort === 'string' && spec.reasoningEffort.trim()) {
       reasoningEffort = spec.reasoningEffort.trim();
     }
