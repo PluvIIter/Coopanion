@@ -19,7 +19,7 @@
  * services are sent no assistant message without text.
  */
 import type { BaseProvider, ProviderModule, ProviderInstance } from 'cortico/providers/base.ts';
-import type { LLMProviderEntry, ReasoningTier } from 'cortico/core/types.ts';
+import type { LLMProviderEntry } from 'cortico/core/types.ts';
 import type { ConfigGroup } from 'cortico/core/config-schema.ts';
 import type { Language } from 'cortico/core/language.ts';
 import { isContextOverflow } from 'cortico/providers/transport/errors.ts';
@@ -54,15 +54,6 @@ import {
 const SAME_LANGUAGES: [Language, VendorLanguage] extends [VendorLanguage, Language] ? true : never = true;
 
 type CooText = ReturnType<typeof cooText>;
-
-/** The five thinking levels, labelled from `t`. */
-const tiers = (t: CooText['tiers']): ReasoningTier[] => [
-  { id: 'off', label: t.off, thinking: false },
-  { id: 'low', label: t.low, thinking: true, effort: 'low' },
-  { id: 'medium', label: t.medium, thinking: true, effort: 'medium' },
-  { id: 'high', label: t.high, thinking: true, effort: 'high' },
-  { id: 'max', label: t.max, thinking: true, effort: 'max' },
-];
 
 export interface CooOptions {
   /** Unset: the listed service's own protocol, Responses for any other URL. */
@@ -180,11 +171,13 @@ export const COO = {
   describe: { protocols: ['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini'], auth: ['api-key'], local: false, input: ['text', 'image', 'audio', 'video'] },
   localize: (language) => {
     const t = cooText(language);
-    return { description: t.description(VENDORS.map((v) => vendorName(v, language))), reasoningTiers: tiers(t.tiers) };
+    return { description: t.description(VENDORS.map((v) => vendorName(v, language))) };
   },
   defaultBaseUrl: siteOf(VENDORS[0]!, 'cn').baseUrl,
   baseUrlSuggestions: VENDORS.flatMap((v) => Object.values(v.sites).map((s) => s.baseUrl)),
-  reasoningTiers: tiers(cooText('en').tiers),
+  // Empty reasoningTiers makes Cortico accept any custom effort string while keeping presets as suggestions.
+  reasoningTiers: [],
+  effortSuggestions: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
   serviceTiers: [],
   normalize,
   config: (name, entry, language) => [optionsGroup(name, protocolOf(entry, name) === 'gemini', cooText(language))],

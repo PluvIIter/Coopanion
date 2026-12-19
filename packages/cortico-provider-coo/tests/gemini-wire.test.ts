@@ -86,7 +86,16 @@ describe('geminiRequest', () => {
     expect(thinkingConfig({ model: 'gemini-3.8-flash', thinking: true, reasoningEffort: 'none' })).toEqual({ includeThoughts: false, thinkingLevel: 'low' });
     expect(thinkingConfig({ model: 'gemini-3.5-flash-lite', thinking: true, reasoningEffort: 'none' })).toEqual({ includeThoughts: false, thinkingLevel: 'minimal' });
     expect(thinkingConfig({ model: 'gemini-4-hydrogen', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingLevel: 'xhigh' });
+    expect(thinkingConfig({ model: 'gemini-4-helium', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingLevel: 'xhigh' });
+    expect(thinkingConfig({ model: 'gemini-helium', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingLevel: 'xhigh' });
+    expect(thinkingConfig({ model: 'gemini-4-helium', thinking: false })).toEqual({ includeThoughts: false, thinkingLevel: 'minimal' });
+    expect(thinkingConfig({ model: 'gemini-helium', thinking: true, reasoningEffort: 'off' })).toEqual({ includeThoughts: false, thinkingLevel: 'minimal' });
+    expect(thinkingConfig({ model: 'gemini-4-helium', thinking: true, reasoningEffort: 'minimal' })).toEqual({ includeThoughts: true, thinkingLevel: 'minimal' });
+    expect(thinkingConfig({ model: 'gemini-4-helium', thinking: true, reasoningEffort: 'xhigh' })).toEqual({ includeThoughts: true, thinkingLevel: 'xhigh' });
     expect(thinkingConfig({ model: 'gemini-4-carbon', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingLevel: 'high' });
+    // Explicit custom levels pass through verbatim without whitelist downgrade
+    expect(thinkingConfig({ model: 'gemini-4-carbon', thinking: true, reasoningEffort: 'xhigh' })).toEqual({ includeThoughts: true, thinkingLevel: 'xhigh' });
+    expect(thinkingConfig({ model: 'gemini-4-carbon', thinking: true, reasoningEffort: 'future-tier' })).toEqual({ includeThoughts: true, thinkingLevel: 'future-tier' });
     expect(thinkingConfig({ model: 'gemini-10-pro', thinking: true, reasoningEffort: 'high' })).toEqual({ includeThoughts: true, thinkingLevel: 'high' });
     expect(thinkingConfig({ model: 'models/gemini-3.1-pro-preview', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingLevel: 'medium' });
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: false })).toEqual({ includeThoughts: false, thinkingBudget: 0 });

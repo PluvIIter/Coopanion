@@ -264,10 +264,10 @@ export const VENDORS: readonly Vendor[] = [
     id: 'gemini', names: brand('Gemini'), keyHint: PASTE_KEY, secret: 'GEMINI_API_KEY',
     sites: { global: { baseUrl: 'https://generativelanguage.googleapis.com/v1beta', protocol: 'gemini', keyUrl: 'https://aistudio.google.com/apikey' } },
     defaultEffort: 'low',
-    model: 'gemini-4-hydrogen', models: ['gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-pro-preview'],
-    vision: ['gemini-4-hydrogen', 'gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-pro-preview'],
+    model: 'gemini-4-hydrogen', models: ['gemini-4-helium', 'gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-pro-preview'],
+    vision: ['gemini-4-hydrogen', 'gemini-4-helium', 'gemini-4-argon', 'gemini-4-carbon', 'gemini-4-neon', 'gemini-3.5-flash-lite', 'gemini-3.8-flash', 'gemini-3.1-pro-preview'],
     contextWindows: {
-      'gemini-4-hydrogen': 1_048_576, 'gemini-4-argon': 1_048_576, 'gemini-4-carbon': 1_048_576, 'gemini-4-neon': 1_048_576,
+      'gemini-4-hydrogen': 1_048_576, 'gemini-4-helium': 1_048_576, 'gemini-4-argon': 1_048_576, 'gemini-4-carbon': 1_048_576, 'gemini-4-neon': 1_048_576,
       'gemini-3.5-flash-lite': 1_048_576, 'gemini-3.8-flash': 1_048_576, 'gemini-3.1-pro-preview': 1_048_576,
     },
   },
@@ -419,7 +419,7 @@ export function vendorEntry(
   overrides?: {
     baseUrl?: string;
     protocol?: Protocol;
-    reasoningEffort?: 'off' | 'low' | 'medium' | 'high' | 'max';
+    reasoningEffort?: string;
     safetyMode?: GeminiSafetyMode;
     mediaResolution?: GeminiMediaResolution;
     googleSearch?: boolean;
@@ -444,10 +444,12 @@ export function vendorEntry(
     if (overrides?.urlContext === true) options.urlContext = true;
   }
 
-  const thinking = overrides?.reasoningEffort === 'off' ? false : true;
-  const reasoningEffort = overrides?.reasoningEffort === 'off'
+  const rawEffort = typeof overrides?.reasoningEffort === 'string' ? overrides.reasoningEffort.trim() : '';
+  const disableThinking = rawEffort === 'off' || rawEffort === 'none';
+  const thinking = !disableThinking;
+  const reasoningEffort = disableThinking
     ? undefined
-    : (overrides?.reasoningEffort ?? v.defaultEffort ?? 'high');
+    : (rawEffort || v.defaultEffort || 'high');
   return {
     kind: 'coo',
     baseUrl,

@@ -479,13 +479,14 @@ describe('Coo Pet Provider', () => {
     const gemini = VENDORS.find((v) => v.id === 'gemini')!;
     const geminiEntry = vendorEntry(gemini);
     const HAN = /\p{Script=Han}/u;
+    expect(COO.reasoningTiers).toEqual([]);
+    expect(COO.effortSuggestions).toEqual(['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']);
     for (const lang of LANGUAGES) {
       const loc = COO.localize!(lang);
-      expect(loc.reasoningTiers?.map((t) => t.id), lang).toEqual(['off', 'low', 'medium', 'high', 'max']);
-      for (const tier of loc.reasoningTiers ?? []) expect(tier.label.trim().length, `${lang}:${tier.id}`).toBeGreaterThan(0);
+      expect('reasoningTiers' in loc, lang).toBe(false);
       const chatgptLoc = CHATGPT_PROVIDER.localize!(lang);
       expect(chatgptLoc.reasoningTiers?.map((t) => t.id), lang).toEqual(['off', 'low', 'medium', 'high', 'max']);
-      expect(chatgptLoc.reasoningTiers![2]!.label, lang).toBe(loc.reasoningTiers![2]!.label);
+      for (const tier of chatgptLoc.reasoningTiers ?? []) expect(tier.label.trim().length, `${lang}:${tier.id}`).toBeGreaterThan(0);
       const props = COO.config!('gemini', geminiEntry, lang)[0]!.schema.properties;
       for (const key of ['safetyMode', 'mediaResolution', 'googleSearch', 'urlContext']) {
         const prop = props[`providers.gemini.options.${key}`]!;
@@ -497,7 +498,7 @@ describe('Coo Pet Provider', () => {
         }
       }
     }
-    expect(COO.localize!('ja').reasoningTiers![2]!.label).not.toBe(COO.localize!('en').reasoningTiers![2]!.label);
+    expect(CHATGPT_PROVIDER.localize!('ja').reasoningTiers![2]!.label).not.toBe(CHATGPT_PROVIDER.localize!('en').reasoningTiers![2]!.label);
     expect(() => COO.validateEntry!(entry({ options: { safetyMode: 'bad' as never } }), 'en')).toThrow(/safety filter/i);
     expect(() => COO.validateEntry!(entry({ options: { mediaResolution: 'bad' as never } }), 'en')).toThrow(/media resolution/i);
     expect(() => COO.validateEntry!(entry({ options: { safetyMode: 'bad' as never } }), 'zh')).toThrow(/安全过滤/);

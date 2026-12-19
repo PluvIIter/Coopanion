@@ -215,8 +215,8 @@ export function geminiInput(request: Request, options: GenerateOptions, opts: { 
 /** Gemini 2.5 models use `thinkingBudget`; Gemini 3+ use `thinkingLevel`. */
 const GEMINI_25 = /(?:^|\/)gemini-2\.5/i;
 
-/** Gemini 3+ models (no upper version cap) use `thinkingLevel`. */
-const GEMINI_3_PLUS = /(?:^|\/)gemini-(?:[3-9]|\d{2,})/i;
+/** Gemini 3+ and codename models (e.g. `gemini-helium`, `gemini-4-*`) use `thinkingLevel`. */
+const GEMINI_3_PLUS = /(?:^|\/)gemini-(?:[3-9]|\d{2,}|helium|hydrogen|argon|carbon|neon)/i;
 
 /** Gemini 1.x / 2.x models still accept `temperature` and `topP`; Gemini 3+ deprecate them. */
 const LEGACY_SAMPLING = /(?:^|\/)gemini-(?:1\.|2\.)/i;
@@ -224,22 +224,23 @@ const LEGACY_SAMPLING = /(?:^|\/)gemini-(?:1\.|2\.)/i;
 /** Gemini 2.5 Pro cannot disable thinking completely (minimum budget is 128 tokens). */
 const GEMINI_25_PRO = /(?:^|\/)gemini-2\.5-pro/i;
 
-/** Flash-Lite models take `minimal`, which the other Gemini 3+ models reject. */
-const MINIMAL = /flash-lite/i;
+/** Models that accept `minimal` as the floor when thinking is turned off. */
+const MINIMAL = /flash-lite|helium/i;
 
-/** Models whose top level is `xhigh`; the others top out at `high`. */
-const XHIGH = /(?:^|\/)gemini-4-(hydrogen|neon)/i;
+/** Models whose `max` preset maps to `xhigh` instead of `high`. */
+const XHIGH = /(?:^|\/)gemini-(?:4-(?:hydrogen|neon|helium)|helium)/i;
 
 /**
  * Gemini thinking config:
  * - Gemini 2.5: uses `thinkingBudget` (2.5 Pro minimum is 128).
- * - Gemini 3+ (no upper version cap): uses `thinkingLevel` (`thinking: false` sends lowest accepted level with `includeThoughts: false`).
+ * - Gemini 3+ & codename models: uses `thinkingLevel`. Explicit custom levels (e.g. `minimal`, `xhigh`)
+ *   are forwarded verbatim so new models work without waiting for a whitelist update.
  * - Other models (Gemini 1.x / 2.0, Gemma, experimental, unknown custom models): returns `undefined`.
  */
 export function thinkingConfig(spec: ModelSpec): Record<string, unknown> | undefined {
   if (GEMINI_25.test(spec.model)) {
     const offBudget = GEMINI_25_PRO.test(spec.model) ? 128 : 0;
-    const budget = !spec.thinking || spec.reasoningEffort === 'none'
+    const budget = !spec.thinking || spec.reasoningEffort === 'none' || spec.reasoningEffort === 'off'
       ? offBudget
       : spec.reasoningEffort === 'max'
         ? 24576
@@ -250,16 +251,18 @@ export function thinkingConfig(spec: ModelSpec): Record<string, unknown> | undef
             : spec.reasoningEffort === 'low'
               ? 1024
               : -1;
-    return { includeThoughts: budget !== 0 && spec.thinking !== false && spec.reasoningEffort !== 'none', thinkingBudget: budget };
+    return { includeThoughts: budget !== 0 && spec.thinking !== false && spec.reasoningEffort !== 'none' && spec.reasoningEffort !== 'off', thinkingBudget: budget };
   }
   if (!GEMINI_3_PLUS.test(spec.model)) return undefined;
   const floor = MINIMAL.test(spec.model) ? 'minimal' : 'low';
-  const level = !spec.thinking || spec.reasoningEffort === 'none'
-    ? floor
-    : spec.reasoningEffort === 'max' || spec.reasoningEffort === 'xhigh'
-      ? (XHIGH.test(spec.model) ? 'xhigh' : 'high')
-      : spec.reasoningEffort ?? 'low';
-  return { includeThoughts: Boolean(spec.thinking) && spec.reasoningEffort !== 'none', thinkingLevel: level };
+  const raw = typeof spec.reasoningEffort === 'string' ? spec.reasoningEffort.trim() : '';
+  if (!spec.thinking || raw === 'none' || raw === 'off') {
+    return { includeThoughts: false, thinkingLevel: floor };
+  }
+  const level = raw === 'max'
+    ? (XHIGH.test(spec.model) ? 'xhigh' : 'high')
+    : (raw || 'low');
+  return { includeThoughts: true, thinkingLevel: level };
 }
 
 function toolConfig(choice: Request['tool_choice']): Record<string, unknown> | undefined {

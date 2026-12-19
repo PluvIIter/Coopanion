@@ -46,8 +46,8 @@ interface Status { modelConnection?: { name?: string; ready: boolean; model: str
 interface Detail { name: string; entry: Record<string, unknown>; revision: string; secretConfigured?: string }
 interface TestReply { ok?: boolean; elapsedMs?: number; error?: string; status?: number; hint?: string }
 
-export type ReasoningLevel = 'off' | 'low' | 'medium' | 'high' | 'max';
-const REASONING_LEVELS: readonly ReasoningLevel[] = ['off', 'low', 'medium', 'high', 'max'];
+export type ReasoningLevel = string;
+export const REASONING_PRESETS: readonly string[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 export interface ConnectVendorOptions {
   /** Custom base URL (e.g. relay / OneAPI / NewAPI). Empty string resets to the vendor's official URL. */
@@ -163,8 +163,8 @@ export async function readVendorEndpoint(call: WebUiCall, vendor: Vendor, region
     let reasoningEffort: ReasoningLevel = defaultLevel;
     if (spec.thinking === false) {
       reasoningEffort = 'off';
-    } else if (typeof spec.reasoningEffort === 'string' && REASONING_LEVELS.includes(spec.reasoningEffort as ReasoningLevel)) {
-      reasoningEffort = spec.reasoningEffort as ReasoningLevel;
+    } else if (typeof spec.reasoningEffort === 'string' && spec.reasoningEffort.trim()) {
+      reasoningEffort = spec.reasoningEffort.trim();
     }
     const safetyMode: GeminiSafetyMode = opts.safetyMode === 'relaxed' ? 'relaxed' : 'default';
     const rawRes = opts.mediaResolution;
@@ -270,13 +270,17 @@ export async function connectVendor(
             ? d.entry.multimodal
             : isLikelyVisionModel(vendor, typed);
         }
-        if (opts?.reasoningEffort !== undefined && REASONING_LEVELS.includes(opts.reasoningEffort)) {
-          if (opts.reasoningEffort === 'off') {
+        if (opts?.reasoningEffort !== undefined) {
+          const eff = opts.reasoningEffort.trim();
+          if (eff === 'off' || eff === 'none') {
             nextSpec.thinking = false;
             delete nextSpec.reasoningEffort;
+          } else if (eff) {
+            nextSpec.thinking = true;
+            nextSpec.reasoningEffort = eff;
           } else {
             nextSpec.thinking = true;
-            nextSpec.reasoningEffort = opts.reasoningEffort;
+            delete nextSpec.reasoningEffort;
           }
         }
         entry.spec = nextSpec;
@@ -341,7 +345,7 @@ export async function connectVendor(
         ? {
           ...(customUrl ? { baseUrl: customUrl } : {}),
           ...(explicitProtocol ? { protocol: explicitProtocol } : {}),
-          ...(opts?.reasoningEffort && REASONING_LEVELS.includes(opts.reasoningEffort) ? { reasoningEffort: opts.reasoningEffort } : {}),
+          ...(typeof opts?.reasoningEffort === 'string' && opts.reasoningEffort.trim() ? { reasoningEffort: opts.reasoningEffort.trim() } : {}),
           ...(opts?.safetyMode && GEMINI_SAFETY_MODES.includes(opts.safetyMode) ? { safetyMode: opts.safetyMode } : {}),
           ...(opts?.mediaResolution && GEMINI_MEDIA_RESOLUTIONS.includes(opts.mediaResolution) ? { mediaResolution: opts.mediaResolution } : {}),
           ...(opts?.googleSearch !== undefined ? { googleSearch: opts.googleSearch } : {}),
