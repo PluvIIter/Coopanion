@@ -34,21 +34,31 @@ describe('cortico-world-os-sensors', () => {
     expect(long.length).toBe(301);
   });
 
-  it('skips clipboard reads on sensitive foreground and clears RAM cache on privacy', () => {
+  it('skips clipboard reads on sensitive foreground and privacy mode without leaking on exit or dropping on lock error', () => {
     let seq = 1;
-    let text = 'ordinary note';
+    let text: string | null | undefined = 'ordinary note';
     const watcher = new ClipboardWatcher({
       getSequence: () => seq,
       readText: () => text,
     });
     expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: false })?.text).toBe('ordinary note');
+    // Transient lock failure (`undefined`) keeps latest and does not advance sequence
     seq = 2;
-    text = 'plain password copied in vault';
-    // Sensitive window advances lastSequence without reading; returning to normal window must NOT read seq=2!
-    expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: true })?.text).toBe('ordinary note');
+    text = undefined;
     expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: false })?.text).toBe('ordinary note');
+    text = 'retried copy';
+    expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: false })?.text).toBe('retried copy');
+    // Sensitive window advances lastSequence without reading; returning to normal window must NOT read seq=3
+    seq = 3;
+    text = 'plain password copied in vault';
+    expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: true })?.text).toBe('retried copy');
+    expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: false })?.text).toBe('retried copy');
+    // Privacy mode clears cache AND advances lastSequence so text copied during privacy is NOT read on exit
+    seq = 4;
+    text = 'secret copied during privacy';
     expect(watcher.poll({ enabled: true, privacyMode: true, sensitiveForeground: false })).toBeNull();
     expect(watcher.getLatest()).toBeNull();
+    expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: false })).toBeNull();
   });
 
   it('reads wpndatabase.db read-only via node:sqlite with blocklist & OTP filtering', async () => {

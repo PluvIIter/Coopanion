@@ -207,18 +207,23 @@ export class OsSensorsWorld implements World {
   }
 
   async saveConfig(patch: Partial<OsSensorsConfig>): Promise<OsSensorsConfig> {
-    const cur = this.getConfig();
-    const next = sanitizeOsSensorsConfig({ ...cur, ...patch }, cur);
-    const blocklistChanged = JSON.stringify(cur.notificationBlocklist) !== JSON.stringify(next.notificationBlocklist);
-    this.store.set(next);
-    await this.store.flushStrict();
+    const { next, blocklistChanged } = await this.store.transact((cur) => {
+      const prev = { ...cur, notificationBlocklist: [...cur.notificationBlocklist] };
+      const updated = sanitizeOsSensorsConfig({ ...cur, ...patch }, cur);
+      const changed = JSON.stringify(cur.notificationBlocklist) !== JSON.stringify(updated.notificationBlocklist);
+      Object.assign(cur, updated);
+      return {
+        result: { next: updated, blocklistChanged: changed },
+        rollback: (live) => { Object.assign(live, prev); },
+      };
+    });
     if (blocklistChanged) {
       this.notifEpoch += 1;
       this.cachedNotifications = [];
       this.lastNotifPollMs = 0;
     }
     this.syncHelperAndCaches();
-    return this.getConfig();
+    return { ...next, notificationBlocklist: [...next.notificationBlocklist] };
   }
 
   flush(): Promise<void> {
@@ -452,6 +457,7 @@ export class OsSensorsWorld implements World {
     for (const d of this.disposers.splice(0)) d();
     this.helper.stop();
     this.clipboard.clear();
+    this.notifEpoch += 1;
     this.cachedNotifications = [];
     this.lastNotifPollMs = 0;
     this.bus.notifyServicesChanged();

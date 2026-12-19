@@ -559,7 +559,8 @@ export const proactivePanel: WebUiPanel = {
         if (!lastRecipes) return;
         const cur = lastRecipes[selectedScenario];
         const nextRecipe: TriggerRecipe = { ...cur, visualMode: val as VisualAttachMode };
-        void callSave({ recipes: { ...lastRecipes, [selectedScenario]: nextRecipe } }, recipeVisSel, [recipeVisSel]);
+        lastRecipes = { ...lastRecipes, [selectedScenario]: nextRecipe };
+        void callSave({ recipes: lastRecipes }, recipeVisSel, [recipeVisSel]);
       },
     });
     const recipeBlocksBox = ui.h('div', 'companion-card-list');
@@ -590,7 +591,8 @@ export const proactivePanel: WebUiPanel = {
             if (on) set.add(blk.id);
             else set.delete(blk.id);
             const nextRecipe: TriggerRecipe = { ...latestCur, contextBlocks: [...set] };
-            void callSave({ recipes: { ...lastRecipes, [selectedScenario]: nextRecipe } }, cb.el, [cb.input]);
+            lastRecipes = { ...lastRecipes, [selectedScenario]: nextRecipe };
+            void callSave({ recipes: lastRecipes }, cb.el, [cb.input]);
           },
         });
         recipeBlocksBox.append(cb.el);

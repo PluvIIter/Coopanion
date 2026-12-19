@@ -538,8 +538,9 @@ export class ProactiveWorld implements World {
     }
 
     // 2. Execute visual attachment according to scenario recipe
-    // Re-read live privacy/running/batch state after any async collectBlocks() await above.
+    // Re-read live privacy/config/running/batch state after any async collectBlocks() await above.
     const livePrivacy = this.getGuardrails().isPrivacyMode();
+    const liveCfg = this.proactive.getConfig();
     if (!this.running || !this.activeProactiveBatch || this.activeProactiveBatch.mixedWithUser) return;
     if (kind === 'visual_watch') {
       const handoff = this.pendingVisualAttachment;
@@ -548,8 +549,8 @@ export class ProactiveWorld implements World {
         handoff
         && !livePrivacy
         && (proactiveForced || (
-          cfg.enabled
-          && cfg.decisionWatchEnabled
+          liveCfg.enabled
+          && liveCfg.decisionWatchEnabled
           && !this.getGuardrails().isQuietHours()
           && !this.isVoiceNow()
           && this.isScreenshotOk()
@@ -565,7 +566,8 @@ export class ProactiveWorld implements World {
       return;
     }
 
-    if (!recipe || !recipe.enabled || recipe.visualMode === 'off' || livePrivacy) return;
+    const liveRecipe = kind ? liveCfg.recipes[kind] : null;
+    if (!liveRecipe || !liveRecipe.enabled || liveRecipe.visualMode === 'off' || livePrivacy) return;
     if (!acceptsImage && !acceptsVideo) return;
 
     try {
@@ -573,11 +575,11 @@ export class ProactiveWorld implements World {
       if (this.a.captureProactiveVisual && kind === 'game_companion') {
         captured = await this.a.captureProactiveVisual();
       } else if (this.bus.visualPulse) {
-        if (recipe.visualMode === 'recent_video') {
+        if (liveRecipe.visualMode === 'recent_video') {
           captured = await this.bus.visualPulse.captureDirectProactiveVisual({ acceptsVideo, acceptsImage });
-        } else if (recipe.visualMode === 'screenshot') {
+        } else if (liveRecipe.visualMode === 'screenshot') {
           captured = await this.bus.visualPulse.captureScreenshot('[当前屏幕画面] 已附带当前屏幕截图');
-        } else if (recipe.visualMode === 'pulse_frames') {
+        } else if (liveRecipe.visualMode === 'pulse_frames') {
           const pulse = await this.bus.visualPulse.sampleVisualPulse(Date.now());
           if (pulse && pulse.frames.length > 0) {
             const blobs: BlobInput[] = pulse.frames.slice(-3).map((f, i) => ({
@@ -594,7 +596,7 @@ export class ProactiveWorld implements World {
       const afterRecipe = kind ? afterCfg.recipes[kind] : null;
       if (
         this.running
-        && (!afterRecipe || afterRecipe.visualMode !== 'off')
+        && (!afterRecipe || (afterRecipe.enabled && afterRecipe.visualMode !== 'off'))
         && !this.getGuardrails().isPrivacyMode()
         && (proactiveForced || (afterCfg.enabled && !this.getGuardrails().isQuietHours() && !this.isVoiceNow()))
         && this.canDeliverNow()

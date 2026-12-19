@@ -395,8 +395,6 @@ export async function readRecentNotifications(opts: {
       const expiryMs = expiryRaw > 0 ? expiryRaw - WINDOWS_EPOCH_OFFSET_MS : 0;
       if (expiryMs > 0 && expiryMs < nowMs) continue;
       const appId = typeof row.appId === 'string' ? row.appId : '';
-      const appLower = appId.toLowerCase();
-      if (blocklist.some((b) => appLower.includes(b))) continue;
       const rawPayload = typeof row.payload === 'string'
         ? row.payload
         : row.payload instanceof Uint8Array
@@ -404,6 +402,8 @@ export async function readRecentNotifications(opts: {
           : '';
       const parsed = parseToastXml(rawPayload);
       if (!parsed.title && !parsed.body) continue;
+      const matchHay = `${appId}\n${parsed.title}\n${parsed.body}`.toLowerCase();
+      if (blocklist.some((b) => matchHay.includes(b))) continue;
       const scrubbed = scrubNotificationText(parsed.title, parsed.body);
       if (!scrubbed) continue;
       const arrivalRaw = Number(row.arrivalFtMs ?? 0);
@@ -426,7 +426,8 @@ export async function readRecentNotifications(opts: {
 
 interface NativeClipboardApi {
   getSequence(): number;
-  readText(): string | null;
+  /** Returns string text, `null` when clipboard is empty/non-text, or `undefined` on transient lock error. */
+  readText(): string | null | undefined;
 }
 
 let cachedClipboardApi: NativeClipboardApi | null | undefined;
@@ -450,12 +451,12 @@ function loadNativeClipboardApi(): NativeClipboardApi | null {
       getSequence: () => Number(GetClipboardSequenceNumber()),
       readText: () => {
         if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return null;
-        if (!OpenClipboard(null)) return null;
+        if (!OpenClipboard(null)) return undefined;
         try {
           const handle = GetClipboardData(CF_UNICODETEXT);
-          if (!handle) return null;
+          if (!handle) return undefined;
           const ptr = GlobalLock(handle);
-          if (!ptr) return null;
+          if (!ptr) return undefined;
           try {
             const decoded = koffi.decode(ptr, 'str16');
             return typeof decoded === 'string' ? decoded : null;
@@ -493,11 +494,19 @@ export class ClipboardWatcher {
   }
 
   poll(opts: { enabled: boolean; privacyMode: boolean; sensitiveForeground: boolean; nowMs?: number }): ClipboardSnapshot | null {
-    if (!opts.enabled || opts.privacyMode) {
+    if (!opts.enabled) {
       this.clear();
       return null;
     }
     const api = this.api();
+    if (opts.privacyMode) {
+      // Wipe cached snippet and advance lastSequence so text copied during privacy mode is never read on exit.
+      this.latest = null;
+      if (api) {
+        try { this.lastSequence = api.getSequence(); } catch { /* ignore */ }
+      }
+      return null;
+    }
     if (!api) return null;
     if (opts.sensitiveForeground) {
       // Advance lastSequence while sensitive so secrets copied there are never read after leaving the window.
@@ -510,6 +519,8 @@ export class ClipboardWatcher {
       const seq = api.getSequence();
       if (seq === this.lastSequence) return this.getLatest();
       const raw = api.readText();
+      // Transient OpenClipboard/GlobalLock failure: leave lastSequence and latest untouched so next poll retries.
+      if (raw === undefined) return this.getLatest();
       this.lastSequence = seq;
       const safe = sanitizeClipboardText(raw);
       if (!safe) {
@@ -519,7 +530,7 @@ export class ClipboardWatcher {
       this.latest = { sequence: seq, text: safe, capturedAtMs: opts.nowMs ?? Date.now() };
       return this.getLatest();
     } catch {
-      return null;
+      return this.getLatest();
     }
   }
 }

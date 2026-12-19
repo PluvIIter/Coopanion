@@ -555,7 +555,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     const blockedClip = await envWorld.webUi().invoke!('screen-vision', 'testClip', []) as { ok: boolean; error?: string };
     expect(blockedClip.ok).toBe(false);
     expect(blockedClip.error).toContain('敏感窗口');
-    expect(freshCalls).toBe(4);
+    expect(freshCalls).toBe(5);
 
     // Localized webUi labels for ScreenVisionWorld, DesktopContextWorld & TtsWorld
     expect(envWorld.webUi('zh').label).toBe('屏幕视觉');

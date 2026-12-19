@@ -11,9 +11,8 @@ const SLOT_ID = 'context-attach.visual';
 const MODES: readonly VisualAttachMode[] = ['off', 'screenshot', 'recent_video', 'decision_auto'];
 
 function openAuxModels(doc: Document): void {
-  const navBtn = doc.querySelector<HTMLElement>('[data-nav-page="world:aux-models"]');
-  if (navBtn) { navBtn.click(); return; }
-  doc.defaultView?.location.assign('#world:aux-models');
+  const win = doc.defaultView;
+  if (win) win.location.hash = '#/provider/world%3Aaux-models';
 }
 
 export const contextAttachPanel: WebUiPanel = {
@@ -69,7 +68,9 @@ export const contextAttachPanel: WebUiPanel = {
       const sw = ui.checkbox(enLabel, {
         onChange: (on) => {
           if (!latest) return;
-          void savePatch({ [key]: { ...latest.config[key], enabled: on } });
+          const nextRecipe = { ...latest.config[key], enabled: on };
+          latest = { ...latest, config: { ...latest.config, [key]: nextRecipe } };
+          void savePatch({ [key]: nextRecipe });
         },
       });
       const blocksHost = ui.h('div');
@@ -84,7 +85,9 @@ export const contextAttachPanel: WebUiPanel = {
         options: MODES.map((m) => ({ value: m, label: t.modes[m as keyof typeof t.modes] })),
         onChange: (val) => {
           if (!latest) return;
-          void savePatch({ [key]: { ...latest.config[key], visualMode: val as VisualAttachMode } });
+          const nextRecipe = { ...latest.config[key], visualMode: val as VisualAttachMode };
+          latest = { ...latest, config: { ...latest.config, [key]: nextRecipe } };
+          void savePatch({ [key]: nextRecipe });
         },
       });
       const visRow = ui.h('div', 'field-row');
@@ -116,7 +119,9 @@ export const contextAttachPanel: WebUiPanel = {
             const nextSet = new Set(latest.config[key].contextBlocks);
             if (inp.checked) nextSet.add(blk.id);
             else nextSet.delete(blk.id);
-            void savePatch({ [key]: { ...latest.config[key], contextBlocks: [...nextSet] } });
+            const nextRecipe = { ...latest.config[key], contextBlocks: [...nextSet] };
+            latest = { ...latest, config: { ...latest.config, [key]: nextRecipe } };
+            void savePatch({ [key]: nextRecipe });
           });
           const sp = doc.createElement('span');
           sp.textContent = blk.available ? blk.label : `${blk.label} (${language === 'zh' ? '未就绪' : 'off'})`;

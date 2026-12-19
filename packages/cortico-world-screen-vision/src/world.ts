@@ -446,6 +446,7 @@ export class ScreenVisionWorld implements World {
       this.lastSnapshotAt = nowMs;
       return true;
     } catch {
+      this.lastSnapshotAt = nowMs;
       return false;
     } finally {
       this.snapshotInFlight = false;
@@ -479,6 +480,10 @@ export class ScreenVisionWorld implements World {
           bookmarkId: opts.bookmarkId,
         });
         if (!this.captureBlockedReason() && anchored.ok && anchored.frames && anchored.frames.length > 0) {
+          const after = await this.readCaptureWindows(false);
+          if (this.captureBlockedReason() || findSensitiveWindow(after.winInfo, this.readSensitivePatterns(), after.visibleWindows)) {
+            return null;
+          }
           const f = anchored.frames[0]!;
           const text = `${captionPrefix}（锚定开口时刻）。`;
           return {
@@ -494,6 +499,10 @@ export class ScreenVisionWorld implements World {
       if (this.captureBlockedReason()) return null;
       const res = await this.a.vision.captureScreen(winInfo, this.isPrivacy(), visibleWindows, { allowWhenOnDemandOff: true });
       if (this.captureBlockedReason() || !res.ok || !res.bytes) return null;
+      const after = await this.readCaptureWindows(false);
+      if (this.captureBlockedReason() || findSensitiveWindow(after.winInfo, this.readSensitivePatterns(), after.visibleWindows)) {
+        return null;
+      }
       const text = `${captionPrefix}（${res.width ?? '?'}×${res.height ?? '?'}）。`;
       return {
         text,
@@ -526,6 +535,10 @@ export class ScreenVisionWorld implements World {
         ...(opts?.bookmarkId ? { bookmarkId: opts.bookmarkId } : {}),
       });
       if (this.captureBlockedReason()) return null;
+      const after = await this.readCaptureWindows(false);
+      if (this.captureBlockedReason() || findSensitiveWindow(after.winInfo, this.readSensitivePatterns(), after.visibleWindows)) {
+        return null;
+      }
       if (clip.ok && clip.mode === 'video' && clip.videoBytes && acceptsVideo) {
         const text = `${captionPrefix}（约 ${clip.durationSec ?? cfg.videoDurationSec} 秒屏幕录像片段）。`;
         return {
@@ -631,7 +644,7 @@ export class ScreenVisionWorld implements World {
       }
     }
     if (!sawUserInput) {
-      if (this.pendingSpeechStarts.length > 0) {
+      if (this.pendingSpeechStarts.length > 0 && this.bus.isVoiceActive?.() !== true) {
         const now = Date.now();
         const prevHead = this.pendingSpeechStarts[0]!;
         this.pendingSpeechStarts = this.pendingSpeechStarts.filter((t) => now - t <= 15_000);
@@ -690,6 +703,11 @@ export class ScreenVisionWorld implements World {
           if (this.captureBlockedReason()) return { text: this.captureBlockedReason()!, failed: true };
           const res = await this.a.vision.captureScreen(winInfo, this.isPrivacy(), visibleWindows, { allowWhenOnDemandOff: true });
           if (this.captureBlockedReason()) return { text: this.captureBlockedReason()!, failed: true };
+          const after = await this.readCaptureWindows(false);
+          if (this.captureBlockedReason()) return { text: this.captureBlockedReason()!, failed: true };
+          if (findSensitiveWindow(after.winInfo, this.readSensitivePatterns(), after.visibleWindows)) {
+            return { text: '检测到敏感窗口，已跳过当前屏幕截图。', failed: true };
+          }
           if (!res.ok || !res.bytes) return { text: res.error ?? '未能获取当前屏幕截图', failed: true };
           const trackTitles = this.bus.desktopContext?.isTrackBrowserTitlesEnabled?.() ?? true;
           const parsedWin = parseBrowserTitle(winInfo.processName, winInfo.title);
