@@ -293,8 +293,11 @@ export class ActivityTimeline {
       day.totalTrackedSec += clampedSec;
       const hour = new Date(nowMs).getHours();
       day.hourlyActiveMin[hour] = (day.hourlyActiveMin[hour] ?? 0) + clampedSec / 60;
-      if (day.firstActiveAt === null || cur.startedAt < day.firstActiveAt) {
-        day.firstActiveAt = cur.startedAt;
+      const dayStart = new Date(nowMs);
+      dayStart.setHours(0, 0, 0, 0);
+      const firstCandidate = Math.max(cur.startedAt, dayStart.getTime());
+      if (day.firstActiveAt === null || firstCandidate < day.firstActiveAt) {
+        day.firstActiveAt = firstCandidate;
       }
       day.lastActiveAt = nowMs;
       const appKey = (cur.processName ?? cur.appLabel).toLowerCase();

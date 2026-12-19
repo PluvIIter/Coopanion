@@ -251,22 +251,30 @@ export class DesktopContextEngine {
         const visible = this.sensors.readVisibleWindows?.(true);
         if (Array.isArray(visible)) {
           const nextApps = new Map<string, { processName: string; title: string | null }>();
+          const sensitiveKeys = new Set<string>();
           for (const w of visible) {
-            if (!w.processName || isSensitiveWindow(w, cfg.sensitivePatterns)) continue;
+            if (!w.processName) continue;
+            const k = w.processName.toLowerCase();
+            if (isSensitiveWindow(w, cfg.sensitivePatterns)) {
+              sensitiveKeys.add(k);
+              // Keep process presence without exposing sensitive title so switching tabs doesn't emit fake app_closed/app_opened.
+              const prev = this.prevVisibleApps.get(k);
+              if (prev && !nextApps.has(k)) nextApps.set(k, { processName: prev.processName, title: null });
+              continue;
+            }
             const safeTitle = !cfg.trackBrowserTitles && parseBrowserTitle(w.processName, w.title).isBrowser
               ? null
               : w.title;
-            const k = w.processName.toLowerCase();
             if (!nextApps.has(k)) nextApps.set(k, { processName: w.processName, title: safeTitle });
           }
           if (this.hasVisibleBaseline) {
             for (const [k, info] of nextApps) {
-              if (!this.prevVisibleApps.has(k)) {
+              if (!this.prevVisibleApps.has(k) && !sensitiveKeys.has(k)) {
                 events.push({ kind: 'app_opened', ts: nowMs, processName: info.processName, title: info.title });
               }
             }
             for (const [k, info] of this.prevVisibleApps) {
-              if (!nextApps.has(k)) {
+              if (!nextApps.has(k) && !sensitiveKeys.has(k)) {
                 events.push({ kind: 'app_closed', ts: nowMs, processName: info.processName, title: info.title });
               }
             }

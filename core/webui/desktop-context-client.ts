@@ -62,6 +62,8 @@ export const desktopContextPanel: WebUiPanel = {
     let lastDigest = '';
     let inFlight = 0;
     let opSeq = 0;
+    let syncInFlight = false;
+    let syncSeq = 0;
     let patternBusy = false;
     let ruleBusy = false;
 
@@ -125,7 +127,10 @@ export const desktopContextPanel: WebUiPanel = {
         inp.value = String(n);
         if (inp.value === inp.dataset.saved) return;
         void callSave({ [key]: n }, [inp]).then((ok) => {
-          if (ok && !signal.aborted) inp.dataset.saved = String(n);
+          if (!signal.aborted) {
+            if (ok) inp.dataset.saved = String(n);
+            else inp.value = inp.dataset.saved ?? '';
+          }
         });
       }, { signal });
       inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp.blur(); }, { signal });
@@ -550,11 +555,15 @@ export const desktopContextPanel: WebUiPanel = {
 
       // Status pill & live stats
       const watchCount = (st.watches ?? []).length;
-      if (p.privacyMode) {
+      if (st.worldRunning === false) {
+        statusPill.textContent = t.worldDeactivated;
+        statusPill.className = 'pill off';
+        sceneStat.textContent = t.worldDeactivated;
+      } else if (p.privacyMode) {
         statusPill.textContent = t.pillPrivacy;
         statusPill.className = 'pill off';
         sceneStat.textContent = t.scenePrivacy;
-      } else if (!p.enabled || st.worldRunning === false) {
+      } else if (!p.enabled) {
         statusPill.textContent = t.pillDisabled;
         statusPill.className = 'pill off';
         sceneStat.textContent = t.pillDisabled;
@@ -585,22 +594,26 @@ export const desktopContextPanel: WebUiPanel = {
     }
 
     const refresh = async () => {
-      if (inFlight > 0) return;
+      if (inFlight > 0 || syncInFlight) return;
+      syncInFlight = true;
       const seq = opSeq;
+      const mySync = ++syncSeq;
       try {
         const st = await ctx.invoke<DesktopContextStatusView>('status');
-        if (!signal.aborted && inFlight === 0 && seq === opSeq) {
+        if (!signal.aborted && inFlight === 0 && seq === opSeq && mySync === syncSeq) {
           syncErrNote.hidden = true;
           applyStatus(st);
         }
       } catch (err) {
-        if (!signal.aborted) {
+        if (!signal.aborted && inFlight === 0 && seq === opSeq && mySync === syncSeq) {
           lastDigest = '';
           statusPill.textContent = t.pillLoadFailed;
           statusPill.className = 'pill off';
           syncErrNote.hidden = false;
           syncErrNote.textContent = t.loadFailed(errText(err));
         }
+      } finally {
+        if (mySync === syncSeq) syncInFlight = false;
       }
     };
 

@@ -43,7 +43,10 @@ const EDGE_TAB_COUNT_EN_RE = /\s+and\s+\d+\s+more\s+pages?$/i;
 
 export function parseBrowserTitle(processName: string | null, rawTitle: string | null): ParsedBrowserTitle {
   const procLower = processName?.trim().toLowerCase() ?? '';
-  const isBrowser = Boolean(procLower && (BROWSER_EXES.has(procLower) || /(?:browser|chrome|edge|firefox|safari)/i.test(procLower)));
+  const isBrowser = Boolean(
+    procLower
+    && (BROWSER_EXES.has(procLower) || procLower in BROWSER_NAMES || /^(?:google[- ]chrome|microsoft[- ]edge|msedge|firefox|brave|vivaldi|opera|zen|floorp|waterfox|librewolf|safari|chromium)(?:\.exe)?$/i.test(procLower)),
+  );
   if (!isBrowser) {
     return { isBrowser: false, browserName: null, pageTitle: null };
   }

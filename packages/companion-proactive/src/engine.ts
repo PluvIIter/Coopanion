@@ -429,7 +429,7 @@ export class ProactiveEngine {
       console.error('[companion-proactive] refused to overwrite proactive_config.json because startup read failed');
       return this.getConfig();
     }
-    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`);
+    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
     this.config = next;
     this.applyConfigSideEffects(prev, next);
     return this.getConfig();
@@ -459,6 +459,8 @@ export class ProactiveEngine {
         throw new Error('主动陪伴配置文件启动读取失败，已阻止覆盖以保护原有数据');
       }
       const prev = this.config;
+      const prevRecoveryHoldUntil = this.recoveryHoldUntil;
+      const prevJitterFactor = this.cycleJitterFactor;
       const next = this.sanitizeConfig(this.config, patch);
       const mark = this.writer.markSeq();
       this.config = next;
@@ -469,7 +471,8 @@ export class ProactiveEngine {
         return this.getConfig();
       } catch (err) {
         this.config = prev;
-        this.applyConfigSideEffects(next, prev);
+        this.recoveryHoldUntil = prevRecoveryHoldUntil;
+        this.cycleJitterFactor = prevJitterFactor;
         const rbMark = this.writer.markSeq();
         void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
         await this.writer.flushStrictSince(rbMark).catch(() => {});
@@ -1176,6 +1179,12 @@ export class ProactiveEngine {
       return { ok: false, reasonCode: 'cooldown_active', scene: scene.scene };
     }
 
+    const topicKey = `transition:${ev.kind}`;
+    this.pruneRejectedTopics(nowMs);
+    if (this.isTopicRejected(topicKey, nowMs, false)) {
+      return { ok: false, reasonCode: 'blocked_directive', topicKey, scene: scene.scene };
+    }
+
     const timeline = this.isPrivacyActive() ? null : (this.deps.readTimelineSummary?.() ?? null);
     const contextParts = [`状态转折：${ev.summary}`];
     if (timeline) contextParts.push(`近期轨迹：\n${timeline}`);
@@ -1183,7 +1192,7 @@ export class ProactiveEngine {
 
     const candidate: ProactiveCandidate = {
       kind: 'desktop_transition',
-      topicKey: `transition:${ev.kind}`,
+      topicKey,
       topicCooldownMs: 2 * 3600_000,
       contextHint: contextParts.join('\n'),
     };

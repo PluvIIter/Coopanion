@@ -146,9 +146,13 @@ export class DesktopContextPolicyStore {
       } else if (read.content !== null) {
         try {
           const parsed = JSON.parse(read.content) as Partial<DesktopContextConfig>;
-          this.config = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? sanitizeDesktopContextConfig(parsed, defaults)
-            : defaults;
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            this.config = sanitizeDesktopContextConfig(parsed, defaults);
+          } else {
+            this.loadBlocked = true;
+            console.warn(`[companion-context] refused to overwrite ${this.cfgFile} because top-level JSON is not an object`);
+            this.config = defaults;
+          }
         } catch {
           this.loadBlocked = true;
           console.warn(`[companion-context] refused to overwrite ${this.cfgFile} because JSON parse failed`);

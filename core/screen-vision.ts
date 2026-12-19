@@ -419,6 +419,9 @@ export class ScreenVisionController {
       }
       const prev = this.config;
       const prevRecorderKey = this.lastRecorderKey;
+      const prevConsecutiveErrors = this.consecutiveErrors;
+      const prevRetryAfterMs = this.retryAfterMs;
+      const prevRecorderError = this.recorderError;
       const mark = this.writer.markSeq();
       const res = this.updateConfig(patch);
       try {
@@ -427,6 +430,9 @@ export class ScreenVisionController {
       } catch (err) {
         this.config = prev;
         this.lastRecorderKey = prevRecorderKey;
+        this.consecutiveErrors = prevConsecutiveErrors;
+        this.retryAfterMs = prevRetryAfterMs;
+        this.recorderError = prevRecorderError;
         const rbMark = this.writer.markSeq();
         void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
         await this.writer.flushStrictSince(rbMark).catch(() => {});

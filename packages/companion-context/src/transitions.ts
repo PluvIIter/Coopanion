@@ -107,6 +107,8 @@ export class TransitionDetector {
         this.currentScene = scene;
         this.sceneEnteredAt = nowMs;
         this.pendingExit = null;
+        this.lastFocusProc = scene === 'deep_work' ? proc : null;
+        this.lastGameProc = scene === 'entertainment_game' ? proc : null;
       } else if (!this.pendingExit || this.pendingExit.toScene !== scene || this.pendingExit.fromScene !== fromScene) {
         this.pendingExit = { fromScene, fromDurationMs, toScene: scene, sinceMs: nowMs, processName: proc, title };
       } else if (nowMs - this.pendingExit.sinceMs >= LEAVE_CONFIRM_MS) {
@@ -114,11 +116,15 @@ export class TransitionDetector {
         this.pendingExit = null;
         this.currentScene = scene;
         this.sceneEnteredAt = nowMs;
+        const prevFocusProc = this.lastFocusProc;
+        const prevGameProc = this.lastGameProc;
+        this.lastFocusProc = scene === 'deep_work' ? proc : null;
+        this.lastGameProc = scene === 'entertainment_game' ? proc : null;
 
         if (fromScene === 'deep_work' && scene === 'casual' && confirmedDur >= LONG_FOCUS_MIN_MS && nowMs - this.lastFocusEndAt >= TRANSITION_COOLDOWN_MS) {
           this.lastFocusEndAt = nowMs;
           const mins = Math.round(confirmedDur / 60_000);
-          const label = policy.trackWindows && this.lastFocusProc ? `（${this.lastFocusProc.replace(/\.exe$/i, '')}）` : '';
+          const label = policy.trackWindows && prevFocusProc ? `（${prevFocusProc.replace(/\.exe$/i, '')}）` : '';
           out.push({
             kind: 'long_focus_ended',
             at: nowMs,
@@ -137,7 +143,7 @@ export class TransitionDetector {
         ) {
           this.lastGameEndAt = nowMs;
           const mins = Math.round(confirmedDur / 60_000);
-          const label = policy.trackWindows && this.lastGameProc ? `（${this.lastGameProc.replace(/\.exe$/i, '')}）` : '';
+          const label = policy.trackWindows && prevGameProc ? `（${prevGameProc.replace(/\.exe$/i, '')}）` : '';
           out.push({
             kind: 'game_session_ended',
             at: nowMs,

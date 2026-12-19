@@ -13,15 +13,16 @@ import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import type {
-  ActivityScene,
-  CreateWatchInput,
-  DesktopContextConfig,
-  DesktopContextEngine,
-  DesktopWatch,
-  DesktopWatchKind,
-  DesktopWatchOrigin,
-  DesktopWatchTrigger,
+import {
+  parseBrowserTitle,
+  type ActivityScene,
+  type CreateWatchInput,
+  type DesktopContextConfig,
+  type DesktopContextEngine,
+  type DesktopWatch,
+  type DesktopWatchKind,
+  type DesktopWatchOrigin,
+  type DesktopWatchTrigger,
 } from 'companion-context';
 import type { MemoryEngine } from 'companion-memory';
 
@@ -294,6 +295,8 @@ export class DesktopContextWorld implements World {
           ...DESKTOP_WATCH_ADD_TOOL_DECL,
           handler: async (args) => {
             try {
+              const cur = this.a.engine.policy.getConfig();
+              if (!cur.enabled) return { text: 'Desktop context is disabled in Settings.', failed: true };
               const kind = typeof args.kind === 'string' ? args.kind.trim() as DesktopWatchKind : '' as DesktopWatchKind;
               const origin: DesktopWatchOrigin = args.origin === 'user_requested' ? 'user_requested' : 'self_initiated';
               const match: CreateWatchInput['match'] = {};
@@ -325,6 +328,7 @@ export class DesktopContextWorld implements World {
         {
           ...DESKTOP_WATCH_LIST_TOOL_DECL,
           handler: async () => {
+            if (!this.a.engine.policy.getConfig().enabled) return { text: 'Desktop context is disabled in Settings.', failed: true };
             const list = this.a.engine.watches.listWatches();
             if (list.length === 0) return 'No active desktop watches.';
             const now = Date.now();
@@ -339,6 +343,7 @@ export class DesktopContextWorld implements World {
           ...DESKTOP_WATCH_CANCEL_TOOL_DECL,
           handler: async (args) => {
             try {
+              if (!this.a.engine.policy.getConfig().enabled) return { text: 'Desktop context is disabled in Settings.', failed: true };
               if (args.all === true) {
                 const count = await this.a.engine.watches.saveClearAll();
                 return `Cancelled ${count} active watch(es).`;
@@ -395,10 +400,15 @@ export class DesktopContextWorld implements World {
       },
       render: () => {
         const freshCfg = this.a.engine.policy.getConfig();
-        if (!this.running || !freshCfg.enabled || freshCfg.privacyMode) return null;
+        if (!this.running || !freshCfg.enabled || freshCfg.privacyMode || !freshCfg.watchesEnabled) return null;
+        if (origin === 'self_initiated' && (!freshCfg.allowSelfInitiatedWatches || this.a.isQuietHours?.() === true)) return null;
         const originLabel = origin === 'user_requested' ? '用户委托' : '你自主订阅';
+        const trigBrowser = parseBrowserTitle(trigger.windowInfo.processName, trigger.windowInfo.title);
+        const safeSummary = !freshCfg.trackBrowserTitles && trigBrowser.isBrowser
+          ? `${origin === 'user_requested' ? '委托' : '关注'}事件已触发（${trigBrowser.browserName ?? '浏览器'}，网页标题已按当前设置隐藏）`
+          : trigger.summary;
         const lines = [
-          `[桌面事件订阅触发 · ${originLabel}] ${trigger.summary}`,
+          `[桌面事件订阅触发 · ${originLabel}] ${safeSummary}`,
           `原订阅原因：${trigger.watch.reason}`,
         ];
         if (freshCfg.trackWindows) {

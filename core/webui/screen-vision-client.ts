@@ -57,6 +57,8 @@ const visionPanel: WebUiPanel = {
     let lastDigest = '';
     let inFlight = 0;
     let opSeq = 0;
+    let syncInFlight = false;
+    let syncSeq = 0;
 
     const openContextSettings = () => {
       const win = doc.defaultView;
@@ -337,22 +339,26 @@ const visionPanel: WebUiPanel = {
     }
 
     const refresh = async () => {
-      if (inFlight > 0) return;
+      if (inFlight > 0 || syncInFlight) return;
+      syncInFlight = true;
       const seq = opSeq;
+      const mySync = ++syncSeq;
       try {
         const st = await ctx.invoke<VisionStatusView>('status');
-        if (!signal.aborted && inFlight === 0 && seq === opSeq) {
+        if (!signal.aborted && inFlight === 0 && seq === opSeq && mySync === syncSeq) {
           syncErrNote.hidden = true;
           applyStatus(st);
         }
       } catch (err) {
-        if (!signal.aborted) {
+        if (!signal.aborted && inFlight === 0 && seq === opSeq && mySync === syncSeq) {
           lastDigest = '';
           statusPill.textContent = t.pillLoadFailed;
           statusPill.className = 'pill off';
           syncErrNote.hidden = false;
           syncErrNote.textContent = t.loadFailed(errText(err));
         }
+      } finally {
+        if (mySync === syncSeq) syncInFlight = false;
       }
     };
 

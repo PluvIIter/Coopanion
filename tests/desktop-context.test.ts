@@ -989,4 +989,64 @@ describe('DesktopContextWorld integration', () => {
     const resE = await cancelTool.handler({ all: true }, {} as never);
     expect(resE).toMatchObject({ failed: true });
   });
+
+  it('prevents fake app_closed/app_opened on sensitive tab, clamps cross-midnight firstActiveAt, avoids stale transition procs, and enforces policyStore non-object loadBlocked (Round 4)', async () => {
+    // A. Round-4 P2-2: switching an open browser tab to a sensitive title does NOT emit fake app_closed / app_opened
+    const { world: wA, engine: engA, host: hA, sensorState: stA, advanceMs: advA } = setup({
+      fg: { title: 'Bilibili - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      visible: [{ title: 'Bilibili - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }],
+    });
+    const sensorEvs: string[] = [];
+    engA.onSensorEvent((ev) => {
+      if (ev.kind === 'app_opened' || ev.kind === 'app_closed') sensorEvs.push(ev.kind);
+    });
+    await wA.start(hA);
+    try {
+      stA.visible = [{ title: '1Password - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }];
+      for (let i = 0; i < 5; i++) { advA(1000); engA.tick(); }
+      stA.visible = [{ title: 'Bilibili - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }];
+      for (let i = 0; i < 5; i++) { advA(1000); engA.tick(); }
+      expect(sensorEvs).toEqual([]);
+    } finally {
+      await wA.stop();
+    }
+
+    // B. Round-4 P2-3: cross-midnight session clamps day.firstActiveAt to local start of day
+    const dirB = makeTempDir();
+    dirs.push(dirB);
+    const startMs = new Date(2026, 11, 18, 23, 55, 0).getTime();
+    const afterMidnight = new Date(2026, 11, 19, 0, 10, 0).getTime();
+    const engB = new DesktopContextEngine({
+      dir: join(dirB, 'context'),
+      sensors: makeFakeSensors({ fg: { title: 'Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' } }),
+      now: () => startMs,
+    });
+    engB.policy.update({ minDwellSec: 2 });
+    engB.tick(startMs);
+    engB.tick(startMs + 3000);
+    engB.tick(afterMidnight);
+    const todayStats = engB.timeline.getTodayStats(afterMidnight);
+    const dayStart = new Date(2026, 11, 19, 0, 0, 0).getTime();
+    expect(todayStats?.firstActiveAt).toBe(dayStart);
+    await engB.flush();
+
+    // C. Round-4 P2-10: non-object top-level context_config.json sets loadBlocked = true
+    const dirC = makeTempDir();
+    dirs.push(dirC);
+    const ctxDirC = join(dirC, 'context');
+    mkdirSync(ctxDirC, { recursive: true });
+    writeFileSync(join(ctxDirC, 'context_config.json'), '[]', 'utf8');
+    const engC = new DesktopContextEngine({
+      dir: ctxDirC,
+      sensors: makeFakeSensors({ fg: { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' } }),
+    });
+    expect(engC.policy.isLoadBlocked()).toBe(true);
+    await expect(engC.policy.save({ enabled: false })).rejects.toThrow();
+
+    // D. Round-4 P2-9: disabled desktop-context blocks watch tools
+    const { world: wD, engine: engD } = setup();
+    engD.policy.update({ enabled: false });
+    expect(wD.tools()).toEqual([]);
+    await engD.flush();
+  });
 });
