@@ -671,20 +671,29 @@ describe('DesktopContextWorld integration', () => {
       expect(pushed).toHaveLength(1);
       expect(engine.watches.listWatches().some((w) => w.id === wOnce.id)).toBe(false);
 
-      // 2. P2-4: switching to a sensitive window must NOT fire scene_change watch
+      // 2. P2-4 / Round-2 P1-1: switching to a sensitive window must NOT fire a user_requested scene_change watch,
+      // record a fake "桌面" session, or emit long_focus_ended
+      const transitions: string[] = [];
+      engine.onTransition((tr) => transitions.push(tr.kind));
       engine.watches.createWatch({
         kind: 'scene_change',
-        origin: 'self_initiated',
+        origin: 'user_requested',
         match: { fromScene: 'deep_work', scene: 'casual' },
         reason: 'Must not fire on 1Password',
       }, engine.policy.getConfig(), Date.parse('2026-12-19T14:05:00'));
       sensorState.fg = { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
       advanceMs(2000);
       engine.tick();
+      advanceMs(50 * 60_000);
+      engine.tick();
       sensorState.fg = { title: 'Vault - 1Password', processName: '1password.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
       advanceMs(2000);
       engine.tick();
+      advanceMs(20_000);
+      engine.tick();
       expect(pushed).toHaveLength(1);
+      expect(transitions).toEqual([]);
+      expect(engine.getSnapshot().recentSessions.some((s) => s.appLabel === '桌面')).toBe(false);
 
       // 3. P2-10: mixed user_requested + self_initiated watch batch is NOT pure self-watch
       const selfEv = {
@@ -712,5 +721,112 @@ describe('DesktopContextWorld integration', () => {
     // 5. P2-8: after stop(), lastWindowInfo is cleared
     expect(engine.getSnapshot().scene.processName).toBeNull();
     expect(engine.getSnapshot().scene.title).toBeNull();
+  });
+
+  it('sanitizes sibling readers, fires tick-1 persisted watches, preserves dwellStartMs while blocked, and retroactively redacts timeline (Round 2)', async () => {
+    // A. Round-2 P1-2: readSanitizedForegroundWindow & readSanitizedActivitySummary scrub sensitive & disabled browser titles
+    const { engine: engA, sensorState: stA } = setup({
+      fg: { title: 'Secret Salary - Excel', processName: 'excel.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    engA.policy.update({ sensitivePatterns: ['salary'], trackBrowserTitles: false });
+    expect(engA.readSanitizedForegroundWindow(true).title).toBeNull();
+    expect(engA.readSanitizedActivitySummary()).toBeNull();
+    stA.fg = { title: 'Private Health - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    expect(engA.readSanitizedForegroundWindow(true).title).toBeNull();
+    expect(engA.readSanitizedActivitySummary()).toBe('Chrome');
+
+    // B. Round-2 P1-3: persisted once idle_for watch fires on tick 1 inside world.start()
+    const dirB = makeTempDir();
+    dirs.push(dirB);
+    const nowB = Date.parse('2026-12-19T15:00:00');
+    const ctxDirB = join(dirB, 'context');
+    mkdirSync(ctxDirB, { recursive: true });
+    writeFileSync(join(ctxDirB, 'watches.json'), JSON.stringify({
+      version: 1,
+      watches: [{
+        id: 'w_tick1',
+        kind: 'idle_for',
+        origin: 'user_requested',
+        match: { dwellSeconds: 60 },
+        reason: 'Tick 1 reminder',
+        once: true,
+        attachScreenshot: false,
+        cooldownSec: 60,
+        createdAt: nowB - 10_000,
+        expiresAt: nowB + 3_600_000,
+        triggeredCount: 0,
+        lastTriggeredAt: null,
+      }],
+    }), 'utf8');
+    const engB = new DesktopContextEngine({
+      dir: ctxDirB,
+      sensors: makeFakeSensors({
+        fg: { title: 'Desktop', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+        input: { idleMs: 120_000 },
+      }),
+      now: () => nowB,
+    });
+    const worldB = new DesktopContextWorld({ engine: engB, canDeliverWatch: () => true, reloadPrefix: async () => {} });
+    const hostB = makeFakeHost();
+    await worldB.start(hostB.host);
+    try {
+      expect(hostB.pushed).toHaveLength(1);
+      expect((hostB.pushed[0]!.event.meta as { watchId?: string }).watchId).toBe('w_tick1');
+      expect(engB.watches.listWatches()).toHaveLength(0);
+    } finally {
+      await worldB.stop();
+    }
+
+    // C. Round-2 P2-2: window_dwell preserves dwellStartMs while delivery gate blocks firing
+    const { world: wC, engine: engC, host: hC, pushed: pC, advanceMs: advC } = setup({
+      fg: { title: 'Editor', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    await wC.start(hC);
+    try {
+      engC.watches.createWatch({
+        kind: 'window_dwell',
+        origin: 'self_initiated',
+        match: { processPattern: 'code', dwellSeconds: 10 },
+        reason: 'Check in after coding',
+        once: true,
+      }, engC.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+      engC.tick();
+      wC.onRunPhase({ state: 'running', turn: 1 } as never);
+      advC(12_000);
+      engC.tick(); // dwell reached, but loopIdle === false -> must NOT reset dwellStartMs
+      expect(pC).toHaveLength(0);
+      wC.onRunPhase({ state: 'idle' } as never);
+      advC(500);
+      engC.tick(); // fires immediately without waiting another 10s
+      expect(pC).toHaveLength(1);
+    } finally {
+      await wC.stop();
+    }
+
+    // D. Round-2 P2-4: turning off trackBrowserTitles or adding sensitivePatterns retroactively redacts timeline
+    const { world: wD, engine: engD, host: hD, sensorState: stD, advanceMs: advD } = setup({
+      fg: { title: 'SecretBank - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+    });
+    engD.policy.update({ minDwellSec: 2, trackBrowserTitles: true });
+    await wD.start(hD);
+    try {
+      advD(3000);
+      engD.tick();
+      stD.fg = { title: 'Payroll 2026.xlsx - Excel', processName: 'excel.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      advD(3000);
+      engD.tick();
+      advD(3000);
+      engD.tick();
+      expect(engD.getSnapshot().timelineText).toContain('SecretBank');
+      expect(engD.getSnapshot().timelineText).toContain('Payroll');
+
+      engD.policy.update({ trackBrowserTitles: false, sensitivePatterns: ['payroll'] });
+      const redacted = engD.getSnapshot();
+      expect(redacted.timelineText).not.toContain('SecretBank');
+      expect(redacted.timelineText).not.toContain('Payroll');
+      expect(redacted.recentSessions.some((s) => s.processName === 'excel.exe')).toBe(false);
+    } finally {
+      await wD.stop();
+    }
   });
 });

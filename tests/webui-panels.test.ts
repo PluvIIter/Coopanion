@@ -297,6 +297,27 @@ describe('screen-vision-client', () => {
     expect(window.location.hash).toBe('#/provider/world%3Adesktop-context');
   });
 
+  it('shows deactivated notice and off pill when worldRunning is false', async () => {
+    const { root } = mountPanel(visionBundle.panels.vision, {
+      language: 'zh',
+      invoke: async () => ({
+        ...sampleVisionStatus([], { screenVisionEnabled: true, rollingVideoEnabled: false }),
+        worldRunning: false,
+      }),
+    });
+    await vi.waitFor(() => {
+      const pill = root.querySelector('.pill');
+      expect(pill?.textContent).toBe(SCREEN_VISION_TEXT.zh.worldDeactivated);
+    });
+    expect(root.querySelector('.pill')?.className).toContain('off');
+    expect(root.textContent).toContain(SCREEN_VISION_TEXT.zh.worldDeactivatedDesc);
+    const goBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
+      (b) => b.textContent === SCREEN_VISION_TEXT.zh.goToWorlds,
+    )!;
+    goBtn.click();
+    expect(window.location.hash).toBe('#/world');
+  });
+
   it('renders localized labels in zh, en, and ja and hides unused capability controls', async () => {
     for (const lang of ['zh', 'en', 'ja'] as const) {
       const { root, unmount } = mountPanel(visionBundle.panels.vision, {

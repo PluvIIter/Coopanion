@@ -205,6 +205,7 @@ export class DesktopContextWorld implements World {
   private habitInitTimer: ReturnType<typeof setTimeout> | null = null;
   private habitTimer: ReturnType<typeof setInterval> | null = null;
   private activeSelfWatchBatch = false;
+  private lastPrefixPolicyKey: string | null = null;
 
   constructor(private readonly a: DesktopContextWorldAssembly) {}
 
@@ -219,6 +220,7 @@ export class DesktopContextWorld implements World {
   /** Static per config flags (no live watch lists or timestamps) so prompt caching stays hot. */
   envPromptVars(): Record<string, string> {
     const cfg = this.a.engine.policy.getConfig();
+    this.lastPrefixPolicyKey = prefixPolicyKey(cfg);
     if (!cfg.enabled || cfg.privacyMode) {
       return { 'desktopContext.section': '' };
     }
@@ -399,6 +401,8 @@ export class DesktopContextWorld implements World {
           const timeline = this.a.engine.timeline.formatRecentTimeline({
             windowMinutes: freshCfg.timelineWindowMinutes,
             maxEntries: freshCfg.maxTimelineEntries,
+            sensitivePatterns: freshCfg.sensitivePatterns,
+            trackBrowserTitles: freshCfg.trackBrowserTitles,
           });
           if (timeline) lines.push(`近期桌面轨迹：\n${timeline}`);
         }
@@ -499,8 +503,10 @@ export class DesktopContextWorld implements World {
   }
 
   private buildStatus() {
+    const snap = this.a.engine.getSnapshot();
     return {
-      ...this.a.engine.getSnapshot(),
+      ...snap,
+      ...(this.running ? {} : { recentSessions: [], timelineText: null }),
       worldRunning: this.running,
       visionAvailable: this.a.isScreenshotAvailable?.() === true,
       memoryAvailable: Boolean(this.a.getMemory?.()),
@@ -536,30 +542,30 @@ export class DesktopContextWorld implements World {
         if (panel !== 'context') throw new Error(`no panel ${panel}`);
         if (method === 'status') return this.buildStatus();
         if (method === 'savePolicy') {
-          const prevKey = prefixPolicyKey(this.a.engine.policy.getConfig());
           const patch = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Partial<DesktopContextConfig>;
           const next = await this.a.engine.policy.save(patch);
-          if (prefixPolicyKey(next) !== prevKey) {
+          const nextKey = prefixPolicyKey(next);
+          if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
+            this.lastPrefixPolicyKey = nextKey;
             void this.a.reloadPrefix().catch((err) => {
               console.warn('[desktop-context] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
             });
+          } else {
+            this.lastPrefixPolicyKey = nextKey;
           }
           return this.buildStatus();
         }
         if (method === 'cancelWatch') {
-          this.a.engine.watches.cancelWatch(String(args[0] ?? ''));
-          await this.a.engine.watches.flushStrict();
+          await this.a.engine.watches.saveCancelWatch(String(args[0] ?? ''));
           return this.buildStatus();
         }
         if (method === 'clearWatches') {
-          this.a.engine.watches.clearAll();
-          await this.a.engine.watches.flushStrict();
+          await this.a.engine.watches.saveClearAll();
           return this.buildStatus();
         }
         if (method === 'createWatch') {
           const input = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as CreateWatchInput;
-          const watch = this.a.engine.watches.createWatch(input, this.a.engine.policy.getConfig());
-          await this.a.engine.watches.flushStrict();
+          const watch = await this.a.engine.watches.saveCreateWatch(input, this.a.engine.policy.getConfig());
           return { watch, status: this.buildStatus() };
         }
         throw new Error(`no method ${method}`);
@@ -574,10 +580,12 @@ export class DesktopContextWorld implements World {
     }
     this.host = host;
     this.running = true;
-    this.a.engine.setWatchDeliveryGate((watch) => this.canTriggerWatch(watch));
-    this.a.engine.start();
+    this.lastPrefixPolicyKey = prefixPolicyKey(this.a.engine.policy.getConfig());
+    // Subscribe listener and delivery gate BEFORE engine.start() because start() executes tick 1 synchronously.
     this.unsubWatch?.();
     this.unsubWatch = this.a.engine.onWatchTriggered((trigger) => this.handleWatchTrigger(trigger));
+    this.a.engine.setWatchDeliveryGate((watch) => this.canTriggerWatch(watch));
+    this.a.engine.start();
     this.a.onActiveChange?.(this);
 
     this.habitInitTimer = setTimeout(() => {
@@ -594,6 +602,7 @@ export class DesktopContextWorld implements World {
 
   async stop(): Promise<void> {
     this.running = false;
+    this.loopIdle = true;
     this.activeSelfWatchBatch = false;
     this.a.engine.setWatchDeliveryGate(null);
     this.unsubWatch?.();

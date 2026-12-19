@@ -144,9 +144,11 @@ export class ActivityTimeline {
     scene: ActivityScene;
     intensity: InputIntensityLevel;
     policy: DesktopContextConfig;
+    /** Explicit upstream sensitivity flag (set when `windowInfo` was already scrubbed by caller). */
+    sensitive?: boolean;
   }): void {
     const { nowMs, windowInfo, scene, intensity, policy } = sample;
-    if (!policy.enabled || !policy.trackWindows || policy.privacyMode) {
+    if (!policy.enabled || !policy.trackWindows || policy.privacyMode || sample.sensitive) {
       this.closeActive(nowMs);
       this.pending = null;
       return;
@@ -156,6 +158,11 @@ export class ActivityTimeline {
       this.closeActive(nowMs);
       this.pending = null;
       return;
+    }
+
+    if (this.active && !policy.trackBrowserTitles && this.active.browserPageTitle !== null) {
+      this.active.title = null;
+      this.active.browserPageTitle = null;
     }
 
     const proc = scene === 'away' ? null : (windowInfo.processName?.trim() || null);
@@ -296,9 +303,12 @@ export class ActivityTimeline {
           processName: cur.processName,
           scene: cur.scene,
           durationSec: 0,
-          sessions: 1,
+          sessions: 0,
         };
         day.apps[appKey] = appStat;
+      }
+      if (cur.lastStatsAt === cur.startedAt) {
+        appStat.sessions += 1;
       }
       appStat.durationSec += clampedSec;
       appStat.scene = cur.scene;
@@ -337,13 +347,18 @@ export class ActivityTimeline {
     void this.writer.writeAtomic(this.statsFile, `${JSON.stringify(this.persisted, null, 2)}\n`).catch(() => {});
   }
 
-  getRecentSessions(windowMinutes: number, maxEntries: number, nowMs = Date.now()): ActivitySession[] {
+  getRecentSessions(
+    windowMinutes: number,
+    maxEntries: number,
+    nowMs = Date.now(),
+    filter?: { sensitivePatterns?: readonly string[]; trackBrowserTitles?: boolean },
+  ): ActivitySession[] {
     const cutoff = nowMs - Math.max(1, windowMinutes) * 60_000;
-    const list: ActivitySession[] = this.sessions
+    const raw: ActivitySession[] = this.sessions
       .filter((s) => s.endedAt >= cutoff)
       .map((s) => ({ ...s }));
     if (this.active && this.active.lastSeenAt >= cutoff) {
-      list.push({
+      raw.push({
         id: this.active.id,
         startedAt: this.active.startedAt,
         endedAt: nowMs,
@@ -357,17 +372,43 @@ export class ActivityTimeline {
         isActive: true,
       });
     }
+    const patterns = filter?.sensitivePatterns;
+    const keepBrowserTitle = filter?.trackBrowserTitles;
+    const list: ActivitySession[] = [];
+    for (const s of raw) {
+      if (s.scene !== 'away' && patterns !== undefined) {
+        if (
+          isSensitiveWindow({ processName: s.processName, title: s.title }, patterns) !== null
+          || (s.browserPageTitle && isSensitiveWindow({ processName: s.processName, title: s.browserPageTitle }, patterns) !== null)
+        ) {
+          continue;
+        }
+      }
+      if (keepBrowserTitle === false && (s.browserPageTitle !== null || parseBrowserTitle(s.processName, s.title).isBrowser)) {
+        list.push({ ...s, title: null, browserPageTitle: null });
+      } else {
+        list.push(s);
+      }
+    }
     const cap = Math.max(1, maxEntries);
     return list.length > cap ? list.slice(list.length - cap) : list;
   }
 
-  formatRecentTimeline(opts: { windowMinutes: number; maxEntries: number; nowMs?: number }): string | null {
+  formatRecentTimeline(opts: {
+    windowMinutes: number;
+    maxEntries: number;
+    nowMs?: number;
+    sensitivePatterns?: readonly string[];
+    trackBrowserTitles?: boolean;
+  }): string | null {
     const nowMs = opts.nowMs ?? Date.now();
-    const sessions = this.getRecentSessions(opts.windowMinutes, opts.maxEntries, nowMs);
+    const sessions = this.getRecentSessions(opts.windowMinutes, opts.maxEntries, nowMs, {
+      sensitivePatterns: opts.sensitivePatterns,
+      trackBrowserTitles: opts.trackBrowserTitles,
+    });
     if (sessions.length === 0) return null;
-    const lines = sessions.map((s, idx) => {
-      const isCurrent = idx === sessions.length - 1 && this.active !== null && s.id === this.active.id;
-      const range = `${formatClock(s.startedAt)}–${isCurrent ? '现在' : formatClock(s.endedAt)}`;
+    const lines = sessions.map((s) => {
+      const range = `${formatClock(s.startedAt)}–${s.isActive ? '现在' : formatClock(s.endedAt)}`;
       const dur = s.durationSec >= 60 ? `${Math.max(1, Math.round(s.durationSec / 60))}分钟` : `${Math.max(1, s.durationSec)}秒`;
       const detailRaw = s.browserPageTitle
         ? `网页「${s.browserPageTitle.slice(0, 48)}」`

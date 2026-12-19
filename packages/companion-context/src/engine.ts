@@ -132,6 +132,37 @@ export class DesktopContextEngine {
     };
     this.timeline.closeActiveNow(nowMs);
     this.transitions.reset();
+    this.watches.resetTransientState();
+  }
+
+  /** Policy-sanitized foreground window reader for sibling Worlds (e.g. `world:proactive`). */
+  readSanitizedForegroundWindow(includeTitle: boolean): ForegroundWindowInfo {
+    const cfg = this.policy.getConfig();
+    const raw = this.sensors.readForegroundWindow(includeTitle && cfg.enabled && !cfg.privacyMode);
+    if (!cfg.enabled || cfg.privacyMode) {
+      return { title: null, processName: null, processPath: null, fullscreen: raw.fullscreen, fullscreenKind: raw.fullscreenKind };
+    }
+    const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(raw, cfg);
+    if (sensitive || !includeTitle) {
+      return { title: null, processName: null, processPath: null, fullscreen: raw.fullscreen, fullscreenKind: raw.fullscreenKind };
+    }
+    return windowInfo;
+  }
+
+  /** Policy-sanitized one-line foreground summary for sibling Worlds (never leaks sensitive or disabled browser titles). */
+  readSanitizedActivitySummary(): string | null {
+    const cfg = this.policy.getConfig();
+    if (!cfg.enabled || cfg.privacyMode || !cfg.trackWindows) return null;
+    const raw = this.sensors.readForegroundWindow(true);
+    const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(raw, cfg);
+    if (sensitive || (!windowInfo.processName && !windowInfo.title)) return null;
+    const browser = parseBrowserTitle(windowInfo.processName, windowInfo.title);
+    if (browser.isBrowser) {
+      return cfg.trackBrowserTitles && browser.pageTitle
+        ? `${browser.browserName} · 网页「${browser.pageTitle.slice(0, 60)}」`
+        : (browser.browserName || windowInfo.processName || null);
+    }
+    return [windowInfo.title, windowInfo.processName ? `(${windowInfo.processName})` : ''].filter(Boolean).join(' ') || null;
   }
 
   start(): void {
@@ -244,10 +275,11 @@ export class DesktopContextEngine {
           this.hasVisibleBaseline = true;
         }
       }
-    } else if (cfg.privacyMode || sensitive) {
+    } else {
       this.prevFgKey = '';
       this.prevProc = null;
       this.prevTitle = null;
+      this.prevFullscreen = false;
       this.hasVisibleBaseline = false;
       this.prevVisibleApps.clear();
     }
@@ -264,6 +296,7 @@ export class DesktopContextEngine {
       scene: sceneInfo.scene,
       intensity: input.intensity,
       policy: cfg,
+      sensitive,
     });
 
     const transitionEvents = this.transitions.observe({
@@ -273,6 +306,7 @@ export class DesktopContextEngine {
       processName: windowInfo.processName,
       title: windowInfo.title,
       policy: cfg,
+      sensitive,
     });
     for (const tr of transitionEvents) {
       for (const fn of this.transitionListeners) {
@@ -289,6 +323,7 @@ export class DesktopContextEngine {
       prevIdleMs: this.prevIdleMs,
       sensorEvents: events,
       policy: cfg,
+      fgSensitive: sensitive,
       canTrigger: this.watchDeliveryGate ?? undefined,
     });
     for (const trig of triggers) {
@@ -358,14 +393,16 @@ export class DesktopContextEngine {
       ? { isBrowser: false, browserName: null, pageTitle: null }
       : parseBrowserTitle(windowInfo.processName, windowInfo.title);
     const showTimeline = cfg.enabled && !cfg.privacyMode && cfg.trackWindows;
+    const timelineFilter = { sensitivePatterns: cfg.sensitivePatterns, trackBrowserTitles: cfg.trackBrowserTitles };
     const recentSessions = showTimeline
-      ? this.timeline.getRecentSessions(cfg.timelineWindowMinutes, cfg.maxTimelineEntries, nowMs)
+      ? this.timeline.getRecentSessions(cfg.timelineWindowMinutes, cfg.maxTimelineEntries, nowMs, timelineFilter)
       : [];
     const timelineText = showTimeline
       ? this.timeline.formatRecentTimeline({
           windowMinutes: cfg.timelineWindowMinutes,
           maxEntries: cfg.maxTimelineEntries,
           nowMs,
+          ...timelineFilter,
         })
       : null;
     return {

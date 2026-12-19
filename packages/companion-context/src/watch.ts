@@ -98,6 +98,7 @@ export class WatchManager {
   private readonly dwellStartMs = new Map<string, number>();
   private readonly idleFired = new Set<string>();
   private lastGlobalSelfTriggerAt = 0;
+  private saveChain: Promise<void> = Promise.resolve();
 
   constructor(dir: string) {
     mkdirSync(dir, { recursive: true });
@@ -131,6 +132,57 @@ export class WatchManager {
     return this.loadBlocked;
   }
 
+  /** Clears volatile dwell/idle tracking without removing persisted watches. */
+  resetTransientState(): void {
+    this.dwellStartMs.clear();
+    this.idleFired.clear();
+  }
+
+  private assertWritable(): void {
+    if (this.loadBlocked) {
+      throw new Error('事件订阅配置文件启动读取失败，已阻止覆盖以保护原有数据');
+    }
+  }
+
+  private runSerializedSave<T>(mutate: () => T): Promise<T> {
+    const run = this.saveChain.then(async () => {
+      this.assertWritable();
+      const prevWatches = this.watches.map((w) => ({ ...w, match: { ...w.match } }));
+      const prevDwell = new Map(this.dwellStartMs);
+      const prevIdle = new Set(this.idleFired);
+      const mark = this.writer.markSeq();
+      const result = mutate();
+      try {
+        await this.writer.flushStrictSince(mark);
+        return result;
+      } catch (err) {
+        this.watches = prevWatches;
+        this.dwellStartMs.clear();
+        for (const [k, v] of prevDwell) this.dwellStartMs.set(k, v);
+        this.idleFired.clear();
+        for (const id of prevIdle) this.idleFired.add(id);
+        const rbMark = this.writer.markSeq();
+        void this.writer.writeAtomic(this.filePath, `${JSON.stringify({ version: 1, watches: prevWatches }, null, 2)}\n`).catch(() => {});
+        await this.writer.flushStrictSince(rbMark).catch(() => {});
+        throw err;
+      }
+    });
+    this.saveChain = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  saveCreateWatch(input: CreateWatchInput, policy: DesktopContextConfig, nowMs = Date.now()): Promise<DesktopWatch> {
+    return this.runSerializedSave(() => this.createWatch(input, policy, nowMs));
+  }
+
+  saveCancelWatch(id: string): Promise<boolean> {
+    return this.runSerializedSave(() => this.cancelWatch(id));
+  }
+
+  saveClearAll(): Promise<number> {
+    return this.runSerializedSave(() => this.clearAll());
+  }
+
   private persist(): void {
     if (this.loadBlocked) return;
     void this.writer.writeAtomic(this.filePath, `${JSON.stringify({ version: 1, watches: this.watches }, null, 2)}\n`).catch(() => {});
@@ -157,6 +209,7 @@ export class WatchManager {
   }
 
   createWatch(input: CreateWatchInput, policy: DesktopContextConfig, nowMs = Date.now()): DesktopWatch {
+    this.assertWritable();
     if (!policy.watchesEnabled) {
       throw new Error('事件订阅功能已在设置中关闭');
     }
@@ -203,6 +256,7 @@ export class WatchManager {
   }
 
   cancelWatch(id: string): boolean {
+    this.assertWritable();
     const idx = this.watches.findIndex((w) => w.id === id);
     if (idx < 0) return false;
     this.watches.splice(idx, 1);
@@ -213,6 +267,7 @@ export class WatchManager {
   }
 
   clearAll(): number {
+    this.assertWritable();
     const count = this.watches.length;
     this.watches = [];
     this.dwellStartMs.clear();
@@ -230,6 +285,8 @@ export class WatchManager {
     prevIdleMs: number | null;
     sensorEvents: readonly DesktopSensorEvent[];
     policy: DesktopContextConfig;
+    /** Explicit upstream sensitivity flag (set when `windowInfo` was already scrubbed by caller). */
+    fgSensitive?: boolean;
     /** Optional delivery-gate predicate; returning false keeps the watch armed instead of consuming/deleting it. */
     canTrigger?: (watch: DesktopWatch, scene: ActivityScene) => boolean;
   }): DesktopWatchTrigger[] {
@@ -244,7 +301,7 @@ export class WatchManager {
       return [];
     }
 
-    const fgSensitive = isSensitiveWindow(windowInfo, policy.sensitivePatterns) !== null;
+    const fgSensitive = input.fgSensitive === true || isSensitiveWindow(windowInfo, policy.sensitivePatterns) !== null;
     const triggers: DesktopWatchTrigger[] = [];
     const toRemove = new Set<string>();
     let mutated = false;
@@ -292,7 +349,6 @@ export class WatchManager {
               : `${Math.round((nowMs - started) / 1000)} 秒`;
             const label = [windowInfo.processName, windowInfo.title].filter(Boolean).join(' · ') || '目标窗口';
             summary = `在「${label}」持续停留了约 ${durLabel}`;
-            this.dwellStartMs.delete(watch.id);
           }
         } else {
           this.dwellStartMs.delete(watch.id);
@@ -325,6 +381,7 @@ export class WatchManager {
 
       if (!summary) continue;
       if (canTrigger && !canTrigger(watch, scene)) continue;
+      if (watch.kind === 'window_dwell') this.dwellStartMs.delete(watch.id);
       if (watch.kind === 'idle_for') this.idleFired.add(watch.id);
       watch.triggeredCount += 1;
       watch.lastTriggeredAt = nowMs;
@@ -346,6 +403,10 @@ export class WatchManager {
     }
 
     if (toRemove.size > 0) {
+      for (const id of toRemove) {
+        this.dwellStartMs.delete(id);
+        this.idleFired.delete(id);
+      }
       this.watches = this.watches.filter((w) => !toRemove.has(w.id));
     }
     if (mutated) this.persist();

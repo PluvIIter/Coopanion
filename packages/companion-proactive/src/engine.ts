@@ -270,6 +270,7 @@ export class ProactiveEngine {
   private readonly cfgFile: string;
   private readonly writer = new FileWriteQueue();
   private configLoadBlocked = false;
+  private saveChain: Promise<void> = Promise.resolve();
   private config: ProactiveConfig;
   readonly ledger: AntiRepeatLedger;
   readonly focusBus: FocusSignalBus;
@@ -451,28 +452,32 @@ export class ProactiveEngine {
     }
   }
 
-  /** Rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
-  async saveConfig(patch: Partial<ProactiveConfig>): Promise<ProactiveConfig> {
-    if (this.configLoadBlocked) {
-      throw new Error('主动陪伴配置文件启动读取失败，已阻止覆盖以保护原有数据');
-    }
-    const prev = this.config;
-    const next = this.sanitizeConfig(this.config, patch);
-    const mark = this.writer.markSeq();
-    this.config = next;
-    this.applyConfigSideEffects(prev, next);
-    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
-    try {
-      await this.writer.flushStrictSince(mark);
-      return this.getConfig();
-    } catch (err) {
-      this.config = prev;
-      this.applyConfigSideEffects(next, prev);
-      const rbMark = this.writer.markSeq();
-      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
-      await this.writer.flushStrictSince(rbMark).catch(() => {});
-      throw err;
-    }
+  /** Serialized, rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
+  saveConfig(patch: Partial<ProactiveConfig>): Promise<ProactiveConfig> {
+    const run = this.saveChain.then(async () => {
+      if (this.configLoadBlocked) {
+        throw new Error('主动陪伴配置文件启动读取失败，已阻止覆盖以保护原有数据');
+      }
+      const prev = this.config;
+      const next = this.sanitizeConfig(this.config, patch);
+      const mark = this.writer.markSeq();
+      this.config = next;
+      this.applyConfigSideEffects(prev, next);
+      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
+      try {
+        await this.writer.flushStrictSince(mark);
+        return this.getConfig();
+      } catch (err) {
+        this.config = prev;
+        this.applyConfigSideEffects(next, prev);
+        const rbMark = this.writer.markSeq();
+        void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
+        await this.writer.flushStrictSince(rbMark).catch(() => {});
+        throw err;
+      }
+    });
+    this.saveChain = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   /** Flushes pending async config & ledger writes to disk (non-throwing, for shutdown). */

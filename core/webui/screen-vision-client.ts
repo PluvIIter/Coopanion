@@ -28,6 +28,24 @@ const visionPanel: WebUiPanel = {
     const row = makeRow(ui);
 
     const wrap = ui.h('div', 'companion-section-group companion-wide-inputs');
+    const deactivatedCard = ui.sheet({
+      title: t.worldDeactivated,
+      desc: t.worldDeactivatedDesc,
+    });
+    const goWorldsBar = ui.rowbar();
+    goWorldsBar.style.marginBottom = '0';
+    goWorldsBar.append(ui.button(t.goToWorlds, {
+      size: 'sm',
+      variant: 'primary',
+      onClick: () => {
+        const win = doc.defaultView;
+        if (win) win.location.hash = '#/world';
+      },
+    }));
+    deactivatedCard.body.append(goWorldsBar);
+    deactivatedCard.el.hidden = true;
+    wrap.append(deactivatedCard.el);
+
     const sheet = ui.sheet({
       title: t.title,
       desc: t.desc,
@@ -246,6 +264,8 @@ const visionPanel: WebUiPanel = {
       if (!force && digest === lastDigest) return;
       lastDigest = digest;
       lastStatus = st;
+      const worldStopped = st.worldRunning === false;
+      deactivatedCard.el.hidden = !worldStopped;
 
       visionSw.setChecked(st.config.screenVisionEnabled);
       videoSw.setChecked(st.config.rollingVideoEnabled);
@@ -273,7 +293,10 @@ const visionPanel: WebUiPanel = {
         privacyText.textContent = t.privacyNote;
       }
 
-      if (st.privacyMode) {
+      if (worldStopped) {
+        statusPill.textContent = t.worldDeactivated;
+        statusPill.className = 'pill off';
+      } else if (st.privacyMode) {
         statusPill.textContent = t.pillPrivacy;
         statusPill.className = 'pill off';
       } else if (st.config.rollingVideoEnabled && st.recorderError) {

@@ -734,6 +734,8 @@ export async function main(): Promise<void> {
       return desktopContextEngine.timeline.formatRecentTimeline({
         windowMinutes: p.timelineWindowMinutes,
         maxEntries: Math.min(8, p.maxTimelineEntries),
+        sensitivePatterns: p.sensitivePatterns,
+        trackBrowserTitles: p.trackBrowserTitles,
       });
     },
     canDeliverProactive: () => {
@@ -743,8 +745,8 @@ export async function main(): Promise<void> {
         && petSt?.connected === true
         && petSt?.onDesktop === true;
     },
-    readActivitySummary: () => desktopSensors.readForegroundSummary(),
-    readForegroundWindow: (includeTitle) => desktopSensors.readForegroundWindow(includeTitle),
+    readActivitySummary: () => desktopContextEngine.readSanitizedActivitySummary(),
+    readForegroundWindow: (includeTitle) => desktopContextEngine.readSanitizedForegroundWindow(includeTitle),
     readInputActivity: (windowSec) => desktopSensors.readInputActivity(windowSec),
     isFullscreenActive: () => desktopSensors.isFullscreenActive(),
     getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),

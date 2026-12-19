@@ -53,10 +53,16 @@ export class TransitionDetector {
     processName: string | null;
     title: string | null;
     policy: DesktopContextConfig;
+    /** Explicit upstream sensitivity flag (pauses transition detection without resetting focus/game duration). */
+    sensitive?: boolean;
   }): DesktopTransitionEvent[] {
     const { nowMs, scene, idleMs, policy } = sample;
     if (!policy.enabled || policy.privacyMode) {
       this.reset();
+      return [];
+    }
+    if (sample.sensitive) {
+      this.pendingExit = null;
       return [];
     }
 

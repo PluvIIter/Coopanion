@@ -6,6 +6,9 @@ import type { Language } from 'cortico/core/language.ts';
 export interface ScreenVisionText {
   title: string;
   desc: string;
+  worldDeactivated: string;
+  worldDeactivatedDesc: string;
+  goToWorlds: string;
   pillLoading: string;
   pillPrivacy: string;
   pillRecError: string;
@@ -65,6 +68,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   zh: {
     title: '屏幕视觉',
     desc: '只读查看屏幕与内存环形录屏，与「电脑操作」权限完全独立；自动避让密码管理器、网银与无痕窗口。',
+    worldDeactivated: '扩展已停用',
+    worldDeactivatedDesc: '「屏幕视觉」扩展当前处于停用状态，不会截取屏幕或启动后台环形录屏。',
+    goToWorlds: '前往 World 管理启用',
     pillLoading: '读取中',
     pillPrivacy: '隐私静默',
     pillRecError: '录屏异常',
@@ -124,6 +130,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   'zh-Hant': {
     title: '螢幕視覺',
     desc: '唯讀查看螢幕與記憶體環形錄影，與「電腦操作」權限完全獨立；自動避讓密碼管理器、網銀與無痕視窗。',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: '讀取中',
     pillPrivacy: '隱私靜默',
     pillRecError: '錄影異常',
@@ -181,6 +190,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   en: {
     title: 'Screen Vision',
     desc: 'Read-only screen viewing and in-memory rolling recording, separate from computer control; automatically skips password managers, banking, and private windows.',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: 'Loading',
     pillPrivacy: 'Privacy muted',
     pillRecError: 'Recorder error',
@@ -238,6 +250,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   ja: {
     title: '画面ビジョン',
     desc: '読み取り専用の画面確認とメモリ内リング録画。PC操作権限とは完全に独立し、パスワード管理・銀行・シークレットウィンドウを自動除外します。',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: '読込中',
     pillPrivacy: 'プライバシー停止',
     pillRecError: '録画エラー',
@@ -295,6 +310,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   ko: {
     title: '화면 비전',
     desc: '읽기 전용 화면 확인 및 메모리 순환 녹화로 컴퓨터 제어 권한과 완전히 분리됩니다. 비밀번호 관리자, 은행, 시크릿 창을 자동 제외합니다.',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: '불러오는 중',
     pillPrivacy: '개인정보 중지',
     pillRecError: '녹화 오류',
@@ -352,6 +370,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   fr: {
     title: 'Vision d’écran',
     desc: 'Observation d’écran en lecture seule et enregistrement circulaire en mémoire, indépendant du contrôle ordinateur ; ignore automatiquement les gestionnaires de mots de passe, banques et fenêtres privées.',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: 'Chargement',
     pillPrivacy: 'Mode privé',
     pillRecError: 'Erreur',
@@ -409,6 +430,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   de: {
     title: 'Bildschirmsicht',
     desc: 'Nur-Lese-Bildschirmansicht und Ringaufnahme im Arbeitsspeicher, getrennt von Computersteuerung; überspringt automatisch Passwortmanager, Banking und private Fenster.',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: 'Wird geladen',
     pillPrivacy: 'Datenschutz aus',
     pillRecError: 'Aufnahmefehler',
@@ -466,6 +490,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   'es-419': {
     title: 'Visión de pantalla',
     desc: 'Vista de pantalla de solo lectura y grabación circular en memoria, separada del control del equipo; omite gestores de contraseñas, banca y ventanas privadas.',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: 'Cargando',
     pillPrivacy: 'Privacidad activa',
     pillRecError: 'Error de grabación',
@@ -523,6 +550,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   'pt-BR': {
     title: 'Visão de tela',
     desc: 'Visualização de tela somente leitura e gravação circular na memória, separada do controle do computador; ignora gerenciadores de senha, bancos e janelas privadas.',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: 'Carregando',
     pillPrivacy: 'Privacidade ativa',
     pillRecError: 'Erro na gravação',
@@ -580,6 +610,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   it: {
     title: 'Visione schermo',
     desc: 'Visualizzazione schermo in sola lettura e registrazione circolare in memoria, separata dal controllo del computer; salta automaticamente gestori password, banche e finestre private.',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: 'Caricamento',
     pillPrivacy: 'Privacy attiva',
     pillRecError: 'Errore registrazione',
@@ -637,6 +670,9 @@ export const SCREEN_VISION_TEXT: Readonly<Record<Language, ScreenVisionText>> = 
   ru: {
     title: 'Зрение экрана',
     desc: 'Просмотр экрана только для чтения и кольцевая запись в памяти, отдельно от управления ПК; автоматически пропускает менеджеры паролей, банки и приватные окна.',
+    worldDeactivated: 'Deactivated',
+    worldDeactivatedDesc: 'The Screen Vision World extension is deactivated.',
+    goToWorlds: 'Open World to enable',
     pillLoading: 'Загрузка',
     pillPrivacy: 'Приватность',
     pillRecError: 'Ошибка записи',

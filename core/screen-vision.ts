@@ -236,6 +236,7 @@ export class ScreenVisionController {
   private readonly writer = new FileWriteQueue();
   private config: ScreenVisionConfig;
   private configLoadBlocked = false;
+  private saveChain: Promise<void> = Promise.resolve();
   private legacyPolicyFlags: LegacyVisionPolicyFlags = {};
   private lastRecorderKey = '';
   private pausedReason: string | null = null;
@@ -410,26 +411,30 @@ export class ScreenVisionController {
     return { config: this.getConfig(), toolsChanged: prevTools !== nextTools };
   }
 
-  /** Rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
-  async saveConfig(patch: Partial<ScreenVisionConfig>): Promise<{ config: ScreenVisionConfig; toolsChanged: boolean }> {
-    if (this.configLoadBlocked) {
-      throw new Error('屏幕视觉配置文件启动读取失败，已阻止覆盖以保护原有数据');
-    }
-    const prev = this.config;
-    const prevRecorderKey = this.lastRecorderKey;
-    const mark = this.writer.markSeq();
-    const res = this.updateConfig(patch);
-    try {
-      await this.writer.flushStrictSince(mark);
-      return res;
-    } catch (err) {
-      this.config = prev;
-      this.lastRecorderKey = prevRecorderKey;
-      const rbMark = this.writer.markSeq();
-      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
-      await this.writer.flushStrictSince(rbMark).catch(() => {});
-      throw err;
-    }
+  /** Serialized, rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
+  saveConfig(patch: Partial<ScreenVisionConfig>): Promise<{ config: ScreenVisionConfig; toolsChanged: boolean }> {
+    const run = this.saveChain.then(async () => {
+      if (this.configLoadBlocked) {
+        throw new Error('屏幕视觉配置文件启动读取失败，已阻止覆盖以保护原有数据');
+      }
+      const prev = this.config;
+      const prevRecorderKey = this.lastRecorderKey;
+      const mark = this.writer.markSeq();
+      const res = this.updateConfig(patch);
+      try {
+        await this.writer.flushStrictSince(mark);
+        return res;
+      } catch (err) {
+        this.config = prev;
+        this.lastRecorderKey = prevRecorderKey;
+        const rbMark = this.writer.markSeq();
+        void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(prev, null, 2)}\n`).catch(() => {});
+        await this.writer.flushStrictSince(rbMark).catch(() => {});
+        throw err;
+      }
+    });
+    this.saveChain = run.then(() => undefined, () => undefined);
+    return run;
   }
 
   /** Synchronizes background rolling recorder with AFK, privacy, and sensitive-window state. */
