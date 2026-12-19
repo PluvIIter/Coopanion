@@ -168,6 +168,7 @@ export class OsSensorsWorld implements World {
   private disposers: Array<() => void> = [];
   private cachedNotifications: ToastNotificationItem[] = [];
   private lastNotifPollMs = 0;
+  private notifEpoch = 0;
 
   constructor(private readonly a: OsSensorsWorldAssembly) {
     this.bus = a.bus ?? getSharedCompanionServiceBus();
@@ -208,8 +209,14 @@ export class OsSensorsWorld implements World {
   async saveConfig(patch: Partial<OsSensorsConfig>): Promise<OsSensorsConfig> {
     const cur = this.getConfig();
     const next = sanitizeOsSensorsConfig({ ...cur, ...patch }, cur);
+    const blocklistChanged = JSON.stringify(cur.notificationBlocklist) !== JSON.stringify(next.notificationBlocklist);
     this.store.set(next);
     await this.store.flushStrict();
+    if (blocklistChanged) {
+      this.notifEpoch += 1;
+      this.cachedNotifications = [];
+      this.lastNotifPollMs = 0;
+    }
     this.syncHelperAndCaches();
     return this.getConfig();
   }
@@ -230,6 +237,7 @@ export class OsSensorsWorld implements World {
       this.clipboard.clear();
     }
     if (!active || !cfg.notificationsEnabled) {
+      this.notifEpoch += 1;
       this.cachedNotifications = [];
       this.lastNotifPollMs = 0;
     }
@@ -249,8 +257,9 @@ export class OsSensorsWorld implements World {
     }
     if (cfg.notificationsEnabled && nowMs - this.lastNotifPollMs >= 10_000) {
       this.lastNotifPollMs = nowMs;
+      const epoch = this.notifEpoch;
       const items = await this.readNotificationsFn({ blocklist: cfg.notificationBlocklist, limit: 5 });
-      if (this.running && this.store.get().enabled && this.store.get().notificationsEnabled && !this.isPrivacy()) {
+      if (epoch === this.notifEpoch && this.running && this.store.get().enabled && this.store.get().notificationsEnabled && !this.isPrivacy()) {
         this.cachedNotifications = items;
       }
     }
@@ -271,9 +280,12 @@ export class OsSensorsWorld implements World {
   private async collectNotifications(): Promise<string | null> {
     const cfg = this.store.get();
     if (!this.running || !cfg.enabled || !cfg.notificationsEnabled || this.isPrivacy()) return null;
-    if (this.cachedNotifications.length === 0) {
+    const now = Date.now();
+    if (this.cachedNotifications.length === 0 && now - this.lastNotifPollMs >= 10_000) {
+      this.lastNotifPollMs = now;
+      const epoch = this.notifEpoch;
       const items = await this.readNotificationsFn({ blocklist: cfg.notificationBlocklist, limit: 5 });
-      if (!this.running || !this.store.get().enabled || !this.store.get().notificationsEnabled || this.isPrivacy()) return null;
+      if (epoch !== this.notifEpoch || !this.running || !this.store.get().enabled || !this.store.get().notificationsEnabled || this.isPrivacy()) return null;
       this.cachedNotifications = items;
     }
     return formatNotificationsBlock(this.cachedNotifications);

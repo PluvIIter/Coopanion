@@ -748,7 +748,6 @@ export async function main(): Promise<void> {
     } | undefined;
     return voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true));
   };
-  const isDesktopContextVisible = () => Boolean(desktopContextWorld?.isRunning && (!core || core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID)));
   companionBus.isVoiceActive = isVoiceActive;
   companionBus.isUserBusy = () => {
     if (isVoiceActive()) return true;
@@ -797,11 +796,6 @@ export async function main(): Promise<void> {
         && (core ? core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID) : true)
         && petSt?.connected === true
         && petSt?.onDesktop === true;
-    },
-    onTransition: (ev) => {
-      if (isDesktopContextVisible() && proactiveWorld?.isRunning && (!core || core.isWorldVisible(PROACTIVE_WORLD_ID))) {
-        proactiveWorld.onDesktopTransition(ev);
-      }
     },
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     language,
@@ -1127,18 +1121,13 @@ export async function main(): Promise<void> {
   const bot = createBot(loaded, definition, { extensions });
   bus = bot.core.bus;
   core = bot.core;
-  const syncLivePrefix = () => {};
   bot.core.session.onAppend((rec) => {
-    if (rec.item.type === 'message' && rec.item.role === 'system') syncLivePrefix();
     const hasExternalEvent = Boolean(rec.context.frame?.events?.length);
     const isAssistantTurnActivity = (rec.item.type === 'message' && rec.item.role === 'assistant')
       || (rec.item.type === 'function_call' && rec.item.name !== 'external_event_frame' && rec.item.name !== 'end_turn');
     if (hasExternalEvent || isAssistantTurnActivity) {
       webdavWorld?.notifySessionMessage();
     }
-  });
-  bot.core.session.onReset((records) => {
-    if (records.some((r) => r.item.type === 'message' && r.item.role === 'system')) syncLivePrefix();
   });
   hintFailures(bot.core, loaded.config, () => pet);
   // without a key every model call fails: hold events until the home page saves one and resumes
@@ -1154,8 +1143,6 @@ export async function main(): Promise<void> {
     if ((code === 'EADDRINUSE' || code === 'EACCES') && typeof last === 'number' && last >= from) await tell({ type: 'companion:ports-busy', from, to: last });
     throw err;
   });
-  // Hydrate `lastRenderedIds` immediately on normal restarts (existing session.load does not fire onAppend/onReset)
-  syncLivePrefix();
   desktopSensors.start();
   process.send?.({ type: 'companion:ready', port, dataDir: loaded.dataDir, keyMissing, language: language() });
   const guideDeps: GuideDeps = {

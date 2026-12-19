@@ -34,7 +34,7 @@ const zh: ContextAttachText = {
   privacyNote: '全局隐私模式已开启，所有自动附带均已暂停。',
   userTitle: '发消息 / 语音',
   userEnabledCheck: '启用消息附带',
-  touchTitle: '戳 / 摸桌宠',
+  touchTitle: '点击桌宠',
   touchEnabledCheck: '启用触摸附带',
   blocksLabel: '附带信息积木',
   visualLabel: '画面附带方式',
@@ -46,7 +46,7 @@ const zh: ContextAttachText = {
   saved: '已保存。',
   modes: {
     off: '不附带画面',
-    screenshot: '当前屏幕截图（优先取开口锚点）',
+    screenshot: '当前屏幕截图（优先提取开口锚点）',
     recent_video: '近期屏幕回放（锚定开口时刻）',
     decision_auto: '决策模型智能判断',
   },

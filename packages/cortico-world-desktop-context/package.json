@@ -12,8 +12,7 @@
   "cortico": {
     "kind": "world",
     "api": 6,
-    "webUiClient": "dist/webui.js",
-    "webUiStyle": "dist/webui.css"
+    "webUiClient": "dist/webui.js"
   },
   "files": ["src", "dist"],
   "scripts": {

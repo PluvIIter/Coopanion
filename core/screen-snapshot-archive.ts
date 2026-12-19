@@ -71,7 +71,8 @@ function sanitizeEntryForRead(
   sensitivePatterns: readonly string[],
   trackBrowserTitles: boolean,
 ): ScreenSnapshotEntry | null {
-  if (isSensitiveWindow({ processName: entry.processName, title: entry.title }, sensitivePatterns) !== null) {
+  const combinedTitle = [entry.title, entry.browserPageTitle].filter(Boolean).join(' ');
+  if (isSensitiveWindow({ processName: entry.processName, title: combinedTitle || null }, sensitivePatterns) !== null) {
     return null;
   }
   if (!trackBrowserTitles && parseBrowserTitle(entry.processName, entry.title).isBrowser) {

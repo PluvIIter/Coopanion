@@ -71,7 +71,8 @@ export const osSensorsPanel: WebUiPanel = {
       const parts: string[] = [];
       if (c.mediaEnabled) parts.push(`${t.statusMedia}: ${st.media ? `${st.media.title}` : t.none}`);
       if (c.hardwareEnabled) {
-        parts.push(`${t.statusAudio}: ${st.audio ? (st.audio.muted ? 'Mute' : `${st.audio.volumePct}%`) : t.none}`);
+        const mutedText = (language ?? 'zh').startsWith('zh') ? '静音' : 'Mute';
+        parts.push(`${t.statusAudio}: ${st.audio ? (st.audio.muted ? mutedText : `${st.audio.volumePct}%`) : t.none}`);
         if (st.battery) parts.push(`${t.statusBattery}: ${st.battery.percent}%`);
       }
       if (c.notificationsEnabled) parts.push(`${t.statusNotifications}: ${st.notificationCount}`);
@@ -81,17 +82,16 @@ export const osSensorsPanel: WebUiPanel = {
 
     const save = async (patch: Partial<OsSensorsConfig>) => {
       saving += 1;
-      seq += 1;
+      const mySeq = ++seq;
       msg.classList.remove('bad');
       msg.textContent = t.saving;
       try {
         const next = await ctx.invoke<OsSensorsStatusView>('save', [patch]);
-        if (signal.aborted) return;
-        seq += 1;
+        if (signal.aborted || mySeq !== seq) return;
         msg.textContent = t.saved;
         apply(next);
       } catch (e) {
-        if (!signal.aborted) {
+        if (!signal.aborted && mySeq === seq) {
           msg.classList.add('bad');
           msg.textContent = e instanceof Error ? e.message : String(e);
         }
@@ -110,7 +110,7 @@ export const osSensorsPanel: WebUiPanel = {
     };
 
     void sync();
-    ctx.interval(() => { void sync(); }, 5_000);
+    ctx.interval(() => { if (!doc.hidden) void sync(); }, 5_000);
   },
 };
 

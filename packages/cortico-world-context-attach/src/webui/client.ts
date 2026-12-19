@@ -44,12 +44,14 @@ export const contextAttachPanel: WebUiPanel = {
         const profileId = val === '__none__' ? null : val;
         slotSel.disabled = true;
         void ctx.invoke<PluginModelSlotsView>('bindModelSlot', [{ slot: SLOT_ID, profileId }])
-          .then(() => void sync())
+          .then(() => { if (!signal.aborted) sync(); })
           .catch((e) => {
+            if (signal.aborted) return;
             msgLine.classList.add('bad');
             msgLine.textContent = e instanceof Error ? e.message : String(e);
+            if (latest) renderSlots(latest.modelSlots, true);
           })
-          .finally(() => { slotSel.disabled = false; });
+          .finally(() => { if (!signal.aborted) slotSel.disabled = false; });
       },
     });
     const manageBtn = ui.button(t.manageBtn, { size: 'sm', onClick: () => openAuxModels(doc) });
@@ -165,17 +167,16 @@ export const contextAttachPanel: WebUiPanel = {
 
     const savePatch = async (patch: Partial<ContextAttachConfig>) => {
       saveInFlight += 1;
-      syncSeq += 1;
+      const mySeq = ++syncSeq;
       msgLine.classList.remove('bad');
       msgLine.textContent = t.saving;
       try {
         const next = await ctx.invoke<ContextAttachStatusView>('save', [patch]);
-        if (signal.aborted) return;
-        syncSeq += 1;
+        if (signal.aborted || mySeq !== syncSeq) return;
         msgLine.textContent = t.saved;
         apply(next);
       } catch (e) {
-        if (!signal.aborted) {
+        if (!signal.aborted && mySeq === syncSeq) {
           msgLine.classList.add('bad');
           msgLine.textContent = e instanceof Error ? e.message : String(e);
         }

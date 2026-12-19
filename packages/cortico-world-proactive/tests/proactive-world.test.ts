@@ -116,4 +116,64 @@ describe('cortico-world-proactive', () => {
     expect(status.availableBlocks).toEqual([]);
     await world.stop();
   });
+
+  it('re-checks privacyMode after async collectBlocks before attaching visuals', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-pro-priv-race-'));
+    dirs.push(dir);
+    let privacy = false;
+    const bus = createCompanionServiceBus({
+      guardrails: {
+        isPrivacyMode: () => privacy,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    bus.blocks.register({
+      id: 'os.notifications',
+      label: '通知',
+      kind: 'text',
+      pluginId: 'os-sensors',
+      isAvailable: () => true,
+      collect: async () => {
+        // Privacy turns ON mid-await inside collectBlocks
+        privacy = true;
+        return { text: '[通知] x' };
+      },
+    });
+    let captureCalls = 0;
+    bus.visualPulse = {
+      isScreenshotAvailable: () => true,
+      isAnyVisualAvailable: () => true,
+      isRollingVideoEnabled: () => false,
+      sampleVisualPulse: async () => null,
+      clearVisualPulse: () => {},
+      captureScreenshot: async () => { captureCalls += 1; return { text: 's', blobs: [{ bytes: Buffer.from([1]), mime: 'image/jpeg', name: 's.jpg', fallbackText: 's' }] }; },
+      captureRecentReplay: async () => null,
+      captureDirectProactiveVisual: async () => { captureCalls += 1; return null; },
+      getTurnAnchor: () => null,
+      recordUserTurnAnchor: () => null,
+    };
+    const world = new ProactiveWorld({ deployDir: dir, bus });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    world.proactive.updateConfig({
+      enabled: true,
+      recipes: {
+        ...world.proactive.getConfig().recipes,
+        game_companion: { enabled: true, contextBlocks: ['os.notifications'], visualMode: 'screenshot' },
+      },
+    });
+    const injected: Array<{ kind?: string }> = [];
+    await world.handleDelivery([{
+      cursor: 1,
+      type: PROACTIVE_EVENT_TYPE,
+      ts: new Date().toISOString(),
+      source: 'proactive',
+      origin: 'internal',
+      meta: { kind: 'game_companion' },
+      text: '[游戏陪玩]',
+    }], (_t, kind) => injected.push({ kind }));
+    expect(captureCalls).toBe(0);
+    expect(injected).toHaveLength(0);
+    await world.stop();
+  });
 });

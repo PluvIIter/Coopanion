@@ -78,6 +78,7 @@ function defaultSleepMs(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener('abort', onAbort);
       resolve();
     }, ms);
+    timer.unref?.();
     const onAbort = () => {
       clearTimeout(timer);
       resolve();
@@ -1143,6 +1144,9 @@ export class ProactiveEngine {
           aiCache: this.aiSceneCache,
           nowMs: afterNow,
         });
+        if (!force && afk.afkDeferEnabled && activeScene.scene === 'away') {
+          return record({ at, triggered: false, reason: 'user_away', visualDelta: Math.round(sampled.visualDelta * 1000) / 1000 });
+        }
       }
 
       if (!dryRun) {

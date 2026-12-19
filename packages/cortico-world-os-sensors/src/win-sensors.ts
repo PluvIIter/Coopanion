@@ -9,8 +9,11 @@
 import { spawn, type ChildProcessByStdio } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { existsSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+const require = createRequire(import.meta.url);
 
 export interface MediaPlaybackSnapshot {
   title: string;
@@ -58,9 +61,9 @@ const MAX_RESTARTS_PER_MIN = 3;
 
 const SECRET_CLIPBOARD_RE = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\b(?:sk|pk|ghp|gho|glpat|xox[baprs]|AKIA|AIza)[-_A-Za-z0-9]{16,}|(?:password|passwd|secret|api[_-]?key|access[_-]?token|bearer)\s*[:=]\s*\S{6,})/i;
 
-const OTP_NOTIFICATION_RE = /(?:验证码|校验码|动态码|安全码|一次性密码|login\s*code|verification\s*code|security\s*code|\b(?:otp|2fa|mfa)\b|password\s*reset|密码重置)/i;
+const OTP_NOTIFICATION_RE = /(?:验证码|校验码|动态码|安全码|一次性密码|密码|口令|login\s*code|verification\s*code|security\s*code|auth\s*code|passcode|\b(?:otp|2fa|mfa|pin)\b|password\s*reset)/i;
 
-const DIGITS_OTP_RE = /\b\d{4,8}\b/g;
+const DIGITS_OTP_RE = /\b(?:\d{4,8}|\d{3}\s+\d{3})\b/g;
 
 export function decodeXmlEntities(text: string): string {
   return text
@@ -293,8 +296,7 @@ export function readBatteryStatus(): BatteryStatusSnapshot | null {
   if (process.platform !== 'win32') return null;
   if (cachedBatteryFn === undefined) {
     try {
-      // Dynamic require keeps non-Windows and test environments resilient
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      // Dynamic require via createRequire(import.meta.url) keeps non-Windows and test environments resilient
       const koffi = require('koffi') as typeof import('koffi');
       const SystemPowerStatus = koffi.struct('SYSTEM_POWER_STATUS', {
         ACLineStatus: 'uint8',
@@ -433,7 +435,6 @@ function loadNativeClipboardApi(): NativeClipboardApi | null {
   if (process.platform !== 'win32') return null;
   if (cachedClipboardApi !== undefined) return cachedClipboardApi;
   try {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
     const koffi = require('koffi') as typeof import('koffi');
     const user32 = koffi.load('user32.dll');
     const kernel32 = koffi.load('kernel32.dll');
@@ -496,16 +497,20 @@ export class ClipboardWatcher {
       this.clear();
       return null;
     }
-    if (opts.sensitiveForeground) {
-      return this.getLatest();
-    }
     const api = this.api();
     if (!api) return null;
+    if (opts.sensitiveForeground) {
+      // Advance lastSequence while sensitive so secrets copied there are never read after leaving the window.
+      try {
+        this.lastSequence = api.getSequence();
+      } catch { /* ignore */ }
+      return this.getLatest();
+    }
     try {
       const seq = api.getSequence();
       if (seq === this.lastSequence) return this.getLatest();
-      this.lastSequence = seq;
       const raw = api.readText();
+      this.lastSequence = seq;
       const safe = sanitizeClipboardText(raw);
       if (!safe) {
         this.latest = null;

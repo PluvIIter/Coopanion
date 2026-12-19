@@ -410,7 +410,20 @@ export class ScreenVisionWorld implements World {
       if (this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
       if (findSensitiveWindow(winInfo, this.readSensitivePatterns(), visibleWindows)) return false;
       const res = await this.a.vision.captureScreen(winInfo, this.isPrivacy(), visibleWindows, { allowWhenOnDemandOff: true });
-      if (epochBefore !== this.snapshotClearEpoch || this.captureBlockedReason() || !res.ok || !res.bytes) return false;
+      if (epochBefore !== this.snapshotClearEpoch || this.captureBlockedReason() || !res.ok || !res.bytes) {
+        this.lastSnapshotAt = nowMs;
+        return false;
+      }
+      const after = await this.readCaptureWindows(false);
+      if (
+        epochBefore !== this.snapshotClearEpoch
+        || this.captureBlockedReason()
+        || !this.a.vision.getConfig().snapshotArchiveEnabled
+        || findSensitiveWindow(after.winInfo, this.readSensitivePatterns(), after.visibleWindows)
+      ) {
+        this.lastSnapshotAt = nowMs;
+        return false;
+      }
       const trackTitles = dc?.isTrackBrowserTitlesEnabled?.() ?? true;
       const parsed = parseBrowserTitle(winInfo.processName, winInfo.title);
       const appLabel = parsed.isBrowser
@@ -678,7 +691,12 @@ export class ScreenVisionWorld implements World {
           const res = await this.a.vision.captureScreen(winInfo, this.isPrivacy(), visibleWindows, { allowWhenOnDemandOff: true });
           if (this.captureBlockedReason()) return { text: this.captureBlockedReason()!, failed: true };
           if (!res.ok || !res.bytes) return { text: res.error ?? '未能获取当前屏幕截图', failed: true };
-          const fg = [winInfo.title, winInfo.processName ? `(${winInfo.processName})` : ''].filter(Boolean).join(' ');
+          const trackTitles = this.bus.desktopContext?.isTrackBrowserTitlesEnabled?.() ?? true;
+          const parsedWin = parseBrowserTitle(winInfo.processName, winInfo.title);
+          const safeTitle = parsedWin.isBrowser && !trackTitles
+            ? (parsedWin.browserName ?? winInfo.processName ?? '')
+            : (winInfo.title ?? '');
+          const fg = [safeTitle, winInfo.processName && safeTitle !== winInfo.processName ? `(${winInfo.processName})` : ''].filter(Boolean).join(' ');
           const text = `已截取当前屏幕（${res.width ?? '?'}×${res.height ?? '?'}）${fg ? `，前台窗口：${fg}` : ''}。`;
           return { text, blobs: [{ bytes: res.bytes, mime: 'image/jpeg', name: 'screen.jpg', fallbackText: text }] };
         },
@@ -820,12 +838,14 @@ export class ScreenVisionWorld implements World {
           return this.buildStatus();
         }
         if (method === 'testShot') {
+          if (!this.running) return { ok: false, error: '屏幕视觉扩展已停用' };
           const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
           const res = await this.a.vision.captureScreen(winInfo, this.isPrivacy(), visibleWindows, { allowWhenOnDemandOff: true });
           if (!res.ok) return { ok: false, error: res.error };
           return { ok: true, width: res.width, height: res.height, bytes: res.bytes?.length ?? 0 };
         }
         if (method === 'testClip') {
+          if (!this.running) return { ok: false, error: '屏幕视觉扩展已停用' };
           const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
           const clip = await this.a.vision.captureRecentReplay({
             windowInfo: winInfo,

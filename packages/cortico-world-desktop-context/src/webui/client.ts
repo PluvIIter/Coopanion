@@ -53,7 +53,14 @@ export const desktopContextPanel: WebUiPanel = {
     const wClear = ui.button(t.clearWatchesBtn, {
       size: 'sm',
       variant: 'danger',
-      onClick: () => void ctx.invoke<StatusView>('clearWatches', []).then(apply),
+      onClick: () => {
+        const mySeq = ++seq;
+        void ctx.invoke<StatusView>('clearWatches', [])
+          .then((st) => { if (!signal.aborted && mySeq === seq) apply(st); })
+          .catch((e) => {
+            if (!signal.aborted) { msg.classList.add('bad'); msg.textContent = e instanceof Error ? e.message : String(e); }
+          });
+      },
     });
     const wList = ui.h('div', 'companion-card-list');
     wSheet.body.append(wEn.el, wSelf.el, wShot.el, wList, wClear);
@@ -76,6 +83,8 @@ export const desktopContextPanel: WebUiPanel = {
       r5.hidden = !p.enabled || !p.afkDeferEnabled;
       wSheet.el.hidden = !p.enabled;
       wEn.setChecked(p.watchesEnabled);
+      wSelf.el.hidden = !p.watchesEnabled;
+      wShot.el.hidden = !p.watchesEnabled;
       wSelf.setChecked(p.allowSelfInitiatedWatches);
       wShot.setChecked(p.watchAttachScreenshot);
       wList.replaceChildren();
@@ -90,7 +99,14 @@ export const desktopContextPanel: WebUiPanel = {
             ui.h('span', null, `${w.kind} — ${w.reason}`),
             ui.button(t.cancelBtn, {
               size: 'sm',
-              onClick: () => void ctx.invoke<StatusView>('cancelWatch', [w.id]).then(apply),
+              onClick: () => {
+                const mySeq = ++seq;
+                void ctx.invoke<StatusView>('cancelWatch', [w.id])
+                  .then((next) => { if (!signal.aborted && mySeq === seq) apply(next); })
+                  .catch((e) => {
+                    if (!signal.aborted) { msg.classList.add('bad'); msg.textContent = e instanceof Error ? e.message : String(e); }
+                  });
+              },
             }),
           );
           item.append(row);
@@ -101,17 +117,16 @@ export const desktopContextPanel: WebUiPanel = {
 
     const save = async (patch: Partial<DesktopContextConfig>) => {
       saving += 1;
-      seq += 1;
+      const mySeq = ++seq;
       msg.classList.remove('bad');
       msg.textContent = t.saving;
       try {
         const next = await ctx.invoke<StatusView>('save', [patch]);
-        if (signal.aborted) return;
-        seq += 1;
+        if (signal.aborted || mySeq !== seq) return;
         msg.textContent = t.saved;
         apply(next);
       } catch (e) {
-        if (!signal.aborted) {
+        if (!signal.aborted && mySeq === seq) {
           msg.classList.add('bad');
           msg.textContent = e instanceof Error ? e.message : String(e);
         }

@@ -52,26 +52,43 @@ export const screenVisionPanel: WebUiPanel = {
       size: 'sm',
       onClick: () => {
         msg.classList.remove('bad');
-        void ctx.invoke<{ ok: boolean; width?: number; height?: number; error?: string }>('testShot', []).then((r) => {
-          msg.classList.toggle('bad', !r.ok);
-          msg.textContent = r.ok ? `OK (${r.width}×${r.height})` : (r.error ?? 'failed');
-        });
+        void ctx.invoke<{ ok: boolean; width?: number; height?: number; error?: string }>('testShot', [])
+          .then((r) => {
+            if (signal.aborted) return;
+            msg.classList.toggle('bad', !r.ok);
+            msg.textContent = r.ok ? `OK (${r.width}×${r.height})` : (r.error ?? 'failed');
+          })
+          .catch((e) => {
+            if (!signal.aborted) { msg.classList.add('bad'); msg.textContent = e instanceof Error ? e.message : String(e); }
+          });
       },
     });
     const testClipBtn = ui.button(t.testClipBtn, {
       size: 'sm',
       onClick: () => {
         msg.classList.remove('bad');
-        void ctx.invoke<{ ok: boolean; mode?: string; durationSec?: number; frameCount?: number; error?: string }>('testClip', []).then((r) => {
-          msg.classList.toggle('bad', !r.ok);
-          msg.textContent = r.ok ? `OK (${r.mode}, ${r.durationSec ?? '?'}s, ${r.frameCount ?? 0}f)` : (r.error ?? 'failed');
-        });
+        void ctx.invoke<{ ok: boolean; mode?: string; durationSec?: number; frameCount?: number; error?: string }>('testClip', [])
+          .then((r) => {
+            if (signal.aborted) return;
+            msg.classList.toggle('bad', !r.ok);
+            msg.textContent = r.ok ? `OK (${r.mode}, ${r.durationSec ?? '?'}s, ${r.frameCount ?? 0}f)` : (r.error ?? 'failed');
+          })
+          .catch((e) => {
+            if (!signal.aborted) { msg.classList.add('bad'); msg.textContent = e instanceof Error ? e.message : String(e); }
+          });
       },
     });
     const clearBtn = ui.button(t.clearBtn, {
       size: 'sm',
       variant: 'danger',
-      onClick: () => void ctx.invoke<StatusView>('clearSnapshots', []).then(apply),
+      onClick: () => {
+        const mySeq = ++seq;
+        void ctx.invoke<StatusView>('clearSnapshots', [])
+          .then((st) => { if (!signal.aborted && mySeq === seq) apply(st); })
+          .catch((e) => {
+            if (!signal.aborted) { msg.classList.add('bad'); msg.textContent = e instanceof Error ? e.message : String(e); }
+          });
+      },
     });
 
     const actBar = ui.rowbar();
@@ -122,17 +139,16 @@ export const screenVisionPanel: WebUiPanel = {
 
     const save = async (patch: Partial<ScreenVisionConfigShape>) => {
       saving += 1;
-      seq += 1;
+      const mySeq = ++seq;
       msg.classList.remove('bad');
       msg.textContent = t.saving;
       try {
         const next = await ctx.invoke<StatusView>('save', [patch]);
-        if (signal.aborted) return;
-        seq += 1;
+        if (signal.aborted || mySeq !== seq) return;
         msg.textContent = t.saved;
         apply(next);
       } catch (e) {
-        if (!signal.aborted) {
+        if (!signal.aborted && mySeq === seq) {
           msg.classList.add('bad');
           msg.textContent = e instanceof Error ? e.message : String(e);
         }

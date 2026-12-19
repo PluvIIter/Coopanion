@@ -62,4 +62,76 @@ describe('cortico-world-screen-vision', () => {
     expect(bus.visualPulse).toBeNull();
     expect(bus.blocks.list()).toEqual([]);
   });
+
+  it('redacts raw browser tab title in look_screen when trackBrowserTitles is false', async () => {
+    const bus = createCompanionServiceBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    bus.desktopContext = {
+      isAvailable: () => true,
+      getAfkPolicy: () => ({ afkDeferEnabled: false, afkMinutes: 10 }),
+      getSceneRules: () => [],
+      readSanitizedForegroundWindow: () => ({ title: null, processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
+      readSanitizedActivitySummary: () => 'Chrome',
+      readSanitizedTimelineSummary: () => null,
+      readInputActivity: () => ({ idleMs: 0, keyboardMouseIdleMs: 0, gamepadIdleMs: null, gamepadActive: false, intensity: 'low', activeTicksInWindow: 1, windowSec: 30 }),
+      isFullscreenActive: () => false,
+      getSystemIdleMs: () => 0,
+      isSensitiveForeground: () => false,
+      isTrackWindowsEnabled: () => true,
+      isTrackBrowserTitlesEnabled: () => false,
+      isGamepadActive: () => false,
+      onTransition: () => () => {},
+    };
+    const backend: ScreenVisionBackend = {
+      getConfig: () => ({
+        screenVisionEnabled: true,
+        rollingVideoEnabled: false,
+        videoDurationSec: 15,
+        videoRetentionSec: 60,
+        videoFps: 2,
+        snapshotArchiveEnabled: false,
+        snapshotIntervalSec: 60,
+        snapshotMaxCount: 100,
+        maxWidth: 1280,
+        maxHeight: 720,
+        jpegQuality: 75,
+        sensitivePatterns: [],
+      }),
+      saveConfig: async () => { throw new Error('unused'); },
+      getStatus: () => ({ config: backend.getConfig() }),
+      isWorldEnabled: () => true,
+      setWorldEnabled: () => {},
+      isRecorderNeededOrRunning: () => false,
+      syncRecorderState: () => {},
+      captureScreen: async () => ({ ok: true, bytes: Buffer.from([1]), width: 640, height: 360 }),
+      captureRecentReplay: async () => ({ ok: false }),
+      sampleVisualPulse: async () => ({ ok: true, frames: [], visualDelta: 0 }),
+      clearVisualPulse: () => {},
+      pinBookmark: () => {},
+      clearBookmark: () => {},
+      flush: async () => {},
+    };
+    const world = new ScreenVisionWorld({
+      vision: backend,
+      readForegroundWindowFresh: async () => ({
+        title: 'Private Tab Title - Google Chrome',
+        processName: 'chrome.exe',
+        processPath: null,
+        fullscreen: false,
+        fullscreenKind: 'none',
+      }),
+      bus,
+    });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    const look = world.tools().find((t) => t.name === 'look_screen')!;
+    const out = await look.handler({}, {} as never) as { text: string };
+    expect(out.text).not.toContain('Private Tab Title');
+    expect(out.text).toContain('Chrome');
+    await world.stop();
+  });
 });

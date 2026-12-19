@@ -168,6 +168,7 @@ export class ProactiveWorld implements World {
   private disposers: Array<() => void> = [];
   private unsubTransition: (() => void) | null = null;
   private subscribedDesktopRef: CompanionServiceBus['desktopContext'] = null;
+  private watchAbort: AbortController | null = null;
 
   constructor(private readonly a: ProactiveWorldAssembly) {
     this.bus = a.bus ?? getSharedCompanionServiceBus();
@@ -358,6 +359,8 @@ export class ProactiveWorld implements World {
   onGuardrailsChanged(): void {
     if (this.getGuardrails().isPrivacyMode()) {
       this.pendingVisualAttachment = null;
+      this.watchAbort?.abort();
+      this.watchAbort = new AbortController();
       this.proactive.abortPendingDelivery(0);
     }
     const key = this.prefixPolicyKey();
@@ -535,12 +538,15 @@ export class ProactiveWorld implements World {
     }
 
     // 2. Execute visual attachment according to scenario recipe
+    // Re-read live privacy/running/batch state after any async collectBlocks() await above.
+    const livePrivacy = this.getGuardrails().isPrivacyMode();
+    if (!this.running || !this.activeProactiveBatch || this.activeProactiveBatch.mixedWithUser) return;
     if (kind === 'visual_watch') {
       const handoff = this.pendingVisualAttachment;
       this.pendingVisualAttachment = null;
       if (
         handoff
-        && !privacy
+        && !livePrivacy
         && (proactiveForced || (
           cfg.enabled
           && cfg.decisionWatchEnabled
@@ -559,7 +565,7 @@ export class ProactiveWorld implements World {
       return;
     }
 
-    if (!recipe || recipe.visualMode === 'off' || privacy) return;
+    if (!recipe || !recipe.enabled || recipe.visualMode === 'off' || livePrivacy) return;
     if (!acceptsImage && !acceptsVideo) return;
 
     try {
@@ -653,7 +659,10 @@ export class ProactiveWorld implements World {
     const gen = this.runGen;
     this.visualWatchTimer = setInterval(() => {
       if (!this.running || gen !== this.runGen) return;
-      void this.proactive.evaluateVisualWatchPulse().catch((err) => {
+      if (!this.watchAbort || this.watchAbort.signal.aborted) {
+        this.watchAbort = new AbortController();
+      }
+      void this.proactive.evaluateVisualWatchPulse({ signal: this.watchAbort.signal }).catch((err) => {
         console.warn('[proactive] visual watch pulse failed:', err instanceof Error ? err.message : String(err));
       });
     }, intervalMs);
@@ -680,6 +689,7 @@ export class ProactiveWorld implements World {
     this.host = host;
     this.running = true;
     const gen = ++this.runGen;
+    this.watchAbort = new AbortController();
     this.proactive.attachFocusBus();
     this.disposers = [
       this.bus.onGuardrailsChange(() => this.onGuardrailsChanged()),
@@ -709,6 +719,8 @@ export class ProactiveWorld implements World {
     this.running = false;
     this.loopIdle = true;
     this.runGen += 1;
+    this.watchAbort?.abort();
+    this.watchAbort = null;
     this.activeProactiveBatch = null;
     this.pendingVisualAttachment = null;
     this.nextTickAt = null;

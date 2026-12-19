@@ -43,8 +43,10 @@ describe('cortico-world-os-sensors', () => {
     });
     expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: false })?.text).toBe('ordinary note');
     seq = 2;
-    text = 'do not read while sensitive';
+    text = 'plain password copied in vault';
+    // Sensitive window advances lastSequence without reading; returning to normal window must NOT read seq=2!
     expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: true })?.text).toBe('ordinary note');
+    expect(watcher.poll({ enabled: true, privacyMode: false, sensitiveForeground: false })?.text).toBe('ordinary note');
     expect(watcher.poll({ enabled: true, privacyMode: true, sensitiveForeground: false })).toBeNull();
     expect(watcher.getLatest()).toBeNull();
   });
@@ -131,5 +133,36 @@ describe('cortico-world-os-sensors', () => {
     await world.stop();
     expect(stopSpy).toHaveBeenCalledTimes(1);
     expect(bus.blocks.list()).toEqual([]);
+  });
+
+  it('invalidates cached notifications immediately when notificationBlocklist changes', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-os-bl-'));
+    dirs.push(dir);
+    let rows = [{ id: 1, appId: 'SpamApp', title: 'Promo', body: 'Sale', arrivalMs: 1000 }];
+    const bus = createCompanionServiceBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    const world = new OsSensorsWorld({
+      deployDir: dir,
+      bus,
+      backends: {
+        helper: { sync: () => {}, stop: () => {}, resetForStart: () => {}, clearCache: () => {}, isRunning: () => false, getLatest: () => ({ media: null, audio: null }) },
+        clipboard: { poll: () => null, getLatest: () => null, clear: () => {} },
+        readBattery: () => null,
+        readNotifications: async ({ blocklist }) => rows.filter((r) => !blocklist.some((b) => r.appId.toLowerCase().includes(b.toLowerCase()))),
+      },
+    });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    await world.saveConfig({ notificationsEnabled: true });
+    await world.pollOnce(Date.now() + 20_000);
+    expect(await bus.blocks.collectOne('os.notifications', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false })).not.toBeNull();
+
+    await world.saveConfig({ notificationBlocklist: ['spam'] });
+    expect(await bus.blocks.collectOne('os.notifications', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false })).toBeNull();
+    await world.stop();
   });
 });
