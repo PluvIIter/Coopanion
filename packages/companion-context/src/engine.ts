@@ -291,7 +291,11 @@ export class DesktopContextEngine {
             }
             for (const [k, info] of this.prevVisibleApps) {
               if (!nextApps.has(k) && !sensitiveKeys.has(k)) {
-                events.push({ kind: 'app_closed', ts: nowMs, processName: info.processName, title: info.title });
+                if (isSensitiveWindow({ processName: info.processName, title: info.title }, cfg.sensitivePatterns)) continue;
+                const closedTitle = !cfg.trackBrowserTitles && parseBrowserTitle(info.processName, info.title).isBrowser
+                  ? null
+                  : info.title;
+                events.push({ kind: 'app_closed', ts: nowMs, processName: info.processName, title: closedTitle });
               }
             }
           }

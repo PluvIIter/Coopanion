@@ -226,12 +226,13 @@ export class HabitualPhraseStore {
     this.saveOverrides();
   }
 
-  /** Serialized, rollback-safe override update for RPC calls. */
+  /** Serialized, rollback-safe override update for RPC calls (targeted rollback). */
   saveOverride(phrase: string, action: 'allow' | 'ban' | 'clear'): Promise<void> {
     const clean = phrase.trim();
     if (!clean) return Promise.resolve();
     return this.overrideStore.transact((list) => {
-      const prev = list.map((o) => ({ ...o }));
+      const prevIdx = list.findIndex((o) => o.phrase === clean);
+      const prevEntry = prevIdx >= 0 ? { ...list[prevIdx]! } : null;
       const next = list.filter((o) => o.phrase !== clean);
       if (action !== 'clear') next.push({ phrase: clean, action });
       list.splice(0, list.length, ...next);
@@ -239,7 +240,11 @@ export class HabitualPhraseStore {
         result: undefined,
         snapshot: (live) => live.map((o) => ({ ...o })),
         rollback: (live) => {
-          live.splice(0, live.length, ...prev);
+          const filtered = live.filter((o) => o.phrase !== clean);
+          if (prevEntry) {
+            filtered.splice(Math.min(prevIdx, filtered.length), 0, prevEntry);
+          }
+          live.splice(0, live.length, ...filtered);
         },
       };
     });

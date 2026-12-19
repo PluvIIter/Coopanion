@@ -69,7 +69,7 @@ export class ProactiveWorld implements World {
   private tickSeq = 0;
   private nextTickAt: number | null = null;
   private lastTick: { at: string; ok: boolean; reasonCode: ProactiveReasonCode } | null = null;
-  private activeProactiveBatch: { spoken: boolean; mixedWithUser: boolean; kind: string | null } | null = null;
+  private activeProactiveBatch: { spoken: boolean; mixedWithUser: boolean; kind: string | null; force: boolean } | null = null;
 
   constructor(private readonly a: ProactiveWorldAssembly) {
     const dir = join(a.deployDir, 'proactive');
@@ -96,22 +96,25 @@ export class ProactiveWorld implements World {
       autoAttachFocusBus: false,
       canDeliver: () => this.loopIdle && (a.canDeliverProactive?.() ?? true),
       deliver: (payload) => {
+        const isForce = payload.force === true;
         if (!this.host || !this.running || !this.loopIdle) return false;
+        if (this.a.guardrails.isPrivacyMode()) return false;
+        if (!isForce && (!this.proactive.getConfig().enabled || this.a.guardrails.isQuietHours())) return false;
         if (this.a.canDeliverProactive && !this.a.canDeliverProactive()) return false;
         this.host.pushDeferred({
           type: PROACTIVE_EVENT_TYPE,
           origin: 'internal',
-          meta: { kind: payload.kind, topicKey: payload.topicKey },
+          meta: { kind: payload.kind, topicKey: payload.topicKey, ...(isForce ? { force: true } : {}) },
           render: () => {
             const freshCfg = this.proactive.getConfig();
-            if (
-              !this.running
-              || !freshCfg.enabled
+            const blocked = !this.running
               || this.a.guardrails.isPrivacyMode()
-              || this.a.guardrails.isQuietHours()
+              || (!isForce && (!freshCfg.enabled || this.a.guardrails.isQuietHours()))
               || !this.proactive.hasPendingDelivery()
-              || (this.a.canDeliverProactive && !this.a.canDeliverProactive())
-            ) {
+              || (this.a.canDeliverProactive && !this.a.canDeliverProactive());
+            if (blocked) {
+              // Release pendingDelivery immediately so suppressed events never stall proactive for 5m + 10m backoff.
+              this.proactive.abortPendingDelivery(0);
               return null;
             }
             return `[主动陪伴时机] ${payload.contextHint}\n请自行决定此刻是否开口：如果适合，用你自己的自然语气经 pet_say 说 1~2 句简短的话（遵守用户禁令并避免重复近期说过的话）；如果此刻不适合打扰，请直接调用 end_turn 保持安静。`;
@@ -175,12 +178,14 @@ export class ProactiveWorld implements World {
 
     let sawProactive = false;
     let proactiveKind: string | null = null;
+    let proactiveForced = false;
     let sawUserInteraction = false;
 
     for (const ev of events) {
       if (ev.type === PROACTIVE_EVENT_TYPE) {
         sawProactive = true;
         if (ev.meta && typeof ev.meta.kind === 'string') proactiveKind = ev.meta.kind;
+        if (ev.meta?.force === true) proactiveForced = true;
         continue;
       }
       if (
@@ -196,7 +201,7 @@ export class ProactiveWorld implements World {
     if (sawUserInteraction) {
       this.proactive.noteUserEngagement();
       if (sawProactive || this.activeProactiveBatch) {
-        this.activeProactiveBatch = sawProactive ? { spoken: false, mixedWithUser: true, kind: proactiveKind } : null;
+        this.activeProactiveBatch = sawProactive ? { spoken: false, mixedWithUser: true, kind: proactiveKind, force: proactiveForced } : null;
         this.proactive.abortPendingDelivery();
       }
       return;
@@ -204,7 +209,7 @@ export class ProactiveWorld implements World {
 
     if (sawProactive) {
       const kind = proactiveKind ?? this.proactive.getPendingKind();
-      this.activeProactiveBatch = { spoken: false, mixedWithUser: false, kind };
+      this.activeProactiveBatch = { spoken: false, mixedWithUser: false, kind, force: proactiveForced };
       const cfg = this.proactive.getConfig();
       const privacy = this.a.guardrails.isPrivacyMode();
       if (kind === 'game_companion' && cfg.attachVisual && !privacy && this.a.captureProactiveVisual) {
@@ -213,10 +218,9 @@ export class ProactiveWorld implements World {
           const afterCfg = this.proactive.getConfig();
           if (
             this.running
-            && afterCfg.enabled
             && afterCfg.attachVisual
             && !this.a.guardrails.isPrivacyMode()
-            && !this.a.guardrails.isQuietHours()
+            && (proactiveForced || (afterCfg.enabled && !this.a.guardrails.isQuietHours()))
             && (!this.a.canDeliverProactive || this.a.canDeliverProactive())
             && this.activeProactiveBatch
             && !this.activeProactiveBatch.mixedWithUser

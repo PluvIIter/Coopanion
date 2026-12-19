@@ -511,11 +511,30 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     expect(trig.ok).toBe(true);
     expect(pushed).toHaveLength(1);
 
-    // Toggling privacyMode after pushDeferred suppresses deferred render()
+    // Toggling privacyMode after pushDeferred suppresses deferred render() AND immediately releases pendingDelivery (P1-A)
     guardCfg.privacyMode = true;
     expect(pushed[0]!.render()).toBeNull();
+    expect(proWorld.proactive.hasPendingDelivery()).toBe(false);
     guardCfg.privacyMode = false;
-    expect(pushed[0]!.render()).toContain('[主动陪伴时机]');
+    // Immediately re-triggering works without 5-min in_flight stall
+    const trig2 = await proWorld.proactive.maybeTrigger({ force: true });
+    expect(trig2.ok).toBe(true);
+    expect(pushed).toHaveLength(2);
+    expect(pushed[1]!.render()).toContain('[主动陪伴时机]');
+
+    // Forced trigger bypasses enabled: false and quiet hours (P1-B)
+    proWorld.proactive.abortPendingDelivery(0);
+    proWorld.proactive.updateConfig({ enabled: false });
+    guardCfg.quietStartHour = 0;
+    guardCfg.quietEndHour = 23;
+    const trigForced = await proWorld.proactive.maybeTrigger({ force: true });
+    expect(trigForced.ok).toBe(true);
+    expect(pushed).toHaveLength(3);
+    expect(pushed[2]!.render()).toContain('[主动陪伴时机]');
+    proWorld.proactive.abortPendingDelivery(0);
+    proWorld.proactive.updateConfig({ enabled: true });
+    guardCfg.quietStartHour = 0;
+    guardCfg.quietEndHour = 0;
 
     // Turning off attachVisual while captureProactiveVisual() is awaiting drops injected visual
     const injected: Array<{ kind?: string }> = [];
@@ -530,21 +549,42 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     await proWorld.stop();
   });
 
-  it('rolls back ExpressionGuard and UserDirectivesStore mutations on write failure (P1-6)', async () => {
+  it('rolls back ExpressionGuard and UserDirectivesStore mutations on write failure without clobbering concurrent writes (P1-6 / P1-C)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-expr-p16-'));
     dirs.push(dir);
     const { mkdirSync } = await import('node:fs');
     const exprDir = join(dir, 'expression-guard');
     const expr = new ExpressionGuard(exprDir);
-    // Block atomic rename onto expression_config.json and user_directives.json using directories
+    // Block atomic rename onto expression_config.json, user_directives.json, and habitual_overrides.json using directories
     mkdirSync(join(exprDir, 'expression_config.json'), { recursive: true });
     mkdirSync(join(exprDir, 'user_directives.json'), { recursive: true });
+    mkdirSync(join(exprDir, 'habitual_overrides.json'), { recursive: true });
 
     const beforeEnabled = expr.getConfig().slopFilterEnabled;
     await expect(expr.saveConfigPatch({ slopFilterEnabled: !beforeEnabled })).rejects.toThrow();
     expect(expr.getConfig().slopFilterEnabled).toBe(beforeEnabled);
 
-    await expect(expr.directives.saveAddManual('不要再提加班', ['加班'])).rejects.toThrow();
-    expect(expr.directives.listActive()).toHaveLength(0);
+    // Targeted rollback on saveToggleSlopRule preserves concurrent updateConfig mutation
+    const toggleTx = expr.saveToggleSlopRule('CN_TEST_RULE', false);
+    expr.updateConfig({ directivesEnabled: false });
+    await expect(toggleTx).rejects.toThrow();
+    expect(expr.getConfig().disabledSlopRuleIds).not.toContain('CN_TEST_RULE');
+    expect(expr.getConfig().directivesEnabled).toBe(false);
+
+    // Targeted rollback on directives.saveAddManual preserves concurrent auto directive
+    const dirTx = expr.directives.saveAddManual('不要再提加班', ['加班']);
+    expr.directives.addManual('并发禁令', ['并发']);
+    await expect(dirTx).rejects.toThrow();
+    const rules = expr.directives.listActive().map((d) => d.rule);
+    expect(rules).not.toContain('不要再提加班');
+    expect(rules).toContain('并发禁令');
+
+    // Targeted rollback on habitual.saveOverride preserves concurrent override
+    const ovTx = expr.habitual.saveOverride('词A', 'allow');
+    expr.habitual.setOverride('词B', 'ban');
+    await expect(ovTx).rejects.toThrow();
+    const phrases = expr.habitual.getOverrides().map((o) => o.phrase);
+    expect(phrases).not.toContain('词A');
+    expect(phrases).toContain('词B');
   });
 });

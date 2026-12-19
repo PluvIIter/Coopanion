@@ -222,7 +222,7 @@ export class ExpressionGuard {
 
   /** Serialized, rollback-safe config save for RPC calls. */
   saveConfigPatch(patch: Partial<ExpressionConfig>): Promise<ExpressionConfig> {
-    const patchKeys = Object.keys(patch) as Array<keyof ExpressionConfig>;
+    const patchKeys = (Object.keys(patch) as Array<keyof ExpressionConfig>).filter((k) => patch[k] !== undefined);
     return this.cfgStore.transact((cur) => {
       const prev = this.cloneConfig(cur);
       const next = this.mergeConfig(cur, patch);
@@ -251,10 +251,10 @@ export class ExpressionGuard {
     return this.updateConfig({ disabledSlopRuleIds: [...set] });
   }
 
-  /** Serialized, rollback-safe slop rule toggle for RPC calls. */
+  /** Serialized, rollback-safe slop rule toggle for RPC calls (targeted per-rule rollback). */
   saveToggleSlopRule(ruleId: string, enabled: boolean): Promise<ExpressionConfig> {
     return this.cfgStore.transact((cur) => {
-      const prev = this.cloneConfig(cur);
+      const wasDisabled = cur.disabledSlopRuleIds.includes(ruleId);
       const set = new Set(cur.disabledSlopRuleIds);
       if (enabled) set.delete(ruleId);
       else set.add(ruleId);
@@ -264,7 +264,10 @@ export class ExpressionGuard {
         result: this.cloneConfig(cur),
         snapshot: (live) => this.cloneConfig(live),
         rollback: (live) => {
-          Object.assign(live, prev);
+          const nextSet = new Set(live.disabledSlopRuleIds);
+          if (wasDisabled) nextSet.add(ruleId);
+          else nextSet.delete(ruleId);
+          live.disabledSlopRuleIds = [...nextSet];
           this.rebuildSlopFilter();
         },
       };
@@ -278,18 +281,17 @@ export class ExpressionGuard {
     return rule;
   }
 
-  /** Serialized, rollback-safe custom slop rule addition for RPC calls. */
+  /** Serialized, rollback-safe custom slop rule addition for RPC calls (targeted per-rule rollback). */
   saveAddCustomSlopRule(input: { name: string; pattern: string; flags?: string; replacements: string[] }): Promise<SlopRule> {
     const rule = this.buildValidatedCustomSlopRule(input);
     return this.cfgStore.transact((cur) => {
-      const prev = this.cloneConfig(cur);
       cur.customSlopRules = [...cur.customSlopRules, rule];
       this.rebuildSlopFilter();
       return {
         result: { ...rule, replacements: [...rule.replacements] },
         snapshot: (live) => this.cloneConfig(live),
         rollback: (live) => {
-          Object.assign(live, prev);
+          live.customSlopRules = live.customSlopRules.filter((r) => r.id !== rule.id);
           this.rebuildSlopFilter();
         },
       };
@@ -324,23 +326,31 @@ export class ExpressionGuard {
     return true;
   }
 
-  /** Serialized, rollback-safe custom slop rule removal for RPC calls. */
+  /** Serialized, rollback-safe custom slop rule removal for RPC calls (targeted per-rule rollback). */
   saveRemoveCustomSlopRule(ruleId: string): Promise<boolean> {
     return this.cfgStore.transact((cur) => {
-      const prev = this.cloneConfig(cur);
-      const before = cur.customSlopRules.length;
-      const next = cur.customSlopRules.filter((r) => r.id !== ruleId);
-      if (next.length === before) {
+      const idx = cur.customSlopRules.findIndex((r) => r.id === ruleId);
+      if (idx < 0) {
         return { result: false, skipWrite: true, rollback: () => {} };
       }
-      cur.customSlopRules = next;
+      const removed = cur.customSlopRules[idx]!;
+      const removedSnapshot = { ...removed, replacements: [...removed.replacements] };
+      const wasDisabled = cur.disabledSlopRuleIds.includes(ruleId);
+      cur.customSlopRules = cur.customSlopRules.filter((r) => r.id !== ruleId);
       cur.disabledSlopRuleIds = cur.disabledSlopRuleIds.filter((id) => id !== ruleId);
       this.rebuildSlopFilter();
       return {
         result: true,
         snapshot: (live) => this.cloneConfig(live),
         rollback: (live) => {
-          Object.assign(live, prev);
+          if (!live.customSlopRules.some((r) => r.id === removedSnapshot.id)) {
+            const copy = live.customSlopRules.slice();
+            copy.splice(Math.min(idx, copy.length), 0, removedSnapshot);
+            live.customSlopRules = copy;
+          }
+          if (wasDisabled && !live.disabledSlopRuleIds.includes(ruleId)) {
+            live.disabledSlopRuleIds = [...live.disabledSlopRuleIds, ruleId];
+          }
           this.rebuildSlopFilter();
         },
       };

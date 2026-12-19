@@ -145,14 +145,14 @@ export class UserDirectivesStore {
     return true;
   }
 
-  /** Serialized, rollback-safe manual directive insertion for RPC calls. */
+  /** Serialized, rollback-safe manual directive insertion for RPC calls (targeted rollback). */
   saveAddManual(rule: string, keywords: string[] = []): Promise<UserDirective> {
     const cleanRule = rule.trim();
     if (!cleanRule) return Promise.reject(new Error('禁令规则不能为空'));
     const cleanKeywords = [...new Set(keywords.map((k) => k.trim()).filter(isValidKeyword))];
     return this.store.transact((list) => {
       const nowMs = Date.now();
-      const prev = list.slice();
+      const before = list.slice();
       const item: UserDirective = {
         id: `dir_${randomUUID().slice(0, 8)}`,
         rule: cleanRule,
@@ -165,12 +165,18 @@ export class UserDirectivesStore {
       const pruned = list.filter((d) => !d.expiresAt || Date.parse(d.expiresAt) > nowMs);
       const manual = pruned.filter((d) => d.source === 'manual').slice(-MAX_DIRECTIVES);
       const auto = pruned.filter((d) => d.source !== 'manual').slice(-Math.max(0, MAX_DIRECTIVES - manual.length));
-      list.splice(0, list.length, ...manual, ...auto);
+      const kept = [...manual, ...auto];
+      const keptIds = new Set(kept.map((d) => d.id));
+      const evicted = before.filter((d) => !keptIds.has(d.id));
+      list.splice(0, list.length, ...kept);
       return {
         result: item,
         snapshot: (live) => live.slice(),
         rollback: (live) => {
-          live.splice(0, live.length, ...prev);
+          const filtered = live.filter((d) => d.id !== item.id);
+          const liveIds = new Set(filtered.map((d) => d.id));
+          const restored = evicted.filter((d) => !liveIds.has(d.id));
+          live.splice(0, live.length, ...restored, ...filtered);
         },
       };
     });

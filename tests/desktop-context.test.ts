@@ -1230,4 +1230,39 @@ describe('EnvironmentWorld integration', () => {
       await world.stop();
     }
   });
+
+  it('sanitizes cached browser title on app_closed after trackBrowserTitles turns false (P1-D)', async () => {
+    const { world, engine, host, pushed, sensorState, advanceMs } = setup({
+      fg: { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      visible: [
+        { title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+        { title: 'Secret Topic - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      ],
+    });
+    const closedEvents: Array<{ processName: string | null; title: string | null }> = [];
+    engine.onSensorEvent((ev) => {
+      if (ev.kind === 'app_closed') closedEvents.push({ processName: ev.processName, title: ev.title });
+    });
+    await world.start(host);
+    try {
+      engine.watches.createWatch({
+        kind: 'app_closed',
+        origin: 'user_requested',
+        match: { titlePattern: 'Secret Topic' },
+        reason: 'Must not fire when browser titles are off',
+      }, engine.policy.getConfig(), Date.parse('2026-12-19T14:00:00'));
+
+      // Disable browser title tracking, then close Chrome
+      engine.policy.update({ trackBrowserTitles: false });
+      sensorState.visible = [{ title: 'VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }];
+      for (let i = 0; i < 5; i++) { advanceMs(1000); engine.tick(); }
+
+      expect(closedEvents).toHaveLength(1);
+      expect(closedEvents[0]!.processName).toBe('chrome.exe');
+      expect(closedEvents[0]!.title).toBeNull();
+      expect(pushed).toHaveLength(0);
+    } finally {
+      await world.stop();
+    }
+  });
 });

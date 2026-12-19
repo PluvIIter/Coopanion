@@ -205,17 +205,26 @@ export class FileWriteQueue {
 
   /**
    * Queues an atomic write in FIFO order and rejects strictly if *this* write fails,
-   * without being poisoned by unrelated concurrent writes on the same queue.
+   * without being poisoned by unrelated concurrent writes or `failedSeqs` eviction.
    */
-  async writeAtomicStrict(file: string, content: string, opts?: AtomicWriteOptions): Promise<void> {
-    const seq = ++this.writeSeq;
-    this.ops.push({ kind: 'fn', seqs: [seq], fn: () => atomicWriteFileAsync(file, content, opts) });
-    this.kick();
-    await this.waitForSeq(seq);
-    if (this.failedSeqs.has(seq)) {
-      const err = this.failedSeqs.get(seq);
-      throw err instanceof Error ? err : new Error(String(err));
-    }
+  writeAtomicStrict(file: string, content: string, opts?: AtomicWriteOptions): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      const seq = ++this.writeSeq;
+      this.ops.push({
+        kind: 'fn',
+        seqs: [seq],
+        fn: async () => {
+          try {
+            await atomicWriteFileAsync(file, content, opts);
+            resolve();
+          } catch (err) {
+            reject(err instanceof Error ? err : new Error(String(err)));
+            throw err;
+          }
+        },
+      });
+      this.kick();
+    });
   }
 
   append(file: string, content: string): Promise<void> {

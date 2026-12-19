@@ -501,8 +501,8 @@ export const environmentPanel: WebUiPanel = {
       syncNum(vidDur.inp, v.config.videoDurationSec);
       syncNum(vidFps.inp, v.config.videoFps);
       syncNum(jpgQual.inp, v.config.jpegQuality);
-      testShotBtn.disabled = !st.worldRunning || privacy || !v.config.screenVisionEnabled;
-      testClipBtn.disabled = !st.worldRunning || privacy || !v.config.rollingVideoEnabled;
+      testShotBtn.disabled = !st.worldRunning || privacy || !p.enabled || !v.config.screenVisionEnabled;
+      testClipBtn.disabled = !st.worldRunning || privacy || !p.enabled || !v.config.rollingVideoEnabled;
       sensAddBtn.disabled = false;
       ruleAddBtn.disabled = false;
       videoCapNote.textContent = v.modelAcceptsVideo ? t.videoCapabilityNative : t.videoCapabilityKeyframes;
@@ -587,7 +587,7 @@ export const environmentPanel: WebUiPanel = {
         syncErrNote.hidden = true;
         applyStatus(st);
       } catch (err) {
-        if (!signal.aborted && mySeq === syncSeq) {
+        if (!signal.aborted && mySeq === syncSeq && syncAt === opSeq) {
           syncErrNote.hidden = false;
           syncErrNote.textContent = t.syncFailed(errText(err));
         }

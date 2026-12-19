@@ -174,6 +174,8 @@ export interface ProactiveDeliveryPayload {
   contextHint: string;
   scene: SceneAssessment;
   angle?: string;
+  /** True for manual `maybeTrigger({ force: true })` test triggers (bypasses `enabled` & quiet hours). */
+  force?: boolean;
 }
 
 export interface ProactiveEngineDeps {
@@ -403,7 +405,13 @@ export class ProactiveEngine {
 
   /** Serialized, targeted rollback-safe persistence for RPC saves. */
   saveConfig(patch: Partial<ProactiveConfig>): Promise<ProactiveConfig> {
-    const patchKeys = Object.keys(patch) as Array<keyof ProactiveConfig>;
+    const patchKeys = (Object.keys(patch) as Array<keyof ProactiveConfig>).filter((k) => patch[k] !== undefined);
+    const touchesRhythm = patchKeys.some((k) => (
+      k === 'naturalRhythm' || k === 'naturalRhythmMinMultiplier' || k === 'naturalRhythmMaxMultiplier'
+    ));
+    const touchesRecovery = patchKeys.some((k) => (
+      k === 'recoveryBufferEnabled' || k === 'recoveryBufferMaxSeconds'
+    ));
     return this.cfgStore.transact((cur) => {
       const prev = { ...cur };
       const prevRecoveryHoldUntil = this.recoveryHoldUntil;
@@ -420,8 +428,8 @@ export class ProactiveEngine {
           for (const key of patchKeys) {
             if (key in prevRec) mutable[key] = prevRec[key];
           }
-          this.recoveryHoldUntil = prevRecoveryHoldUntil;
-          this.cycleJitterFactor = prevJitterFactor;
+          if (touchesRecovery) this.recoveryHoldUntil = prevRecoveryHoldUntil;
+          if (touchesRhythm) this.cycleJitterFactor = prevJitterFactor;
         },
       };
     });
@@ -950,6 +958,7 @@ export class ProactiveEngine {
           contextHint: candidate.contextHint,
           scene,
           ...(candidate.angle ? { angle: candidate.angle } : {}),
+          ...(force ? { force: true } : {}),
         });
       } catch (err) {
         if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
