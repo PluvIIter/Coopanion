@@ -24,6 +24,7 @@
   let keyframes = []; // [{ jpegBase64, capturedAt }]
   let activeBookmark = null; // { id, anchorAt, expiresAt, clips, frames }
   let configSeq = 0;
+  let streamSeq = 0;
   let hostSeq = 0;
   let opChain = Promise.resolve();
   let rotating = false;
@@ -211,6 +212,7 @@
   }
 
   function stopStreamAndTimers() {
+    ++streamSeq;
     if (staggerTimer) { clearTimeout(staggerTimer); staggerTimer = null; }
     if (rotateTimer) { clearInterval(rotateTimer); rotateTimer = null; }
     if (frameTimer) { clearInterval(frameTimer); frameTimer = null; }
@@ -297,7 +299,7 @@
   }
 
   function startSlot(idx, seq) {
-    if (!stream || !cfg.recordVideo || seq !== configSeq) return false;
+    if (!stream || !cfg.recordVideo || seq !== streamSeq) return false;
     stopSlotImmediate(idx);
     const hasLiveTrack = stream.getVideoTracks().some((t) => t.readyState === 'live');
     if (!hasLiveTrack) {
@@ -321,9 +323,9 @@
           if (totalBytes + ev.data.size > MAX_VIDEO_BYTES) {
             slot.capped = true;
             void enqueueOp(async () => {
-              if (seq !== configSeq || slots[idx] !== slot || !stream) return;
+              if (seq !== streamSeq || slots[idx] !== slot || !stream) return;
               const clip = await finishSlot(idx);
-              if (seq !== configSeq || !stream) return;
+              if (seq !== streamSeq || !stream) return;
               storeClip(clip);
               startSlot(idx, seq);
             });
@@ -333,7 +335,7 @@
           chunks.push(ev.data);
         };
         rec.onerror = (ev) => {
-          if (seq !== configSeq || slots[idx] !== slot) return;
+          if (seq !== streamSeq || slots[idx] !== slot) return;
           const msg = ev?.error?.message || String(ev?.error || 'MediaRecorder error');
           // Release stream, sibling slot & timers immediately on fatal recorder error
           stopStreamAndTimers();
@@ -362,7 +364,7 @@
 
   /** Restarts a consumed slot while preserving dual-slot half-cycle stagger when the sibling slot is young. */
   function scheduleSlotRestartAfterCapture(idx, seq) {
-    if (seq !== configSeq || !stream) return;
+    if (seq !== streamSeq || !stream) return;
     const otherIdx = idx === 0 ? 1 : 0;
     const sibling = slots[otherIdx];
     const halfMs = Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2));
@@ -374,7 +376,7 @@
         slotRestartTimers[idx] = setTimeout(() => {
           slotRestartTimers[idx] = null;
           void enqueueOp(() => {
-            if (seq === configSeq && stream && !slots[idx]) startSlot(idx, seq);
+            if (seq === streamSeq && stream && !slots[idx]) startSlot(idx, seq);
           });
         }, delayMs);
         return;
@@ -385,7 +387,7 @@
 
   /** Rotates ONLY slots whose actual recording age has reached `durationSec`, preserving true stagger even after on-demand `captureClip`. */
   async function rotateMatureSlots(seq) {
-    if (seq !== configSeq || !stream) return;
+    if (seq !== streamSeq || !stream) return;
     const now = Date.now();
     pruneHistory(now);
     const matureMs = cfg.durationSec * 900;
@@ -394,7 +396,7 @@
       if (!s || s.rec.state !== 'recording') continue;
       if (now - s.startedAt < matureMs) continue;
       const clip = await finishSlot(idx);
-      if (seq !== configSeq || !stream) return;
+      if (seq !== streamSeq || !stream) return;
       storeClip(clip);
       startSlot(idx, seq);
       // Rotate at most one slot per tick so the sibling slot stays continuously recording
@@ -407,7 +409,7 @@
     staggerTimer = setTimeout(() => {
       staggerTimer = null;
       void enqueueOp(() => {
-        if (seq !== configSeq || !stream || slots[1]) return;
+        if (seq !== streamSeq || !stream || slots[1]) return;
         const halfMs = Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2));
         const age0 = slots[0] ? (Date.now() - slots[0].startedAt) : 0;
         // If `captureClip` just reset Slot 0, delay Slot 1 launch so the two slots remain truly staggered
@@ -458,6 +460,7 @@
       return;
     }
     stopStreamAndTimers();
+    const activeStreamSeq = streamSeq;
     cfg = nextCfg;
     let acquired = null;
     let abandoned = false;
@@ -490,9 +493,9 @@
       stream = acquired;
       for (const track of stream.getTracks()) {
         track.onended = () => {
-          if (seq !== configSeq || !stream) return;
+          if (activeStreamSeq !== streamSeq || !stream) return;
           stopStreamAndTimers();
-          emitState({ running: false, error: '屏幕采集流已中断' }, nextHostSeq);
+          emitState({ running: false, error: '屏幕采集流已中断' });
         };
       }
       videoEl = document.createElement('video');
@@ -509,23 +512,23 @@
       }
       if (!stream || !stream.getVideoTracks().some((t) => t.readyState === 'live')) {
         stopStreamAndTimers();
-        emitState({ running: false, error: '屏幕采集流已中断' }, nextHostSeq);
+        emitState({ running: false, error: '屏幕采集流已中断' });
         return;
       }
 
       if (cfg.recordVideo) {
-        if (!startSlot(0, seq)) return;
+        if (!startSlot(0, activeStreamSeq)) return;
       }
       grabKeyframe();
       const halfMs = Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2));
       const frameStepMs = Math.max(2_000, Math.min(5_000, Math.round((cfg.durationSec * 1000) / 5)));
-      frameTimer = setInterval(() => { if (seq === configSeq) grabKeyframe(); }, frameStepMs);
+      frameTimer = setInterval(() => { if (activeStreamSeq === streamSeq) grabKeyframe(); }, frameStepMs);
       if (cfg.recordVideo) {
-        scheduleStaggeredSlot1(seq, halfMs);
+        scheduleStaggeredSlot1(activeStreamSeq, halfMs);
         rotateTimer = setInterval(() => {
           if (rotating) return;
           rotating = true;
-          void enqueueOp(() => rotateMatureSlots(seq)).finally(() => { rotating = false; });
+          void enqueueOp(() => rotateMatureSlots(activeStreamSeq)).finally(() => { rotating = false; });
         }, 2_000);
       }
 
@@ -584,7 +587,7 @@
   api.onCaptureClip((req) => {
     void enqueueOp(async () => {
       try {
-        const seq = configSeq;
+        const seq = streamSeq;
         const now = Date.now();
         pruneHistory(now);
         const targetEndAt = typeof req.targetEndAt === 'number' && Number.isFinite(req.targetEndAt)
@@ -676,7 +679,7 @@
               : null;
             if (bestIdx >= 0 && bestElapsedMs >= 2500) {
               video = await finishSlot(bestIdx);
-              if (seq === configSeq && stream) {
+              if (seq === streamSeq && stream) {
                 storeClip(video);
                 scheduleSlotRestartAfterCapture(bestIdx, seq);
               }
@@ -685,7 +688,7 @@
               video = freshLast;
             } else if (bestIdx >= 0) {
               video = await finishSlot(bestIdx);
-              if (seq === configSeq && stream) {
+              if (seq === streamSeq && stream) {
                 storeClip(video);
                 scheduleSlotRestartAfterCapture(bestIdx, seq);
               }
@@ -730,7 +733,7 @@
               video = bestCand.clip;
             } else if (bestCand?.kind === 'slot') {
               video = await finishSlot(bestCand.idx);
-              if (seq === configSeq && stream) {
+              if (seq === streamSeq && stream) {
                 storeClip(video);
                 scheduleSlotRestartAfterCapture(bestCand.idx, seq);
               }
