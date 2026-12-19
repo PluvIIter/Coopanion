@@ -6,8 +6,11 @@ export default defineConfig({
   resolve: { alias: [{ find: /^cortico\//, replacement: fileURLToPath(new URL('./vendor/cortico/src/', import.meta.url)) }] },
   test: {
     include: [
+      'packages/cortico-world-context-attach/tests/**/*.test.ts',
+      'packages/cortico-world-desktop-context/tests/**/*.test.ts',
       'packages/cortico-world-desktop-pet/tests/**/*.test.ts',
       'packages/cortico-world-pomodoro/tests/**/*.test.ts',
+      'packages/cortico-world-screen-vision/tests/**/*.test.ts',
       'packages/cortico-world-web-search/tests/**/*.test.ts',
     ],
     exclude: ['**/tests/cua/e2e/**', '**/node_modules/**'],

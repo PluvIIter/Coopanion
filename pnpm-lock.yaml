@@ -23,12 +23,21 @@ importers:
       cortico-provider-coo:
         specifier: workspace:*
         version: link:packages/cortico-provider-coo
+      cortico-world-context-attach:
+        specifier: workspace:*
+        version: link:packages/cortico-world-context-attach
+      cortico-world-desktop-context:
+        specifier: workspace:*
+        version: link:packages/cortico-world-desktop-context
       cortico-world-desktop-pet:
         specifier: workspace:*
         version: link:packages/cortico-world-desktop-pet
       cortico-world-pomodoro:
         specifier: workspace:*
         version: link:packages/cortico-world-pomodoro
+      cortico-world-screen-vision:
+        specifier: workspace:*
+        version: link:packages/cortico-world-screen-vision
       cortico-world-web-search:
         specifier: workspace:*
         version: link:packages/cortico-world-web-search
@@ -153,6 +162,21 @@ importers:
         specifier: 0.128.0
         version: 0.128.0
 
+  packages/cortico-world-context-attach:
+    dependencies:
+      companion-runtime:
+        specifier: workspace:*
+        version: link:../companion-runtime
+
+  packages/cortico-world-desktop-context:
+    dependencies:
+      companion-context:
+        specifier: workspace:*
+        version: link:../companion-context
+      companion-runtime:
+        specifier: workspace:*
+        version: link:../companion-runtime
+
   packages/cortico-world-desktop-pet:
     dependencies:
       cortico-provider-coo:
@@ -201,6 +225,15 @@ importers:
 
   packages/cortico-world-pomodoro:
     dependencies:
+      companion-runtime:
+        specifier: workspace:*
+        version: link:../companion-runtime
+
+  packages/cortico-world-screen-vision:
+    dependencies:
+      companion-context:
+        specifier: workspace:*
+        version: link:../companion-context
       companion-runtime:
         specifier: workspace:*
         version: link:../companion-runtime

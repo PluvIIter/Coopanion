@@ -130,28 +130,34 @@ function isValidHour(v: unknown): v is number {
 }
 
 /**
- * One-time migration from legacy bundled World IDs (`desktop-context`, `screen-vision`, `companion-brain`)
- * to the atomic topology (`environment`, `memory`, `expression`) and promotes global privacy / quiet-hours
- * guardrails into `config.json`'s `companion` section.
+ * One-time migration from legacy bundled World IDs (`environment`, `companion-brain`, `memory`)
+ * to the standalone plugin topology (`desktop-context`, `screen-vision`, `context-attach`, `expression`)
+ * and promotes global privacy / quiet-hours guardrails into `config.json`'s `companion` section.
  */
 function migrateAtomicWorldsAndGuardrails(deploy: string, file: string): void {
   const config = JSON.parse(readTextFile(file)) as WorldSections & { companion?: Section };
   let changed = false;
 
   if (config.worlds && typeof config.worlds === 'object') {
-    const oldCtx = config.worlds['desktop-context'];
-    const oldVis = config.worlds['screen-vision'];
-    if (oldCtx !== undefined || oldVis !== undefined) {
-      if (config.worlds.environment === undefined) {
-        const states: boolean[] = [];
-        if (oldCtx && typeof oldCtx === 'object' && typeof oldCtx.enabled === 'boolean') states.push(oldCtx.enabled);
-        if (oldVis && typeof oldVis === 'object' && typeof oldVis.enabled === 'boolean') states.push(oldVis.enabled);
-        if (states.length > 0) {
-          config.worlds.environment = { enabled: states.some(Boolean) };
+    const oldEnv = config.worlds.environment;
+    if (oldEnv !== undefined) {
+      const enabled = oldEnv && typeof oldEnv === 'object' && typeof oldEnv.enabled === 'boolean'
+        ? oldEnv.enabled
+        : undefined;
+      if (enabled !== undefined) {
+        if (config.worlds['desktop-context'] === undefined) {
+          config.worlds['desktop-context'] = { enabled };
+        }
+        if (config.worlds['screen-vision'] === undefined) {
+          config.worlds['screen-vision'] = { enabled };
         }
       }
-      delete config.worlds['desktop-context'];
-      delete config.worlds['screen-vision'];
+      delete config.worlds.environment;
+      changed = true;
+    }
+
+    if (config.worlds.memory !== undefined) {
+      delete config.worlds.memory;
       changed = true;
     }
 
@@ -160,9 +166,6 @@ function migrateAtomicWorldsAndGuardrails(deploy: string, file: string): void {
       const enabled = oldBrain && typeof oldBrain === 'object' && typeof oldBrain.enabled === 'boolean'
         ? oldBrain.enabled
         : undefined;
-      if (config.worlds.memory === undefined && enabled !== undefined) {
-        config.worlds.memory = { enabled };
-      }
       if (config.worlds.expression === undefined && enabled !== undefined) {
         config.worlds.expression = { enabled };
       }

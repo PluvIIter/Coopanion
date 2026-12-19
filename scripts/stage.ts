@@ -76,6 +76,9 @@ const WORLD_PACKAGES = [
   'cortico-world-desktop-pet',
   'cortico-world-web-search',
   'cortico-world-pomodoro',
+  'cortico-world-desktop-context',
+  'cortico-world-screen-vision',
+  'cortico-world-context-attach',
 ];
 const pet = join(ROOT, 'packages', 'cortico-world-desktop-pet');
 for (const pkgName of WORLD_PACKAGES) {
@@ -88,7 +91,6 @@ const esbuild = await import('esbuild');
 const PANEL_BUNDLES = [
   { entry: join(ROOT, 'core', 'webui', 'client.ts'), outDir: join(ROOT, 'build', 'panels', 'coopanion') },
   { entry: join(ROOT, 'core', 'webui', 'aux-models-client.ts'), outDir: join(ROOT, 'build', 'panels', 'aux-models') },
-  { entry: join(ROOT, 'core', 'webui', 'environment-client.ts'), outDir: join(ROOT, 'build', 'panels', 'environment') },
   { entry: join(ROOT, 'core', 'webui', 'expression-client.ts'), outDir: join(ROOT, 'build', 'panels', 'expression') },
   { entry: join(ROOT, 'core', 'webui', 'proactive-client.ts'), outDir: join(ROOT, 'build', 'panels', 'proactive') },
   { entry: join(ROOT, 'core', 'webui', 'tts-client.ts'), outDir: join(ROOT, 'build', 'panels', 'tts') },

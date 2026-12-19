@@ -231,7 +231,7 @@ describe('proactive panel', () => {
     const jumpBtn = [...root.querySelectorAll<HTMLButtonElement>('button')]
       .find((b) => b.textContent === t.openDesktopContextBtn)!;
     jumpBtn.click();
-    expect(window.location.hash).toBe('#/provider/world%3Aenvironment');
+    expect(window.location.hash).toBe('#/provider/world%3Adesktop-context');
 
     const transRow = [...root.querySelectorAll<HTMLElement>('.companion-row')]
       .find((r) => r.textContent?.includes(t.proTransitionLabel))!;

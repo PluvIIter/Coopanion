@@ -41,7 +41,7 @@ export interface ProactiveStatusView {
   worldRunning?: boolean;
   guardrails?: CompanionGuardrailsSnapshot;
   environmentAvailable?: boolean;
-  /** True when `world:environment` is active with screenshot or rolling video enabled. */
+  /** True when `world:screen-vision` is active with screenshot or rolling video enabled. */
   visionAvailable?: boolean;
   effectiveAfk?: { afkDeferEnabled: boolean; afkMinutes: number };
   effectiveSceneRuleCount?: number;
@@ -71,7 +71,7 @@ export const proactivePanel: WebUiPanel = {
 
     const openEnvironment = () => {
       const win = doc.defaultView;
-      if (win) win.location.hash = '#/provider/world%3Aenvironment';
+      if (win) win.location.hash = '#/provider/world%3Adesktop-context';
     };
     const openHabits = () => {
       const win = doc.defaultView;
@@ -282,7 +282,7 @@ export const proactivePanel: WebUiPanel = {
     const naturalRhythmRow = row(t.proNaturalRhythmLabel, naturalRhythmSw.el);
     const recoveryBufferRow = row(t.proRecoveryBufferLabel, recoveryBufferSw.el);
 
-    /* Environment policy summary (SSOT lives in world:environment) */
+    /* Environment policy summary (SSOT lives in world:desktop-context) */
     const unifiedPolicyText = ui.h('span', 'home-note');
     const unifiedPolicyBtn = outlineButton(ui, t.openDesktopContextBtn, openEnvironment);
     const unifiedPolicyBar = ui.rowbar();

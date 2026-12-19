@@ -4,12 +4,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import type { ToolDef, WorldHost } from 'cortico/core/types.ts';
-import { AuxiliaryModelClient, CompanionEnvStore, FileWriteQueue, ModelPoolStore } from 'companion-runtime';
+import { AuxiliaryModelClient, CompanionEnvStore, createCompanionServiceBus, FileWriteQueue, ModelPoolStore } from 'companion-runtime';
 import { ExpressionGuard } from 'companion-expression';
 import { DesktopContextEngine, type DesktopSensorProvider, type ForegroundWindowInfo } from 'companion-context';
 import { FocusSignalBus, ProactiveEngine } from 'companion-proactive';
+import { DesktopContextWorld } from 'cortico-world-desktop-context';
+import { ScreenVisionWorld, screenVisionWorldDefinition } from 'cortico-world-screen-vision';
 import { CompanionGuardrails } from '../core/guardrails.ts';
-import { EnvironmentWorld, environmentWorldDefinition } from '../core/plugins/environment-world.ts';
 import { ExpressionWorld } from '../core/plugins/expression-world.ts';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
 import { TtsWorld, ttsWorldDefinition } from '../core/plugins/tts-world.ts';
@@ -183,27 +184,33 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       reloadPrefix: async () => {},
     });
 
-    const envWorld = new EnvironmentWorld({
-      engine,
+    const bus = createCompanionServiceBus({ guardrails });
+    const dcWorld = new DesktopContextWorld({ engine, sensors, bus, reloadPrefix: async () => {} });
+    const visWorld = new ScreenVisionWorld({
       vision,
-      sensors,
-      guardrails,
+      readVisibleWindows: (i) => sensors.readVisibleWindows?.(i) ?? [],
+      readForegroundWindowFresh: (i) => sensors.readForegroundWindowFresh!(i),
+      bus,
       reloadPrefix: async () => {},
     });
 
     // ExpressionWorld owns zero tools
     expect(expressionWorld.tools()).toEqual([]);
-    // Vision starts OFF -> no look_screen / look_recent_video tools yet
-    expect(envWorld.tools().map((t) => t.name)).not.toContain('look_screen');
-    expect(envWorld.tools().map((t) => t.name)).not.toContain('look_recent_video');
-    expect(envWorld.tools().map((t) => t.name)).toContain('desktop_get_timeline');
+    const host = makeWorldHost((mime) => mime === 'video/webm' || mime.startsWith('image/'));
+    await expressionWorld.start(host);
+    await dcWorld.start(host);
+    await visWorld.start(host);
 
-    // Enable both vision toggles -> visual tools appear exclusively on EnvironmentWorld
+    // Vision starts OFF -> no look_screen / look_recent_video tools yet
+    expect(visWorld.tools().map((t) => t.name)).toEqual([]);
+    expect(dcWorld.tools().map((t) => t.name)).toContain('desktop_get_timeline');
+
+    // Enable both vision toggles -> visual tools appear exclusively on ScreenVisionWorld
     vision.updateConfig({ screenVisionEnabled: true, rollingVideoEnabled: true, videoFps: 15 });
     expect(vision.getConfig().videoFps).toBe(VIDEO_FPS_MAX);
     vision.updateConfig({ videoFps: 99 });
     expect(vision.getConfig().videoFps).toBe(VIDEO_FPS_MAX);
-    expect(envWorld.tools().map((t) => t.name).sort()).toEqual([
+    expect([...dcWorld.tools(), ...visWorld.tools()].map((t) => t.name).sort()).toEqual([
       'desktop_get_timeline',
       'desktop_watch_add',
       'desktop_watch_cancel',
@@ -212,30 +219,27 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       'look_screen',
     ]);
 
-    const host = makeWorldHost((mime) => mime === 'video/webm' || mime.startsWith('image/'));
-    await expressionWorld.start(host);
-    await envWorld.start(host);
-
-    const lookTool = envWorld.tools().find((t) => t.name === 'look_screen')!;
+    const lookTool = visWorld.tools().find((t) => t.name === 'look_screen')!;
     const shotOut = await lookTool.handler({}, makeToolCtx()) as { text: string; blobs?: Array<{ mime: string }> };
     expect(shotOut.text).toContain('ELDEN RING');
     expect(shotOut.blobs?.[0]?.mime).toBe('image/jpeg');
 
-    const videoTool = envWorld.tools().find((t) => t.name === 'look_recent_video')!;
+    const videoTool = visWorld.tools().find((t) => t.name === 'look_recent_video')!;
     const vidOut = await videoTool.handler({}, makeToolCtx()) as { text: string; blobs?: Array<{ mime: string }> };
     expect(vidOut.blobs?.[0]?.mime).toBe('video/webm');
 
     // Panel RPC testShot & testClip work end-to-end
-    const shotRpc = await envWorld.webUi().invoke!('environment', 'testShot', []) as { ok: boolean };
+    const shotRpc = await visWorld.webUi().invoke!('screen-vision', 'testShot', []) as { ok: boolean };
     expect(shotRpc.ok).toBe(true);
-    const clipRpc = await envWorld.webUi().invoke!('environment', 'testClip', []) as { ok: boolean; mode?: string };
+    const clipRpc = await visWorld.webUi().invoke!('screen-vision', 'testClip', []) as { ok: boolean; mode?: string };
     expect(clipRpc.ok).toBe(true);
     expect(clipRpc.mode).toBe('video');
 
-    // Stopping EnvironmentWorld immediately tears down Electron's recorder (`enabled: false`)
-    await envWorld.stop();
+    // Stopping ScreenVisionWorld immediately tears down Electron's recorder (`enabled: false`)
+    await visWorld.stop();
+    await dcWorld.stop();
     expect(vision.isWorldEnabled()).toBe(false);
-    expect((await envWorld.webUi().invoke!('environment', 'status', []) as { worldRunning?: boolean }).worldRunning).toBe(false);
+    expect((await visWorld.webUi().invoke!('screen-vision', 'status', []) as { worldRunning?: boolean }).worldRunning).toBe(false);
     expect(recorderCalls.at(-1)?.enabled).toBe(false);
     // Re-enabling after syncRecorderState while disabled clears pausedReason cleanly
     vision.syncRecorderState({ privacyMode: false, isAway: false, windowInfo: gameWin });
@@ -306,16 +310,21 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     const { guardrails: privG } = makeTestGuardrails();
     const privSensors = makeSensors(() => sensitiveWin);
     const privEngine = new DesktopContextEngine({ dir: join(dir, 'ctx-priv'), sensors: privSensors, isPrivacyMode: () => privG.isPrivacyMode() });
-    const privWorld = new EnvironmentWorld({
-      engine: privEngine,
+    const privBus = createCompanionServiceBus({ guardrails: privG });
+    const privDc = new DesktopContextWorld({ engine: privEngine, sensors: privSensors, bus: privBus, reloadPrefix: async () => {} });
+    const privVis = new ScreenVisionWorld({
       vision: privVision,
-      sensors: privSensors,
-      guardrails: privG,
+      readVisibleWindows: (i) => privSensors.readVisibleWindows?.(i) ?? [],
+      readForegroundWindowFresh: (i) => privSensors.readForegroundWindowFresh!(i),
+      bus: privBus,
       reloadPrefix: async () => {},
     });
-    await privWorld.start(makeWorldHost((m) => m.startsWith('image/')));
-    expect(await privWorld.captureDirectScreenshot('test')).toBeNull();
-    await privWorld.stop();
+    const privHost = makeWorldHost((m) => m.startsWith('image/'));
+    await privDc.start(privHost);
+    await privVis.start(privHost);
+    expect(await privVis.captureScreenshot('test')).toBeNull();
+    await privVis.stop();
+    await privDc.stop();
     privVision.stop();
 
     let configureCalls = 0;
@@ -376,12 +385,12 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
 
     const { guardrails: defG } = makeTestGuardrails();
     const defSensors = makeSensors(() => ({ title: '', processName: '', processPath: null, fullscreen: false, fullscreenKind: 'none' }));
-    const defEngine = new DesktopContextEngine({ dir: join(dir, 'ctx-def'), sensors: defSensors, isPrivacyMode: () => defG.isPrivacyMode() });
-    const envDef = environmentWorldDefinition({
-      engine: defEngine,
+    const defBus = createCompanionServiceBus({ guardrails: defG });
+    const envDef = screenVisionWorldDefinition({
       vision,
-      sensors: defSensors,
-      guardrails: defG,
+      readVisibleWindows: (i) => defSensors.readVisibleWindows?.(i) ?? [],
+      readForegroundWindowFresh: (i) => defSensors.readForegroundWindowFresh!(i),
+      bus: defBus,
       reloadPrefix: async () => {},
     });
     const ttsDef = ttsWorldDefinition({ tts });
@@ -504,21 +513,25 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       readForegroundWindowFresh: async () => { freshCalls += 1; return safeWin; },
     };
     const eng2 = new DesktopContextEngine({ dir: join(dir, 'ctx-priv2'), sensors: sensors2, isPrivacyMode: () => g2.isPrivacyMode() });
-    const envWorld = new EnvironmentWorld({
-      engine: eng2,
+    const bus2 = createCompanionServiceBus({ guardrails: g2 });
+    const dc2 = new DesktopContextWorld({ engine: eng2, sensors: sensors2, bus: bus2, reloadPrefix: async () => {} });
+    const envWorld = new ScreenVisionWorld({
       vision,
-      sensors: sensors2,
-      guardrails: g2,
+      readVisibleWindows: (i) => sensors2.readVisibleWindows?.(i) ?? [],
+      readForegroundWindowFresh: (i) => sensors2.readForegroundWindowFresh!(i),
+      bus: bus2,
       reloadPrefix: async () => {},
     });
 
     // Image-only model: syncRecorder sends recordVideo: false so dual MediaRecorders stay off
-    await envWorld.start(makeWorldHost((mime) => mime === 'image/jpeg'));
+    const h2 = makeWorldHost((mime) => mime === 'image/jpeg');
+    await dc2.start(h2);
+    await envWorld.start(h2);
     expect(recorderCalls.at(-1)?.enabled).toBe(true);
     expect(recorderCalls.at(-1)?.recordVideo).toBe(false);
 
     // Keyframe fallback computes actual keyframe span (12s for offsets [12, 6, 0]) instead of videoDurationSec (20s)
-    const clipOk = await envWorld.webUi().invoke!('environment', 'testClip', []) as { ok: boolean; mode?: string; durationSec?: number };
+    const clipOk = await envWorld.webUi().invoke!('screen-vision', 'testClip', []) as { ok: boolean; mode?: string; durationSec?: number };
     expect(clipOk.ok).toBe(true);
     expect(clipOk.mode).toBe('keyframes');
     expect(clipOk.durationSec).toBe(12);
@@ -535,18 +548,20 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(blockedLook.failed).toBe(true);
     expect(blockedLook.text).toContain('敏感窗口');
 
-    const blockedShot = await envWorld.webUi().invoke!('environment', 'testShot', []) as { ok: boolean; error?: string };
+    const blockedShot = await envWorld.webUi().invoke!('screen-vision', 'testShot', []) as { ok: boolean; error?: string };
     expect(blockedShot.ok).toBe(false);
     expect(blockedShot.error).toContain('敏感窗口');
 
-    const blockedClip = await envWorld.webUi().invoke!('environment', 'testClip', []) as { ok: boolean; error?: string };
+    const blockedClip = await envWorld.webUi().invoke!('screen-vision', 'testClip', []) as { ok: boolean; error?: string };
     expect(blockedClip.ok).toBe(false);
     expect(blockedClip.error).toContain('敏感窗口');
     expect(freshCalls).toBe(4);
 
-    // Localized webUi labels for EnvironmentWorld & TtsWorld
-    expect(envWorld.webUi('zh').label).toBe('环境感知');
-    expect(envWorld.webUi('en').label).toBe('Environment');
+    // Localized webUi labels for ScreenVisionWorld, DesktopContextWorld & TtsWorld
+    expect(envWorld.webUi('zh').label).toBe('屏幕视觉');
+    expect(envWorld.webUi('en').label).toBe('Screen Vision');
+    expect(dc2.webUi('zh').label).toBe('桌面感知');
+    expect(dc2.webUi('en').label).toBe('Desktop Context');
 
     const envStore = new CompanionEnvStore(dir);
     const tts = new TtsEngine({ deployDir: dir, envStore, transport: { enqueueChunk: () => {}, stop: () => {}, dispose: () => {} } });
@@ -555,6 +570,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(ttsWorld.webUi('ko').label).toBe('음성 출력');
 
     await envWorld.stop();
+    await dc2.stop();
     vision.stop();
     await vision.flush();
     await tts.stop();
@@ -588,36 +604,40 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     const envSensors = makeSensors(() => gameWin, () => visibleList);
     const envEngine = new DesktopContextEngine({ dir: join(dir, 'ctx-touch'), sensors: envSensors, isPrivacyMode: () => guardrails.isPrivacyMode() });
 
-    const envWorld = new EnvironmentWorld({
-      engine: envEngine,
+    const touchBus = createCompanionServiceBus({ guardrails });
+    const touchDc = new DesktopContextWorld({ engine: envEngine, sensors: envSensors, bus: touchBus, reloadPrefix: async () => {} });
+    const envWorld = new ScreenVisionWorld({
       vision,
-      sensors: envSensors,
-      guardrails,
+      readVisibleWindows: (i) => envSensors.readVisibleWindows?.(i) ?? [],
+      readForegroundWindowFresh: (i) => envSensors.readForegroundWindowFresh?.(i) ?? Promise.resolve(envSensors.readForegroundWindow(i)),
+      bus: touchBus,
       reloadPrefix: async () => {},
     });
-    await envWorld.start(makeWorldHost((mime) => (mime === 'image/jpeg' ? acceptsImage : false)));
+    const touchHost = makeWorldHost((mime) => (mime === 'image/jpeg' ? acceptsImage : false));
+    await touchDc.start(touchHost);
+    await envWorld.start(touchHost);
 
-    // 1. Direct screenshot succeeds when EnvironmentWorld is active and model accepts images
-    const shot1 = await envWorld.captureDirectScreenshot('[当前屏幕画面]');
+    // 1. Direct screenshot succeeds when ScreenVisionWorld is active and model accepts images
+    const shot1 = await envWorld.captureScreenshot('[当前屏幕画面]');
     expect(shotCount).toBe(1);
     const firstBlob = shot1?.blobs[0];
     expect(firstBlob && 'mime' in firstBlob ? firstBlob.mime : null).toBe('image/jpeg');
 
     // 2. Sensitive window visible on screen blocks direct capture cleanly
     visibleList = [gameWin, sensitiveWin];
-    expect(await envWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
+    expect(await envWorld.captureScreenshot('[当前屏幕画面]')).toBeNull();
     expect(shotCount).toBe(1);
 
     // 3. Text-only model skips direct capture cleanly
     visibleList = [gameWin];
     acceptsImage = false;
-    expect(await envWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
+    expect(await envWorld.captureScreenshot('[当前屏幕画面]')).toBeNull();
     expect(shotCount).toBe(1);
 
     // 4. Privacy mode suppresses direct capture cleanly
     acceptsImage = true;
     guardCfg.privacyMode = true;
-    expect(await envWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
+    expect(await envWorld.captureScreenshot('[当前屏幕画面]')).toBeNull();
     expect(shotCount).toBe(1);
     guardCfg.privacyMode = false;
 

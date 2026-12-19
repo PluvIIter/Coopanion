@@ -242,20 +242,30 @@ export interface SharedTurnAnchor {
   bookmarkId: string;
 }
 
+export interface SharedSceneAppRule {
+  id: string;
+  pattern: string;
+  mode: 'entertainment_game' | 'deep_work' | 'casual' | 'ignore';
+  note?: string;
+}
+
 export interface SharedDesktopTransitionEvent {
-  kind: 'game_ended' | 'deep_work_ended' | 'user_returned' | 'scene_switched';
-  fromScene: string | null;
-  toScene: string;
-  durationSec: number;
-  appLabel: string | null;
+  kind: 'long_focus_ended' | 'game_session_ended' | 'returned_from_away' | 'late_night_active';
+  at: number;
   summary: string;
+  durationMinutes: number;
+  fromScene: 'entertainment_game' | 'deep_work' | 'casual' | 'away';
+  toScene: 'entertainment_game' | 'deep_work' | 'casual' | 'away';
+  processName: string | null;
+  title: string | null;
 }
 
 /** Read-only facade registered by `cortico-world-desktop-context` on `CompanionServiceBus`. */
 export interface SharedDesktopContextService {
   isAvailable(): boolean;
   getAfkPolicy(): { afkDeferEnabled: boolean; afkMinutes: number };
-  getSceneRules(): Array<{ pattern: string; matchTarget: 'process' | 'title' | 'any'; mode: 'game' | 'work' | 'casual' | 'ignore' }>;
+  getSceneRules(): SharedSceneAppRule[];
+  getSensitivePatterns?(): readonly string[];
   readSanitizedForegroundWindow(includeTitle: boolean): SharedForegroundWindowInfo;
   readSanitizedActivitySummary(): string | null;
   readSanitizedTimelineSummary(maxEntries?: number): string | null;
@@ -264,6 +274,8 @@ export interface SharedDesktopContextService {
   getSystemIdleMs(): number | null;
   isSensitiveForeground(): boolean;
   isTrackWindowsEnabled(): boolean;
+  isTrackBrowserTitlesEnabled?(): boolean;
+  getCurrentScene?(): 'deep_work' | 'entertainment_game' | 'casual' | 'away';
   isGamepadActive(): boolean;
   onTransition(listener: (ev: SharedDesktopTransitionEvent) => void): () => void;
 }

@@ -1,11 +1,13 @@
-// @vitest-environment jsdom
+﻿// @vitest-environment jsdom
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { LANGUAGES, type Language } from 'cortico/core/language.ts';
 import { panelText } from '../core/webui/strings.ts';
 import { COMPANION_STRINGS } from '../core/webui/companion-brain/strings.ts';
 import { TIERS_STRINGS } from '../core/webui/companion-brain/tiers-strings.ts';
 import { POMODORO_TEXT } from '../packages/cortico-world-pomodoro/src/webui/strings.ts';
-import { ENVIRONMENT_TEXT } from '../core/webui/environment-strings.ts';
+import { DESKTOP_CONTEXT_TEXT } from '../packages/cortico-world-desktop-context/src/webui/strings.ts';
+import { SCREEN_VISION_TEXT } from '../packages/cortico-world-screen-vision/src/webui/strings.ts';
+import { CONTEXT_ATTACH_TEXT } from '../packages/cortico-world-context-attach/src/webui/strings.ts';
 import { TTS_TEXT } from '../core/webui/tts-strings.ts';
 import { WEBDAV_SYNC_TEXT } from '../core/webui/webdav-sync-strings.ts';
 import { WEB_SEARCH_TEXT } from '../packages/cortico-world-web-search/src/webui/strings.ts';
@@ -41,7 +43,9 @@ let createConsoleUi!: (deps: {
 let coopanionBundle!: BundleLike;
 let auxModelsBundle!: BundleLike;
 let expressionBundle!: BundleLike;
-let environmentBundle!: BundleLike;
+let desktopContextBundle!: BundleLike;
+let screenVisionBundle!: BundleLike;
+let contextAttachBundle!: BundleLike;
 let proactiveBundle!: BundleLike;
 let pomodoroBundle!: BundleLike;
 let ttsBundle!: BundleLike;
@@ -54,7 +58,9 @@ beforeAll(async () => {
   coopanionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/client.ts')).default;
   auxModelsBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/aux-models-client.ts')).default;
   expressionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/expression-client.ts')).default;
-  environmentBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/environment-client.ts')).default;
+  desktopContextBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-desktop-context/src/webui/client.ts')).default;
+  screenVisionBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-screen-vision/src/webui/client.ts')).default;
+  contextAttachBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-context-attach/src/webui/client.ts')).default;
   proactiveBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/proactive-client.ts')).default;
   pomodoroBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-pomodoro/src/webui/client.ts')).default;
   ttsBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/tts-client.ts')).default;
@@ -402,105 +408,96 @@ function sampleWebSearchStatus(enabled = true) {
   };
 }
 
-describe('environment-client', () => {
-  it('displays read-only global guardrails bar and jumps to #/pet', async () => {
-    const { root } = mountPanel(environmentBundle.panels.environment, {
+function sampleDesktopContextStatus(overrides: Record<string, unknown> = {}) {
+  return {
+    worldRunning: true,
+    privacyMode: false,
+    policy: sampleEnvironmentStatus().policy,
+    watches: sampleEnvironmentStatus().watches,
+    foreground: 'VS Code',
+    ...overrides,
+  };
+}
+
+function sampleScreenVisionStatus(overrides: Record<string, unknown> = {}) {
+  return {
+    worldRunning: true,
+    privacyMode: false,
+    vision: sampleEnvironmentStatus().vision,
+    snapshots: { count: 0, totalBytes: 0, oldestAt: null, newestAt: null },
+    ...overrides,
+  };
+}
+
+function sampleContextAttachStatus(overrides: Record<string, unknown> = {}) {
+  return {
+    worldRunning: true,
+    privacyMode: false,
+    config: {
+      enabled: true,
+      userMessage: { enabled: true, contextBlocks: ['desktop.foreground'], visualMode: 'off' },
+      petTouch: { enabled: true, contextBlocks: ['desktop.foreground'], visualMode: 'off' },
+    },
+    blocks: [
+      { id: 'desktop.foreground', label: '当前前台窗口', kind: 'text', pluginId: 'desktop-context', available: true },
+    ],
+    decisionSlotBound: false,
+    visionAvailable: true,
+    modelSlots: null,
+    ...overrides,
+  };
+}
+
+describe('standalone desktop-context / screen-vision / context-attach panels', () => {
+  it('mounts desktop-context panel and shows privacy notice when privacyMode is on', async () => {
+    const { root } = mountPanel(desktopContextBundle.panels['desktop-context'], {
       language: 'zh',
-      invoke: async (method) => {
-        if (method === 'status') {
-          return sampleEnvironmentStatus({
-            guardrails: { privacyMode: true, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 7 },
-          });
+      invoke: async () => sampleDesktopContextStatus({ privacyMode: true }),
+    });
+    const t = DESKTOP_CONTEXT_TEXT.zh;
+    await vi.waitFor(() => {
+      expect(root.textContent).toContain(t.title);
+      expect(root.textContent).toContain(t.privacyNote);
+    });
+  });
+
+  it('mounts screen-vision panel and saves snapshotIntervalSec', async () => {
+    const saved: Array<Record<string, unknown>> = [];
+    let cur = sampleScreenVisionStatus();
+    const { root } = mountPanel(screenVisionBundle.panels['screen-vision'], {
+      language: 'zh',
+      invoke: async (method, args = []) => {
+        if (method === 'status') return cur;
+        if (method === 'save') {
+          const patch = (args[0] ?? {}) as Record<string, unknown>;
+          saved.push(patch);
+          cur = {
+            ...cur,
+            vision: { ...cur.vision, config: { ...cur.vision.config, ...patch } },
+          };
+          return cur;
         }
         throw new Error(`unexpected method ${method}`);
       },
     });
-
-    const t = ENVIRONMENT_TEXT.zh;
-    await vi.waitFor(() => {
-      expect(root.textContent).toContain(t.guardrailsPrivacyOn);
-      expect(root.textContent).toContain(t.guardrailsQuietHours(23, 7));
-    });
-    const jumpBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent === t.goToHabits,
-    )!;
-    expect(jumpBtn).toBeDefined();
-    jumpBtn.click();
-    expect(window.location.hash).toBe('#/pet');
+    const t = SCREEN_VISION_TEXT.zh;
+    await vi.waitFor(() => expect(root.textContent).toContain(t.title));
+    const archCheck = [...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')][2]!;
+    archCheck.checked = true;
+    archCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(saved).toContainEqual({ snapshotArchiveEnabled: true }));
   });
 
-  it('shows deactivated notice and off pill when worldRunning is false', async () => {
-    const { root } = mountPanel(environmentBundle.panels.environment, {
+  it('mounts context-attach panel and renders available composable text blocks', async () => {
+    const { root } = mountPanel(contextAttachBundle.panels['context-attach'], {
       language: 'zh',
-      invoke: async () => sampleEnvironmentStatus({ worldRunning: false }),
+      invoke: async () => sampleContextAttachStatus(),
     });
-    const t = ENVIRONMENT_TEXT.zh;
+    const t = CONTEXT_ATTACH_TEXT.zh;
     await vi.waitFor(() => {
-      expect(root.textContent).toContain(t.worldDeactivated);
+      expect(root.textContent).toContain(t.title);
+      expect(root.textContent).toContain('当前前台窗口');
     });
-    expect(root.textContent).toContain(t.worldDeactivatedDesc);
-    const goBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
-      (b) => b.textContent === t.goToWorlds,
-    )!;
-    goBtn.click();
-    expect(window.location.hash).toBe('#/world');
-  });
-
-  it('renders localized labels in zh, en, and ja and switches between all 4 tabs', async () => {
-    for (const lang of ['zh', 'en', 'ja'] as const) {
-      const { root, unmount } = mountPanel(environmentBundle.panels.environment, {
-        language: lang,
-        invoke: async () => sampleEnvironmentStatus(),
-      });
-      const t = ENVIRONMENT_TEXT[lang];
-      await vi.waitFor(() => expect(root.textContent).toContain(t.sensingTitle));
-      const tabBar = root.querySelector<HTMLElement>('.segwrap.companion-page-tabs')!;
-      const guardrailsBar = root.querySelector<HTMLElement>('.companion-guardrails-bar')!;
-      expect(tabBar).not.toBeNull();
-      expect(tabBar.compareDocumentPosition(guardrailsBar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-      expect(root.textContent).toContain(t.tabSensing);
-      expect(root.textContent).toContain(t.tabVision);
-      expect(root.textContent).toContain(t.tabLive);
-      expect(root.textContent).toContain(t.tabRules);
-
-      const visionTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabVision)!;
-      const rulesTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabRules)!;
-      const liveTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabLive)!;
-
-      const findTabPane = (title: string) =>
-        [...root.querySelectorAll<HTMLElement>('.sheet')].find(
-          (s) => s.querySelector(':scope > h3')?.textContent?.startsWith(title),
-        )!.parentElement!;
-
-      const sensingPane = findTabPane(t.sensingTitle);
-      const visionPane = findTabPane(t.visionTitle);
-      const livePane = findTabPane(t.watchesTitle);
-      const rulesPane = findTabPane(t.sensitiveTitle);
-
-      expect(sensingPane.hidden).toBe(false);
-      expect(visionPane.hidden).toBe(true);
-      expect(livePane.hidden).toBe(true);
-      expect(rulesPane.hidden).toBe(true);
-
-      visionTab.click();
-      expect(sensingPane.hidden).toBe(true);
-      expect(visionPane.hidden).toBe(false);
-      expect(visionPane.textContent).toContain(t.testShotBtn);
-
-      rulesTab.click();
-      expect(visionPane.hidden).toBe(true);
-      expect(rulesPane.hidden).toBe(false);
-      expect(rulesPane.textContent).toContain(t.sensitiveTitle);
-      expect(rulesPane.textContent).toContain(t.rulesTitle);
-
-      liveTab.click();
-      expect(rulesPane.hidden).toBe(true);
-      expect(livePane.hidden).toBe(false);
-      expect(livePane.textContent).toContain(t.watchesTitle);
-      expect(livePane.textContent).toContain(t.watchPermanent);
-      expect(livePane.textContent).toContain(t.watchDelayBadge(25));
-      unmount();
-    }
   });
 });
 
@@ -703,9 +700,11 @@ describe('tts-client', () => {
 });
 
 describe('web-search-client and atomic companion panel bundles', () => {
-  it('separates expression, environment, proactive, coopanion (alarms), and aux-models (tiers)', () => {
+  it('separates expression, desktop-context, screen-vision, context-attach, proactive, coopanion (alarms), and aux-models (tiers)', () => {
     expect(Object.keys(expressionBundle.panels)).toEqual(['expression']);
-    expect(Object.keys(environmentBundle.panels)).toEqual(['environment']);
+    expect(Object.keys(desktopContextBundle.panels)).toEqual(['desktop-context']);
+    expect(Object.keys(screenVisionBundle.panels)).toEqual(['screen-vision']);
+    expect(Object.keys(contextAttachBundle.panels)).toEqual(['context-attach']);
     expect(Object.keys(proactiveBundle.panels)).toEqual(['proactive']);
     expect(Object.keys(coopanionBundle.panels)).toEqual(['alarms']);
     expect(Object.keys(auxModelsBundle.panels)).toEqual(['tiers']);
@@ -751,7 +750,9 @@ describe('web-search-client and atomic companion panel bundles', () => {
       expect(COMPANION_STRINGS[lang].memTitle).toBeTruthy();
       expect(TIERS_STRINGS[lang].title).toBeTruthy();
       expect(POMODORO_TEXT[lang].title).toBeTruthy();
-      expect(ENVIRONMENT_TEXT[lang].sensingTitle).toBeTruthy();
+      expect(DESKTOP_CONTEXT_TEXT[lang].title).toBeTruthy();
+      expect(SCREEN_VISION_TEXT[lang].title).toBeTruthy();
+      expect(CONTEXT_ATTACH_TEXT[lang].title).toBeTruthy();
       expect(TTS_TEXT[lang].title).toBeTruthy();
       expect(WEBDAV_SYNC_TEXT[lang].title).toBeTruthy();
       expect(WEB_SEARCH_TEXT[lang].title).toBeTruthy();
@@ -827,12 +828,26 @@ describe('web-search-client and atomic companion panel bundles', () => {
       await vi.waitFor(() => expect(pomo.root.textContent).toContain(POMODORO_TEXT[lang].title));
       pomo.unmount();
 
-      const env = mountPanel(environmentBundle.panels.environment, {
+      const dc = mountPanel(desktopContextBundle.panels['desktop-context'], {
         language: lang,
-        invoke: async () => sampleEnvironmentStatus(),
+        invoke: async () => sampleDesktopContextStatus(),
       });
-      await vi.waitFor(() => expect(env.root.textContent).toContain(ENVIRONMENT_TEXT[lang].sensingTitle));
-      env.unmount();
+      await vi.waitFor(() => expect(dc.root.textContent).toContain(DESKTOP_CONTEXT_TEXT[lang].title));
+      dc.unmount();
+
+      const sv = mountPanel(screenVisionBundle.panels['screen-vision'], {
+        language: lang,
+        invoke: async () => sampleScreenVisionStatus(),
+      });
+      await vi.waitFor(() => expect(sv.root.textContent).toContain(SCREEN_VISION_TEXT[lang].title));
+      sv.unmount();
+
+      const ca = mountPanel(contextAttachBundle.panels['context-attach'], {
+        language: lang,
+        invoke: async () => sampleContextAttachStatus(),
+      });
+      await vi.waitFor(() => expect(ca.root.textContent).toContain(CONTEXT_ATTACH_TEXT[lang].title));
+      ca.unmount();
 
       const tts = mountPanel(ttsBundle.panels.tts, {
         language: lang,
@@ -1096,558 +1111,5 @@ describe('web-search-client and atomic companion panel bundles', () => {
     } finally {
       vi.useRealTimers();
     }
-  });
-});
-
-describe('environment-client tabs, rules, and watches', () => {
-  it('saves sensitivePatterns and sceneRules on the rules tab and ignores clicks before initial status loads', async () => {
-    const initial = deferred<ReturnType<typeof sampleEnvironmentStatus>>();
-    const savedPatches: Array<Record<string, unknown>> = [];
-
-    const { root } = mountPanel(environmentBundle.panels.environment, {
-      language: 'zh',
-      invoke: async (method, args = []) => {
-        if (method === 'status') return initial.promise;
-        if (method === 'savePolicy') {
-          const patch = (args[0] ?? {}) as Record<string, unknown>;
-          savedPatches.push(patch);
-          const base = sampleEnvironmentStatus();
-          return { ...base, policy: { ...base.policy, ...patch } };
-        }
-        throw new Error(`unexpected method ${method}`);
-      },
-    });
-
-    const t = ENVIRONMENT_TEXT.zh;
-    const rulesTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabRules)!;
-    rulesTab.click();
-
-    const sensIn = root.querySelector<HTMLInputElement>(`input[placeholder="${t.sensitivePlaceholder}"]`)!;
-    const ruleIn = root.querySelector<HTMLInputElement>(`input[placeholder="${t.rulePatternPlaceholder}"]`)!;
-    const addBtns = [...root.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.textContent === t.addBtn);
-    expect(addBtns).toHaveLength(2);
-    expect(addBtns[0]!.disabled).toBe(true);
-    expect(addBtns[1]!.disabled).toBe(true);
-
-    // Clicks before initial status loads are ignored safely (lastStatus is null)
-    sensIn.value = 'payroll';
-    ruleIn.value = 'blender';
-    addBtns[0]!.click();
-    addBtns[1]!.click();
-    expect(savedPatches).toHaveLength(0);
-
-    initial.resolve(sampleEnvironmentStatus());
-    await vi.waitFor(() => expect(addBtns[0]!.disabled).toBe(false));
-    expect(addBtns[1]!.disabled).toBe(false);
-
-    addBtns[0]!.click();
-    await vi.waitFor(() => expect(savedPatches).toHaveLength(1));
-    expect(savedPatches[0]).toEqual({ sensitivePatterns: ['secret-bank', 'payroll'] });
-
-    addBtns[1]!.click();
-    await vi.waitFor(() => expect(savedPatches).toHaveLength(2));
-    expect((savedPatches[1]!.sceneRules as Array<{ pattern: string }>).map((r) => r.pattern)).toEqual([
-      'existing.exe',
-      'blender',
-    ]);
-  });
-
-  it('renders timeline, active watches, and invokes cancelWatch and clearWatches on the live tab', async () => {
-    const calls: Array<{ method: string; args: unknown[] }> = [];
-    let current = sampleEnvironmentStatus();
-
-    const { root } = mountPanel(environmentBundle.panels.environment, {
-      language: 'zh',
-      invoke: async (method, args = []) => {
-        calls.push({ method, args });
-        if (method === 'status') return current;
-        if (method === 'cancelWatch') {
-          current = {
-            ...current,
-            watches: current.watches.filter((w) => w.id !== args[0]),
-          };
-          return current;
-        }
-        if (method === 'clearWatches') {
-          current = { ...current, watches: [] };
-          return current;
-        }
-        throw new Error(`unexpected method ${method}`);
-      },
-    });
-
-    const t = ENVIRONMENT_TEXT.zh;
-    const liveTab = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.tabLive)!;
-    liveTab.click();
-
-    await vi.waitFor(() => expect(root.textContent).toContain('TypeScript Handbook'));
-    expect(root.textContent).toContain(t.watchOriginSelf);
-    expect(root.textContent).toContain(t.watchOriginUser);
-    expect(root.textContent).toContain('Check in when gaming starts');
-
-    const cancelBtns = [...root.querySelectorAll<HTMLButtonElement>('button')].filter((b) => b.textContent === t.cancelWatchBtn);
-    expect(cancelBtns).toHaveLength(3);
-    cancelBtns[0]!.click();
-    await vi.waitFor(() => expect(calls.some((c) => c.method === 'cancelWatch' && c.args[0] === 'w_self')).toBe(true));
-
-    const clearBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.clearWatchesBtn)!;
-    clearBtn.click();
-    await vi.waitFor(() => {
-      const confirmBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
-        (b) => b.className.includes('primary') && b.textContent !== t.clearWatchesBtn && b.closest('.modal, [role="dialog"]'),
-      );
-      expect(confirmBtn).toBeDefined();
-      confirmBtn!.click();
-    });
-    await vi.waitFor(() => expect(calls.some((c) => c.method === 'clearWatches')).toBe(true));
-    expect(root.textContent).toContain(t.watchesEmpty);
-  });
-
-  it('ignores stale in-flight refresh() after savePolicy() and disables test capture when stopped or private (P1-4)', async () => {
-    vi.useFakeTimers();
-    try {
-      const staleRefresh = deferred<ReturnType<typeof sampleEnvironmentStatus>>();
-      let statusCalls = 0;
-      const { root } = mountPanel(environmentBundle.panels.environment, {
-        language: 'zh',
-        invoke: async (method, args = []) => {
-          if (method === 'status') {
-            statusCalls += 1;
-            if (statusCalls === 1) return sampleEnvironmentStatus();
-            if (statusCalls === 2) return staleRefresh.promise;
-            return sampleEnvironmentStatus();
-          }
-          if (method === 'savePolicy') {
-            const patch = (args[0] ?? {}) as Record<string, unknown>;
-            const base = sampleEnvironmentStatus();
-            return { ...base, policy: { ...base.policy, ...patch } };
-          }
-          throw new Error(`unexpected method ${method}`);
-        },
-      });
-
-      const t = ENVIRONMENT_TEXT.zh;
-      const enabledCheck = [...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')].find(
-        (c) => c.closest('label')?.textContent?.includes(t.enabledCheck),
-      )!;
-      const testShotBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find(
-        (b) => b.textContent === t.testShotBtn,
-      )!;
-      expect(enabledCheck.disabled).toBe(true);
-      expect(testShotBtn.disabled).toBe(true);
-
-      await vi.advanceTimersByTimeAsync(0);
-      expect(enabledCheck.disabled).toBe(false);
-      expect(enabledCheck.checked).toBe(true);
-      expect(testShotBtn.disabled).toBe(false);
-
-      // Start poll #2 in flight, then user toggles enabled off before poll #2 resolves
-      await vi.advanceTimersByTimeAsync(3_000);
-      expect(statusCalls).toBe(2);
-      enabledCheck.checked = false;
-      enabledCheck.dispatchEvent(new Event('change'));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(enabledCheck.checked).toBe(false);
-
-      // Stale poll #2 resolves with enabled: true -> must NOT revert the UI back to true
-      staleRefresh.resolve(sampleEnvironmentStatus());
-      await vi.advanceTimersByTimeAsync(0);
-      expect(enabledCheck.checked).toBe(false);
-
-      // Privacy mode disables testShotBtn
-      const { root: privRoot } = mountPanel(environmentBundle.panels.environment, {
-        language: 'zh',
-        invoke: async () => sampleEnvironmentStatus({ guardrails: { privacyMode: true, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 } }),
-      });
-      const privShotBtn = [...privRoot.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testShotBtn)!;
-      await vi.advanceTimersByTimeAsync(0);
-      expect(privRoot.textContent).toContain(t.guardrailsPrivacyOn);
-      expect(privShotBtn.disabled).toBe(true);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('hides dependent controls when parent switches are off, keeps clearSnapshots and recorderError visible, and clears stale test output', async () => {
-    const savedPatches: Array<Record<string, unknown>> = [];
-    const base = sampleEnvironmentStatus();
-    let current = {
-      ...base,
-      policy: { ...base.policy, enabled: false, watchesEnabled: false },
-      vision: {
-        ...base.vision,
-        recorderError: 'capture backend failed',
-        config: {
-          ...base.vision.config,
-          screenVisionEnabled: true,
-          rollingVideoEnabled: false,
-          snapshotArchiveEnabled: false,
-        },
-      },
-      snapshotArchive: { count: 3, totalBytes: 2 * 1024 * 1024 },
-    };
-
-    const { root } = mountPanel(environmentBundle.panels.environment, {
-      language: 'zh',
-      invoke: async (method, args = []) => {
-        if (method === 'status') return current;
-        if (method === 'savePolicy') {
-          const patch = (args[0] ?? {}) as Record<string, unknown>;
-          savedPatches.push(patch);
-          current = { ...current, policy: { ...current.policy, ...patch } };
-          return current;
-        }
-        if (method === 'saveVision') {
-          const patch = (args[0] ?? {}) as Record<string, unknown>;
-          savedPatches.push(patch);
-          current = { ...current, vision: { ...current.vision, config: { ...current.vision.config, ...patch } } };
-          return current;
-        }
-        if (method === 'testClip') {
-          return { ok: true, mode: 'frames', durationSec: 5, videoBytes: 0, frameCount: 5 };
-        }
-        if (method === 'clearSnapshots') {
-          current = { ...current, snapshotArchive: { count: 0, totalBytes: 0 } };
-          return current;
-        }
-        throw new Error(`unexpected method ${method}`);
-      },
-    });
-
-    const t = ENVIRONMENT_TEXT.zh;
-    const findRow = (label: string) =>
-      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
-        (r) => r.querySelector('.companion-label')?.textContent === label,
-      )!;
-    const findFold = (title: string) =>
-      [...root.querySelectorAll<HTMLElement>('details.sheet.fold')].find(
-        (d) => d.querySelector('summary')?.textContent?.includes(title),
-      )!;
-    const findTab = (label: string) =>
-      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
-
-    await vi.waitFor(() => expect(findRow(t.trackWindowsLabel).hidden).toBe(true));
-    expect(findRow(t.trackBrowserLabel).hidden).toBe(true);
-    expect(findRow(t.afkDeferLabel).hidden).toBe(true);
-    expect(findFold(t.sensingAdvTitle).hidden).toBe(true);
-
-    // Vision tab: sensing-off notice shown, recorderError keeps recorder row visible, leftover archive row stays visible
-    findTab(t.tabVision).click();
-    const offNote = [...root.querySelectorAll<HTMLElement>('p.home-note.bad')].find(
-      (p) => p.textContent === t.visionSensingOffNote,
-    )!;
-    expect(offNote.hidden).toBe(false);
-    expect(findRow(t.recorderStateLabel).hidden).toBe(false);
-    expect(findRow(t.videoDurationLabel).hidden).toBe(true);
-    expect(findRow(t.videoRetentionLabel).hidden).toBe(true);
-    expect(findRow(t.snapshotIntervalLabel).hidden).toBe(true);
-    expect(findRow(t.snapshotArchiveCountLabel).hidden).toBe(false);
-    const testClipBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testClipBtn)!;
-    expect(testClipBtn.hidden).toBe(true);
-
-    // Clearing leftover snapshots hides snapStatsRow when archive is disabled
-    const clearSnapsBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.clearSnapshotsBtn)!;
-    clearSnapsBtn.click();
-    await vi.waitFor(() => {
-      const confirmBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
-        (b) => b.className.includes('primary') && b.closest('.modal, [role="dialog"]'),
-      );
-      expect(confirmBtn).toBeDefined();
-      confirmBtn!.click();
-    });
-    await vi.waitFor(() => expect(findRow(t.snapshotArchiveCountLabel).hidden).toBe(true));
-
-    // Re-enable sensing & video, run testClip, then disable video -> stale testResultLine clears
-    findTab(t.tabSensing).click();
-    const enabledCheck = findRow(t.enabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    enabledCheck.checked = true;
-    enabledCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(findRow(t.trackWindowsLabel).hidden).toBe(false));
-
-    findTab(t.tabVision).click();
-    const videoCheck = findRow(t.rollingVideoLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    videoCheck.checked = true;
-    videoCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(testClipBtn.hidden).toBe(false));
-    expect(findRow(t.videoRetentionLabel).hidden).toBe(false);
-    const retInput = findRow(t.videoRetentionLabel).querySelector<HTMLInputElement>('input')!;
-    retInput.value = '90';
-    retInput.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(savedPatches.some((p) => p.videoRetentionSec === 90)).toBe(true));
-    testClipBtn.click();
-    await vi.waitFor(() => expect(root.textContent).toContain(t.testClipFramesOk(5, 5)));
-    videoCheck.checked = false;
-    videoCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => {
-      expect(testClipBtn.hidden).toBe(true);
-      expect(root.textContent).not.toContain(t.testClipFramesOk(5, 5));
-    });
-
-    // Watches tab: sub-toggles and advanced sheet hidden when watchesEnabled is false
-    findTab(t.tabLive).click();
-    expect(findRow(t.selfWatchesLabel).hidden).toBe(true);
-    expect(findRow(t.watchShotLabel).hidden).toBe(true);
-    expect(findFold(t.watchesAdvTitle).hidden).toBe(true);
-
-    // Rules tab: sensitive patterns render as removable tag chips via delegated listener
-    findTab(t.tabRules).click();
-    const tagRemoveBtn = root.querySelector<HTMLButtonElement>('.companion-tag .companion-tag-x')!;
-    expect(tagRemoveBtn).not.toBeNull();
-    tagRemoveBtn.click();
-    await vi.waitFor(() => expect(savedPatches.some((p) => Array.isArray(p.sensitivePatterns) && p.sensitivePatterns.length === 0)).toBe(true));
-  });
-
-  it('starts dependent controls hidden pre-hydration, preserves recorder state rows, clears test output on world stop/privacy/out-of-order, isolates syncErrNote, and locks sibling chips during removal', async () => {
-    vi.useFakeTimers();
-    try {
-      let statusCall = 0;
-      let failStatus = false;
-      let deleteCalls = 0;
-      let current = {
-        ...sampleEnvironmentStatus(),
-        policy: { ...sampleEnvironmentStatus().policy, sensitivePatterns: ['alpha', 'beta'] },
-        vision: {
-          ...sampleEnvironmentStatus().vision,
-          recorderRunning: true,
-          pausedReason: null as string | null,
-          recorderError: null as string | null,
-          config: { ...sampleEnvironmentStatus().vision.config, rollingVideoEnabled: false },
-        },
-      };
-      const initial = deferred<typeof current>();
-      const delayedShot = deferred<{ ok: boolean; width: number; height: number; bytes: number }>();
-      const pendingDelete = deferred<typeof current>();
-
-      const { root } = mountPanel(environmentBundle.panels.environment, {
-        language: 'zh',
-        invoke: async (method, args = []) => {
-          if (method === 'status') {
-            statusCall += 1;
-            if (statusCall === 1) return initial.promise;
-            if (failStatus) throw new Error('status timeout');
-            return current;
-          }
-          if (method === 'testShot') {
-            return delayedShot.promise;
-          }
-          if (method === 'testClip') {
-            return { ok: true, mode: 'frames', durationSec: 5, videoBytes: 0, frameCount: 4 };
-          }
-          if (method === 'saveVision') {
-            const patch = (args[0] ?? {}) as Record<string, unknown>;
-            current = { ...current, vision: { ...current.vision, config: { ...current.vision.config, ...patch } } };
-            return current;
-          }
-          if (method === 'savePolicy') {
-            const patch = (args[0] ?? {}) as Record<string, unknown>;
-            deleteCalls += 1;
-            current = { ...current, policy: { ...current.policy, ...patch } };
-            if (deleteCalls === 1) return pendingDelete.promise;
-            return current;
-          }
-          throw new Error(`unexpected method ${method}`);
-        },
-      });
-
-      const t = ENVIRONMENT_TEXT.zh;
-      const findRow = (label: string) =>
-        [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
-          (r) => r.querySelector('.companion-label')?.textContent === label,
-        )!;
-      const findFold = (title: string) =>
-        [...root.querySelectorAll<HTMLElement>('details.sheet.fold')].find(
-          (d) => d.querySelector('summary')?.textContent?.includes(title),
-        )!;
-      const findTab = (label: string) =>
-        [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
-      const syncErrNote = root.querySelector<HTMLElement>('.msgline')!;
-
-      // Pre-hydration: dependent rows and folds start hidden
-      expect(findRow(t.trackWindowsLabel).hidden).toBe(true);
-      expect(findFold(t.sensingAdvTitle).hidden).toBe(true);
-      expect(findRow(t.recorderStateLabel).hidden).toBe(true);
-      expect(findFold(t.visionAdvTitle).hidden).toBe(true);
-      expect(findRow(t.selfWatchesLabel).hidden).toBe(true);
-      expect(findFold(t.watchesAdvTitle).hidden).toBe(true);
-      expect(syncErrNote.classList.contains('bad')).toBe(true);
-
-      // Hydrate with recorderRunning: true while rollingVideoEnabled: false -> row stays visible
-      initial.resolve(current);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(findRow(t.recorderStateLabel).hidden).toBe(false);
-      expect(findRow(t.recorderStateLabel).textContent).toContain(t.recorderRunning);
-
-      // pausedReason also keeps recorderStateRow visible when rollingVideoEnabled: false
-      current = {
-        ...current,
-        vision: { ...current.vision, recorderRunning: false, pausedReason: 'privacy' },
-      };
-      await vi.advanceTimersByTimeAsync(3_000);
-      expect(findRow(t.recorderStateLabel).hidden).toBe(false);
-      expect(findRow(t.recorderStateLabel).textContent).toContain(t.recorderPaused('privacy'));
-
-      // Out-of-order testShot must not overwrite newer testClip result
-      findTab(t.tabVision).click();
-      const videoCheck = findRow(t.rollingVideoLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-      videoCheck.checked = true;
-      videoCheck.dispatchEvent(new Event('change'));
-      await vi.advanceTimersByTimeAsync(0);
-
-      const testShotBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testShotBtn)!;
-      const testClipBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testClipBtn)!;
-      testShotBtn.click();
-      testClipBtn.click();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(root.textContent).toContain(t.testClipFramesOk(4, 5));
-
-      delayedShot.resolve({ ok: true, width: 1920, height: 1080, bytes: 2048 });
-      await vi.advanceTimersByTimeAsync(0);
-      expect(root.textContent).toContain(t.testClipFramesOk(4, 5));
-      expect(root.textContent).not.toContain(t.testShotOk(1920, 1080, 2));
-
-      // syncErrNote shows on status failure, is NOT hidden by read-only testClip, and clears on next status success
-      failStatus = true;
-      await vi.advanceTimersByTimeAsync(3_000);
-      expect(syncErrNote.hidden).toBe(false);
-      expect(syncErrNote.textContent).toContain('status timeout');
-      testClipBtn.click();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(syncErrNote.hidden).toBe(false);
-
-      failStatus = false;
-      await vi.advanceTimersByTimeAsync(3_000);
-      expect(syncErrNote.hidden).toBe(true);
-      expect(syncErrNote.textContent).toBe('');
-
-      // worldRunning flipping to false clears testResultLine
-      current = { ...current, worldRunning: false };
-      await vi.advanceTimersByTimeAsync(3_000);
-      expect(root.textContent).not.toContain(t.testClipFramesOk(4, 5));
-
-      // Restart world, run testClip, then privacyMode: true clears it
-      current = { ...current, worldRunning: true };
-      await vi.advanceTimersByTimeAsync(3_000);
-      testClipBtn.click();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(root.textContent).toContain(t.testClipFramesOk(4, 5));
-      current = { ...current, guardrails: { ...current.guardrails, privacyMode: true } };
-      await vi.advanceTimersByTimeAsync(3_000);
-      expect(root.textContent).not.toContain(t.testClipFramesOk(4, 5));
-
-      // Re-render sensList across polls, then verify removing 'alpha' locks 'beta' and sends only one savePolicy
-      current = {
-        ...current,
-        guardrails: { ...current.guardrails, privacyMode: false },
-        recentSessions: [{ ...current.recentSessions[0]!, durationSec: 999 }],
-      };
-      await vi.advanceTimersByTimeAsync(3_000);
-      findTab(t.tabRules).click();
-      const removeBtns = [...root.querySelectorAll<HTMLButtonElement>('.companion-tag .companion-tag-x')];
-      expect(removeBtns).toHaveLength(2);
-      removeBtns[0]!.click();
-      expect(removeBtns[0]!.disabled).toBe(true);
-      expect(removeBtns[1]!.disabled).toBe(true);
-      removeBtns[1]!.click();
-      expect(deleteCalls).toBe(1);
-      pendingDelete.resolve(current);
-      await vi.advanceTimersByTimeAsync(0);
-      expect([...root.querySelectorAll<HTMLButtonElement>('.companion-tag .companion-tag-x')]).toHaveLength(1);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it('keeps clearWatchesBtn disabled after emptying watches and keeps sensitive-pattern controls locked across concurrent saveVision', async () => {
-    const base = {
-      ...sampleEnvironmentStatus(),
-      policy: { ...sampleEnvironmentStatus().policy, sensitivePatterns: ['alpha', 'beta'] },
-      vision: {
-        ...sampleEnvironmentStatus().vision,
-        config: { ...sampleEnvironmentStatus().vision.config, rollingVideoEnabled: true },
-      },
-    };
-    const pendingSens = deferred<typeof base>();
-    const pendingVision = deferred<typeof base>();
-    let current = base;
-
-    const { root } = mountPanel(environmentBundle.panels.environment, {
-      language: 'zh',
-      invoke: async (method, args = []) => {
-        if (method === 'status') return current;
-        if (method === 'clearWatches') {
-          current = { ...current, watches: [] };
-          return current;
-        }
-        if (method === 'savePolicy') {
-          const patch = (args[0] ?? {}) as Record<string, unknown>;
-          current = { ...current, policy: { ...current.policy, ...patch } };
-          return pendingSens.promise;
-        }
-        if (method === 'saveVision') {
-          const patch = (args[0] ?? {}) as Record<string, unknown>;
-          current = { ...current, vision: { ...current.vision, config: { ...current.vision.config, ...patch } } };
-          return pendingVision.promise;
-        }
-        throw new Error(`unexpected method ${method}`);
-      },
-    });
-
-    const t = ENVIRONMENT_TEXT.zh;
-    const findTab = (label: string) =>
-      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
-    const findRow = (label: string) =>
-      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
-        (r) => r.querySelector('.companion-label')?.textContent === label,
-      )!;
-
-    await vi.waitFor(() => expect(root.textContent).toContain(t.statusOn));
-
-    // clearWatches returning [] must stay disabled after lock.dispose()
-    findTab(t.tabLive).click();
-    const clearWatchesBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.clearWatchesBtn)!;
-    expect(clearWatchesBtn.disabled).toBe(false);
-    clearWatchesBtn.click();
-    await vi.waitFor(() => {
-      const confirmBtn = [...document.body.querySelectorAll<HTMLButtonElement>('button')].find(
-        (b) => b.className.includes('primary') && b.closest('.modal, [role="dialog"]'),
-      );
-      expect(confirmBtn).toBeDefined();
-      confirmBtn!.click();
-    });
-    await vi.waitFor(() => expect(root.textContent).toContain(t.watchesEmpty));
-    expect(clearWatchesBtn.disabled).toBe(true);
-
-    // Deleting 'alpha' locks sens controls; concurrent saveVision resolving must NOT unlock recreated chips or sensAddBtn
-    findTab(t.tabRules).click();
-    const sensInp = root.querySelector<HTMLInputElement>(`input[placeholder="${t.sensitivePlaceholder}"]`)!;
-    const sensAddBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.addBtn)!;
-    const firstRm = root.querySelector<HTMLButtonElement>('.companion-tag .companion-tag-x')!;
-    firstRm.click();
-    expect(sensInp.disabled).toBe(true);
-    expect(sensAddBtn.disabled).toBe(true);
-
-    findTab(t.tabVision).click();
-    const testClipBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testClipBtn)!;
-    expect(testClipBtn.hidden).toBe(false);
-    const videoCheck = findRow(t.rollingVideoLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    videoCheck.checked = false;
-    videoCheck.dispatchEvent(new Event('change'));
-    pendingVision.resolve(current);
-    await vi.waitFor(() => {
-      expect(testClipBtn.hidden).toBe(true);
-      expect(firstRm.isConnected).toBe(false);
-    });
-
-    findTab(t.tabRules).click();
-    expect(sensInp.disabled).toBe(true);
-    expect(sensAddBtn.disabled).toBe(true);
-    const recreatedBtns = [...root.querySelectorAll<HTMLButtonElement>('.companion-tag .companion-tag-x')];
-    expect(recreatedBtns.length).toBeGreaterThan(0);
-    expect(recreatedBtns.every((b) => b.disabled)).toBe(true);
-
-    pendingSens.resolve(current);
-    await vi.waitFor(() => expect(sensAddBtn.disabled).toBe(false));
-    expect(sensInp.disabled).toBe(false);
-    expect([...root.querySelectorAll<HTMLButtonElement>('.companion-tag .companion-tag-x')].every((b) => !b.disabled)).toBe(true);
   });
 });
