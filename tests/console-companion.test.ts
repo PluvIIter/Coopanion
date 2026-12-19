@@ -609,6 +609,10 @@ describe('proactive panel', () => {
       expect(getCountdownVal()).toBe('—');
       expect(getDetailNote()).toBeNull();
       expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed);
+      const ledgerPill = [...root.querySelectorAll<HTMLElement>('.sheet')]
+        .find((s) => s.querySelector('h3')?.textContent?.startsWith(t.proLedgerLabel))!
+        .querySelector<HTMLElement>('h3 .pill')!;
+      expect(ledgerPill.textContent).toBe('—');
       const errLine = root.querySelector<HTMLElement>('.msgline.bad')!;
       expect(errLine.hidden).toBe(false);
       expect(errLine.textContent).toBe(t.proLoadFailed('offline'));
@@ -618,8 +622,9 @@ describe('proactive panel', () => {
       await vi.advanceTimersByTimeAsync(0);
       expect(enabledCheck.checked).toBe(true); // control rolled back
       expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed); // error pill preserved
+      expect(ledgerPill.textContent).toBe('—'); // ledger pill stays cleared during sync error
       expect(errLine.hidden).toBe(false);
-      expect(errLine.textContent).toBe(t.proLoadFailed('offline')); // load error preserved // load error preserved
+      expect(errLine.textContent).toBe(t.proLoadFailed('offline')); // load error preserved
       expect(getCountdownVal()).toBe('—'); // countdown stays cleared
       failSave = false;
       const callsAtErr = statusCalls;
@@ -806,6 +811,7 @@ describe('proactive panel', () => {
     findBtn(t.proTabDiagnostics).click();
     expect(syncErrLine.hidden).toBe(false);
     expect(syncErrLine.textContent).toBe(t.proLoadFailed('net down'));
+    expect(findSheet(t.proLedgerLabel).querySelector('h3 .pill')?.textContent).toBe('—');
     findBtn(t.proTabOverview).click();
     failStatus = false;
     await vi.advanceTimersByTimeAsync(10_000);

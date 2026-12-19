@@ -731,7 +731,7 @@ export const proactivePanel: WebUiPanel = {
       }
 
       const ledgerRecords = st.recentOutreach ?? [];
-      ledgerCountPill.textContent = String(ledgerRecords.length);
+      if (!syncErrored) ledgerCountPill.textContent = String(ledgerRecords.length);
       renderLedger(ledgerRecords);
     }
 

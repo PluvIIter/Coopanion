@@ -54,6 +54,7 @@
   position: relative;
   min-width: 0;
   overflow: hidden;
+  text-overflow: ellipsis;
   padding: 10px 16px 11px;
   border: 0;
   border-radius: var(--radius-sm) var(--radius-sm) 0 0;
