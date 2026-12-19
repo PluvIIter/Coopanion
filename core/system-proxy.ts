@@ -50,11 +50,18 @@ export function setManualProxy(rawProxyUrl: string | null | undefined): string |
   return normalized;
 }
 
+/** Resolves the active proxy URL for `origin` (honoring manual override, PAC scripts, and NO_PROXY), or empty string for direct. */
+export async function lookupSystemProxy(origin: string): Promise<string> {
+  if (!activeSystemProxy) return '';
+  return (await activeSystemProxy.lookup(origin)) ?? '';
+}
+
 /** Answers per origin, asked again once PROXY_TTL_MS old; one question per origin at a time. Never rejects. */
 export class SystemProxy {
   private readonly answers = new Map<string, { proxy: string | null; rule: string; at: number }>();
   private readonly asking = new Map<string, Promise<string | null>>();
   private manualProxy: string | null = null;
+  private generation = 0;
 
   constructor(
     private readonly ask: AskProxy,
@@ -69,7 +76,9 @@ export class SystemProxy {
     const next = normalizeProxyUrl(proxyUrl);
     if (next === this.manualProxy) return;
     this.manualProxy = next;
+    this.generation += 1;
     this.answers.clear();
+    this.asking.clear();
     this.log(`proxy: manual override ${next ? redactProxyUrl(next) : 'OFF (follow system/env)'}`);
   }
 
@@ -87,9 +96,13 @@ export class SystemProxy {
     if (known && this.now() - known.at < this.ttlMs) return Promise.resolve(known.proxy);
     const pending = this.asking.get(origin);
     if (pending) return pending;
+    const gen = this.generation;
     const asked = this.ask(origin)
       .catch((e: unknown): ProxyAnswer => ({ proxy: null, rule: `DIRECT (no answer: ${e instanceof Error ? e.message : e})` }))
       .then(({ proxy, rule }) => {
+        if (this.generation !== gen) {
+          return this.manualProxy ?? proxy;
+        }
         if (!known || known.rule !== rule) this.log(`proxy: ${origin} ${rule}`);
         if (this.answers.size >= MAX_CACHED_ORIGINS && !this.answers.has(origin)) {
           const oldest = this.answers.keys().next().value;
@@ -115,11 +128,180 @@ export class SystemProxyDispatcher extends Dispatcher {
   constructor(private readonly system: SystemProxy) { super(); }
 
   override dispatch(opts: Dispatcher.DispatchOptions, handler: Dispatcher.DispatchHandler): boolean {
-    void this.system.lookup(String(opts.origin)).then((proxy) => {
+    let aborted = false;
+    let paused = false;
+    let terminalCalled = false;
+    let abortReason: Error | null = null;
+    let innerController: Dispatcher.DispatchController | null = null;
+    let innerAbort: ((err?: Error) => void) | null = null;
+
+    const notifyError = (err: Error) => {
+      if (terminalCalled) return;
+      terminalCalled = true;
+      if (typeof handler.onResponseError === 'function') {
+        handler.onResponseError(controller, err);
+      } else {
+        (handler as Handler).onError?.(err);
+      }
+    };
+    const abort = (reason?: Error) => {
+      if (aborted) return;
+      aborted = true;
+      abortReason = reason instanceof Error ? reason : new Error(reason ? String(reason) : 'Request aborted');
+      if (innerController) {
+        innerController.abort(abortReason);
+      } else if (innerAbort) {
+        innerAbort(abortReason);
+      } else {
+        notifyError(abortReason);
+      }
+    };
+    const controller: Dispatcher.DispatchController = {
+      get aborted() { return aborted; },
+      get paused() { return innerController ? innerController.paused : paused; },
+      get reason() { return abortReason; },
+      get rawHeaders() { return innerController?.rawHeaders ?? null; },
+      get rawTrailers() { return innerController?.rawTrailers ?? null; },
+      abort: (reason: Error) => abort(reason),
+      pause() {
+        paused = true;
+        innerController?.pause();
+      },
+      resume() {
+        paused = false;
+        innerController?.resume();
+      },
+    };
+
+    const isV7 = typeof handler.onRequestStart === 'function';
+    if (isV7) {
       try {
-        this.route(proxy).dispatch(opts, handler);
+        handler.onRequestStart!(controller, {});
       } catch (err) {
-        (handler as Handler).onError?.(err as Error);
+        abort(err instanceof Error ? err : new Error(String(err)));
+        return false;
+      }
+    } else if (typeof handler.onConnect === 'function') {
+      try {
+        handler.onConnect(abort);
+      } catch (err) {
+        abort(err instanceof Error ? err : new Error(String(err)));
+        return false;
+      }
+    }
+    if (aborted) return false;
+
+    const wrappedHandler: Dispatcher.DispatchHandler = isV7
+      ? {
+          onRequestStart(innerCtrl) {
+            innerController = innerCtrl;
+            if (aborted) {
+              innerCtrl.abort(abortReason ?? new Error('Request aborted'));
+            } else if (paused) {
+              innerCtrl.pause();
+            }
+          },
+          ...(handler.onRequestUpgrade
+            ? {
+                onRequestUpgrade(_c, statusCode, headers, socket) {
+                  handler.onRequestUpgrade!(controller, statusCode, headers, socket);
+                },
+              }
+            : {}),
+          ...(handler.onResponseStart
+            ? {
+                onResponseStart(_c, statusCode, headers, statusMessage) {
+                  handler.onResponseStart!(controller, statusCode, headers, statusMessage);
+                },
+              }
+            : {}),
+          ...(handler.onResponseData
+            ? {
+                onResponseData(_c, chunk) {
+                  handler.onResponseData!(controller, chunk);
+                },
+              }
+            : {}),
+          ...(handler.onResponseEnd
+            ? {
+                onResponseEnd(_c, trailers) {
+                  terminalCalled = true;
+                  handler.onResponseEnd!(controller, trailers);
+                },
+              }
+            : {}),
+          onResponseError(_c, error) {
+            notifyError(error);
+          },
+          ...(handler.onBodySent
+            ? {
+                onBodySent(chunkSize, totalBytesSent) {
+                  handler.onBodySent!(chunkSize, totalBytesSent);
+                },
+              }
+            : {}),
+        }
+      : {
+          onConnect(rawAbort) {
+            innerAbort = rawAbort;
+            if (aborted) {
+              rawAbort(abortReason ?? new Error('Request aborted'));
+            }
+          },
+          onError(error) {
+            notifyError(error);
+          },
+          ...(handler.onUpgrade
+            ? {
+                onUpgrade(statusCode, headers, socket) {
+                  handler.onUpgrade!(statusCode, headers, socket);
+                },
+              }
+            : {}),
+          ...(handler.onResponseStarted
+            ? {
+                onResponseStarted() {
+                  handler.onResponseStarted!();
+                },
+              }
+            : {}),
+          ...(handler.onHeaders
+            ? {
+                onHeaders(statusCode, headers, resume, statusText) {
+                  return handler.onHeaders!(statusCode, headers, resume, statusText);
+                },
+              }
+            : {}),
+          ...(handler.onData
+            ? {
+                onData(chunk) {
+                  return handler.onData!(chunk);
+                },
+              }
+            : {}),
+          ...(handler.onComplete
+            ? {
+                onComplete(trailers) {
+                  terminalCalled = true;
+                  handler.onComplete!(trailers);
+                },
+              }
+            : {}),
+          ...(handler.onBodySent
+            ? {
+                onBodySent(chunkSize, totalBytesSent) {
+                  handler.onBodySent!(chunkSize, totalBytesSent);
+                },
+              }
+            : {}),
+        };
+
+    void this.system.lookup(String(opts.origin)).then((proxy) => {
+      if (aborted) return;
+      try {
+        this.route(proxy).dispatch(opts, wrappedHandler);
+      } catch (err) {
+        notifyError(err instanceof Error ? err : new Error(String(err)));
       }
     });
     return true;
@@ -209,18 +391,24 @@ function shareProxy(httpProxy: string | null, httpsProxy: string | null): void {
     else delete process.env[key];
   }
 
-  // Configure `http.globalAgent` & `https.globalAgent` independently
-  if (httpSocks) {
-    http.globalAgent = createSocks5NodeAgents(httpProxy!).httpAgent;
+  // Configure `http.globalAgent` & `https.globalAgent` independently (deduplicating when both share one SOCKS5 proxy)
+  if (httpSocks && httpsSocks && httpProxy === httpsProxy) {
+    const shared = createSocks5NodeAgents(httpProxy!);
+    http.globalAgent = shared.httpAgent;
+    https.globalAgent = shared.httpsAgent;
   } else {
-    const proxyEnv = httpProxy ? { HTTP_PROXY: httpProxy, NO_PROXY: noProxy } : {};
-    http.globalAgent = new http.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
-  }
-  if (httpsSocks) {
-    https.globalAgent = createSocks5NodeAgents(httpsProxy!).httpsAgent;
-  } else {
-    const proxyEnv = httpsProxy ? { HTTPS_PROXY: httpsProxy, NO_PROXY: noProxy } : {};
-    https.globalAgent = new https.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
+    if (httpSocks) {
+      http.globalAgent = createSocks5NodeAgents(httpProxy!).httpAgent;
+    } else {
+      const proxyEnv = httpProxy ? { HTTP_PROXY: httpProxy, NO_PROXY: noProxy } : {};
+      http.globalAgent = new http.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
+    }
+    if (httpsSocks) {
+      https.globalAgent = createSocks5NodeAgents(httpsProxy!).httpsAgent;
+    } else {
+      const proxyEnv = httpsProxy ? { HTTPS_PROXY: httpsProxy, NO_PROXY: noProxy } : {};
+      https.globalAgent = new https.Agent({ keepAlive: true, proxyEnv } as http.AgentOptions);
+    }
   }
 
   // Only close idle keep-alive sockets on the previous agents so active in-flight HTTP requests finish cleanly
@@ -251,7 +439,12 @@ export function askAppProcess(): AskProxy {
   const waiting = new Map<number, (answer: ProxyAnswer) => void>();
   process.on('message', (msg: { type?: string; id?: number; proxy?: unknown; rule?: unknown }) => {
     if (msg?.type !== 'companion:proxy' || typeof msg.id !== 'number') return;
-    waiting.get(msg.id)?.({ proxy: typeof msg.proxy === 'string' ? msg.proxy : null, rule: typeof msg.rule === 'string' ? msg.rule : 'DIRECT' });
+    const rawProxy = typeof msg.proxy === 'string' ? msg.proxy : null;
+    const proxy = rawProxy ? normalizeProxyUrl(rawProxy) : null;
+    const rule = rawProxy && !proxy
+      ? 'DIRECT (invalid proxy URL from app)'
+      : (typeof msg.rule === 'string' ? msg.rule : 'DIRECT');
+    waiting.get(msg.id)?.({ proxy, rule });
     waiting.delete(msg.id);
   });
   return (url) => new Promise<ProxyAnswer>((resolve) => {
@@ -273,19 +466,29 @@ export async function installSystemProxy(system: SystemProxy, ttlMs = PROXY_TTL_
   setGlobalDispatcher(new SystemProxyDispatcher(system));
   let sharedKey: string | undefined;
   const refresh = async () => {
-    const [httpProxy, httpsProxy] = await Promise.all([
-      system.lookup(SHARED_HTTP_ORIGIN),
-      system.lookup(SHARED_HTTPS_ORIGIN),
-    ]);
-    const key = `${httpProxy ?? ''}|${httpsProxy ?? ''}`;
-    if (key !== sharedKey) {
-      sharedKey = key;
-      shareProxy(httpProxy, httpsProxy);
+    try {
+      const [httpProxy, httpsProxy] = await Promise.all([
+        system.lookup(SHARED_HTTP_ORIGIN),
+        system.lookup(SHARED_HTTPS_ORIGIN),
+      ]);
+      const key = `${httpProxy ?? ''}|${httpsProxy ?? ''}`;
+      if (key !== sharedKey) {
+        sharedKey = key;
+        shareProxy(httpProxy, httpsProxy);
+      }
+    } catch (err) {
+      console.warn('[system-proxy] refresh failed:', err instanceof Error ? err.message : String(err));
     }
   };
   activeRefreshShared = refresh;
   await refresh();
-  const timer = setInterval(() => void refresh(), ttlMs);
+  const timer = setInterval(() => { void refresh(); }, ttlMs);
   timer.unref();
-  return () => clearInterval(timer);
+  return () => {
+    clearInterval(timer);
+    if (activeSystemProxy === system) {
+      activeSystemProxy = null;
+      activeRefreshShared = null;
+    }
+  };
 }

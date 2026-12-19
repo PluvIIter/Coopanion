@@ -40,13 +40,11 @@ import { providersFeature } from './advanced/features/providers/index.ts';
 import { traceFeature } from './advanced/features/trace.ts';
 import { worldsFeature } from './advanced/features/worlds/index.ts';
 import { chatPage } from './features/chat/index.ts';
-import { companionPage } from './features/companion/index.ts';
 import { usagePage } from './features/cost/index.ts';
 import { dressPage } from './features/dress/index.ts';
 import { homePage } from './features/home/index.ts';
 import { onModeRequest, readMode, writeMode, type ConsoleMode } from './features/mode.ts';
 import { petPage } from './features/pet/index.ts';
-import { tiersPage } from './features/tiers/index.ts';
 import { voicePage } from './features/voice/index.ts';
 import { createRail, type NavGroup, type NavItem } from './rail/index.ts';
 import { S as R } from './rail/strings.ts';
@@ -76,12 +74,11 @@ const fromFeature = (feature: FrameworkFeature, group: Entry['group'], basic = f
 
 /** The rail's entries in order. */
 export const ENTRIES: readonly Entry[] = [
-  fromPage(homePage), fromPage(petPage), fromPage(companionPage),
+  fromPage(homePage), fromPage(petPage),
   fromPage(dressPage), fromPage(voicePage),
   fromFeature(promptsFeature, 'primary', true), fromPage(usagePage), fromPage(chatPage),
-  // 模型供应商 keeps the providers page's own name; 辅助模型 sits alongside it in advanced mode
+  // 模型供应商 keeps the providers page's own name
   fromFeature(providersFeature, 'integrations'),
-  { route: tiersPage.route, label: tiersPage.label, icon: tiersPage.icon, basic: false, group: 'integrations', page: tiersPage },
   fromFeature(traceFeature, 'diagnostics'), fromFeature(coreFeature, 'diagnostics'),
   fromFeature(worldsFeature, 'world-root', true),
 ];
@@ -141,13 +138,15 @@ export function boot(doc: Document = document): Disposable {
 
   const available = (e: Entry) => !e.needsAny?.length || e.needsAny.some((k) => capabilities[k] === true);
   const item = (e: Entry): NavItem => ({ label: e.label, ...(e.icon ? { icon: e.icon } : {}), segments: [e.route], basic: e.basic });
+  /** World extensions whose primary settings are already embedded inside built-in normal-mode pages (Voice / Habits). */
+  const EMBEDDED_NORMAL_WORLDS = new Set(['world:tts', 'world:screen-vision']);
   /** The rail's groups: the pages, the World tree, 接入, 人格与记忆, 诊断. Only active pages of the manifest are listed. */
   const renderNav = (): void => {
     const entries = ENTRIES.filter(available);
     const listed = ready ? host.pages.filter((p) => p.availability === 'active') : [];
     const hidden = navHidden(window);
     const pages = (kind: string, icon?: ConsoleIconName) => (kind === 'world' ? inNavOrder(window, listed, (p) => p.id) : listed).filter((p) => p.kind === kind && !hidden.has(p.id)).map((p): NavItem => ({
-      label: p.label || p.id, ...(icon ? { icon } : {}), segments: [PROVIDER_ROUTE, p.id], basic: kind === 'world', pageId: p.id, lamps: p.lamps ?? [],
+      label: p.label || p.id, ...(icon ? { icon } : {}), segments: [PROVIDER_ROUTE, p.id], basic: kind === 'world' && !EMBEDDED_NORMAL_WORLDS.has(p.id), pageId: p.id, lamps: p.lamps ?? [],
     }));
     const of = (group: Entry['group']) => entries.filter((e) => e.group === group).map(item);
     const groups: NavGroup[] = [
@@ -198,12 +197,23 @@ export function boot(doc: Document = document): Disposable {
       refreshNav: () => host.refresh(),
     };
     const mountPanel = async (pageId: string, panelId: string, box: HTMLElement): Promise<Disposable> => {
-      const embedded = consolePageHost({ root: doc.createElement('div'), route: () => [entry.route] });
+      const embedded = new ConsolePageHost({
+        ...hostDeps,
+        fetchManifest: () => fetchManifest({ signal: lifecycle.signal }),
+        root: doc.createElement('div'),
+        route: () => [entry.route],
+      });
       await embedded.load();
-      return embedded.mountConnection(pageId, panelId, box, {}, (context) => context, {
+      if (lifecycle.signal.aborted) return { dispose() {} };
+      const handle = await embedded.mountConnection(pageId, panelId, box, {}, (context) => ({ ...context, refresh: () => host.refresh() }), {
         throwOnError: true,
         requireActive: true,
       });
+      if (lifecycle.signal.aborted) {
+        handle.dispose();
+        return { dispose() {} };
+      }
+      return handle;
     };
     const run = () => (entry.feature ? entry.feature.mount(ctx) : entry.page!.mount({ ...ctx, mountPanel }));
     void (async () => {

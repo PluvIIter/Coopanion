@@ -32,7 +32,8 @@ export interface ExpressionConfig {
 
 export function defaultExpressionConfig(): ExpressionConfig {
   return {
-    slopFilterEnabled: true,
+    /** Opt-in fallback for cliché-prone models; frontier models stay untouched by default. */
+    slopFilterEnabled: false,
     habitualRadarEnabled: true,
     behaviorNotesEnabled: true,
     directivesEnabled: true,
@@ -60,6 +61,7 @@ export interface ExpressionSnapshot {
 export class ExpressionGuard {
   private readonly cfgFile: string;
   private readonly writer = new FileWriteQueue();
+  private configLoadBlocked = false;
   private config: ExpressionConfig;
   private slopFilter: SlopFilter;
   readonly habitual: HabitualPhraseStore;
@@ -80,7 +82,11 @@ export class ExpressionGuard {
     const def = defaultExpressionConfig();
     try {
       const res = readFileSafe(this.cfgFile);
-      if (res.readError) throw res.readError;
+      if (res.readError) {
+        this.configLoadBlocked = true;
+        console.error('[companion-expression] startup read error for expression_config.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
+        return def;
+      }
       if (!res.exists || res.content === null) return def;
       const parsed = JSON.parse(res.content) as Partial<ExpressionConfig>;
       return {
@@ -102,6 +108,10 @@ export class ExpressionGuard {
   }
 
   private saveConfig(): void {
+    if (this.configLoadBlocked) {
+      console.error('[companion-expression] refused to overwrite expression_config.json because startup read failed');
+      return;
+    }
     void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(this.config, null, 2)}\n`);
   }
 
@@ -238,7 +248,8 @@ export class ExpressionGuard {
   /** Hard zero-LLM directive check for proactive drafts (returns only blocked flag & hit count). */
   checkProactiveDirectives(draftText: string, nowMs = Date.now()): { blocked: boolean; hitCount: number } {
     if (!this.config.directivesEnabled) return { blocked: false, hitCount: 0 };
-    return this.directives.checkHardGate(draftText, nowMs);
+    const { blocked, hitCount } = this.directives.checkHardGate(draftText, nowMs);
+    return { blocked, hitCount };
   }
 
   /** Inspects a user message for explicit boundaries/prohibitions. */
@@ -256,8 +267,9 @@ export class ExpressionGuard {
   ): Promise<boolean> {
     if (!this.config.habitualRadarEnabled) return false;
     const before = this.renderPrefixBlock();
+    const mark = this.habitual.markSeq();
     await this.habitual.recompute(assistantTurns, constitutionText, client, signal);
-    await this.habitual.flushStrict();
+    await this.habitual.flushStrictSince(mark);
     return this.renderPrefixBlock() !== before;
   }
 
@@ -270,8 +282,9 @@ export class ExpressionGuard {
   ): Promise<boolean> {
     if (!this.config.behaviorNotesEnabled) return false;
     const before = this.renderPrefixBlock();
+    const mark = this.behavior.markSeq();
     await this.behavior.reviewBehavior(assistantTurns.map((t) => t.text), constitutionText, client, signal);
-    await this.behavior.flushStrict();
+    await this.behavior.flushStrictSince(mark);
     return this.renderPrefixBlock() !== before;
   }
 
@@ -284,12 +297,14 @@ export class ExpressionGuard {
   ): Promise<boolean> {
     const before = this.renderPrefixBlock();
     if (this.config.habitualRadarEnabled) {
+      const mark = this.habitual.markSeq();
       await this.habitual.recompute(assistantTurns, constitutionText, client, signal);
-      await this.habitual.flushStrict();
+      await this.habitual.flushStrictSince(mark);
     }
     if (this.config.behaviorNotesEnabled) {
+      const mark = this.behavior.markSeq();
       await this.behavior.reviewBehavior(assistantTurns.map((t) => t.text), constitutionText, client, signal);
-      await this.behavior.flushStrict();
+      await this.behavior.flushStrictSince(mark);
     }
     return this.renderPrefixBlock() !== before;
   }

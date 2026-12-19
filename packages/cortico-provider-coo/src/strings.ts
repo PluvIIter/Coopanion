@@ -12,12 +12,24 @@ import { cooText as ru } from './strings.ru.ts';
 /** What the console shows of this provider: its description, the thinking levels, the protocol setting and its error. */
 const zh = {
   /** `names`: the services' names in the console's language. */
-  description: (names: readonly string[]) => `一个模块接 ${names.join('、')};按接口地址识别是哪一家、走哪种协议。思考可调节四档。`,
-  tiers: { off: '不思考', low: '思考 · 快', high: '思考 · 标准', max: '思考 · 最深' },
+  description: (names: readonly string[]) => `一个模块接 ${names.join('、')};按接口地址识别是哪一家、走哪种协议。思考可调节五档。`,
+  tiers: { off: '不思考', low: '思考 · 快', medium: '思考 · 均衡', high: '思考 · 标准', max: '思考 · 最深' },
   protocol: '协议',
   protocolHint: '留空时,列出的服务用它自己的协议,其他地址用 responses。responses:POST <地址>/responses;chat:POST <地址>/chat/completions;anthropic:Messages API,地址填写 /v1 之前的部分;gemini:Gemini API,地址填写 /models 之前的部分。',
   badProtocol: (protocols: string) => `协议只能是 ${protocols}`,
   httpRemote: "远程地址只能用 https:http 不加密，API Key 和对话会明文传输。本机和局域网的地址可以用 http。",
+  gemini: {
+    safetyMode: 'Gemini 安全过滤',
+    safetyModeHint: 'default 使用默认过滤；relaxed 放宽安全阈值以减少正常对话误截断。',
+    mediaResolution: 'Gemini 画面清晰度',
+    mediaResolutionHint: '控制图片与视频的原生分辨率档位（low 省 Token，high 更清晰）。',
+    googleSearch: 'Gemini Google 搜索',
+    googleSearchHint: '在主对话附加 googleSearch 工具；部分不支持混用自定义工具的模型或版本会直接报错。',
+    urlContext: 'Gemini URL 网页读取',
+    urlContextHint: '允许 Gemini 直接读取对话中附带的网页链接。',
+    badSafetyMode: (modes: string) => `安全过滤只能是 ${modes}`,
+    badMediaResolution: (modes: string) => `画面清晰度只能是 ${modes}`,
+  },
   chatgpt: {
     /** The sign-in section's title in the endpoint editor. */
     panel: 'ChatGPT 账号',
@@ -32,12 +44,24 @@ const zh = {
 };
 
 export const en: typeof zh = {
-  description: (names: readonly string[]) => `One module for ${names.join(', ')}; the base URL tells which service it is and which protocol it takes. Thinking has four levels.`,
-  tiers: { off: 'No thinking', low: 'Thinking · fast', high: 'Thinking · standard', max: 'Thinking · deepest' },
+  description: (names: readonly string[]) => `One module for ${names.join(', ')}; the base URL tells which service it is and which protocol it takes. Thinking has five levels.`,
+  tiers: { off: 'No thinking', low: 'Thinking · fast', medium: 'Thinking · medium', high: 'Thinking · standard', max: 'Thinking · deepest' },
   protocol: 'Protocol',
   protocolHint: 'Unset: a listed service uses its own protocol, any other URL uses responses. responses: POST <URL>/responses; chat: POST <URL>/chat/completions; anthropic: the Messages API, with the URL before /v1; gemini: the Gemini API, with the URL before /models.',
   badProtocol: (protocols: string) => `The protocol must be one of ${protocols}`,
   httpRemote: "A remote address must use https: http is not encrypted, so the API Key and the conversation would travel in plain text. Addresses on this computer or the local network may use http.",
+  gemini: {
+    safetyMode: 'Gemini safety filter',
+    safetyModeHint: 'default uses the official filter; relaxed lowers safety thresholds to reduce false blocks.',
+    mediaResolution: 'Gemini media resolution',
+    mediaResolutionHint: 'Native resolution tier for images and video (low uses fewer tokens, high keeps more detail).',
+    googleSearch: 'Gemini Google Search',
+    googleSearchHint: 'Attach googleSearch in main turns; retries without it if combined tools are rejected.',
+    urlContext: 'Gemini URL Context',
+    urlContextHint: 'Allow Gemini to read web links included in the conversation.',
+    badSafetyMode: (modes: string) => `The safety filter must be one of ${modes}`,
+    badMediaResolution: (modes: string) => `The media resolution must be one of ${modes}`,
+  },
   chatgpt: {
     panel: 'ChatGPT account',
     description: "Signs in with a ChatGPT account; requests count toward that account's ChatGPT plan.",

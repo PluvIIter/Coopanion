@@ -250,7 +250,7 @@ export function formatRecallToolOutput(hits: readonly RecallHit[], outsideTimeWi
   if (outsideTimeWindow) lines.push('（指定时间段内没有直接记录，以下是最接近该时间的记忆）');
   let budget = 900;
   for (const h of hits) {
-    const head = `- [${tierLabel[h.tier]}${h.date ? ` · ${h.date}` : ''}] ${truncateToTokens(h.text, 100)}`;
+    const head = `- [${h.id} | ${tierLabel[h.tier]}${h.date ? ` · ${h.date}` : ''}] ${truncateToTokens(h.text, 100)}`;
     const cost = estimateTokens(head) + 2;
     if (budget - cost < 0) break;
     budget -= cost;
@@ -267,13 +267,18 @@ export function formatRecallToolOutput(hits: readonly RecallHit[], outsideTimeWi
   return lines.join('\n');
 }
 
+const PASSIVE_EMBED_TIMEOUT_THRESHOLD = 2;
+const PASSIVE_EMBED_COOLDOWN_MS = 5 * 60_000;
+
 /**
- * Passive per-turn recall tracker with 8-turn cooldown per memory ID.
+ * Passive per-turn recall tracker with 8-turn cooldown per memory ID and adaptive embedding timeout backoff.
  * Runs silently before main LLM replies; injects at most 2 high-confidence memories.
  */
 export class PassiveRecallTracker {
   private turnCounter = 0;
   private readonly cooldownUntilTurn = new Map<string, number>();
+  private consecutiveEmbedTimeouts = 0;
+  private embedPausedUntilMs = 0;
 
   constructor(private cooldownTurns = 8) {}
 
@@ -314,16 +319,36 @@ export class PassiveRecallTracker {
     const byId = new Map(pool.map((d) => [d.id, d]));
     const bm25 = scoreBm25(query, pool);
     const rare = matchRareTerms(query, pool, 2);
-    // Tight latency cap with real AbortController so slow remote embeddings cancel cleanly
-    // without tripping the global embedding circuit breaker.
+    // Tight latency cap with real AbortController + adaptive timeout backoff so slow remote embeddings
+    // cancel cleanly without tripping the global breaker or wasting billing on every turn.
     let vecMap = new Map<string, number>();
-    if (maxEmbeddingWaitMs > 0 && client?.hasEmbedding()) {
+    const poolHasVecs = pool.some((d) => d.embedding && d.embedding.length > 0);
+    if (maxEmbeddingWaitMs > 0 && poolHasVecs && client?.hasEmbedding() && nowMs >= this.embedPausedUntilMs) {
       const ac = new AbortController();
-      const timer = setTimeout(() => ac.abort(), maxEmbeddingWaitMs);
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        ac.abort();
+      }, maxEmbeddingWaitMs);
       try {
         vecMap = await computeVectorScores(query, pool, client, Math.max(4_000, maxEmbeddingWaitMs * 4), ac.signal, store);
+        if (timedOut || ac.signal.aborted) {
+          this.consecutiveEmbedTimeouts += 1;
+          if (this.consecutiveEmbedTimeouts >= PASSIVE_EMBED_TIMEOUT_THRESHOLD) {
+            this.embedPausedUntilMs = nowMs + PASSIVE_EMBED_COOLDOWN_MS;
+          }
+        } else {
+          this.consecutiveEmbedTimeouts = 0;
+          this.embedPausedUntilMs = 0;
+        }
       } catch {
         vecMap = new Map();
+        if (timedOut || ac.signal.aborted) {
+          this.consecutiveEmbedTimeouts += 1;
+          if (this.consecutiveEmbedTimeouts >= PASSIVE_EMBED_TIMEOUT_THRESHOLD) {
+            this.embedPausedUntilMs = nowMs + PASSIVE_EMBED_COOLDOWN_MS;
+          }
+        }
       } finally {
         clearTimeout(timer);
       }

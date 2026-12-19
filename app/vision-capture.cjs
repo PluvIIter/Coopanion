@@ -37,7 +37,9 @@ function createVisionCapture(opts = {}) {
   let pendingDisplayId = null;
   let pendingDisplayHits = 0;
   let displayFollowTimer = null;
+  let displaySwitchInFlight = false;
   let configSeq = 0;
+  let activeHostSeq = 0;
   let state = { running: false, error: null };
   let clipSeq = 0;
   const pendingClips = new Map();
@@ -56,11 +58,13 @@ function createVisionCapture(opts = {}) {
     if (!entry) return;
     pendingClips.delete(payload.id);
     clearTimeout(entry.timer);
-    entry.resolve(payload);
+    const { id: _internalId, ...result } = payload;
+    entry.resolve(result);
   };
 
   const onState = (ev, next) => {
     if (!win || win.isDestroyed() || ev.sender !== win.webContents) return;
+    if (typeof next?.hostSeq === 'number' && next.hostSeq !== activeHostSeq) return;
     if (!next?.running && next?.error) {
       destroyRecorder(String(next.error));
       return;
@@ -71,12 +75,15 @@ function createVisionCapture(opts = {}) {
   ipcMain.on('vision:clip-reply', onClipReply);
   ipcMain.on('vision:state', onState);
 
-  async function pickActiveSourceId() {
+  async function pickActiveSource() {
     const sources = await desktopCapturer.getSources({
       types: ['screen'],
-      thumbnailSize: { width: 1, height: 1 },
+      thumbnailSize: { width: 0, height: 0 },
     });
-    return pickActiveDisplaySource(sources)?.id ?? null;
+    const picked = pickActiveDisplaySource(sources);
+    if (!picked) return { sourceId: null, displayId: null };
+    const displayId = picked.display_id ? String(picked.display_id) : getCursorDisplayId();
+    return { sourceId: picked.id ?? null, displayId };
   }
 
   async function captureScreenshot(reqOpts = {}) {
@@ -123,9 +130,12 @@ function createVisionCapture(opts = {}) {
     }
     pendingDisplayId = null;
     pendingDisplayHits = 0;
+    displaySwitchInFlight = false;
   }
 
   function destroyRecorder(error = null) {
+    ++configSeq;
+    activeHostSeq = configSeq;
     clearDisplayFollowTimer();
     const target = win;
     win = null;
@@ -172,21 +182,36 @@ function createVisionCapture(opts = {}) {
         pendingDisplayId = curDisplayId;
         pendingDisplayHits = 1;
       }
-      if (pendingDisplayHits < 2) return;
+      if (pendingDisplayHits < 2 || displaySwitchInFlight) return;
       const seq = configSeq;
       const targetDisplayId = curDisplayId;
-      void pickActiveSourceId().then((nextId) => {
+      displaySwitchInFlight = true;
+      void pickActiveSource().then(({ sourceId: nextId, displayId: nextDisplayId }) => {
         if (disposed || seq !== configSeq || !win || win.isDestroyed() || !winReady || !lastConfig?.enabled) return;
         if (pendingClips.size > 0) return;
-        activeDisplayId = targetDisplayId;
+        const currentCursorDisplay = getCursorDisplayId();
         pendingDisplayId = null;
         pendingDisplayHits = 0;
+        if (currentCursorDisplay && currentCursorDisplay !== targetDisplayId) return;
         if (nextId && nextId !== activeSourceId) {
-          activeSourceId = nextId;
-          try { win.webContents.send('vision:config', { ...lastConfig, sourceId: nextId }); } catch { /* ignore */ }
+          const prevHostSeq = activeHostSeq;
+          const nextHostSeq = ++configSeq;
+          activeHostSeq = nextHostSeq;
+          try {
+            win.webContents.send('vision:config', { ...lastConfig, sourceId: nextId, hostSeq: nextHostSeq });
+            activeDisplayId = nextDisplayId ?? targetDisplayId;
+            activeSourceId = nextId;
+          } catch (err) {
+            if (activeHostSeq === nextHostSeq) activeHostSeq = prevHostSeq;
+            console.warn('[vision-capture] display-follow config send failed:', err instanceof Error ? err.message : String(err));
+          }
+        } else if (nextId && nextId === activeSourceId) {
+          activeDisplayId = targetDisplayId;
         }
       }).catch((err) => {
         console.warn('[vision-capture] display-follow source switch failed:', err instanceof Error ? err.message : String(err));
+      }).finally(() => {
+        displaySwitchInFlight = false;
       });
     }, 5_000);
     if (typeof displayFollowTimer.unref === 'function') displayFollowTimer.unref();
@@ -194,27 +219,34 @@ function createVisionCapture(opts = {}) {
 
   async function sendConfigToWindow(cfg, seq) {
     if (disposed || !win || win.isDestroyed() || !winReady || seq !== configSeq) return;
-    let sourceId = null;
+    let picked = { sourceId: null, displayId: null };
     try {
-      sourceId = await pickActiveSourceId();
+      picked = await pickActiveSource();
     } catch (err) {
-      if (seq === configSeq) destroyRecorder(err instanceof Error ? err.message : String(err));
+      if (!disposed && seq === configSeq && win && !win.isDestroyed()) {
+        destroyRecorder(err instanceof Error ? err.message : String(err));
+      }
       return;
     }
     if (disposed || seq !== configSeq || !win || win.isDestroyed() || !winReady) return;
-    if (!sourceId) {
+    if (!picked.sourceId) {
       destroyRecorder('未找到可录制的屏幕源');
       return;
     }
-    activeSourceId = sourceId;
-    activeDisplayId = getCursorDisplayId();
+    const prevHostSeq = activeHostSeq;
+    activeHostSeq = seq;
     pendingDisplayId = null;
     pendingDisplayHits = 0;
     try {
-      win.webContents.send('vision:config', { ...cfg, sourceId });
+      win.webContents.send('vision:config', { ...cfg, sourceId: picked.sourceId, hostSeq: seq });
+      activeSourceId = picked.sourceId;
+      activeDisplayId = picked.displayId ?? getCursorDisplayId();
       ensureDisplayFollowTimer();
     } catch (err) {
-      if (seq === configSeq) destroyRecorder(err instanceof Error ? err.message : String(err));
+      if (activeHostSeq === seq) activeHostSeq = prevHostSeq;
+      if (!disposed && seq === configSeq && win && !win.isDestroyed()) {
+        destroyRecorder(err instanceof Error ? err.message : String(err));
+      }
     }
   }
 
@@ -239,11 +271,14 @@ function createVisionCapture(opts = {}) {
         webPreferences: {
           contextIsolation: true,
           nodeIntegration: false,
+          sandbox: true,
           backgroundThrottling: false,
           preload: join(__dirname, 'vision-recorder-preload.cjs'),
         },
       });
       win = w;
+      w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+      w.webContents.on('will-navigate', (ev) => { ev.preventDefault(); });
       w.webContents.once('did-finish-load', () => {
         if (win !== w || disposed) return;
         winReady = true;
@@ -259,12 +294,20 @@ function createVisionCapture(opts = {}) {
       });
       w.on('closed', () => {
         if (win !== w) return;
+        ++configSeq;
+        activeHostSeq = configSeq;
         clearDisplayFollowTimer();
         win = null;
         winReady = false;
         activeSourceId = null;
         activeDisplayId = null;
-        if (state.running) setState({ running: false, error: state.error });
+        const closeErr = state.error || (!disposed && lastConfig?.enabled ? '后台环形录屏窗口意外关闭' : null);
+        for (const [, entry] of pendingClips) {
+          clearTimeout(entry.timer);
+          entry.resolve({ ok: false, error: closeErr || '后台环形录屏窗口已关闭' });
+        }
+        pendingClips.clear();
+        if (state.running || closeErr) setState({ running: false, error: closeErr });
       });
       void w.loadFile(join(__dirname, 'vision-recorder.html')).catch(() => {
         // Guard against ERR_ABORTED / Object destroyed when closed mid-load
@@ -287,7 +330,7 @@ function createVisionCapture(opts = {}) {
       const id = ++clipSeq;
       const timer = setTimeout(() => {
         pendingClips.delete(id);
-        resolve({ ok: false, error: '读取环形录屏缓冲超时' });
+        resolve({ ok: false, error: '读取环形录屏缓冲超时（录屏窗口未响应）' });
       }, 8_000);
       pendingClips.set(id, { resolve, timer });
       try {

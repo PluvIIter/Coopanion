@@ -1,9 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { functionCall, functionResult, message, record, type ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import type { StreamEvent } from 'cortico/protocol/open-responses/index.ts';
 import { BYPASS_SIGNATURE, GeminiResponseAssembly, FILLER_USER_TEXT, geminiInput, geminiMeters, geminiRequest, thinkingConfig } from '../src/gemini/wire.ts';
+import { GeminiProvider } from '../src/gemini/client.ts';
 
-const origin = { instance: 'g', module: 'gemini', model: 'gemini-x-flash', compatibilityDomain: 'account-1' };
+const origin = { instance: 'g', module: 'gemini', model: 'gemini-3.8-flash', compatibilityDomain: 'account-1' };
 const request = { model: origin.model };
 
 function turn(responseId: string, signature: string | null, ...items: ContextRecord[]): ContextRecord[] {
@@ -78,12 +79,16 @@ describe('geminiRequest', () => {
     expect(body.toolConfig).toEqual({ functionCallingConfig: { mode: 'ANY' } });
   });
 
-  // Gemini 3 cannot turn thinking off, and only Flash-Lite takes minimal; the others reject it.
-  it('sends the thinking floor for thinking off, and a budget on 2.5 models', () => {
-    expect(thinkingConfig({ model: 'gemini-x', thinking: false })).toEqual({ includeThoughts: true, thinkingLevel: 'low' });
-    expect(thinkingConfig({ model: 'gemini-x-flash-lite', thinking: false })).toEqual({ includeThoughts: true, thinkingLevel: 'minimal' });
+  // Gemini 3+ cannot turn thinking off completely: thinking off sends the floor with includeThoughts: false.
+  it('sends the thinking floor without thoughts for thinking off, budgets on 2.5, and omits thinkingConfig on non-2.5/non-3+ models', () => {
+    expect(thinkingConfig({ model: 'gemini-3-flash', thinking: false })).toEqual({ includeThoughts: false, thinkingLevel: 'low' });
+    expect(thinkingConfig({ model: 'gemini-3-flash-lite', thinking: false })).toEqual({ includeThoughts: false, thinkingLevel: 'minimal' });
+    expect(thinkingConfig({ model: 'gemini-3.8-flash', thinking: true, reasoningEffort: 'none' })).toEqual({ includeThoughts: false, thinkingLevel: 'low' });
+    expect(thinkingConfig({ model: 'gemini-3.5-flash-lite', thinking: true, reasoningEffort: 'none' })).toEqual({ includeThoughts: false, thinkingLevel: 'minimal' });
     expect(thinkingConfig({ model: 'gemini-4-hydrogen', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingLevel: 'xhigh' });
     expect(thinkingConfig({ model: 'gemini-4-carbon', thinking: true, reasoningEffort: 'max' })).toEqual({ includeThoughts: true, thinkingLevel: 'high' });
+    expect(thinkingConfig({ model: 'gemini-10-pro', thinking: true, reasoningEffort: 'high' })).toEqual({ includeThoughts: true, thinkingLevel: 'high' });
+    expect(thinkingConfig({ model: 'models/gemini-3.1-pro-preview', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingLevel: 'medium' });
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: false })).toEqual({ includeThoughts: false, thinkingBudget: 0 });
     expect(thinkingConfig({ model: 'gemini-2.5-pro', thinking: false })).toEqual({ includeThoughts: false, thinkingBudget: 128 });
     expect(thinkingConfig({ model: 'google/gemini-2.5-flash', thinking: true, reasoningEffort: 'high' })).toEqual({ includeThoughts: true, thinkingBudget: 16384 });
@@ -91,9 +96,12 @@ describe('geminiRequest', () => {
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true })).toEqual({ includeThoughts: true, thinkingBudget: -1 });
     expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingBudget: 8192 });
     expect(thinkingConfig({ model: 'gemini-4-hydrogen', thinking: true, reasoningEffort: 'medium' })).toEqual({ includeThoughts: true, thinkingLevel: 'medium' });
-    // Gemini 1.x / 2.0 do not accept thinkingConfig at all
+    // Gemini 1.x / 2.0, Gemma, experimental, and unknown relay models do not receive thinkingConfig
     expect(thinkingConfig({ model: 'gemini-2.0-flash', thinking: true })).toBeUndefined();
     expect(thinkingConfig({ model: 'models/gemini-1.5-pro', thinking: false })).toBeUndefined();
+    expect(thinkingConfig({ model: 'gemma-3-27b-it', thinking: true, reasoningEffort: 'high' })).toBeUndefined();
+    expect(thinkingConfig({ model: 'gemini-exp-1206', thinking: true, reasoningEffort: 'high' })).toBeUndefined();
+    expect(thinkingConfig({ model: 'custom-relay-model', thinking: true, reasoningEffort: 'low' })).toBeUndefined();
     const g20Body = geminiRequest(
       { model: 'gemini-2.0-flash' },
       { context: [message('user', 'hi')] },
@@ -233,5 +241,124 @@ describe('geminiInput attachments', () => {
     const media = { enabled: () => false, read: () => Buffer.from('RIFF') };
     const { contents } = geminiInput(request, { context: [withBlobs('heard', [{ handle: 'a', mime: 'audio/wav' }])], origin }, { media });
     expect(inline(contents)).toEqual([]);
+  });
+});
+
+describe('GeminiProvider', () => {
+  const okReply = () => new Response(JSON.stringify({
+    candidates: [{ content: { role: 'model', parts: [{ text: 'ok' }] }, finishReason: 'STOP' }],
+    usageMetadata: { promptTokenCount: 1, candidatesTokenCount: 1, totalTokenCount: 2 },
+  }), { status: 200, headers: { 'content-type': 'application/json' } });
+
+  it('strips a leading models/ prefix from request.model in the request URL', async () => {
+    const urls: string[] = [];
+    vi.stubGlobal('fetch', async (url: string) => {
+      urls.push(String(url));
+      return okReply();
+    });
+    try {
+      const client = new GeminiProvider({ baseUrl: 'https://generativelanguage.googleapis.com/v1beta', apiKey: 'test-key' });
+      await client.respond({ model: 'models/gemini-2.5-flash', input: [] }, { context: [message('user', 'hi')] });
+      expect(urls).toEqual(['https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('propagates HTTP 400 directly on the first request without silently stripping googleSearch/urlContext', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
+      bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      return new Response(JSON.stringify({ error: { code: 400, message: 'Tool use with function calling is unsupported' } }), {
+        status: 400, headers: { 'content-type': 'application/json' },
+      });
+    });
+    try {
+      const client = new GeminiProvider({
+        baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+        apiKey: 'test-key',
+        nativeOptions: () => ({ googleSearch: true, urlContext: true }),
+      });
+      await expect(client.respond({
+        model: 'gemini-2.5-flash',
+        input: [],
+        tools: [{ type: 'function', name: 'look', description: 'd', parameters: { type: 'object', properties: {} } }],
+      }, { context: [message('user', 'hi')] })).rejects.toMatchObject({ status: 400 });
+      expect(bodies).toHaveLength(1);
+      expect(bodies[0].tools).toEqual([
+        { functionDeclarations: [{ name: 'look', description: 'd', parametersJsonSchema: { type: 'object', properties: {} } }] },
+        { googleSearch: {} },
+        { urlContext: {} },
+      ]);
+      expect(bodies[0].toolConfig).toEqual({ includeServerSideToolInvocations: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('merges includeServerSideToolInvocations with functionCallingConfig only when built-in tools and function declarations coexist', () => {
+    const fnTool = [{ type: 'function' as const, name: 'look', description: 'd', parameters: { type: 'object', properties: {} } }];
+    const mixed = geminiRequest(
+      { model: 'gemini-3-flash-preview', input: [], tools: fnTool, tool_choice: 'auto' },
+      { context: [message('user', 'hi')] },
+      { native: { googleSearch: true } },
+    );
+    expect(mixed.toolConfig).toEqual({
+      functionCallingConfig: { mode: 'AUTO' },
+      includeServerSideToolInvocations: true,
+    });
+
+    const fnOnly = geminiRequest(
+      { model: 'gemini-3-flash-preview', input: [], tools: fnTool },
+      { context: [message('user', 'hi')] },
+      { native: { googleSearch: false } },
+    );
+    expect(fnOnly.toolConfig).toBeUndefined();
+
+    const searchOnly = geminiRequest(
+      { model: 'gemini-3-flash-preview', input: [] },
+      { context: [message('user', 'hi')] },
+      { native: { googleSearch: true } },
+    );
+    expect(searchOnly.toolConfig).toBeUndefined();
+
+    // tool_choice: 'none' or forced 'required' / named function must not attach built-in search or includeServerSideToolInvocations
+    const noneChoice = geminiRequest(
+      { model: 'gemini-3-flash-preview', input: [], tools: fnTool, tool_choice: 'none' },
+      { context: [message('user', 'hi')] },
+      { native: { googleSearch: true, urlContext: true } },
+    );
+    expect(noneChoice.tools).toHaveLength(1);
+    expect(noneChoice.toolConfig).toEqual({ functionCallingConfig: { mode: 'NONE' } });
+
+    const requiredChoice = geminiRequest(
+      { model: 'gemini-3-flash-preview', input: [], tools: fnTool, tool_choice: 'required' },
+      { context: [message('user', 'hi')] },
+      { native: { googleSearch: true } },
+    );
+    expect(requiredChoice.tools).toHaveLength(1);
+    expect(requiredChoice.toolConfig).toEqual({ functionCallingConfig: { mode: 'ANY' } });
+  });
+
+  it('ignores server-side toolCall/toolResponse parts and does not leak their thoughtSignature onto assistant text', () => {
+    const assembly = new GeminiResponseAssembly(request);
+    assembly.feed({
+      candidates: [{
+        content: {
+          role: 'model',
+          parts: [
+            { text: 'checking search', thought: true },
+            { toolCall: { id: 'srv-1', toolType: 'GOOGLE_SEARCH_WEB', args: { query: 'weather' } }, thoughtSignature: 'sig-server-tool' },
+            { toolResponse: { id: 'srv-1', response: { results: [] } } },
+            { text: 'It is sunny.' },
+          ],
+        },
+        finishReason: 'STOP',
+      }],
+    }, () => {});
+    const res = assembly.finish(() => {});
+    const reasoning = res.output.find((item) => item.type === 'reasoning') as { encrypted_content?: string } | undefined;
+    expect(reasoning?.encrypted_content).toBeUndefined();
+    expect(res.output.some((item) => item.type === 'function_call')).toBe(false);
   });
 });

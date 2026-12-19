@@ -16,7 +16,7 @@ contextBridge.exposeInMainWorld('visionRecorder', {
     return () => ipcRenderer.removeListener('vision:capture-clip', handler);
   },
   replyClip: (id, payload) => {
-    ipcRenderer.send('vision:clip-reply', { id, ...payload });
+    ipcRenderer.send('vision:clip-reply', { ...payload, id });
   },
   reportState: (state) => {
     ipcRenderer.send('vision:state', state);

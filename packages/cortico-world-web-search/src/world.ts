@@ -1,19 +1,20 @@
 /**
- * Built-in Pluggable World Plugin: `world:web-search` (Phase 2C)
+ * Cortico World extension: `world:web-search`.
  *
- * Completely decoupled from Core:
- * - When `enabled === false`, `tools()` returns `[]` -> zero tool definitions in system prompt, zero token overhead.
- * - Supports:
- *   1. `gemini_google` (Recommended): isolated pure Gemini `generateContent` request with `tools: [{ googleSearch: {} }]`
- *      (and `{ urlContext: {} }` for `web_fetch`), reusing the user's configured Gemini endpoint (official or custom relay)
- *      with zero custom-function mixing 400 errors and zero third-party search keys.
- *   2. `deepseek_search`: OpenAI-compatible DeepSeek / Alibaba Bailian / Volcengine / OpenRouter / custom relay search
- *      (`enable_search: true` | `:online` suffix | `web_search_options` | `plain`), zero `temperature`, strict timeout + token cap.
+ * - When `enabled === false`, `tools()` returns `[]` for zero tool overhead.
+ * - Engines:
+ *   1. `gemini_google`: isolated Gemini `generateContent` request with `tools: [{ googleSearch: {} }]`
+ *      (and `{ urlContext: {} }` for `web_fetch`).
+ *   2. `deepseek_search`: OpenAI-compatible search (`enable_search: true` | `:online` suffix | `web_search_options` | `plain`),
+ *      omitting `temperature`.
  *   3. `tavily` | `bocha` | `searxng`: standard search engine APIs.
  * - API keys are stored in `<deployDir>/.env.companion` (mode 0600 on POSIX), never in JSON config files.
  */
+import { lookup as dnsLookupNative } from 'node:dns/promises';
 import { mkdirSync } from 'node:fs';
+import net from 'node:net';
 import { join } from 'node:path';
+import { Agent as UndiciAgent, fetch as undiciFetch } from 'undici';
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldContext, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
@@ -40,7 +41,7 @@ export interface WebSearchConfig {
     baseUrl: string;
     model: string;
     searchMode: DeepSeekSearchMode;
-    /** Optional JSON object merged into DeepSeek/relay request body (e.g. provider-specific search flags; `temperature` is stripped). */
+    /** Optional JSON object merged into DeepSeek/relay request body (`temperature` is stripped). */
     extraBodyJson?: string;
   };
   tavily: {
@@ -60,17 +61,24 @@ export interface ProviderCredentialSnapshot {
   apiKey: string;
 }
 
+export type DnsLookupFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
 export interface WebSearchWorldAssembly {
-  deployDir: string;
-  /** Shared single-owner `.env.companion` store (created automatically if omitted in standalone tests). */
+  deployDir?: string;
+  /** Shared single-owner `.env.companion` store (created automatically if omitted). */
   envStore?: CompanionEnvStore;
   /** Reads the user's active or saved Gemini provider credentials (supports custom relay URLs). */
-  readGeminiEndpoint: () => ProviderCredentialSnapshot | null;
+  readGeminiEndpoint?: () => ProviderCredentialSnapshot | null;
   /** Reads the user's active or saved DeepSeek / OpenAI-compatible search credentials. */
-  readDeepSeekEndpoint: () => ProviderCredentialSnapshot | null;
+  readDeepSeekEndpoint?: () => ProviderCredentialSnapshot | null;
   /** Reloads Cortico system prefix whenever `enabled` changes so tools appear/disappear immediately. */
-  reloadPrefix: () => Promise<void>;
+  reloadPrefix?: () => Promise<void>;
+  /** Optional proxy resolver for direct HTTP `web_fetch`; returns proxy URL or empty string for direct connection. */
+  lookupProxy?: (origin: string) => Promise<string>;
+  language?: () => Language;
   fetchImpl?: typeof fetch;
+  /** Optional DNS lookup override for deterministic SSRF/DNS-rebinding tests. */
+  dnsLookup?: DnsLookupFn;
 }
 
 const VALID_ENGINES = new Set<WebSearchEngine>(['gemini_google', 'deepseek_search', 'tavily', 'bocha', 'searxng']);
@@ -140,36 +148,35 @@ function sanitizeHttpUrl(raw: unknown, fallback = '', allowEmpty = false, strict
 }
 
 function isPrivateIpv4(a: number, b: number): boolean {
-  return a === 0 || a === 127 || a === 10
+  return a < 0 || a > 255 || b < 0 || b > 255
+    || a === 0 || a === 127 || a === 10
     || (a === 172 && b >= 16 && b <= 31)
     || (a === 192 && b === 168)
     || (a === 169 && b === 254)
-    || (a === 100 && b >= 64 && b <= 127);
+    || (a === 100 && b >= 64 && b <= 127)
+    || a >= 224; // 224.0.0.0/4 multicast & 240.0.0.0/4 reserved/broadcast
 }
 
-/** Rejects private/loopback hosts for `web_fetch` SSRF protection (strips trailing dots & blocks special-use IPv6 prefixes). */
-export function isPublicHttpUrl(raw: string): boolean {
-  let u: URL;
-  try { u = new URL(raw); } catch { return false; }
-  const proto = u.protocol.toLowerCase();
-  if (proto !== 'http:' && proto !== 'https:') return false;
-  if (u.username || u.password) return false;
-  // Strip brackets and trailing DNS root dots (`localhost.` / `host.local.`) so FQDN form never bypasses local checks
-  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
-  if (!host || host === 'localhost' || host.endsWith('.localhost') || /\.(local|lan|internal|home\.arpa)$/.test(host)) return false;
-  const v4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(host);
+/** Validates that a literal IPv4 or IPv6 address is globally routable (rejects loopback, private, link-local, multicast, reserved, and tunneled private IPv4). */
+export function isPublicIpAddress(rawIp: string): boolean {
+  const host = rawIp.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/%.+$/, '');
+  if (!host) return false;
+  const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
   if (v4) {
-    return !isPrivateIpv4(Number(v4[1]), Number(v4[2]));
+    const octets = [Number(v4[1]), Number(v4[2]), Number(v4[3]), Number(v4[4])];
+    if (octets.some((o) => !Number.isInteger(o) || o < 0 || o > 255)) return false;
+    return !isPrivateIpv4(octets[0]!, octets[1]!);
   }
   if (host.includes(':')) {
+    if (net.isIPv6(host) === false) return false;
     // Reject loopback, unspecified, ULA (fc00::/7), link-local (fe80::/10), deprecated site-local (fec0::/10), multicast (ff00::/8)
     if (host === '::' || host === '::1' || /^f[cd]/i.test(host) || /^fe[89a-f]/i.test(host) || /^ff/i.test(host)) return false;
-    // Block NAT64 (64:ff9b::/96, 64:ff9b:1::/48), discard (100::/64), and 6to4 (2002::/16) which can tunnel private IPv4
-    if (/^64:ff9b:/i.test(host) || /^100:/i.test(host) || /^2002:/i.test(host)) return false;
+    // Block NAT64 (64:ff9b::/96, 64:ff9b:1::/48), discard (100::/64), 6to4 (2002::/16), documentation (2001:db8::/32)
+    if (/^64:ff9b:/i.test(host) || /^100:/i.test(host) || /^2002:/i.test(host) || /^2001:0?db8:/i.test(host)) return false;
     // Block IPv4-mapped IPv6 (`::ffff:127.0.0.1` or normalized `::ffff:7f00:1`) unless the mapped IPv4 is public
     if (host.startsWith('::ffff:')) {
       const tail = host.slice('::ffff:'.length);
-      const mappedV4 = /^(\d+)\.(\d+)\.\d+\.\d+$/.exec(tail);
+      const mappedV4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(tail);
       if (mappedV4) return !isPrivateIpv4(Number(mappedV4[1]), Number(mappedV4[2]));
       const hexPair = /^([0-9a-f]{1,4}):([0-9a-f]{1,4})$/.exec(tail);
       if (hexPair) {
@@ -182,7 +189,59 @@ export function isPublicHttpUrl(raw: string): boolean {
     if (host.startsWith('::') || /^0{1,4}:/.test(host)) return false;
     return /^[0-9a-f:]+$/.test(host);
   }
+  return false;
+}
+
+/** Rejects private/loopback hosts for `web_fetch` SSRF protection (strips trailing dots & blocks special-use IPv6 prefixes). */
+export function isPublicHttpUrl(raw: string): boolean {
+  let u: URL;
+  try { u = new URL(raw); } catch { return false; }
+  const proto = u.protocol.toLowerCase();
+  if (proto !== 'http:' && proto !== 'https:') return false;
+  if (u.username || u.password) return false;
+  // Strip brackets and trailing DNS root dots (`localhost.` / `host.local.`) so FQDN form never bypasses local checks
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  if (!host || host === 'localhost' || host.endsWith('.localhost') || /\.(local|lan|internal|home\.arpa)$/.test(host)) return false;
+  if (net.isIP(host) !== 0 || host.includes(':')) {
+    return isPublicIpAddress(host);
+  }
   return host.includes('.');
+}
+
+const defaultDnsLookup: DnsLookupFn = async (hostname) => {
+  const records = await dnsLookupNative(hostname, { all: true, verbatim: true });
+  return records.map((r) => ({ address: r.address, family: r.family }));
+};
+
+/** Resolves `rawUrl`'s hostname via DNS and verifies EVERY resolved IPv4/IPv6 address is publicly routable. */
+export async function resolveAndValidatePublicHost(
+  rawUrl: string,
+  dnsLookup: DnsLookupFn = defaultDnsLookup,
+): Promise<{ ok: true; host: string; pinnedIp: string; family: number } | { ok: false; error: string }> {
+  if (!isPublicHttpUrl(rawUrl)) {
+    return { ok: false, error: '仅允许读取公开的 http:// 或 https:// 网页地址（已拦截内网/本地地址）。' };
+  }
+  const u = new URL(rawUrl);
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const literalFamily = net.isIP(host);
+  if (literalFamily !== 0) {
+    return { ok: true, host, pinnedIp: host, family: literalFamily };
+  }
+  let records: Array<{ address: string; family: number }>;
+  try {
+    records = await dnsLookup(host);
+  } catch {
+    return { ok: false, error: '无法解析目标网页域名，请检查链接是否正确。' };
+  }
+  if (!Array.isArray(records) || records.length === 0) {
+    return { ok: false, error: '目标网页域名未返回有效 IP 地址。' };
+  }
+  for (const rec of records) {
+    if (!rec?.address || !isPublicIpAddress(rec.address)) {
+      return { ok: false, error: '目标域名解析至内网或保留地址，已拦截请求以保护本地网络安全。' };
+    }
+  }
+  return { ok: true, host, pinnedIp: records[0]!.address, family: records[0]!.family || (net.isIP(records[0]!.address) || 4) };
 }
 
 function stripModelsPrefix(model: string): string {
@@ -212,10 +271,29 @@ function validateExtraBodyJson(raw: string, strict: boolean): string {
 const MAX_FETCH_BYTES = 2 * 1024 * 1024;
 const MAX_REDIRECT_HOPS = 3;
 
-async function readLimitedText(res: Response, maxBytes = MAX_FETCH_BYTES): Promise<string> {
+interface HttpResponseLike {
+  readonly ok: boolean;
+  readonly status: number;
+  readonly headers: { get(name: string): string | null };
+  readonly body: {
+    getReader?: () => { read(): Promise<{ done: boolean; value?: Uint8Array }>; cancel(): Promise<unknown>; releaseLock(): void };
+    locked?: boolean;
+    cancel?: () => Promise<unknown>;
+  } | null;
+  text(): Promise<string>;
+}
+
+function cancelBodyBestEffort(res: HttpResponseLike | null | undefined): void {
+  if (!res?.body || res.body.locked) return;
+  void res.body.cancel?.().catch((err) => {
+    console.warn('[web-search] failed to cancel response body:', err instanceof Error ? err.message : String(err));
+  });
+}
+
+async function readLimitedText(res: HttpResponseLike, maxBytes = MAX_FETCH_BYTES): Promise<string> {
   const lenHeader = Number(res.headers?.get?.('content-length') ?? '');
   if (Number.isFinite(lenHeader) && lenHeader > maxBytes) {
-    void res.body?.cancel().catch(() => {});
+    cancelBodyBestEffort(res);
     throw new Error(`网页体积超过限制（>${Math.round(maxBytes / 1024 / 1024)} MB）`);
   }
   const body = res.body;
@@ -233,14 +311,16 @@ async function readLimitedText(res: Response, maxBytes = MAX_FETCH_BYTES): Promi
       if (!value) continue;
       if (total + value.byteLength > maxBytes) {
         chunks.push(value.subarray(0, Math.max(0, maxBytes - total)));
-        await reader.cancel().catch(() => {});
+        await reader.cancel().catch((err) => {
+          console.warn('[web-search] failed to cancel truncated stream:', err instanceof Error ? err.message : String(err));
+        });
         break;
       }
       chunks.push(value);
       total += value.byteLength;
     }
   } finally {
-    try { reader.releaseLock(); } catch { /* ignore */ }
+    reader.releaseLock();
   }
   return Buffer.concat(chunks.map((c) => Buffer.from(c.buffer, c.byteOffset, c.byteLength))).toString('utf8');
 }
@@ -262,7 +342,7 @@ function stripHtmlToText(html: string): string {
     .trim();
 }
 
-const WEB_SEARCH_TOOL_DECL: Omit<ToolDef, 'handler'> = {
+export const WEB_SEARCH_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   name: 'web_search',
   tags: ['read'],
   description: 'Search the live web for game walkthroughs, boss guides, recent news, documentation, or real-time facts. Returns a concise summary and verified source URLs.',
@@ -276,7 +356,7 @@ const WEB_SEARCH_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   },
 };
 
-const WEB_FETCH_TOOL_DECL: Omit<ToolDef, 'handler'> = {
+export const WEB_FETCH_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   name: 'web_fetch',
   tags: ['read'],
   description: 'Fetch and read the main text content of a specific public webpage URL (e.g. a wiki guide or link shared by the user).',
@@ -289,6 +369,11 @@ const WEB_FETCH_TOOL_DECL: Omit<ToolDef, 'handler'> = {
     required: ['url'],
   },
 };
+
+export const WEB_SEARCH_TOOL_DECLS: ReadonlyArray<Omit<ToolDef, 'handler'>> = [
+  WEB_SEARCH_TOOL_DECL,
+  WEB_FETCH_TOOL_DECL,
+];
 
 export interface WebSearchStatusView {
   config: WebSearchConfig;
@@ -313,18 +398,32 @@ export class WebSearchWorld implements World {
   private readonly cfgFile: string;
   private readonly envStore: CompanionEnvStore;
   private readonly writer = new FileWriteQueue();
+  private readonly readGeminiEndpoint: () => ProviderCredentialSnapshot | null;
+  private readonly readDeepSeekEndpoint: () => ProviderCredentialSnapshot | null;
+  private readonly reloadPrefix: () => Promise<void>;
+  private readonly lookupProxy: (origin: string) => Promise<string>;
   private config: WebSearchConfig;
   private readonly fetchImpl: typeof fetch;
+  private readonly customFetch: boolean;
+  private readonly dnsLookup: DnsLookupFn | null;
 
   constructor(
-    private readonly a: WebSearchWorldAssembly,
-    private readonly worldCtx?: Pick<WorldContext<WorldSection>, 'cfg' | 'persist' | 'restart'>,
+    assembly: WebSearchWorldAssembly = {},
+    private readonly worldCtx?: Pick<WorldContext<WorldSection>, 'cfg' | 'persist' | 'restart'>
+      & Partial<Pick<WorldContext<WorldSection>, 'botDir' | 'dataDir'>>,
   ) {
-    const dir = join(a.deployDir, 'plugins');
+    const deployDir = assembly.deployDir || worldCtx?.botDir || worldCtx?.dataDir || process.cwd();
+    const dir = join(deployDir, 'plugins');
     mkdirSync(dir, { recursive: true });
     this.cfgFile = join(dir, 'web-search.json');
-    this.envStore = a.envStore ?? new CompanionEnvStore(a.deployDir);
-    this.fetchImpl = a.fetchImpl ?? fetch;
+    this.envStore = assembly.envStore ?? new CompanionEnvStore(deployDir);
+    this.readGeminiEndpoint = assembly.readGeminiEndpoint ?? (() => null);
+    this.readDeepSeekEndpoint = assembly.readDeepSeekEndpoint ?? (() => null);
+    this.reloadPrefix = assembly.reloadPrefix ?? (async () => {});
+    this.lookupProxy = assembly.lookupProxy ?? (async () => '');
+    this.fetchImpl = assembly.fetchImpl ?? fetch;
+    this.customFetch = Boolean(assembly.fetchImpl);
+    this.dnsLookup = assembly.dnsLookup ?? (assembly.fetchImpl ? null : defaultDnsLookup);
     this.config = this.loadConfig();
   }
 
@@ -452,8 +551,8 @@ export class WebSearchWorld implements World {
   }
 
   getStatus(): WebSearchStatusView {
-    const primG = this.a.readGeminiEndpoint();
-    const primD = this.a.readDeepSeekEndpoint();
+    const primG = this.readGeminiEndpoint();
+    const primD = this.readDeepSeekEndpoint();
     return {
       config: { ...structuredClone(this.config), enabled: this.isEnabled() },
       primaryGeminiReady: Boolean(primG?.baseUrl && primG.model && primG.apiKey),
@@ -485,7 +584,7 @@ export class WebSearchWorld implements World {
         this.worldCtx.persist({ enabled: patch.enabled });
       }
     }
-    // Single source of truth for `enabled`: when managed by Cortico World config, do not persist a shadow copy in plugins/web-search.json
+    // Single source of truth for `enabled`: when managed by Cortico World config, do not persist a shadow copy
     const diskPayload = this.worldCtx
       ? (({ enabled: _omit, ...rest }) => rest)(next)
       : next;
@@ -498,7 +597,7 @@ export class WebSearchWorld implements World {
 
   private resolveGeminiCreds(cfg = this.config, draftSecrets?: WebSearchConfigPatch['secrets']): ProviderCredentialSnapshot | null {
     if (cfg.gemini.usePrimaryEndpoint) {
-      const p = this.a.readGeminiEndpoint();
+      const p = this.readGeminiEndpoint();
       if (p?.baseUrl && p.model && p.apiKey) return p;
     }
     const baseUrl = cfg.gemini.baseUrl;
@@ -510,7 +609,7 @@ export class WebSearchWorld implements World {
 
   private resolveDeepSeekCreds(cfg = this.config, draftSecrets?: WebSearchConfigPatch['secrets']): ProviderCredentialSnapshot | null {
     if (cfg.deepseek.usePrimaryEndpoint) {
-      const p = this.a.readDeepSeekEndpoint();
+      const p = this.readDeepSeekEndpoint();
       if (p?.baseUrl && p.model && p.apiKey) return p;
     }
     const baseUrl = cfg.deepseek.baseUrl;
@@ -552,7 +651,7 @@ export class WebSearchWorld implements World {
     }
   }
 
-  /** Isolated pure Gemini request with `tools: [{ googleSearch: {} }]` (zero custom function mixing!). */
+  /** Isolated pure Gemini request with `tools: [{ googleSearch: {} }]` (zero custom function mixing). */
   private async searchGeminiGoogle(
     query: string,
     limit: number,
@@ -562,7 +661,7 @@ export class WebSearchWorld implements World {
   ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
     const creds = this.resolveGeminiCreds(cfg, draftSecrets);
     if (!creds) {
-      return { ok: false, text: '未检测到可用的 Gemini 端点或密钥：请在主页连接 Gemini，或在联网搜索插件中填写独立 Gemini 接口与 API Key。', sources: [] };
+      return { ok: false, text: '未检测到可用的 Gemini 端点或密钥：请在主页连接 Gemini，或在联网搜索扩展中填写独立 Gemini 接口与 API Key。', sources: [] };
     }
     const modelId = stripModelsPrefix(creds.model);
     const url = `${creds.baseUrl.replace(/\/+$/, '')}/models/${encodeURIComponent(modelId)}:generateContent`;
@@ -582,10 +681,12 @@ export class WebSearchWorld implements World {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': creds.apiKey },
       body: JSON.stringify(body),
+      redirect: 'error',
       signal,
     });
     if (!res.ok) {
       const detail = (await res.text().catch(() => '')).slice(0, 260);
+      cancelBodyBestEffort(res);
       return { ok: false, text: `Gemini Google 搜索接口返回 HTTP ${res.status}${detail ? `：${detail}` : ''}`, sources: [] };
     }
     const data = await res.json() as {
@@ -632,7 +733,7 @@ export class WebSearchWorld implements World {
   ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
     const creds = this.resolveDeepSeekCreds(cfg, draftSecrets);
     if (!creds) {
-      return { ok: false, text: '未检测到可用的 DeepSeek 联网端点：请在插件设置中填写支持联网的接口地址、模型名与 API Key。', sources: [] };
+      return { ok: false, text: '未检测到可用的 DeepSeek 联网端点：请在扩展设置中填写支持联网的接口地址、模型名与 API Key。', sources: [] };
     }
     const mode = cfg.deepseek.searchMode;
     const modelName = mode === 'online_suffix' && !creds.model.endsWith(':online')
@@ -659,30 +760,21 @@ export class WebSearchWorld implements World {
             body[k] = v;
           }
         }
-      } catch { /* ignore malformed extra JSON */ }
-    }
-
-    const sendReq = async (payload: Record<string, unknown>) => this.fetchImpl(endpoint, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${creds.apiKey}` },
-      body: JSON.stringify(payload),
-      signal,
-    });
-
-    let res = await sendReq(body);
-    if (res.status === 400) {
-      const errText = await res.text().catch(() => '');
-      if (/max_completion_tokens/i.test(errText)) {
-        const retry = { ...body };
-        delete retry.max_completion_tokens;
-        retry.max_tokens = 1024;
-        res = await sendReq(retry);
-      } else {
-        return { ok: false, text: `DeepSeek 搜索接口返回 HTTP 400：${errText.slice(0, 240)}`, sources: [] };
+      } catch (err) {
+        console.warn('[web-search] ignored invalid extraBodyJson:', err instanceof Error ? err.message : String(err));
       }
     }
+
+    const res = await this.fetchImpl(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${creds.apiKey}` },
+      body: JSON.stringify(body),
+      redirect: 'error',
+      signal,
+    });
     if (!res.ok) {
       const detail = (await res.text().catch(() => '')).slice(0, 240);
+      cancelBodyBestEffort(res);
       return { ok: false, text: `DeepSeek 搜索接口返回 HTTP ${res.status}${detail ? `：${detail}` : ''}`, sources: [] };
     }
     const data = await res.json() as {
@@ -715,16 +807,20 @@ export class WebSearchWorld implements World {
     draftSecrets?: WebSearchConfigPatch['secrets'],
   ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
     const apiKey = this.getSecret('tavily', draftSecrets);
-    if (!apiKey) return { ok: false, text: '请先在联网搜索插件中配置 Tavily API Key。', sources: [] };
+    if (!apiKey) return { ok: false, text: '请先在联网搜索扩展中配置 Tavily API Key。', sources: [] };
     const base = cfg.tavily.baseUrl.replace(/\/+$/, '');
     const endpoint = base.endsWith('/search') ? base : `${base}/search`;
     const res = await this.fetchImpl(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ api_key: apiKey, query, max_results: limit, include_answer: true }),
+      redirect: 'error',
       signal,
     });
-    if (!res.ok) return { ok: false, text: `Tavily 搜索返回 HTTP ${res.status}`, sources: [] };
+    if (!res.ok) {
+      cancelBodyBestEffort(res);
+      return { ok: false, text: `Tavily 搜索返回 HTTP ${res.status}`, sources: [] };
+    }
     const data = await res.json() as { answer?: string; results?: Array<{ title?: string; url?: string; content?: string }> };
     const results = (data.results ?? []).slice(0, limit);
     const sources = results.filter((r) => r.url).map((r) => ({ title: r.title || r.url!, url: r.url! }));
@@ -744,14 +840,18 @@ export class WebSearchWorld implements World {
     draftSecrets?: WebSearchConfigPatch['secrets'],
   ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
     const apiKey = this.getSecret('bocha', draftSecrets);
-    if (!apiKey) return { ok: false, text: '请先在联网搜索插件中配置博查（Bocha）API Key。', sources: [] };
+    if (!apiKey) return { ok: false, text: '请先在联网搜索扩展中配置博查（Bocha）API Key。', sources: [] };
     const res = await this.fetchImpl(cfg.bocha.baseUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
       body: JSON.stringify({ query, count: limit, summary: true }),
+      redirect: 'error',
       signal,
     });
-    if (!res.ok) return { ok: false, text: `博查搜索返回 HTTP ${res.status}`, sources: [] };
+    if (!res.ok) {
+      cancelBodyBestEffort(res);
+      return { ok: false, text: `博查搜索返回 HTTP ${res.status}`, sources: [] };
+    }
     const data = await res.json() as {
       data?: { webPages?: { value?: Array<{ name?: string; url?: string; snippet?: string; summary?: string }> } };
     };
@@ -768,11 +868,14 @@ export class WebSearchWorld implements World {
     cfg: WebSearchConfig,
   ): Promise<{ ok: boolean; text: string; sources: Array<{ title: string; url: string }> }> {
     const base = cfg.searxng.baseUrl.replace(/\/+$/, '');
-    if (!base) return { ok: false, text: '请先在联网搜索插件中配置 SearXNG 实例地址。', sources: [] };
+    if (!base) return { ok: false, text: '请先在联网搜索扩展中配置 SearXNG 实例地址。', sources: [] };
     const searchBase = base.endsWith('/search') ? base : `${base}/search`;
     const url = `${searchBase}?format=json&q=${encodeURIComponent(query)}`;
-    const res = await this.fetchImpl(url, { signal });
-    if (!res.ok) return { ok: false, text: `SearXNG 返回 HTTP ${res.status}`, sources: [] };
+    const res = await this.fetchImpl(url, { redirect: 'error', signal });
+    if (!res.ok) {
+      cancelBodyBestEffort(res);
+      return { ok: false, text: `SearXNG 返回 HTTP ${res.status}`, sources: [] };
+    }
     const data = await res.json() as { results?: Array<{ title?: string; url?: string; content?: string }> };
     const items = (data.results ?? []).slice(0, limit);
     const sources = items.filter((r) => r.url).map((r) => ({ title: r.title || r.url!, url: r.url! }));
@@ -780,11 +883,17 @@ export class WebSearchWorld implements World {
     return { ok: true, text: truncateToTokens(lines.join('\n\n') || '未找到相关结果。', 900), sources };
   }
 
-  /** Fetches a public webpage (via Gemini native `urlContext` when available, else clean local HTTP fetch). */
+  /** Fetches a public webpage (via Gemini native `urlContext` when available, else direct HTTP GET with DNS SSRF/rebinding protection). */
   async fetchPage(url: string, focus?: string, signal?: AbortSignal): Promise<{ ok: boolean; text: string }> {
     const cleanUrl = url.trim();
     if (!isPublicHttpUrl(cleanUrl)) {
       return { ok: false, text: '仅允许读取公开的 http:// 或 https:// 网页地址（已拦截内网/本地地址）。' };
+    }
+    let initialResolved: { host: string; pinnedIp: string; family: number } | null = null;
+    if (this.dnsLookup) {
+      const checked = await resolveAndValidatePublicHost(cleanUrl, this.dnsLookup);
+      if (!checked.ok) return { ok: false, text: checked.error };
+      initialResolved = checked;
     }
     const timeoutSig = AbortSignal.timeout(18_000);
     const sig = signal ? AbortSignal.any([signal, timeoutSig]) : timeoutSig;
@@ -811,6 +920,7 @@ export class WebSearchWorld implements World {
                 ...(thinking ? { thinkingConfig: thinking } : {}),
               },
             }),
+            redirect: 'error',
             signal: sig,
           });
           if (res.ok) {
@@ -821,24 +931,66 @@ export class WebSearchWorld implements World {
               .join('\n')
               .trim();
             if (text) return { ok: true, text: truncateToTokens(text, 900) };
+          } else {
+            cancelBodyBestEffort(res);
           }
-        } catch { /* fall back to direct HTTP fetch */ }
+        } catch (err) {
+          console.warn('[web-search] Gemini urlContext failed; falling back to direct HTTP fetch:', err instanceof Error ? err.message : String(err));
+        }
       }
     }
 
-    // 2. Fallback direct HTTP GET with strict per-hop SSRF redirect validation, content-type check, and 2 MB body cap
+    // 2. Fallback direct HTTP GET with per-hop DNS SSRF & rebinding validation, content-type check, and 2 MB body cap
+    let activePinnedAgent: UndiciAgent | null = null;
+    const closePinned = () => {
+      if (activePinnedAgent) {
+        const a = activePinnedAgent;
+        activePinnedAgent = null;
+        void a.close().catch((err) => {
+          console.warn('[web-search] failed to close pinned HTTP agent:', err instanceof Error ? err.message : String(err));
+        });
+      }
+    };
     try {
       let currentUrl = cleanUrl;
-      let res: Response | null = null;
+      let currentResolved = initialResolved;
+      let res: HttpResponseLike | null = null;
       for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
-        res = await this.fetchImpl(currentUrl, {
-          headers: { 'User-Agent': 'Coopanion/1.0 (+desktop-companion)' },
-          redirect: 'manual',
-          signal: sig,
-        });
+        closePinned();
+        if (!this.customFetch && currentResolved) {
+          const origin = new URL(currentUrl).origin;
+          const activeProxy = await this.lookupProxy(origin);
+          if (!activeProxy) {
+            const pinnedIp = currentResolved.pinnedIp;
+            const pinnedFamily = currentResolved.family;
+            activePinnedAgent = new UndiciAgent({
+              connect: {
+                lookup: (_hostname, opts, cb) => {
+                  if (opts && typeof opts === 'object' && opts.all) {
+                    cb(null, [{ address: pinnedIp, family: pinnedFamily }]);
+                  } else {
+                    cb(null, pinnedIp, pinnedFamily);
+                  }
+                },
+              },
+            });
+          }
+        }
+        res = activePinnedAgent
+          ? await undiciFetch(currentUrl, {
+            headers: { 'User-Agent': 'Coopanion/1.0 (+desktop-companion)' },
+            redirect: 'manual',
+            dispatcher: activePinnedAgent,
+            signal: sig,
+          })
+          : await this.fetchImpl(currentUrl, {
+            headers: { 'User-Agent': 'Coopanion/1.0 (+desktop-companion)' },
+            redirect: 'manual',
+            signal: sig,
+          });
         if (res.status >= 300 && res.status < 400) {
           const loc = res.headers?.get?.('location');
-          void res.body?.cancel().catch(() => {});
+          cancelBodyBestEffort(res);
           if (!loc) return { ok: false, text: `读取网页失败（HTTP ${res.status} 无重定向目标）` };
           if (hop === MAX_REDIRECT_HOPS) return { ok: false, text: '读取网页失败：重定向次数过多' };
           let nextUrl: string;
@@ -846,18 +998,27 @@ export class WebSearchWorld implements World {
           if (!isPublicHttpUrl(nextUrl)) {
             return { ok: false, text: '已拦截跳转至内网/本地地址的重定向请求。' };
           }
+          if (this.dnsLookup) {
+            const nextChecked = await resolveAndValidatePublicHost(nextUrl, this.dnsLookup);
+            if (!nextChecked.ok) {
+              return { ok: false, text: `已拦截跳转至内网/保留地址的重定向请求（${nextChecked.error}）。` };
+            }
+            currentResolved = nextChecked;
+          } else {
+            currentResolved = null;
+          }
           currentUrl = nextUrl;
           continue;
         }
         break;
       }
       if (!res || !res.ok) {
-        void res?.body?.cancel().catch(() => {});
+        cancelBodyBestEffort(res);
         return { ok: false, text: `读取网页失败（HTTP ${res?.status ?? '?'}）` };
       }
       const ct = (res.headers?.get?.('content-type') ?? '').toLowerCase();
       if (ct && !/(?:^text\/|application\/(?:json|xml|xhtml\+xml)|charset=)/.test(ct)) {
-        void res.body?.cancel().catch(() => {});
+        cancelBodyBestEffort(res);
         return { ok: false, text: `不支持的非文本网页内容类型（${ct.split(';')[0]}）` };
       }
       const raw = await readLimitedText(res, MAX_FETCH_BYTES);
@@ -866,6 +1027,8 @@ export class WebSearchWorld implements World {
       return { ok: true, text: truncateToTokens(plain, 900) };
     } catch (err) {
       return { ok: false, text: `读取网页失败：${err instanceof Error ? err.message : String(err)}` };
+    } finally {
+      closePinned();
     }
   }
 
@@ -897,27 +1060,34 @@ export class WebSearchWorld implements World {
     ];
   }
 
-  webUi(_language: Language = 'zh'): WorldWebUiDecl {
+  webUi(language: Language = 'zh'): WorldWebUiDecl {
+    const ui = WEB_SEARCH_UI_TEXT[language] ?? WEB_SEARCH_UI_TEXT.en;
     return {
-      label: '联网搜索',
+      label: ui.label,
       panels: [
-        { id: 'search', title: '联网搜索配置', getMethods: ['status'] },
+        { id: 'search', title: ui.title, getMethods: ['status'] },
       ],
       invoke: async (panel, method, args) => {
         if (panel !== 'search') throw new Error(`no panel ${panel}`);
         if (method === 'status') return this.getStatus();
         if (method === 'save') {
+          const prevConfig = structuredClone(this.config);
           const { toolsChanged, pendingWorldEnabled } = this.updateConfig(
             (args[0] ?? {}) as WebSearchConfigPatch,
             { deferWorldPersist: true },
           );
-          await Promise.all([this.writer.flushStrict(), this.envStore.flushStrict()]);
+          try {
+            await Promise.all([this.writer.flushStrict(), this.envStore.flushStrict()]);
+          } catch (err) {
+            this.config = prevConfig;
+            throw err;
+          }
           if (pendingWorldEnabled !== undefined && this.worldCtx) {
             this.worldCtx.persist({ enabled: pendingWorldEnabled });
           }
           if (toolsChanged) {
             if (this.worldCtx) await this.worldCtx.restart();
-            else await this.a.reloadPrefix();
+            else await this.reloadPrefix();
           }
           return this.getStatus();
         }
@@ -939,8 +1109,22 @@ export class WebSearchWorld implements World {
   }
 }
 
+const WEB_SEARCH_UI_TEXT: Readonly<Record<Language, { label: string; title: string }>> = {
+  zh: { label: '联网搜索', title: '联网搜索配置' },
+  'zh-Hant': { label: '聯網搜尋', title: '聯網搜尋設定' },
+  en: { label: 'Web Search', title: 'Web Search Settings' },
+  ja: { label: 'ウェブ検索', title: 'ウェブ検索設定' },
+  ko: { label: '웹 검색', title: '웹 검색 설정' },
+  fr: { label: 'Recherche Web', title: 'Paramètres de recherche Web' },
+  de: { label: 'Websuche', title: 'Websuche-Einstellungen' },
+  'es-419': { label: 'Búsqueda web', title: 'Configuración de búsqueda web' },
+  'pt-BR': { label: 'Pesquisa na Web', title: 'Configurações de pesquisa na Web' },
+  it: { label: 'Ricerca Web', title: 'Impostazioni ricerca Web' },
+  ru: { label: 'Поиск в сети', title: 'Настройки поиска в сети' },
+};
+
 const DESCRIBE: WorldDescribe = {
-  tools: describeTools([WEB_SEARCH_TOOL_DECL, WEB_FETCH_TOOL_DECL], {
+  tools: describeTools(WEB_SEARCH_TOOL_DECLS, {
     web_search: {
       zh: '联网检索实时攻略、资料与新闻（支持 Gemini 原生 Google 搜索、DeepSeek/中转联网、Tavily、博查与 SearXNG）。',
       en: 'Search the live web using Gemini Google Search, DeepSeek search, Tavily, Bocha, or SearXNG.',
@@ -953,11 +1137,11 @@ const DESCRIBE: WorldDescribe = {
   events: [],
 };
 
-export function webSearchWorldDefinition(assembly: WebSearchWorldAssembly): WorldDefinition<WorldSection> {
+export function webSearchWorldDefinition(assembly: WebSearchWorldAssembly = {}): WorldDefinition<WorldSection> {
   return {
     id: WEB_SEARCH_WORLD_ID,
-    label: '联网搜索',
-    defaults: () => ({ enabled: true }),
+    get label() { return (WEB_SEARCH_UI_TEXT[assembly.language?.() ?? 'zh'] ?? WEB_SEARCH_UI_TEXT.zh).label; },
+    defaults: () => ({ enabled: false }),
     create: (ctx) => new WebSearchWorld(assembly, ctx),
     describe: DESCRIBE,
   };

@@ -6,6 +6,7 @@ import { AuxiliaryModelClient, TierSettingsStore } from 'companion-runtime';
 import { ExpressionGuard } from 'companion-expression';
 import { MemoryEngine } from 'companion-memory';
 import {
+  AntiRepeatLedger,
   classifyScene,
   FocusSignalBus,
   isWithinQuietHours,
@@ -18,20 +19,28 @@ describe('companion-proactive gate chain', () => {
   const dirs: string[] = [];
   afterEach(() => { for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
 
-  function setup(draftProvider: () => Promise<string> | string, startNowMs = new Date(2026, 11, 17, 14, 0, 0).getTime()) {
+  function setup(
+    opts: {
+      startNowMs?: number;
+      deliver?: (p: { contextHint: string; kind: string; topicKey: string }) => Promise<boolean | 'queued'> | boolean | 'queued';
+      readActivitySummary?: () => string | null;
+    } = {},
+  ) {
+    const startNowMs = opts.startNowMs ?? new Date(2026, 11, 17, 14, 0, 0).getTime();
     const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-'));
     dirs.push(dir);
     let now = startNowMs;
+    let draftLlmCalls = 0;
     const tierStore = new TierSettingsStore(dir);
     tierStore.update({
       memory: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'm', apiKey: 'k' },
       recognition: { mode: 'custom', baseUrl: 'https://mock.test/v1', model: 'r', apiKey: 'k' },
     });
     const fakeFetch = (async () => {
-      const text = await draftProvider();
+      draftLlmCalls += 1;
       return new Response(JSON.stringify({
         model: 'r',
-        choices: [{ message: { content: text } }],
+        choices: [{ message: { content: 'unexpected' } }],
         usage: { prompt_tokens: 10, completion_tokens: 10 },
       }), { status: 200 });
     }) as typeof fetch;
@@ -39,7 +48,7 @@ describe('companion-proactive gate chain', () => {
     const client = new AuxiliaryModelClient({ store: tierStore, fetchImpl: fakeFetch });
     const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
     const expression = new ExpressionGuard(join(dir, 'expr'));
-    const delivered: Array<{ text: string; kind: string; topicKey: string }> = [];
+    const delivered: Array<{ contextHint: string; kind: string; topicKey: string }> = [];
     let activityReads = 0;
 
     const engine = new ProactiveEngine({
@@ -47,14 +56,22 @@ describe('companion-proactive gate chain', () => {
       memory,
       expression,
       client,
-      deliver: (p) => { delivered.push(p); return true; },
-      readActivitySummary: () => { activityReads += 1; return '正在看代码编辑器'; },
+      deliver: (p) => {
+        if (opts.deliver) return opts.deliver(p);
+        delivered.push(p);
+        return 'queued';
+      },
+      readActivitySummary: () => {
+        activityReads += 1;
+        return opts.readActivitySummary ? opts.readActivitySummary() : '正在看代码编辑器';
+      },
       now: () => now,
     });
 
     return {
       engine, memory, expression, delivered,
       getActivityReads: () => activityReads,
+      getDraftLlmCalls: () => draftLlmCalls,
       advanceMinutes: (m: number) => { now += m * 60_000; },
       setTime: (ms: number) => { now = ms; },
     };
@@ -68,61 +85,72 @@ describe('companion-proactive gate chain', () => {
     expect(isWithinQuietHours(14, 13, 15)).toBe(true);
   });
 
-  it('enforces directive hard gate before anti-repeat, blocks repeats, respects privacyMode, and backs off when ignored', async () => {
-    let nextDraft = '今天还在加班写代码吗？';
-    const ctx = setup(() => nextDraft);
+  it('hands objective cues directly to the main model (zero small-model drafting), enforces directive & anti-repeat gates, respects privacyMode, and backs off when ignored', async () => {
+    let activity = '正在加班赶方案';
+    const ctx = setup({ readActivitySummary: () => activity });
+    ctx.engine.updateConfig({ startupGreeting: false, naturalRhythm: false });
     ctx.expression.directives.addManual('不要再提加班', ['加班']);
 
     // Still in initial cooldown -> blocked
     expect((await ctx.engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
 
-    // Advance past 45 min cooldown -> draft hits directive hard gate (dropped silently, ledger stays empty)
+    // Advance past 45 min cooldown -> topic cue itself hits directive hard gate before waking main model
     ctx.advanceMinutes(50);
     const blocked = await ctx.engine.maybeTrigger();
     expect(blocked.ok).toBe(false);
     expect(blocked.reasonCode).toBe('blocked_directive');
     expect(blocked.directiveHitCount).toBe(1);
+    expect(ctx.getDraftLlmCalls()).toBe(0);
     expect(ctx.engine.ledger.getRecent()).toHaveLength(0);
     expect(ctx.delivered).toHaveLength(0);
 
-    // Backoff prevents immediate LLM spin right after directive rejection
+    // Backoff prevents immediate re-trigger right after directive rejection
     expect((await ctx.engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
 
-    // After backoff expires, safe draft delivers and increments unansweredStreak -> next cooldown doubles to 90 min
-    ctx.advanceMinutes(15);
-    nextDraft = '下午好呀，刚刚有没有顺手喝口水？';
+    // After 2h topic rejection backoff expires with clean activity, cue queues for the main model with ZERO small-model drafting calls
+    ctx.advanceMinutes(125);
+    activity = '正在看文档';
     const ok1 = await ctx.engine.maybeTrigger();
     expect(ok1.ok).toBe(true);
-    expect(ok1.reasonCode).toBe('delivered');
+    expect(ok1.reasonCode).toBe('queued');
+    expect(ctx.getDraftLlmCalls()).toBe(0);
     expect(ctx.delivered).toHaveLength(1);
+    // Outbound validation still blocks directive violations from the main model
+    expect(ctx.engine.validateOutboundSpeech('晚上还在加班吗？')).toEqual({ ok: false, reason: 'blocked_directive' });
+    // Safe main-model speech passes validation and commits cooldown + streak
+    const spoken = '下午好呀，刚刚有没有顺手喝口水？';
+    expect(ctx.engine.validateOutboundSpeech(spoken)).toEqual({ ok: true });
+    ctx.engine.confirmPendingDelivery(spoken);
     expect(ctx.engine.getStatus().effectiveCooldownMinutes).toBe(90);
 
     // 60 min later -> still in 90 min backed-off cooldown!
     ctx.advanceMinutes(60);
     expect((await ctx.engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
 
-    // Exact repeat blocked by Anti-Repeat even when forced
+    // Forced trigger queues, and exact repeat from main model is blocked by outbound Anti-Repeat
     const rep = await ctx.engine.maybeTrigger({ force: true });
-    expect(rep.reasonCode).toBe('blocked_anti_repeat');
+    expect(rep.ok).toBe(true);
+    expect(ctx.engine.validateOutboundSpeech(spoken)).toEqual({ ok: false, reason: 'blocked_anti_repeat' });
+    ctx.engine.abortPendingDelivery(0);
 
     // Privacy mode prevents reading desktop activity summary
     ctx.engine.updateConfig({ privacyMode: true });
     const readsBefore = ctx.getActivityReads();
-    nextDraft = '对了，今晚打算吃点什么呀？';
     await ctx.engine.maybeTrigger({ force: true });
     expect(ctx.getActivityReads()).toBe(readsBefore);
   });
 
-  it('preempts outreach atomically if user engages while draft is generating', async () => {
-    let releaseDraft!: (text: string) => void;
-    const ctx = setup(() => new Promise<string>((r) => { releaseDraft = r; }));
+  it('preempts outreach atomically if user engages while delivery is in flight', async () => {
+    let releaseDeliver!: (ok: boolean) => void;
+    const ctx = setup({
+      deliver: () => new Promise<boolean>((r) => { releaseDeliver = r; }),
+    });
     ctx.advanceMinutes(50);
 
     const pending = ctx.engine.maybeTrigger();
-    // Wait a tick for LLM call to start, then simulate user speaking
     await new Promise((r) => setTimeout(r, 15));
     ctx.engine.noteUserEngagement();
-    releaseDraft('下午好呀，在忙什么呢？');
+    releaseDeliver(true);
 
     const res = await pending;
     expect(res.ok).toBe(false);
@@ -242,7 +270,7 @@ describe('companion-proactive gate chain', () => {
       getSystemIdleMs: () => 15_000, // active user (< AFK threshold)
       now: () => now,
     });
-    engine.updateConfig({ startupGreeting: false, breakReminder: false, privacyMode: false, intervalMinutes: 45 });
+    engine.updateConfig({ startupGreeting: false, breakReminder: false, privacyMode: false, intervalMinutes: 45, naturalRhythm: false });
 
     // First gentle_checkin after 50m -> succeeds
     now += 50 * 60_000;
@@ -258,21 +286,21 @@ describe('companion-proactive gate chain', () => {
     expect(r2.topicKey).toBe('checkin:gentle');
     engine.noteUserEngagement();
 
-    // Now add a directive that blocks the next draft -> must trigger rejection backoff so next tick does NOT burn LLM
-    expression.directives.addManual('不要提熬夜', ['熬夜']);
+    // Now add a directive matching the activity cue -> must trigger rejection backoff with zero LLM calls
+    expression.directives.addManual('不要提网页', ['网页']);
     now += 130 * 60_000;
     const callsBefore = llmCalls;
     const r3 = await engine.maybeTrigger();
     expect(r3.ok).toBe(false);
     expect(r3.reasonCode).toBe('blocked_directive');
-    expect(llmCalls).toBe(callsBefore + 1);
+    expect(llmCalls).toBe(callsBefore);
 
     // 1 minute later: MUST back off (`cooldown_active`) with zero extra LLM calls!
     now += 60_000;
     const r4 = await engine.maybeTrigger();
     expect(r4.ok).toBe(false);
     expect(r4.reasonCode).toBe('cooldown_active');
-    expect(llmCalls).toBe(callsBefore + 1);
+    expect(llmCalls).toBe(callsBefore);
 
     await engine.flush();
     await memory.stop();
@@ -425,7 +453,7 @@ describe('companion-proactive gate chain', () => {
       isVoiceActive: () => false,
       now: () => now,
     });
-    engine.updateConfig({ startupGreeting: false, intervalMinutes: 45, afkMinutes: 3, gameCooldownMultiplier: 0.4, gameMinIntervalMinutes: 8 });
+    engine.updateConfig({ startupGreeting: false, intervalMinutes: 45, afkMinutes: 3, gameCooldownMultiplier: 0.4, gameMinIntervalMinutes: 8, naturalRhythm: false });
 
     // 5a. AFK (10 min idle) -> indefinitely deferred (`user_away`) even after 2 hours
     now += 120 * 60_000;
@@ -505,7 +533,7 @@ describe('companion-proactive gate chain', () => {
     });
     engine.updateConfig({
       startupGreeting: false, aiSceneClassifierEnabled: true, quietStartHour: 23, quietEndHour: 8,
-      intervalMinutes: 10, gameCooldownMultiplier: 0.4, gameMinIntervalMinutes: 4,
+      intervalMinutes: 10, gameCooldownMultiplier: 0.4, gameMinIntervalMinutes: 4, naturalRhythm: false,
     });
 
     // At 02:00 AM during quiet hours -> zero AI scene classifier calls!
@@ -522,6 +550,590 @@ describe('companion-proactive gate chain', () => {
     expect(res.ok).toBe(true);
     expect(res.topicKey).toBe('companion:game');
 
+    await engine.flush();
+    await memory.stop();
+    await expression.flush();
+    await tierStore.flush();
+  });
+
+  it('guards readError, ignores topicCooldownMs<=0 on clock skew, re-validates after AI classification, prevents double-commit, scrubs privacyMode, recognizes macOS/Linux apps, and emits factual signals', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-reg-'));
+    dirs.push(dir);
+    const { mkdirSync, statSync } = await import('node:fs');
+
+    // 1. P0-4: AntiRepeatLedger refuses overwrite on startup readError
+    const blockedDir = join(dir, 'blocked');
+    mkdirSync(join(blockedDir, 'proactive_history.json'), { recursive: true });
+    const blockedLedger = new AntiRepeatLedger(blockedDir);
+    expect(blockedLedger.isLoadBlocked()).toBe(true);
+    blockedLedger.recordDelivered({ text: 'hi', topicKey: 't1', deliveredAt: '2026-12-17T10:00:00Z' });
+    await blockedLedger.flush();
+    expect(statSync(join(blockedDir, 'proactive_history.json')).isDirectory()).toBe(true);
+
+    // 2. P2-7: topicCooldownMs <= 0 does NOT falsely trigger even under backward clock skew
+    const ledger = new AntiRepeatLedger(join(dir, 'ledger'));
+    const futureMs = Date.parse('2026-12-17T12:00:00Z');
+    const skewedPastMs = futureMs - 60_000;
+    ledger.recordDelivered({ text: 'earlier greeting', topicKey: 'topic:x', deliveredAt: new Date(futureMs).toISOString() });
+    expect(ledger.isTopicOnCooldown('topic:x', 0, skewedPastMs)).toBe(false);
+    expect(ledger.check('brand new draft', 'topic:x', skewedPastMs, 0).allowed).toBe(true);
+    expect(ledger.isTopicOnCooldown('topic:x', 60_000, futureMs + 10_000)).toBe(true);
+    await ledger.flush();
+
+    // 3. Cross-platform macOS/Linux app names & defensive privacyMode scrubbing
+    const baseIn: InputActivitySnapshot = {
+      idleMs: 500, keyboardMouseIdleMs: 500, gamepadIdleMs: null, gamepadActive: false,
+      intensity: 'medium', activeTicksInWindow: 10, windowSec: 30,
+    };
+    expect(classifyScene({
+      windowInfo: { title: 'App.swift', processName: 'Xcode', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      input: baseIn, afkDeferEnabled: true, afkMinutes: 3, privacyMode: false, rules: [], focusLock: null,
+    }).scene).toBe('deep_work');
+    expect(classifyScene({
+      windowInfo: { title: 'Movie.mkv', processName: 'mpv', processPath: null, fullscreen: false, fullscreenKind: 'none' },
+      input: baseIn, afkDeferEnabled: true, afkMinutes: 3, privacyMode: false, rules: [], focusLock: null,
+    }).scene).toBe('entertainment_game');
+    const privAssess = classifyScene({
+      windowInfo: { title: 'Secret Bank', processName: 'chrome.exe', processPath: '/secret/path', fullscreen: false, fullscreenKind: 'none' },
+      input: baseIn, afkDeferEnabled: true, afkMinutes: 3, privacyMode: true, rules: [], focusLock: null,
+    });
+    expect(privAssess.title).toBeNull();
+    expect(privAssess.processName).toBeNull();
+
+    // 4. P1-8: Re-validates preemption & fresh window after async AI scene classification; plus clampInt/Float & double-commit guard & factual hints
+    let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
+    let releaseAi!: () => void;
+    let curWin: ForegroundWindowInfo = { title: 'Mystery', processName: 'mystery.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    const tierStore = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const client = new AuxiliaryModelClient({
+      store: tierStore,
+      fetchImpl: (async (_url: unknown, init?: { body?: string }) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: string }> };
+        const sys = body.messages?.[0]?.content ?? '';
+        if (sys.includes('桌面场景分类器')) {
+          await new Promise<void>((r) => { releaseAi = r; });
+          return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify({ scene: 'casual' }) } }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ choices: [{ message: { content: '刚忙完一段吧，稍微喘口气呀。' } }] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+    let engineRef!: ProactiveEngine;
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory,
+      expression,
+      client,
+      deliver: (p) => {
+        // Simulate a host that synchronously confirms delivery AND returns true
+        engineRef.confirmPendingDelivery(p.contextHint);
+        return true;
+      },
+      readForegroundWindow: () => curWin,
+      readInputActivity: () => baseIn,
+      now: () => now,
+    });
+    engineRef = engine;
+    engine.updateConfig({ startupGreeting: false, aiSceneClassifierEnabled: true, intervalMinutes: 30, quietStartHour: 0, quietEndHour: 0, naturalRhythm: false });
+
+    // P2-1: clampInt/Float reject null/empty/boolean
+    const cfgBefore = engine.getConfig();
+    const badPatch: Record<string, unknown> = {
+      intervalMinutes: null,
+      breakMinutes: '',
+      gameCooldownMultiplier: false,
+    };
+    engine.updateConfig(badPatch);
+    expect(engine.getConfig().intervalMinutes).toBe(cfgBefore.intervalMinutes);
+    expect(engine.getConfig().breakMinutes).toBe(cfgBefore.breakMinutes);
+    expect(engine.getConfig().gameCooldownMultiplier).toBe(cfgBefore.gameCooldownMultiplier);
+
+    // Trigger AI classification, then switch foreground to VS Code while AI classification is in flight -> MUST block as deep_work_quiet!
+    now += 40 * 60_000;
+    const pendingTrigger = engine.maybeTrigger();
+    await new Promise((r) => setTimeout(r, 15));
+    curWin = { title: 'main.ts', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    releaseAi();
+    const afterSwitch = await pendingTrigger;
+    expect(afterSwitch.ok).toBe(false);
+    expect(afterSwitch.reasonCode).toBe('deep_work_quiet');
+
+    // Honest epistemology: game_companion contextHint reports verifiable signals without speculative "激战" narrative
+    const gameCand = engine.selectCandidate(now, true, {
+      scene: 'entertainment_game',
+      source: 'hardware_signal',
+      reason: 'gamepad',
+      processName: 'eldenring.exe',
+      title: 'ELDEN RING',
+      fullscreen: true,
+      gamepadActive: true,
+      intensity: 'intense',
+      idleMs: 100,
+    });
+    expect(gameCand?.kind).toBe('game_companion');
+    expect(gameCand?.contextHint).toContain('ELDEN RING');
+    expect(gameCand?.contextHint).toContain('高频输入');
+    expect(gameCand?.contextHint).not.toContain('激战');
+
+    // Synchronous confirmPendingDelivery inside deliver() MUST NOT double-commit ledger or streak
+    curWin = { title: 'Notes', processName: 'notepad.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    const delivered = await engine.maybeTrigger({ force: true });
+    expect(delivered.ok).toBe(true);
+    expect(engine.ledger.getRecent()).toHaveLength(1);
+    expect(engine.getStatus().unansweredStreak).toBe(1);
+
+    engine.dispose();
+    await engine.flush();
+    await memory.stop();
+    await expression.flush();
+    await tierStore.flush();
+  });
+
+  it('applies per-cycle cooldown jitter and state-recovery buffer when naturalRhythm is enabled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-rhythm-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 14, 0, 0).getTime();
+    const rngSeq = [0, 1, 0.5, 0.5]; // 0 -> 0.75x (34m), 1 -> 1.30x (59m), 0.5 -> 90s recovery buffer
+    let rngIdx = 0;
+    const rng = () => rngSeq[Math.min(rngIdx++, rngSeq.length - 1)]!;
+
+    const tierStore = new TierSettingsStore(dir);
+    const client = new AuxiliaryModelClient({ store: tierStore });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+    const bus = new FocusSignalBus();
+
+    let curWin: ForegroundWindowInfo = {
+      title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none',
+    };
+    let curIn: InputActivitySnapshot = {
+      idleMs: 10_000, keyboardMouseIdleMs: 10_000, gamepadIdleMs: null, gamepadActive: false,
+      intensity: 'low', activeTicksInWindow: 3, windowSec: 30,
+    };
+
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory, expression, client, focusBus: bus,
+      deliver: () => true,
+      readActivitySummary: () => '正在浏览网页',
+      readForegroundWindow: () => curWin,
+      readInputActivity: () => curIn,
+      now: () => now,
+      random: rng,
+    });
+
+    // Enabled by default
+    expect(engine.getConfig().naturalRhythm).toBe(true);
+    engine.updateConfig({ startupGreeting: false, breakReminder: false, intervalMinutes: 45, quietStartHour: 0, quietEndHour: 0 });
+
+    // Cycle 1: rng=0 -> 0.75x * 45 = 34 min
+    expect(engine.getStatus().effectiveCooldownMinutes).toBe(34);
+    now += 33 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+    now += 2 * 60_000; // 35m >= 34m
+    expect((await engine.maybeTrigger()).ok).toBe(true);
+
+    // After delivery, rng=1 -> 1.30x * (45 * 2 streak) = 117 min
+    expect(engine.getStatus().effectiveCooldownMinutes).toBe(117);
+    // User engagement resets streak to 0 and re-rolls rng=0.5 -> 1.025x * 45 = 46 min
+    engine.noteUserEngagement();
+    expect(engine.getStatus().effectiveCooldownMinutes).toBe(46);
+
+    // Enter deep_work while both cooldown and 2h gentle_checkin topic cooldown expire
+    curWin = { title: 'app.ts', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    now += 130 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('deep_work_quiet');
+
+    // Return to casual -> recovery buffer (rng=0.5 -> 90s) prevents instant popup
+    curWin = { title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+    now += 60_000; // 60s < 90s
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+    now += 35_000; // 95s >= 90s -> fires naturally!
+    expect((await engine.maybeTrigger()).ok).toBe(true);
+
+    // FocusSignalBus break_started clears recovery hold immediately
+    engine.noteUserEngagement();
+    curWin = { title: 'app.ts', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    now += 130 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('deep_work_quiet');
+    bus.notifyBreakStarted('pomodoro');
+    curWin = { title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    expect((await engine.maybeTrigger()).ok).toBe(true);
+
+    // workQuietEnabled: false while remaining in a deep_work app MUST NOT starve outreach across ticks
+    engine.noteUserEngagement();
+    engine.updateConfig({ workQuietEnabled: false });
+    curWin = { title: 'app.ts', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    now += 10 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+    now += 130 * 60_000;
+    expect((await engine.maybeTrigger()).ok).toBe(true);
+    engine.updateConfig({ workQuietEnabled: true });
+
+    // Turning naturalRhythm off reverts strictly to deterministic base interval
+    engine.noteUserEngagement();
+    engine.updateConfig({ naturalRhythm: false });
+    expect(engine.getStatus().effectiveCooldownMinutes).toBe(45);
+
+    // Startup greeting also honors recovery buffer after returning from away
+    const dir2 = mkdtempSync(join(tmpdir(), 'companion-proactive-rhythm-greet-'));
+    dirs.push(dir2);
+    let now2 = new Date(2026, 11, 17, 14, 0, 0).getTime();
+    let idleMs2 = 10 * 60_000; // starts away
+    const ts2 = new TierSettingsStore(dir2);
+    const cl2 = new AuxiliaryModelClient({ store: ts2 });
+    const mem2 = new MemoryEngine({ engineDir: join(dir2, 'mem'), client: cl2 });
+    const exp2 = new ExpressionGuard(join(dir2, 'expr'));
+    const eng2 = new ProactiveEngine({
+      dir: join(dir2, 'proactive'),
+      memory: mem2, expression: exp2, client: cl2,
+      deliver: () => true,
+      readForegroundWindow: () => ({ title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
+      readInputActivity: () => ({
+        idleMs: idleMs2, keyboardMouseIdleMs: idleMs2, gamepadIdleMs: null, gamepadActive: false,
+        intensity: idleMs2 < 5_000 ? 'medium' : 'idle', activeTicksInWindow: 1, windowSec: 30,
+      }),
+      now: () => now2,
+      random: () => 0.5, // 90s recovery buffer
+    });
+    now2 += 30_000;
+    expect((await eng2.maybeTrigger()).reasonCode).toBe('user_away');
+    idleMs2 = 1_000;
+    expect((await eng2.maybeTrigger()).reasonCode).toBe('cooldown_active');
+    now2 += 95_000;
+    const greetRes = await eng2.maybeTrigger();
+    expect(greetRes.ok).toBe(true);
+    expect(greetRes.topicKey).toMatch(/^greeting:/);
+    eng2.dispose();
+    await eng2.flush();
+    await mem2.stop();
+    await exp2.flush();
+    await ts2.flush();
+
+    engine.dispose();
+    await engine.flush();
+    await memory.stop();
+    await expression.flush();
+    await tierStore.flush();
+  });
+
+  it('keeps cooldown ticking during away, decouples recoveryBufferEnabled from naturalRhythm, and honors custom rhythm & buffer ranges', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-custom-rhythm-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 14, 0, 0).getTime();
+    let idleMs = 1_000;
+    const tierStore = new TierSettingsStore(dir);
+    const client = new AuxiliaryModelClient({ store: tierStore });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+
+    const makeEng = (randVal: number) => new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory, expression, client,
+      deliver: () => true,
+      readActivitySummary: () => '正在浏览网页',
+      readForegroundWindow: () => ({ title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
+      readInputActivity: () => ({
+        idleMs, keyboardMouseIdleMs: idleMs, gamepadIdleMs: null, gamepadActive: false,
+        intensity: idleMs < 5_000 ? 'medium' : 'idle', activeTicksInWindow: 1, windowSec: 30,
+      }),
+      now: () => now,
+      random: () => randVal,
+    });
+
+    const engine = makeEng(0.5);
+    // 1. Custom natural rhythm multiplier range + min <= max clamping invariants
+    const c1 = engine.updateConfig({
+      startupGreeting: false,
+      breakReminder: false,
+      quietStartHour: 0,
+      quietEndHour: 0,
+      intervalMinutes: 40,
+      naturalRhythm: true,
+      naturalRhythmMinMultiplier: 1.5, // > old max 1.3 -> raises max to 1.5
+    });
+    expect(c1.naturalRhythmMinMultiplier).toBe(1.5);
+    expect(c1.naturalRhythmMaxMultiplier).toBe(1.5);
+    expect(engine.getStatus().effectiveCooldownMinutes).toBe(60); // 40 * 1.5
+
+    const c2 = engine.updateConfig({ naturalRhythmMinMultiplier: 1.0, naturalRhythmMaxMultiplier: 2.0 });
+    expect(c2.naturalRhythmMinMultiplier).toBe(1.0);
+    expect(c2.naturalRhythmMaxMultiplier).toBe(2.0);
+    // rng=0.5 -> 1.5x * 40 = 60 min
+    expect(engine.getStatus().effectiveCooldownMinutes).toBe(60);
+
+    // Partial max < old min pulls min down; full inverted patch swaps; invalid values fall back cleanly
+    const c2b = engine.updateConfig({ naturalRhythmMaxMultiplier: 0.6 });
+    expect(c2b.naturalRhythmMinMultiplier).toBe(0.6);
+    expect(c2b.naturalRhythmMaxMultiplier).toBe(0.6);
+    const c2c = engine.updateConfig({ naturalRhythmMinMultiplier: 2.2, naturalRhythmMaxMultiplier: 0.8 });
+    expect(c2c.naturalRhythmMinMultiplier).toBe(0.8);
+    expect(c2c.naturalRhythmMaxMultiplier).toBe(2.2);
+    const c2d = engine.updateConfig({
+      naturalRhythmMinMultiplier: Number.NaN,
+      naturalRhythmMaxMultiplier: 99,
+      recoveryBufferMinSeconds: -10,
+      recoveryBufferMaxSeconds: 9999,
+    });
+    expect(c2d.naturalRhythmMinMultiplier).toBe(0.8);
+    expect(c2d.naturalRhythmMaxMultiplier).toBe(2.5);
+    expect(c2d.recoveryBufferMinSeconds).toBe(0);
+    expect(c2d.recoveryBufferMaxSeconds).toBe(600);
+
+    // JSON array/object payloads must NOT coerce via Number([]) === 0
+    const badJsonPatch = JSON.parse('{"naturalRhythmMinMultiplier":[],"naturalRhythmMaxMultiplier":[],"recoveryBufferMaxSeconds":[]}');
+    const c2e = engine.updateConfig(badJsonPatch);
+    expect(c2e.naturalRhythmMinMultiplier).toBe(0.8);
+    expect(c2e.naturalRhythmMaxMultiplier).toBe(2.5);
+    expect(c2e.recoveryBufferMinSeconds).toBe(0);
+    expect(c2e.recoveryBufferMaxSeconds).toBe(600);
+
+    // 2. Cooldown timer keeps running during away; with recoveryBufferEnabled=false, returning fires immediately!
+    engine.updateConfig({ naturalRhythm: false, recoveryBufferEnabled: false, intervalMinutes: 40 });
+    expect(engine.getStatus().effectiveCooldownMinutes).toBe(40);
+    idleMs = 10 * 60_000; // user goes away (e.g. shower)
+    now += 50 * 60_000; // 50 min > 40 min cooldown elapses while away
+    expect((await engine.maybeTrigger()).reasonCode).toBe('user_away');
+    idleMs = 1_000; // user returns -> timer already elapsed, fires immediately with no buffer!
+    expect((await engine.maybeTrigger()).ok).toBe(true);
+
+    // 3. Recovery buffer works independently when naturalRhythm=false with custom [min, max] seconds
+    engine.noteUserEngagement();
+    const c3 = engine.updateConfig({
+      naturalRhythm: false,
+      recoveryBufferEnabled: true,
+      recoveryBufferMinSeconds: 10,
+      recoveryBufferMaxSeconds: 20,
+    });
+    expect(c3.recoveryBufferMinSeconds).toBe(10);
+    expect(c3.recoveryBufferMaxSeconds).toBe(20);
+    idleMs = 10 * 60_000;
+    now += 130 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('user_away');
+    idleMs = 1_000;
+    // rng=0.5 in [10, 20] -> 15s hold
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+    now += 10_000; // 10s < 15s
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+    now += 6_000; // 16s >= 15s -> fires!
+    expect((await engine.maybeTrigger()).ok).toBe(true);
+
+    // 3b. Zero-second [0, 0] buffer fires immediately; mid-hold max decrease clamps hold; disabling clears hold
+    engine.noteUserEngagement();
+    const cZero = engine.updateConfig({ recoveryBufferMinSeconds: 0, recoveryBufferMaxSeconds: 0 });
+    expect(cZero.recoveryBufferMinSeconds).toBe(0);
+    expect(cZero.recoveryBufferMaxSeconds).toBe(0);
+    idleMs = 10 * 60_000;
+    now += 130 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('user_away');
+    idleMs = 1_000;
+    expect((await engine.maybeTrigger()).ok).toBe(true);
+
+    engine.noteUserEngagement();
+    engine.updateConfig({ recoveryBufferEnabled: true, recoveryBufferMinSeconds: 100, recoveryBufferMaxSeconds: 200 });
+    idleMs = 10 * 60_000;
+    now += 130 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('user_away');
+    idleMs = 1_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active'); // 150s hold armed
+    // Decreasing max to 20s mid-hold clamps active hold down to 20s (also lowers min to 20s)
+    const cClamped = engine.updateConfig({ recoveryBufferMaxSeconds: 20 });
+    expect(cClamped.recoveryBufferMinSeconds).toBe(20);
+    expect(cClamped.recoveryBufferMaxSeconds).toBe(20);
+    now += 21_000;
+    expect((await engine.maybeTrigger()).ok).toBe(true);
+
+    engine.noteUserEngagement();
+    engine.updateConfig({ recoveryBufferEnabled: true, recoveryBufferMinSeconds: 120, recoveryBufferMaxSeconds: 120 });
+    idleMs = 10 * 60_000;
+    now += 130 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('user_away');
+    idleMs = 1_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active'); // 120s hold armed
+    engine.updateConfig({ recoveryBufferEnabled: false }); // disabling mid-hold clears immediately
+    expect((await engine.maybeTrigger()).ok).toBe(true);
+
+    // 4. Persisted custom naturalRhythm range takes effect immediately on fresh restart (Cycle 1)
+    engine.updateConfig({
+      naturalRhythm: true,
+      naturalRhythmMinMultiplier: 0.5,
+      naturalRhythmMaxMultiplier: 0.5,
+      intervalMinutes: 40,
+    });
+    await engine.flush();
+    engine.dispose();
+
+    const rebooted = makeEng(0.5);
+    expect(rebooted.getConfig().naturalRhythmMinMultiplier).toBe(0.5);
+    expect(rebooted.getStatus().effectiveCooldownMinutes).toBe(20); // 40 * 0.5 immediately on startup
+    rebooted.dispose();
+    await rebooted.flush();
+    await memory.stop();
+    await expression.flush();
+    await tierStore.flush();
+  });
+
+  it('exposes accurate read-only countdown snapshot across all admission gates and timers', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-proactive-countdown-'));
+    dirs.push(dir);
+    let now = new Date(2026, 11, 17, 14, 0, 0).getTime();
+    let idleMs = 1_000;
+    let deliverable = true;
+    let busy = false;
+    let voiceActive = false;
+    let deliverMode: boolean | 'queued' = true;
+    let curWin: ForegroundWindowInfo = {
+      title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none',
+    };
+
+    const tierStore = new TierSettingsStore(dir);
+    const client = new AuxiliaryModelClient({ store: tierStore });
+    const memory = new MemoryEngine({ engineDir: join(dir, 'mem'), client });
+    const expression = new ExpressionGuard(join(dir, 'expr'));
+    const bus = new FocusSignalBus();
+
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      memory, expression, client, focusBus: bus,
+      deliver: () => deliverMode,
+      canDeliver: () => deliverable,
+      isUserBusy: () => busy,
+      isVoiceActive: () => voiceActive,
+      readActivitySummary: () => '正在浏览网页',
+      readForegroundWindow: () => curWin,
+      readInputActivity: () => ({
+        idleMs, keyboardMouseIdleMs: idleMs, gamepadIdleMs: null, gamepadActive: false,
+        intensity: idleMs < 5_000 ? 'medium' : 'idle', activeTicksInWindow: 1, windowSec: 30,
+      }),
+      now: () => now,
+      random: () => 0.5, // 90s recovery buffer in [30, 150]
+    });
+
+    engine.updateConfig({ naturalRhythm: false, intervalMinutes: 30, quietStartHour: 23, quietEndHour: 8 });
+
+    // 1. Startup greeting warmup (first 15s after launch) & backoff precedence over warmup
+    now += 5_000;
+    let cd = engine.getStatus().countdown;
+    expect(cd.kind).toBe('startup_warmup');
+    expect(cd.remainingMs).toBe(10_000);
+    expect(cd.computedAtMs).toBe(now);
+
+    now += 15_000; // 20s since launch -> ready for startup greeting; repeated getStatus() has zero side effects
+    expect(engine.getStatus().countdown.kind).toBe('ready');
+    expect(engine.getStatus().countdown.remainingMs).toBe(0);
+
+    // Failed startup greeting sets 5m backoff which takes precedence over 0ms warmup
+    deliverMode = false;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('delivery_failed');
+    cd = engine.getStatus().countdown;
+    expect(cd.kind).toBe('backoff');
+    expect(cd.remainingMs).toBe(5 * 60_000);
+    expect(cd.cooldownRemainingMs).toBeGreaterThan(0); // main cooldown still > 0, yet startup backoff leads to ready
+    now += 5 * 60_000;
+    expect(engine.getStatus().countdown.kind).toBe('ready');
+
+    // 2. Queued pending delivery -> in_flight; expired (>5m) orphaned pending delivery reports read-only 10m backoff without mutating state
+    deliverMode = 'queued';
+    expect((await engine.maybeTrigger()).reasonCode).toBe('queued');
+    expect(engine.getStatus().countdown.kind).toBe('in_flight');
+    now += 6 * 60_000; // exceeds 5m TTL
+    cd = engine.getStatus().countdown;
+    expect(cd.kind).toBe('backoff');
+    expect(cd.backoffRemainingMs).toBe(10 * 60_000);
+    // Repeated getStatus() did NOT mutate pendingDelivery; maybeTrigger still sees expiry and returns cooldown_active
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active');
+    now += 10 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('queued');
+    engine.confirmPendingDelivery('下午好呀');
+
+    // 3. Normal cooldown after delivery (streak=1 -> 60m)
+    cd = engine.getStatus().countdown;
+    expect(cd.kind).toBe('cooldown');
+    expect(cd.effectiveCooldownMinutes).toBe(60);
+    expect(cd.remainingMs).toBe(60 * 60_000);
+    expect(cd.cooldownRemainingMs).toBe(60 * 60_000);
+
+    // 4. Disabled, delivery_unavailable, quiet_hours, deep_work_quiet, fullscreen_active, user_busy, gameCompanion & sceneAware=false
+    engine.updateConfig({ enabled: false });
+    expect(engine.getStatus().countdown.kind).toBe('disabled');
+    engine.updateConfig({ enabled: true });
+
+    deliverable = false;
+    expect(engine.getStatus().countdown.kind).toBe('delivery_unavailable');
+    deliverable = true;
+
+    curWin = { title: 'app.ts', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    expect(engine.getStatus().countdown.kind).toBe('deep_work_quiet');
+
+    curWin = { title: 'Unknown', processName: 'mystery.exe', processPath: null, fullscreen: true, fullscreenKind: 'borderless' };
+    expect(engine.getStatus().countdown.kind).toBe('fullscreen_active');
+
+    // Game companion mode allows fullscreen & typing busy, but still pauses for active mic voice
+    curWin = { title: 'ELDEN RING', processName: 'eldenring.exe', processPath: 'C:\\SteamLibrary\\steamapps\\common\\ELDEN RING\\eldenring.exe', fullscreen: true, fullscreenKind: 'borderless' };
+    busy = true;
+    expect(engine.getStatus().countdown.kind).toBe('cooldown');
+    voiceActive = true;
+    expect(engine.getStatus().countdown.kind).toBe('user_busy');
+    voiceActive = false;
+
+    // With sceneAwareEnabled: false, fullscreen game falls back to fullscreen_active and busy blocks as user_busy
+    engine.updateConfig({ sceneAwareEnabled: false });
+    expect(engine.getStatus().countdown.kind).toBe('fullscreen_active');
+    curWin = { title: 'Browser', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    expect(engine.getStatus().countdown.kind).toBe('user_busy');
+    busy = false;
+    engine.updateConfig({ sceneAwareEnabled: true });
+
+    // FocusSignalBus lock produces deep_work_quiet
+    bus.setFocusLock('pomodoro', true, { expiresAtMs: now + 30 * 60_000 });
+    expect(engine.getStatus().countdown.kind).toBe('deep_work_quiet');
+    bus.setFocusLock('pomodoro', false);
+
+    const savedNow = now;
+    now = new Date(2026, 11, 17, 23, 30, 0).getTime();
+    expect(engine.getStatus().countdown.kind).toBe('quiet_hours');
+    now = savedNow;
+
+    // 5. Away: main cooldown keeps counting down to 0 while away
+    engine.noteUserEngagement(); // resets streak to 0 -> 30m cycle
+    now += 10 * 60_000;
+    idleMs = 10 * 60_000;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('user_away');
+    cd = engine.getStatus().countdown;
+    expect(cd.kind).toBe('away');
+    expect(cd.cooldownRemainingMs).toBe(20 * 60_000);
+
+    now += 25 * 60_000; // total 35m > 30m while still away
+    cd = engine.getStatus().countdown;
+    expect(cd.kind).toBe('away');
+    expect(cd.cooldownRemainingMs).toBe(0);
+
+    // 6. User returns -> repeated getStatus() shows pending recovery_buffer with zero side effects until tick arms 90s hold
+    idleMs = 1_000;
+    expect(engine.getStatus().countdown).toMatchObject({ kind: 'recovery_buffer', remainingMs: 0, cooldownRemainingMs: 0 });
+    expect(engine.getStatus().countdown).toMatchObject({ kind: 'recovery_buffer', remainingMs: 0, recoveryRemainingMs: 0 });
+
+    expect((await engine.maybeTrigger()).reasonCode).toBe('cooldown_active'); // arms 90s hold
+    cd = engine.getStatus().countdown;
+    expect(cd.kind).toBe('recovery_buffer');
+    expect(cd.remainingMs).toBe(90_000);
+    expect(cd.recoveryRemainingMs).toBe(90_000);
+
+    // FocusSignalBus break_started clears active recovery buffer immediately
+    bus.notifyBreakStarted('pomodoro');
+    expect(engine.getStatus().countdown.kind).toBe('ready');
+
+    // 7. Failed delivery sets 5-minute backoff
+    deliverMode = false;
+    expect((await engine.maybeTrigger()).reasonCode).toBe('delivery_failed');
+    cd = engine.getStatus().countdown;
+    expect(cd.kind).toBe('backoff');
+    expect(cd.remainingMs).toBe(5 * 60_000);
+    expect(cd.backoffRemainingMs).toBe(5 * 60_000);
+
+    engine.dispose();
     await engine.flush();
     await memory.stop();
     await expression.flush();

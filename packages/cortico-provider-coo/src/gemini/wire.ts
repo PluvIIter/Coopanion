@@ -44,6 +44,10 @@ export interface GeminiPart {
   inlineData?: { mimeType: string; data: string };
   functionCall?: { name: string; args?: Record<string, unknown>; id?: string };
   functionResponse?: { name: string; response: Record<string, unknown>; id?: string };
+  toolCall?: unknown;
+  toolResponse?: unknown;
+  executableCode?: unknown;
+  codeExecutionResult?: unknown;
 }
 export interface GeminiContent {
   role: 'user' | 'model';
@@ -208,11 +212,11 @@ export function geminiInput(request: Request, options: GenerateOptions, opts: { 
   return { contents, ...(systems.length ? { systemInstruction: { role: 'user', parts: [{ text: systems.join('\n') }] } } : {}) };
 }
 
-/** Gemini 1.x / 2.0 models do not accept `thinkingConfig`. */
-const NON_THINKING_GEMINI = /(?:^|\/)gemini-(?:1\.|2\.0)/i;
-
 /** Gemini 2.5 models use `thinkingBudget`; Gemini 3+ use `thinkingLevel`. */
 const GEMINI_25 = /(?:^|\/)gemini-2\.5/i;
+
+/** Gemini 3+ models (no upper version cap) use `thinkingLevel`. */
+const GEMINI_3_PLUS = /(?:^|\/)gemini-(?:[3-9]|\d{2,})/i;
 
 /** Gemini 1.x / 2.x models still accept `temperature` and `topP`; Gemini 3+ deprecate them. */
 const LEGACY_SAMPLING = /(?:^|\/)gemini-(?:1\.|2\.)/i;
@@ -228,15 +232,14 @@ const XHIGH = /(?:^|\/)gemini-4-(hydrogen|neon)/i;
 
 /**
  * Gemini thinking config:
- * - Gemini 1.x / 2.0: returns `undefined` (model rejects `thinkingConfig`).
  * - Gemini 2.5: uses `thinkingBudget` (2.5 Pro minimum is 128).
- * - Gemini 3+ (no upper version cap): uses `thinkingLevel` (`thinking: false` sends lowest accepted level).
+ * - Gemini 3+ (no upper version cap): uses `thinkingLevel` (`thinking: false` sends lowest accepted level with `includeThoughts: false`).
+ * - Other models (Gemini 1.x / 2.0, Gemma, experimental, unknown custom models): returns `undefined`.
  */
 export function thinkingConfig(spec: ModelSpec): Record<string, unknown> | undefined {
-  if (NON_THINKING_GEMINI.test(spec.model)) return undefined;
   if (GEMINI_25.test(spec.model)) {
     const offBudget = GEMINI_25_PRO.test(spec.model) ? 128 : 0;
-    const budget = !spec.thinking
+    const budget = !spec.thinking || spec.reasoningEffort === 'none'
       ? offBudget
       : spec.reasoningEffort === 'max'
         ? 24576
@@ -247,10 +250,16 @@ export function thinkingConfig(spec: ModelSpec): Record<string, unknown> | undef
             : spec.reasoningEffort === 'low'
               ? 1024
               : -1;
-    return { includeThoughts: budget !== 0 && spec.thinking !== false, thinkingBudget: budget };
+    return { includeThoughts: budget !== 0 && spec.thinking !== false && spec.reasoningEffort !== 'none', thinkingBudget: budget };
   }
-  const level = !spec.thinking ? (MINIMAL.test(spec.model) ? 'minimal' : 'low') : spec.reasoningEffort === 'max' || spec.reasoningEffort === 'xhigh' ? (XHIGH.test(spec.model) ? 'xhigh' : 'high') : spec.reasoningEffort ?? 'low';
-  return { includeThoughts: true, thinkingLevel: level };
+  if (!GEMINI_3_PLUS.test(spec.model)) return undefined;
+  const floor = MINIMAL.test(spec.model) ? 'minimal' : 'low';
+  const level = !spec.thinking || spec.reasoningEffort === 'none'
+    ? floor
+    : spec.reasoningEffort === 'max' || spec.reasoningEffort === 'xhigh'
+      ? (XHIGH.test(spec.model) ? 'xhigh' : 'high')
+      : spec.reasoningEffort ?? 'low';
+  return { includeThoughts: Boolean(spec.thinking) && spec.reasoningEffort !== 'none', thinkingLevel: level };
 }
 
 function toolConfig(choice: Request['tool_choice']): Record<string, unknown> | undefined {
@@ -301,13 +310,20 @@ export function geminiRequest(
       })),
     });
   }
-  // Never attach native Google Search / URL Context on background auxiliary calls or structured JSON schema outputs
+  // Never attach native Google Search / URL Context on background auxiliary calls, JSON schema outputs,
+  // or requests whose tool_choice disables tools ('none') or forces specific client function calls ('required' / named function).
   const isAuxOrJson = Boolean(options.role?.startsWith('companion-aux.')) || format?.type === 'json_schema';
-  if (!isAuxOrJson && opts.native?.googleSearch) wireTools.push({ googleSearch: {} });
-  if (!isAuxOrJson && opts.native?.urlContext) wireTools.push({ urlContext: {} });
+  const allowBuiltInTools = !isAuxOrJson && (request.tool_choice == null || request.tool_choice === 'auto');
+  const hasBuiltInTools = allowBuiltInTools && Boolean(opts.native?.googleSearch || opts.native?.urlContext);
+  if (allowBuiltInTools && opts.native?.googleSearch) wireTools.push({ googleSearch: {} });
+  if (allowBuiltInTools && opts.native?.urlContext) wireTools.push({ urlContext: {} });
   if (wireTools.length) body.tools = wireTools;
   const config = toolConfig(request.tool_choice);
-  if (config) body.toolConfig = config;
+  if (hasBuiltInTools && tools?.length) {
+    body.toolConfig = { ...(config ?? {}), includeServerSideToolInvocations: true };
+  } else if (config) {
+    body.toolConfig = config;
+  }
   return body;
 }
 
@@ -417,6 +433,7 @@ export class GeminiResponseAssembly {
         this.lastTouched = index;
         continue;
       }
+      if (part.toolCall || part.toolResponse || part.executableCode || part.codeExecutionResult) continue;
       if (part.thoughtSignature) this.textSignature = part.thoughtSignature;
       if (part.text) this.text(part.thought ? 'reasoning' : 'content', part.text, emit);
     }

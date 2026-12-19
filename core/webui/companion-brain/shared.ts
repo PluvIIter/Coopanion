@@ -1,7 +1,16 @@
-/** Shared native UI helpers for 「情感与记忆」 (`#/companion`) and 「辅助模型」 (`#/models`). */
+/** Shared browser-safe UI helpers for `world:companion-brain` panels. */
+import type { Language } from 'cortico/core/language.ts';
 import type { WebUi } from 'cortico/web/shared/client-panel.ts';
+import { errText } from '../panel-helpers.ts';
+import type { CompanionStrings } from './strings.ts';
 
-export const BRAIN_PAGE = 'world:companion-brain';
+export { errText };
+
+export interface GitSnapshotHistoryView {
+  available: boolean;
+  commits: Array<{ hash: string; fullHash: string; author: string; date: string; message: string }>;
+  tags: Array<{ name: string; hash: string; date: string; message: string }>;
+}
 
 export type RowBuilder = (
   label: string,
@@ -29,15 +38,12 @@ export function makeRowBuilder(ui: WebUi): RowBuilder {
   };
 }
 
-export function errText(err: unknown): string {
-  return err instanceof Error ? err.message : String(err);
-}
-
-export function fmtTime(iso: string | null | undefined): string {
-  if (!iso) return '尚未运行';
+export function fmtTime(iso: string | null | undefined, language: Language, neverRun: string): string {
+  if (!iso) return neverRun;
   const d = new Date(iso);
   if (!Number.isFinite(d.getTime())) return iso;
-  return d.toLocaleString('zh-CN', {
+  const locale = language === 'zh' ? 'zh-CN' : language;
+  return d.toLocaleString(locale, {
     month: '2-digit',
     day: '2-digit',
     hour: '2-digit',
@@ -62,7 +68,37 @@ export function outlineButton(
   return btn;
 }
 
-/** Runs an async action while locking the triggering button(s) against double-click. */
+/** Navigates the settings window to `#/world` using the panel's own document window. */
+export function openWorldsPage(doc: Document): void {
+  const win = doc.defaultView;
+  if (win) win.location.hash = '#/world';
+}
+
+/** Notice shown when the owning World extension is deactivated, with a button to open `#/world`. */
+export function createDeactivatedNotice(
+  ui: WebUi,
+  t: CompanionStrings,
+  onOpenWorlds: () => void,
+  desc: string = t.worldDeactivatedDesc,
+): HTMLElement {
+  const card = ui.sheet({
+    title: t.worldDeactivated,
+    desc,
+  });
+  card.el.dataset.companionDeactivated = 'true';
+  const bar = ui.rowbar();
+  bar.style.marginBottom = '0';
+  bar.append(ui.button(t.goToWorlds, {
+    size: 'sm',
+    variant: 'primary',
+    onClick: onOpenWorlds,
+  }));
+  card.body.append(bar);
+  card.el.hidden = true;
+  return card.el;
+}
+
+/** Runs an async action while locking the triggering control(s) against double-click. */
 export async function runLocked<T>(
   ui: WebUi,
   els: Array<{ disabled: boolean }>,

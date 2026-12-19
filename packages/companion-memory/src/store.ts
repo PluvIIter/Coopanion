@@ -33,22 +33,35 @@ import {
 export const MEMORY_SNAPSHOT_FILE = 'MEMORY_SNAPSHOT.md';
 const MAX_JOURNAL_IN_MEMORY = 2000;
 
-function readJson<T>(file: string, fallback: T): T {
-  try {
-    const res = readFileSafe(file);
-    if (res.readError) throw res.readError;
-    if (!res.exists || res.content === null) return fallback;
-    return JSON.parse(res.content) as T;
-  } catch (err) {
-    console.warn(`[companion-memory] failed to read ${file}; using fallback:`, err instanceof Error ? err.message : String(err));
-    return fallback;
+const RETRYABLE_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+function isRetryableFsError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && RETRYABLE_FS_CODES.has(code);
+}
+
+async function readFileAsyncWithRetry(file: string, maxAttempts = 5): Promise<string> {
+  for (let i = 0; ; i++) {
+    try {
+      return await readFile(file, 'utf8');
+    } catch (err) {
+      if (i + 1 >= maxAttempts || !isRetryableFsError(err)) throw err;
+      await new Promise((r) => setTimeout(r, 20 * (i + 1)));
+    }
   }
 }
 
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  if (val === null || val === undefined || typeof val === 'boolean') return fallback;
+  if (typeof val === 'string' && val.trim() === '') return fallback;
   const n = typeof val === 'number' ? val : Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
+}
+
+function finiteNonNegInt(val: unknown): number | null {
+  if (typeof val !== 'number' || !Number.isFinite(val) || val < 0) return null;
+  return Math.floor(val);
 }
 
 function sanitizeMemoryConfig(base: MemoryEngineConfig, patch?: Partial<MemoryEngineConfig>): MemoryEngineConfig {
@@ -83,6 +96,7 @@ export class MemoryStore {
   private readonly resolveWorkspaceDir: () => string | null;
   private readonly onProjectionChanged?: (msg: string) => void | Promise<void>;
   private readonly writer = new FileWriteQueue();
+  private readonly loadBlockedFiles = new Set<string>();
 
   private config: MemoryEngineConfig;
   private cursors: MemoryCursors;
@@ -101,29 +115,28 @@ export class MemoryStore {
     this.onProjectionChanged = opts.onProjectionChanged;
     mkdirSync(this.engineDir, { recursive: true });
 
-    this.config = sanitizeMemoryConfig(defaultMemoryConfig(), readJson<Partial<MemoryEngineConfig>>(this.path('config.json'), {}));
-    const loadedCursors = readJson<Partial<MemoryCursors>>(this.path('cursors.json'), {});
+    this.config = sanitizeMemoryConfig(defaultMemoryConfig(), this.readJson<Partial<MemoryEngineConfig>>('config.json', {}));
+    const loadedCursors = this.readJson<Partial<MemoryCursors>>('cursors.json', {});
     const { rows, maxSeq } = this.loadJournal();
     this.journal = rows;
 
-    // Migrate legacy index-based cursors seamlessly to monotonic seq
-    const migratedLastSeq = typeof loadedCursors.lastExtractedSeq === 'number'
-      ? loadedCursors.lastExtractedSeq
-      : (typeof loadedCursors.lastExtractedJournalIndex === 'number'
-        ? Math.min(maxSeq, Math.max(0, loadedCursors.lastExtractedJournalIndex))
-        : 0);
-    const nextSeq = Math.max(
-      maxSeq + 1,
-      typeof loadedCursors.nextJournalSeq === 'number' ? loadedCursors.nextJournalSeq : 1,
-    );
+    // Migrate legacy index-based cursors seamlessly to monotonic seq (guard against NaN/non-finite corruption)
+    const rawLastSeq = finiteNonNegInt(loadedCursors.lastExtractedSeq);
+    const rawLegacyIdx = finiteNonNegInt(loadedCursors.lastExtractedJournalIndex);
+    const migratedLastSeq = rawLastSeq !== null
+      ? rawLastSeq
+      : (rawLegacyIdx !== null ? Math.min(maxSeq, rawLegacyIdx) : 0);
+    const rawNextSeq = finiteNonNegInt(loadedCursors.nextJournalSeq);
+    const nextSeq = Math.max(maxSeq + 1, rawNextSeq !== null && rawNextSeq >= 1 ? rawNextSeq : 1);
+    const pendingUserTurns = finiteNonNegInt(loadedCursors.pendingUserTurns) ?? 0;
 
     this.cursors = {
       lastExtractedSeq: migratedLastSeq,
       nextJournalSeq: nextSeq,
-      pendingUserTurns: loadedCursors.pendingUserTurns ?? 0,
-      lastSynthesisAt: loadedCursors.lastSynthesisAt ?? null,
-      lastIntrospectionAt: loadedCursors.lastIntrospectionAt ?? null,
-      lastRebuttalScanAt: loadedCursors.lastRebuttalScanAt ?? null,
+      pendingUserTurns,
+      lastSynthesisAt: typeof loadedCursors.lastSynthesisAt === 'string' ? loadedCursors.lastSynthesisAt : null,
+      lastIntrospectionAt: typeof loadedCursors.lastIntrospectionAt === 'string' ? loadedCursors.lastIntrospectionAt : null,
+      lastRebuttalScanAt: typeof loadedCursors.lastRebuttalScanAt === 'string' ? loadedCursors.lastRebuttalScanAt : null,
       ...(Array.isArray(loadedCursors.rejectedRefinePairs)
         ? { rejectedRefinePairs: loadedCursors.rejectedRefinePairs.filter((s): s is string => typeof s === 'string').slice(-120) }
         : {}),
@@ -132,23 +145,58 @@ export class MemoryStore {
         : {}),
     };
 
-    this.facts = readJson<FactRecord[]>(this.path('facts.json'), []);
-    this.factsArchive = readJson<FactRecord[]>(this.path('facts_archive.json'), []);
-    this.pinned = readJson<PinnedFactRecord[]>(this.path('pinned_facts.json'), []);
-    this.reflections = readJson<ReflectionRecord[]>(this.path('reflections.json'), []);
-    this.persona = readJson<PersonaEntry[]>(this.path('persona.json'), []);
-    this.contradictions = readJson<ContradictionItem[]>(this.path('contradictions.json'), []);
+    this.facts = this.readJson<FactRecord[]>('facts.json', []);
+    this.factsArchive = this.readJson<FactRecord[]>('facts_archive.json', []);
+    this.pinned = this.readJson<PinnedFactRecord[]>('pinned_facts.json', []);
+    this.reflections = this.readJson<ReflectionRecord[]>('reflections.json', []);
+    this.persona = this.readJson<PersonaEntry[]>('persona.json', []);
+    this.contradictions = this.readJson<ContradictionItem[]>('contradictions.json', []);
   }
 
   private path(name: string): string {
     return join(this.engineDir, name);
   }
 
+  /** True when `name` encountered a filesystem read error at startup and is write-protected against empty-default clobbering. */
+  isFileLoadBlocked(name: string): boolean {
+    return this.loadBlockedFiles.has(name);
+  }
+
+  private readJson<T>(name: string, fallback: T): T {
+    const file = this.path(name);
+    const res = readFileSafe(file);
+    if (res.readError) {
+      this.loadBlockedFiles.add(name);
+      console.error(`[companion-memory] startup read error for ${file}; blocking overwrite to preserve persisted data:`, res.readError instanceof Error ? res.readError.message : String(res.readError));
+      return fallback;
+    }
+    if (!res.exists || res.content === null) return fallback;
+    try {
+      return JSON.parse(res.content) as T;
+    } catch (err) {
+      console.warn(`[companion-memory] failed to parse ${file}; using fallback:`, err instanceof Error ? err.message : String(err));
+      return fallback;
+    }
+  }
+
+  private writeGuarded(name: string, content: string): boolean {
+    if (this.loadBlockedFiles.has(name)) {
+      console.error(`[companion-memory] refused to overwrite ${name} because startup read failed`);
+      return false;
+    }
+    void this.writer.writeAtomic(this.path(name), content);
+    return true;
+  }
+
   private loadJournal(): { rows: JournalRow[]; maxSeq: number } {
     const file = this.path('journal.ndjson');
     try {
       const res = readFileSafe(file);
-      if (res.readError) throw res.readError;
+      if (res.readError) {
+        this.loadBlockedFiles.add('journal.ndjson');
+        console.error('[companion-memory] startup read error for journal.ndjson; blocking compaction overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
+        return { rows: [], maxSeq: 0 };
+      }
       if (!res.exists || res.content === null) return { rows: [], maxSeq: 0 };
       const lines = res.content.split(/\r?\n/).filter(Boolean);
       const out: JournalRow[] = [];
@@ -207,29 +255,39 @@ export class MemoryStore {
   getConfig(): MemoryEngineConfig { return { ...this.config }; }
   setConfig(patch: Partial<MemoryEngineConfig>): MemoryEngineConfig {
     this.config = sanitizeMemoryConfig(this.config, patch);
-    void this.writer.writeAtomic(this.path('config.json'), `${JSON.stringify(this.config, null, 2)}\n`);
+    this.writeGuarded('config.json', `${JSON.stringify(this.config, null, 2)}\n`);
     return this.getConfig();
   }
 
   getCursors(): MemoryCursors { return { ...this.cursors }; }
   saveCursors(next: MemoryCursors): void {
-    this.cursors = { ...next };
-    void this.writer.writeAtomic(this.path('cursors.json'), `${JSON.stringify(this.cursors, null, 2)}\n`);
+    const lastExtractedSeq = finiteNonNegInt(next.lastExtractedSeq) ?? this.cursors.lastExtractedSeq;
+    const nextJournalSeq = Math.max(1, finiteNonNegInt(next.nextJournalSeq) ?? this.cursors.nextJournalSeq);
+    const pendingUserTurns = finiteNonNegInt(next.pendingUserTurns) ?? this.cursors.pendingUserTurns;
+    this.cursors = {
+      ...next,
+      lastExtractedSeq,
+      nextJournalSeq,
+      pendingUserTurns,
+    };
+    this.writeGuarded('cursors.json', `${JSON.stringify(this.cursors, null, 2)}\n`);
   }
 
   /** Appends a journal row, assigning a strictly monotonic `seq` unaffected by in-memory ring-buffer trims. */
   appendJournal(row: Omit<JournalRow, 'seq'> & { seq?: number }): JournalRow {
-    const seq = typeof row.seq === 'number' && row.seq >= this.cursors.nextJournalSeq
-      ? row.seq
+    const seq = typeof row.seq === 'number' && Number.isFinite(row.seq) && row.seq >= this.cursors.nextJournalSeq
+      ? Math.floor(row.seq)
       : this.cursors.nextJournalSeq;
     const full: JournalRow = { ...row, seq };
     this.cursors.nextJournalSeq = seq + 1;
     this.journal.push(full);
-    void this.writer.append(this.path('journal.ndjson'), `${JSON.stringify(full)}\n`);
+    if (!this.loadBlockedFiles.has('journal.ndjson')) {
+      void this.writer.append(this.path('journal.ndjson'), `${JSON.stringify(full)}\n`);
+    }
     if (this.journal.length > MAX_JOURNAL_IN_MEMORY) {
       const drop = this.journal.length - MAX_JOURNAL_IN_MEMORY;
       this.journal.splice(0, drop);
-      if (this.journal.length > 0 && seq % 500 === 0) {
+      if (this.journal.length > 0 && seq % 500 === 0 && !this.loadBlockedFiles.has('journal.ndjson')) {
         const compacted = this.journal.map((r) => JSON.stringify(r)).join('\n') + '\n';
         void this.writer.writeAtomic(this.path('journal.ndjson'), compacted);
       }
@@ -294,40 +352,50 @@ export class MemoryStore {
       this.factsArchive.splice(0, this.factsArchive.length - 1500);
     }
     const factsSnapshot = JSON.stringify(this.facts);
-    void this.writer.writeAtomic(this.path('facts.json'), factsSnapshot);
+    this.writeGuarded('facts.json', factsSnapshot);
     if (opts?.archiveChanged) {
       const archiveSnapshot = JSON.stringify(this.factsArchive);
-      void this.writer.writeAtomic(this.path('facts_archive.json'), archiveSnapshot);
+      this.writeGuarded('facts_archive.json', archiveSnapshot);
     }
     if (commitMsg) this.projectMarkdown(commitMsg);
   }
 
   savePinned(commitMsg = 'Update pinned memory facts', nowMs = Date.now()): void {
-    // Prune expired entries on save so `pinned_facts.json` never grows unbounded
-    this.pinned = this.pinned.filter((p) => {
+    // Prune expired entries in place so `pinned_facts.json` never grows unbounded and held references remain valid
+    const live = this.pinned.filter((p) => {
       const exp = Date.parse(p.expiresAt);
       return Number.isFinite(exp) && exp > nowMs;
     });
+    if (live.length !== this.pinned.length) {
+      this.pinned.splice(0, this.pinned.length, ...live);
+    }
     const snap = `${JSON.stringify(this.pinned, null, 2)}\n`;
-    void this.writer.writeAtomic(this.path('pinned_facts.json'), snap);
+    this.writeGuarded('pinned_facts.json', snap);
     this.projectMarkdown(commitMsg);
   }
 
   saveReflections(commitMsg = 'Update memory reflections', opts?: { project?: boolean }): void {
-    // Keep all active/suppressed reflections + at most 200 historical archived/denied/promoted reflections
-    const active = this.reflections.filter((r) => r.permanentlySuppressed || r.status === 'pending' || r.status === 'confirmed');
+    // Keep all active reflections + bounded suppressed & historical archived/denied/promoted reflections (trim IN PLACE)
+    const active = this.reflections.filter((r) => !r.permanentlySuppressed && (r.status === 'pending' || r.status === 'confirmed'));
+    const suppressed = this.reflections.filter((r) => r.permanentlySuppressed);
     const hist = this.reflections.filter((r) => !r.permanentlySuppressed && r.status !== 'pending' && r.status !== 'confirmed');
-    if (hist.length > 200) {
-      this.reflections = [...active, ...hist.slice(-200)];
+    if (suppressed.length > 200 || hist.length > 200) {
+      this.reflections.splice(0, this.reflections.length, ...active, ...suppressed.slice(-200), ...hist.slice(-200));
     }
     const snap = JSON.stringify(this.reflections);
-    void this.writer.writeAtomic(this.path('reflections.json'), snap);
+    this.writeGuarded('reflections.json', snap);
     if (opts?.project !== false) this.projectMarkdown(commitMsg);
   }
 
   savePersona(commitMsg = 'Update long-term persona memory', opts?: { project?: boolean }): void {
+    // Keep all active persona entries + bounded archived/permanentlySuppressed history (trim IN PLACE)
+    const active = this.persona.filter((p) => !p.archived && !p.permanentlySuppressed);
+    const hist = this.persona.filter((p) => p.archived || p.permanentlySuppressed);
+    if (hist.length > 200) {
+      this.persona.splice(0, this.persona.length, ...active, ...hist.slice(-200));
+    }
     const snap = JSON.stringify(this.persona);
-    void this.writer.writeAtomic(this.path('persona.json'), snap);
+    this.writeGuarded('persona.json', snap);
     if (opts?.project !== false) this.projectMarkdown(commitMsg);
   }
 
@@ -335,10 +403,10 @@ export class MemoryStore {
     const open = this.contradictions.filter((c) => !c.resolved);
     const resolved = this.contradictions.filter((c) => c.resolved);
     if (resolved.length > 50) {
-      this.contradictions = [...open, ...resolved.slice(-50)];
+      this.contradictions.splice(0, this.contradictions.length, ...open, ...resolved.slice(-50));
     }
     const snap = `${JSON.stringify(this.contradictions, null, 2)}\n`;
-    void this.writer.writeAtomic(this.path('contradictions.json'), snap);
+    this.writeGuarded('contradictions.json', snap);
     if (commitMsg) this.projectMarkdown(commitMsg);
   }
 
@@ -444,7 +512,7 @@ export class MemoryStore {
       savedAt: new Date().toISOString(),
       pinned: this.pinned,
       facts: stripVec(this.facts),
-      factsArchive: stripVec(this.factsArchive.slice(-1000)),
+      factsArchive: stripVec(this.factsArchive.slice(-1500)),
       reflections: stripVec(this.reflections),
       persona: stripVec(this.persona),
       contradictions: this.contradictions,
@@ -466,7 +534,7 @@ export class MemoryStore {
     let nextPersona: PersonaEntry[] = [];
     let nextContradictions: ContradictionItem[] = [];
     try {
-      const raw = await readFile(stateFile, 'utf8');
+      const raw = await readFileAsyncWithRetry(stateFile);
       const parsed = JSON.parse(raw) as unknown;
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
         console.warn('[companion-memory] invalid workspace memory-state.json (expected object)');
@@ -529,6 +597,9 @@ export class MemoryStore {
     this.writer.writeAtomic(this.path('contradictions.json'), `${JSON.stringify(this.contradictions, null, 2)}\n`);
     try {
       await this.writer.flushStrictSince(sinceSeq);
+      for (const f of ['pinned_facts.json', 'facts.json', 'facts_archive.json', 'reflections.json', 'persona.json', 'contradictions.json']) {
+        this.loadBlockedFiles.delete(f);
+      }
       return true;
     } catch (err) {
       // Restore previous in-memory view on disk write failure to avoid silent split-brain
@@ -544,24 +615,30 @@ export class MemoryStore {
     }
   }
 
-  /** Asynchronously writes `MEMORY_SNAPSHOT.md` + `.companion-state/memory-state.json` into the workspace and triggers optional Git commit hook. */
+  /** Asynchronously writes `MEMORY_SNAPSHOT.md` + `.companion-state/memory-state.json` into the workspace and triggers optional Git commit hook only after writes succeed. */
   projectMarkdown(commitMessage: string): void {
     const ws = this.resolveWorkspaceDir();
     if (!ws) return;
+    for (const f of ['facts.json', 'facts_archive.json', 'pinned_facts.json', 'reflections.json', 'persona.json', 'contradictions.json']) {
+      if (this.loadBlockedFiles.has(f)) {
+        console.error(`[companion-memory] skipping workspace projection because ${f} failed to load on startup`);
+        return;
+      }
+    }
     const content = this.renderMarkdownSnapshot();
     const stateJson = this.renderWorkspaceStateSnapshot();
     const statePath = join(ws, '.companion-state', 'memory-state.json');
-    void this.writer.writeAtomic(statePath, stateJson).catch((err) => {
-      console.warn('[companion-memory] failed to write workspace memory-state.json:', err instanceof Error ? err.message : String(err));
-    });
-    void this.writer.writeAtomic(join(ws, MEMORY_SNAPSHOT_FILE), content).then(() => {
+    const mark = this.writer.markSeq();
+    void this.writer.writeAtomic(statePath, stateJson);
+    void this.writer.writeAtomic(join(ws, MEMORY_SNAPSHOT_FILE), content);
+    void this.writer.flushStrictSince(mark).then(() => {
       if (this.onProjectionChanged) {
         void Promise.resolve(this.onProjectionChanged(commitMessage)).catch((err) => {
           console.warn('[companion-memory] workspace projection hook failed:', err instanceof Error ? err.message : String(err));
         });
       }
-    }).catch((err) => {
-      console.warn('[companion-memory] failed to project MEMORY_SNAPSHOT.md:', err instanceof Error ? err.message : String(err));
+    }, (err) => {
+      console.warn('[companion-memory] failed to project workspace memory files; skipping projection hook:', err instanceof Error ? err.message : String(err));
     });
   }
 

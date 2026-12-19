@@ -44,69 +44,219 @@ export function loadBuiltinSlopRules(): readonly SlopRule[] {
 
 export const BUILTIN_SLOP_RULES: readonly SlopRule[] = loadBuiltinSlopRules();
 
+type RegexAtom =
+  | { kind: 'any' }
+  | { kind: 'class'; raw: string }
+  | { kind: 'escape'; code: string }
+  | { kind: 'literal'; ch: string }
+  | { kind: 'group' };
+
+function atomsMayOverlap(a: RegexAtom, b: RegexAtom): boolean {
+  if (a.kind === 'any' || b.kind === 'any') return true;
+  if (a.kind === 'group' || b.kind === 'group') return true;
+  if (a.kind === 'class' || b.kind === 'class') return true;
+  if (a.kind === 'escape' && b.kind === 'escape') {
+    if (a.code === b.code) return true;
+    // \d overlaps with \w, \S overlaps with \w/\d, \W overlaps with \s, \D overlaps with \w/\s
+    const pair = [a.code, b.code].sort().join('');
+    return pair !== 'sw' && pair !== 'ds' && pair !== 'Dd' && pair !== 'Ss' && pair !== 'Ww';
+  }
+  if (a.kind === 'literal' && b.kind === 'literal') return a.ch === b.ch;
+  const esc = a.kind === 'escape' ? a.code : (b as { kind: 'escape'; code: string }).code;
+  const lit = a.kind === 'literal' ? a.ch : (b as { kind: 'literal'; ch: string }).ch;
+  if (esc === 'd') return /[0-9]/.test(lit);
+  if (esc === 'D') return /[^0-9]/.test(lit);
+  if (esc === 'w') return /\w/.test(lit);
+  if (esc === 'W') return /\W/.test(lit);
+  if (esc === 's') return /\s/.test(lit);
+  if (esc === 'S') return /\S/.test(lit);
+  return true;
+}
+
 /**
  * Static structural ReDoS detector for user-authored custom regexes:
- * rejects nested quantifiers (including nested parens `((a)+)+` and bounded `{m,n}` repeats),
- * quantified alternations `(a|aa)+`, and backreferences inside quantified groups.
+ * rejects nested quantifiers (including `?` inside quantified groups, nested parens `((a)+)+`, and
+ * bounded `{m,n}` repeats), quantified alternations `(a|aa)+`, adjacent overlapping quantified atoms
+ * (`.*.*`, `\w+\w+`, `[a-z]+[a-z]+`), and numeric/named/lookaround backreferences.
  */
 export function hasReDoSRisk(pattern: string): boolean {
-  const stack: Array<{ hasQuantifier: boolean; hasAlt: boolean; hasBackref: boolean }> = [];
+  interface Frame {
+    hasQuantifier: boolean;
+    hasAlt: boolean;
+    hasBackref: boolean;
+    isLookaround: boolean;
+    prevQuantAtom: RegexAtom | null;
+    lastAtom: RegexAtom | null;
+  }
+  const root: Frame = {
+    hasQuantifier: false,
+    hasAlt: false,
+    hasBackref: false,
+    isLookaround: false,
+    prevQuantAtom: null,
+    lastAtom: null,
+  };
+  const stack: Frame[] = [root];
   let inClass = false;
+  let classStart = 0;
   let escaped = false;
+  let sawLookaround = false;
 
-  const isQuantifierAt = (idx: number): boolean => {
+  const top = (): Frame => stack[stack.length - 1]!;
+
+  const parseRepeatQuantifierAt = (idx: number): { isRepeat: boolean; len: number } => {
     const ch = pattern[idx];
-    if (ch === '+' || ch === '*') return true;
+    if (ch === '+' || ch === '*') {
+      const lazy = pattern[idx + 1] === '?' ? 1 : 0;
+      return { isRepeat: true, len: 1 + lazy };
+    }
     if (ch === '{') {
-      const m = pattern.slice(idx).match(/^\{(\d+)(?:,(\d*))?\}/);
+      const m = pattern.slice(idx).match(/^\{(\d+)(?:,(\d*))?\}\??/);
       if (m) {
         const max = m[2] === '' ? Infinity : Number(m[2] ?? m[1]);
-        return max >= 2;
+        return { isRepeat: max >= 2, len: m[0].length };
       }
     }
-    return false;
+    return { isRepeat: false, len: 0 };
+  };
+
+  const commitAtom = (atom: RegexAtom, nextIdx: number): number => {
+    const cur = top();
+    const q = parseRepeatQuantifierAt(nextIdx);
+    if (q.isRepeat) {
+      if (cur.prevQuantAtom && atomsMayOverlap(cur.prevQuantAtom, atom)) {
+        return -1; // signal ReDoS risk
+      }
+      cur.hasQuantifier = true;
+      cur.prevQuantAtom = atom;
+      cur.lastAtom = atom;
+      return nextIdx + q.len - 1;
+    }
+    if (pattern[nextIdx] === '?') {
+      // Optional quantifier (e.g. `a?`): marks inner quantifier for enclosing loops, preserves `prevQuantAtom` since it can match empty
+      cur.hasQuantifier = true;
+      cur.lastAtom = atom;
+      const lazy = pattern[nextIdx + 1] === '?' ? 1 : 0;
+      return nextIdx + lazy;
+    }
+    // Mandatory non-empty atom breaks adjacency between quantified runs
+    cur.prevQuantAtom = null;
+    cur.lastAtom = atom;
+    return nextIdx - 1;
   };
 
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
     if (escaped) {
-      if (/[1-9]/.test(ch) && stack.length > 0) {
-        for (const f of stack) f.hasBackref = true;
-      }
       escaped = false;
+      if (inClass) continue;
+      // Numeric backreference `\1`..`\9` or named backreference `\k<name>`
+      if (/[1-9]/.test(ch)) {
+        if (sawLookaround || stack.some((f) => f.isLookaround) || parseRepeatQuantifierAt(i + 1).isRepeat) return true;
+        for (let k = 1; k < stack.length; k++) stack[k]!.hasBackref = true;
+        const adv = commitAtom({ kind: 'group' }, i + 1);
+        if (adv < 0) return true;
+        i = adv;
+        continue;
+      }
+      if (ch === 'k' && pattern[i + 1] === '<') {
+        const close = pattern.indexOf('>', i + 2);
+        if (close > i + 2) {
+          if (sawLookaround || stack.some((f) => f.isLookaround) || parseRepeatQuantifierAt(close + 1).isRepeat) return true;
+          for (let k = 1; k < stack.length; k++) stack[k]!.hasBackref = true;
+          const adv = commitAtom({ kind: 'group' }, close + 1);
+          if (adv < 0) return true;
+          i = adv;
+          continue;
+        }
+      }
+      if (ch === 'b' || ch === 'B') {
+        top().prevQuantAtom = null;
+        continue;
+      }
+      const atom: RegexAtom = /[dDwWsS]/.test(ch)
+        ? { kind: 'escape', code: ch }
+        : { kind: 'literal', ch };
+      const adv = commitAtom(atom, i + 1);
+      if (adv < 0) return true;
+      i = adv;
       continue;
     }
     if (ch === '\\') { escaped = true; continue; }
     if (inClass) {
-      if (ch === ']') inClass = false;
+      if (ch === ']') {
+        inClass = false;
+        const adv = commitAtom({ kind: 'class', raw: pattern.slice(classStart, i + 1) }, i + 1);
+        if (adv < 0) return true;
+        i = adv;
+      }
       continue;
     }
-    if (ch === '[') { inClass = true; continue; }
+    if (ch === '[') {
+      inClass = true;
+      classStart = i;
+      continue;
+    }
     if (ch === '(') {
-      stack.push({ hasQuantifier: false, hasAlt: false, hasBackref: false });
+      let isLookaround = false;
+      let skipTo = i;
+      if (pattern[i + 1] === '?') {
+        if (pattern[i + 2] === '=' || pattern[i + 2] === '!') {
+          isLookaround = true;
+          sawLookaround = true;
+          skipTo = i + 2;
+        } else if (pattern[i + 2] === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) {
+          isLookaround = true;
+          sawLookaround = true;
+          skipTo = i + 3;
+        } else if (pattern[i + 2] === ':') {
+          skipTo = i + 2;
+        } else if (pattern[i + 2] === '<') {
+          const close = pattern.indexOf('>', i + 3);
+          if (close > i + 3) skipTo = close;
+        }
+      }
+      stack.push({
+        hasQuantifier: false,
+        hasAlt: false,
+        hasBackref: false,
+        isLookaround,
+        prevQuantAtom: null,
+        lastAtom: null,
+      });
+      i = skipTo;
       continue;
     }
     if (ch === '|') {
-      if (stack.length > 0) stack[stack.length - 1]!.hasAlt = true;
+      const cur = top();
+      if (stack.length > 1) cur.hasAlt = true;
+      cur.prevQuantAtom = null;
+      cur.lastAtom = null;
       continue;
     }
     if (ch === ')') {
-      const frame = stack.pop();
-      if (!frame) continue;
-      const quantified = isQuantifierAt(i + 1);
-      if (quantified && (frame.hasQuantifier || frame.hasAlt || frame.hasBackref)) {
+      if (stack.length <= 1) continue;
+      const frame = stack.pop()!;
+      const q = parseRepeatQuantifierAt(i + 1);
+      if (q.isRepeat && (frame.hasQuantifier || frame.hasAlt || frame.hasBackref)) {
         return true;
       }
-      if (stack.length > 0) {
-        const parent = stack[stack.length - 1]!;
-        if (frame.hasQuantifier || quantified) parent.hasQuantifier = true;
-        if (frame.hasBackref) parent.hasBackref = true;
-      }
+      const parent = top();
+      if (frame.hasQuantifier || q.isRepeat || pattern[i + 1] === '?') parent.hasQuantifier = true;
+      if (frame.hasBackref) parent.hasBackref = true;
+      const adv = commitAtom({ kind: 'group' }, i + 1);
+      if (adv < 0) return true;
+      i = adv;
       continue;
     }
-    if ((ch === '+' || ch === '*' || ch === '{') && isQuantifierAt(i)) {
-      if (stack.length > 0) stack[stack.length - 1]!.hasQuantifier = true;
+    if (ch === '^' || ch === '$') {
+      top().prevQuantAtom = null;
+      continue;
     }
+    const atom: RegexAtom = ch === '.' ? { kind: 'any' } : { kind: 'literal', ch };
+    const adv = commitAtom(atom, i + 1);
+    if (adv < 0) return true;
+    i = adv;
   }
   return false;
 }
@@ -221,7 +371,8 @@ export class SlopFilter {
           rewrites += 1;
           const template = deterministicPick(rule.id, n, fullMatch, rule.replacements);
           // JS passes `[fullMatch, ...groups, offset: number, wholeString: string, namedGroups?: object]`
-          const trailing = typeof args[args.length - 1] === 'object' ? 3 : 2;
+          const lastArg = args[args.length - 1];
+          const trailing = lastArg !== null && typeof lastArg === 'object' ? 3 : 2;
           const maxGroup = Math.max(0, args.length - 1 - trailing);
           return template.replace(/\$(\d+)/g, (_, d) => {
             const idx = Number(d);

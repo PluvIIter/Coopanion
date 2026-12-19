@@ -12,7 +12,6 @@
 import { join } from 'node:path';
 import type { ProviderModule, ProviderInstance } from 'cortico/providers/base.ts';
 import type { ReasoningTier } from 'cortico/core/types.ts';
-import type { Language } from 'cortico/core/language.ts';
 import { isContextOverflow } from 'cortico/providers/transport/errors.ts';
 import { AttachmentFallback } from 'cortico/providers/transport/attachment-fallback.ts';
 import { providersRoot } from 'cortico/paths.ts';
@@ -27,10 +26,10 @@ export { signedIn } from './auth.ts';
 export { SIGN_IN_PANEL };
 
 
-const tiers = (t: ReturnType<typeof cooText>['tiers'], language: Language = 'en'): ReasoningTier[] => [
+const tiers = (t: ReturnType<typeof cooText>['tiers']): ReasoningTier[] => [
   { id: 'off', label: t.off, thinking: false },
   { id: 'low', label: t.low, thinking: true, effort: 'low' },
-  { id: 'medium', label: language === 'zh' || language === 'zh-Hant' ? '思考 · 均衡' : 'Thinking · medium', thinking: true, effort: 'medium' },
+  { id: 'medium', label: t.medium, thinking: true, effort: 'medium' },
   { id: 'high', label: t.high, thinking: true, effort: 'high' },
   { id: 'max', label: t.max, thinking: true, effort: 'max' },
 ];
@@ -47,13 +46,13 @@ export function chatgptModule(service: ChatGPTService = CHATGPT_SERVICE, stateRo
     describe: { protocols: ['openai-responses'], auth: ['oauth'], local: false, input: ['text', 'image'] },
     localize: (language) => {
       const t = cooText(language);
-      return { description: t.chatgpt.description, reasoningTiers: tiers(t.tiers, language) };
+      return { description: t.chatgpt.description, reasoningTiers: tiers(t.tiers) };
     },
     defaultBaseUrl: service.api,
     baseUrlSuggestions: [service.api],
     // the tokens go to the plan's API only, so the stored address is held to it
     normalize: (entry) => ({ ...entry, baseUrl: service.api }),
-    reasoningTiers: tiers(cooText('en').tiers, 'en'),
+    reasoningTiers: tiers(cooText('en').tiers),
     serviceTiers: [],
     availability: (name, _entry, language) =>
       signedIn(join(stateRoot(), name)) ? { ready: true } : { ready: false, reason: cooText(language).chatgpt.signedOut },

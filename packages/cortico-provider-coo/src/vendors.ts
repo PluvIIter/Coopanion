@@ -71,7 +71,7 @@ export interface Vendor {
   model: string;
   /** Other model names offered next to `model` where one is typed; any name the service takes works. */
   models?: readonly string[];
-  /** Models that read images: creating an endpoint, or typing its model in the normal mode, marks it multimodal exactly when the model is listed here. */
+  /** Models confirmed to read images. Listed models omitted from this array are text-only; unlisted models fall back to `isLikelyVisionModel`. */
   vision?: readonly string[];
   /** Context windows the service states, where its model list does not report them. */
   contextWindows?: Readonly<Record<string, number>>;
@@ -382,19 +382,20 @@ export function connectionVendor(connection: { name?: string; module?: string; b
 }
 
 /**
- * Explicitly known text-only model families. Any unlisted, newer, or multi-segment relay model
- * defaults to `multimodal: true` and relies on Cortico's runtime `AttachmentFallback` if an
- * upstream endpoint rejects image/media parts — avoiding stale static whitelists downgrading new models.
+ * Explicitly known text-only model families for unlisted or custom relay models.
+ * Models listed in `vendor.model` or `vendor.models` use `vendor.vision` authoritatively;
+ * unlisted models default to `multimodal: true` unless matched here and rely on `AttachmentFallback` at runtime.
  */
 const KNOWN_TEXT_ONLY_MODEL_RE = /^(?:deepseek-(?:reasoner|r1|chat|v3(?:\.\d+)?|v4-pro)|o1(?:-(?:mini|preview))?|o3-mini|qwen-?qwq|qwq-|gpt-3\.5|text-embedding|embedding-)/i;
 
 export function isLikelyVisionModel(vendor: Vendor, model: string): boolean {
   const clean = model.trim();
   if (!clean) return false;
-  const listed = vendor.vision ?? [];
-  if (listed.includes(clean)) return true;
+  const vision = vendor.vision ?? [];
   const bare = clean.split('/').pop()?.trim() ?? clean;
-  if (bare !== clean && listed.includes(bare)) return true;
+  if (vision.includes(clean) || (bare !== clean && vision.includes(bare))) return true;
+  const known = [vendor.model, ...(vendor.models ?? [])];
+  if (known.includes(clean) || (bare !== clean && known.includes(bare))) return false;
   return !KNOWN_TEXT_ONLY_MODEL_RE.test(bare);
 }
 

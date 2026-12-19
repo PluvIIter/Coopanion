@@ -31,14 +31,16 @@ interface StoredBehaviorNotes {
 const MAX_NOTES = 5;
 const NOTE_TTL_DAYS = 14;
 
-/** Counts how many distinct assistant turns actually contain at least one cited quote/phrase. */
+const MIN_EVIDENCE_QUOTE_LEN = 4;
+
+/** Counts how many distinct assistant turns actually contain at least one meaningful (>= 4-char) cited quote/phrase. */
 export function verifyBehaviorEvidence(
   samples: readonly string[],
   quotes: readonly string[],
 ): number {
   const cleanQuotes = quotes
     .map((q) => q.trim().toLowerCase())
-    .filter((q) => q.length >= 2);
+    .filter((q) => Array.from(q).length >= MIN_EVIDENCE_QUOTE_LEN);
   if (cleanQuotes.length === 0) return 0;
   let matchedTurns = 0;
   for (const s of samples) {
@@ -53,6 +55,7 @@ export function verifyBehaviorEvidence(
 export class BehaviorNotesStore {
   private readonly file: string;
   private readonly writer = new FileWriteQueue();
+  private loadBlocked = false;
   private state: StoredBehaviorNotes;
 
   constructor(dir: string) {
@@ -60,10 +63,18 @@ export class BehaviorNotesStore {
     this.state = this.load();
   }
 
+  isLoadBlocked(): boolean {
+    return this.loadBlocked;
+  }
+
   private load(): StoredBehaviorNotes {
     try {
       const res = readFileSafe(this.file);
-      if (res.readError) throw res.readError;
+      if (res.readError) {
+        this.loadBlocked = true;
+        console.error('[companion-expression] startup read error for behavior_notes.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
+        return { lastReviewedAt: null, notes: [] };
+      }
       if (!res.exists || res.content === null) return { lastReviewedAt: null, notes: [] };
       const parsed = JSON.parse(res.content) as Partial<StoredBehaviorNotes>;
       return {
@@ -77,7 +88,15 @@ export class BehaviorNotesStore {
   }
 
   private save(): void {
+    if (this.loadBlocked) {
+      console.error('[companion-expression] refused to overwrite behavior_notes.json because startup read failed');
+      return;
+    }
     void this.writer.writeAtomic(this.file, `${JSON.stringify(this.state, null, 2)}\n`);
+  }
+
+  markSeq(): number {
+    return this.writer.markSeq();
   }
 
   flush(): Promise<void> {
@@ -86,6 +105,10 @@ export class BehaviorNotesStore {
 
   flushStrict(): Promise<void> {
     return this.writer.flushStrict();
+  }
+
+  flushStrictSince(sinceSeq: number): Promise<void> {
+    return this.writer.flushStrictSince(sinceSeq);
   }
 
   listActive(nowMs = Date.now()): BehaviorNote[] {
@@ -132,7 +155,7 @@ export class BehaviorNotesStore {
           content: [
             '你是角色表现与去 AI 味质检员。对照核心人设，检查近期实际发言有没有反复出现人设漂移、客服套话、说教长文或违背性格的坏习惯。',
             '仅在确实有明显重复问题时输出最多 3 条简短可执行的「少做什么、朝什么方向收」提醒；表现自然则返回 {"reminders":[]}。',
-            '每条提醒必须附带 `evidenceQuotes`（从下面真实发言中摘录的 2~4 个原词/短语，每个至少 2 字，系统会在代码侧核验真实出现次数）。',
+            '每条提醒必须附带 `evidenceQuotes`（从下面真实发言中摘录的 2~4 个原词/短语，每个至少 4 字，系统会在代码侧核验真实出现次数）。',
             '返回 JSON：{"reminders":[{"text":"简短提醒","evidenceQuotes":["原句片段1","原句片段2"]}]}',
           ].join('\n'),
         },
@@ -141,7 +164,7 @@ export class BehaviorNotesStore {
           content: `核心人设：\n${truncateToTokens(constitutionText, 500)}\n\n近期发言抽样：\n${sampleBlock}`,
         },
       ],
-      maxCompletionTokens: 400,
+      maxCompletionTokens: 1536,
       timeoutMs: 25_000,
       signal,
     });
@@ -159,7 +182,7 @@ export class BehaviorNotesStore {
       const text = typeof r?.text === 'string' ? truncateToTokens(r.text.trim(), 80) : '';
       if (text.length < 4) continue;
       const quotes = Array.isArray(r?.evidenceQuotes)
-        ? r.evidenceQuotes.filter((q): q is string => typeof q === 'string' && q.trim().length >= 2)
+        ? r.evidenceQuotes.filter((q): q is string => typeof q === 'string' && Array.from(q.trim()).length >= MIN_EVIDENCE_QUOTE_LEN)
         : [];
       // Code-side verification: NEVER trust LLM self-reported evidenceCount without verified quotes!
       const verifiedCount = verifyBehaviorEvidence(windowSamples, quotes);

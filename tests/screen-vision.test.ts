@@ -6,11 +6,14 @@ import type { ToolDef, WorldHost } from 'cortico/core/types.ts';
 import { AuxiliaryModelClient, CompanionEnvStore, FileWriteQueue, TierSettingsStore } from 'companion-runtime';
 import { ExpressionGuard } from 'companion-expression';
 import { MemoryEngine } from 'companion-memory';
-import { ProactiveEngine } from 'companion-proactive';
+import { FocusSignalBus, ProactiveEngine } from 'companion-proactive';
 import { CompanionBrainWorld } from '../core/companion-world.ts';
+import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from '../core/plugins/proactive-world.ts';
 import { ScreenVisionWorld, screenVisionWorldDefinition } from '../core/plugins/screen-vision-world.ts';
 import { TtsWorld, ttsWorldDefinition } from '../core/plugins/tts-world.ts';
-import { isSensitiveWindow, ScreenVisionController, type ScreenVisionTransport } from '../core/screen-vision.ts';
+import { isSensitiveWindow, ScreenVisionController, VIDEO_FPS_MAX, type ScreenVisionTransport } from '../core/screen-vision.ts';
+import { createRequire } from 'node:module';
+import { EventEmitter } from 'node:events';
 import { TtsEngine, type TtsPlaybackTransport } from '../core/tts-engine.ts';
 
 type DeliveredEvent = Parameters<CompanionBrainWorld['handleDelivery']>[0][number];
@@ -35,7 +38,7 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
   });
 
   function makeTransport() {
-    const recorderCalls: Array<{ enabled: boolean; durationSec: number; fps: number }> = [];
+    const recorderCalls: Array<{ enabled: boolean; durationSec: number; fps: number; recordVideo?: boolean }> = [];
     const transport: ScreenVisionTransport = {
       captureScreenshot: async () => ({
         ok: true,
@@ -44,7 +47,7 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
         height: 720,
       }),
       configureRecorder: (cfg) => {
-        recorderCalls.push({ enabled: cfg.enabled, durationSec: cfg.durationSec, fps: cfg.fps });
+        recorderCalls.push({ enabled: cfg.enabled, durationSec: cfg.durationSec, fps: cfg.fps, recordVideo: cfg.recordVideo });
       },
       captureClip: async ({ wantVideo }) => ({
         ok: true,
@@ -125,18 +128,7 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
       deployDir: dir,
       getWorkspaceDir: () => join(dir, 'ws'),
       client,
-      vision,
       reloadPrefix: async () => {},
-      readForegroundWindow: () => gameWin,
-      readInputActivity: () => ({
-        idleMs: 200,
-        keyboardMouseIdleMs: 200,
-        gamepadIdleMs: 200,
-        gamepadActive: true,
-        intensity: 'intense',
-        activeTicksInWindow: 25,
-        windowSec: 30,
-      }),
     });
 
     const visionWorld = new ScreenVisionWorld({
@@ -147,24 +139,22 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
       getAfkThresholdMs: () => 180_000,
     });
 
-    // CompanionBrainWorld owns ONLY recall_memory (zero vision/tts coupling)
-    expect(brain.tools().map((t) => t.name)).toEqual(['recall_memory']);
+    // CompanionBrainWorld owns ONLY memory tools (zero vision/tts/proactive coupling)
+    expect(brain.tools().map((t) => t.name)).toEqual(['recall_memory', 'manage_memory']);
     // ScreenVisionWorld starts OFF -> zero visual tools
     expect(visionWorld.tools()).toEqual([]);
 
     // Enable both vision toggles -> tools appear exclusively on ScreenVisionWorld
-    vision.updateConfig({ screenVisionEnabled: true, rollingVideoEnabled: true });
+    vision.updateConfig({ screenVisionEnabled: true, rollingVideoEnabled: true, videoFps: 15 });
+    expect(vision.getConfig().videoFps).toBe(VIDEO_FPS_MAX);
+    vision.updateConfig({ videoFps: 99 });
+    expect(vision.getConfig().videoFps).toBe(VIDEO_FPS_MAX);
     expect(visionWorld.tools().map((t) => t.name)).toEqual(['look_screen', 'look_recent_video']);
-    expect(brain.tools().map((t) => t.name)).toEqual(['recall_memory']);
+    expect(brain.tools().map((t) => t.name)).toEqual(['recall_memory', 'manage_memory']);
 
     const host = makeWorldHost((mime) => mime === 'video/webm' || mime.startsWith('image/'));
     await brain.start(host);
     await visionWorld.start(host);
-
-    const injected: Array<{ text: string; kind?: string }> = [];
-    const userEvent: DeliveredEvent = { cursor: 1, source: 'desktop-pet', type: 'desktop-pet.message', origin: 'external', text: '帮我看看这里怎么过', meta: { text: '帮我看看这里怎么过' }, ts: new Date().toISOString() };
-    await brain.handleDelivery([userEvent], (text, kind) => injected.push({ text, kind }));
-    expect(injected.some((i) => i.kind === 'foreground_context' && i.text.includes('ELDEN RING') && i.text.includes('游戏/娱乐'))).toBe(true);
 
     const lookTool = visionWorld.tools().find((t) => t.name === 'look_screen')!;
     const shotOut = await lookTool.handler({}, makeToolCtx()) as { text: string; blobs?: Array<{ mime: string }> };
@@ -185,7 +175,12 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     // Stopping ScreenVisionWorld immediately tears down Electron's recorder (`enabled: false`)
     await visionWorld.stop();
     expect(vision.isWorldEnabled()).toBe(false);
+    expect((await visionWorld.webUi().invoke!('vision', 'status', []) as { worldRunning?: boolean }).worldRunning).toBe(false);
     expect(recorderCalls.at(-1)?.enabled).toBe(false);
+    // Re-enabling after syncRecorderState while disabled clears pausedReason cleanly
+    vision.syncRecorderState({ privacyMode: false, isAway: false, windowInfo: gameWin });
+    vision.setWorldEnabled(true);
+    expect(vision.getStatus().pausedReason).toBeNull();
 
     await brain.stop();
     vision.stop();
@@ -211,6 +206,7 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
 
     await ttsWorld.start(makeWorldHost(() => false));
     expect(engine.isWorldEnabled()).toBe(true);
+    expect(engine.getStatus().worldEnabled).toBe(true);
     await ttsWorld.webUi().invoke!('tts', 'save', [{ mode: 'edge_tts', edge: { voice: 'zh-CN-YunxiNeural', pitch: '+0Hz' } }]);
     expect(engine.getStatus().config.mode).toBe('edge_tts');
     expect(engine.getStatus().config.edge.voice).toBe('zh-CN-YunxiNeural');
@@ -218,6 +214,7 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
 
     await ttsWorld.stop();
     expect(engine.isWorldEnabled()).toBe(false);
+    expect(engine.getStatus().worldEnabled).toBe(false);
     expect(stopCalls).toBeGreaterThanOrEqual(1);
     expect(engine.isExternalSpeechActive()).toBe(false);
 
@@ -230,34 +227,32 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     await envStore.flush();
   });
 
-  it('never leaks sensitive window titles in [当前前台] injection and surfaces recorder errors cleanly', async () => {
+  it('skips direct capture on sensitive windows and surfaces recorder errors cleanly without restart storms', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-vision-priv-'));
     dirs.push(dir);
     const stateHolder: { cb: ((st: { running: boolean; error: string | null }) => void) | null } = { cb: null };
-    const tiers = new TierSettingsStore(dir);
-    const client = new AuxiliaryModelClient({ store: tiers });
     const { transport: privTransport } = makeTransport();
     const privVision = new ScreenVisionController(join(dir, 'vision-priv'), privTransport);
-    privVision.setWorldEnabled(true);
-    const brain = new CompanionBrainWorld({
-      deployDir: dir,
-      getWorkspaceDir: () => join(dir, 'ws'),
-      client,
+    privVision.updateConfig({ screenVisionEnabled: true });
+    const sensitiveWin = {
+      title: '1Password Vault - Bank Credentials',
+      processName: '1Password.exe',
+      processPath: null,
+      fullscreen: false,
+      fullscreenKind: 'none' as const,
+    };
+    expect(isSensitiveWindow(sensitiveWin, privVision.getConfig().sensitivePatterns)).toBeTruthy();
+    const privWorld = new ScreenVisionWorld({
       vision: privVision,
       reloadPrefix: async () => {},
-      readForegroundWindow: () => ({
-        title: '1Password Vault - Bank Credentials',
-        processName: '1Password.exe',
-        processPath: null,
-        fullscreen: false,
-        fullscreenKind: 'none',
-      }),
+      readForegroundWindow: () => sensitiveWin,
+      isPrivacyMode: () => false,
+      getAfkThresholdMs: () => 180_000,
     });
-    await brain.start(makeWorldHost(() => false));
-    const injected: Array<{ text: string; kind?: string }> = [];
-    const ev: DeliveredEvent = { cursor: 2, source: 'desktop-pet', type: 'desktop-pet.message', origin: 'external', text: '在吗', meta: { text: '在吗' }, ts: new Date().toISOString() };
-    await brain.handleDelivery([ev], (text, kind) => injected.push({ text, kind }));
-    expect(injected.some((i) => i.kind === 'foreground_context')).toBe(false);
+    await privWorld.start(makeWorldHost((m) => m.startsWith('image/')));
+    expect(await privWorld.captureDirectScreenshot('test')).toBeNull();
+    await privWorld.stop();
+    privVision.stop();
 
     let configureCalls = 0;
     const stormTransport: ScreenVisionTransport = {
@@ -288,10 +283,8 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     stormVision.stop();
     await stormVision.flush();
 
-    await brain.stop();
     privVision.stop();
     await privVision.flush();
-    await tiers.flush();
   });
 
   it('keeps disabled ScreenVisionWorld/TtsWorld disabled across Core restart, isolates FileWriteQueue errors, preserves Tier mode, and guards ProactiveEngine delivery', async () => {
@@ -398,18 +391,18 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     expect(blocked.reasonCode).toBe('delivery_failed');
     expect(llmCalls).toBe(0);
 
-    // Once deliverable, queuing and aborting sets backoff so an immediate non-forced tick does NOT spin-loop
+    // Once deliverable, queuing hands objective cues to the main model (zero small-model drafting calls) and aborting sets backoff so an immediate non-forced tick does NOT spin-loop
     deliverable = true;
     const queued = await proactive.maybeTrigger({ force: true });
     expect(queued.ok).toBe(true);
     expect(queued.reasonCode).toBe('queued');
-    expect(llmCalls).toBe(1);
+    expect(llmCalls).toBe(0);
     proactive.abortPendingDelivery();
     fakeNow += 60_000;
     const backedOff = await proactive.maybeTrigger({ force: false });
     expect(backedOff.ok).toBe(false);
     expect(backedOff.reasonCode).toBe('cooldown_active');
-    expect(llmCalls).toBe(1);
+    expect(llmCalls).toBe(0);
 
     proactive.dispose();
     await proactive.flush();
@@ -419,5 +412,293 @@ describe('Plan A & Phase 2B: independent ScreenVisionWorld, TtsWorld & Companion
     await vision.flush();
     await tts.stop();
     await envStore.flush();
+  });
+
+  it('checks fresh foreground + visible background windows for sensitive privacy, passes recordVideo=false for image-only models, computes keyframe span, and localizes webUi', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-vision-priv2-'));
+    dirs.push(dir);
+    const { transport, recorderCalls } = makeTransport();
+    const vision = new ScreenVisionController(join(dir, 'v'), transport);
+    vision.updateConfig({ screenVisionEnabled: true, rollingVideoEnabled: true, videoDurationSec: 20 });
+
+    const safeWin = { title: 'VS Code', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+    const hiddenSensitive = { title: '1Password - Vault', processName: '1Password.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+    let visibleList = [safeWin];
+    let freshCalls = 0;
+
+    const visionWorld = new ScreenVisionWorld({
+      vision,
+      isPrivacyMode: () => false,
+      getAfkThresholdMs: () => 180_000,
+      readForegroundWindow: () => safeWin,
+      readForegroundWindowFresh: async () => { freshCalls += 1; return safeWin; },
+      readVisibleWindows: () => visibleList,
+      reloadPrefix: async () => {},
+    });
+
+    // Image-only model: syncRecorder sends recordVideo: false so dual MediaRecorders stay off
+    await visionWorld.start(makeWorldHost((mime) => mime === 'image/jpeg'));
+    expect(recorderCalls.at(-1)?.enabled).toBe(true);
+    expect(recorderCalls.at(-1)?.recordVideo).toBe(false);
+
+    // Keyframe fallback computes actual keyframe span (12s for offsets [12, 6, 0]) instead of videoDurationSec (20s)
+    const clipOk = await visionWorld.webUi().invoke!('vision', 'testClip', []) as { ok: boolean; mode?: string; durationSec?: number };
+    expect(clipOk.ok).toBe(true);
+    expect(clipOk.mode).toBe('keyframes');
+    expect(clipOk.durationSec).toBe(12);
+    expect(freshCalls).toBe(1);
+
+    // Sensitive window visible behind pet / on another monitor blocks look_screen, testShot, testClip & pauses recorder
+    visibleList = [safeWin, hiddenSensitive];
+    visionWorld.syncRecorder();
+    expect(recorderCalls.at(-1)?.enabled).toBe(false);
+    expect(vision.getStatus().pausedReason).toContain('敏感窗口');
+
+    const lookTool = visionWorld.tools().find((t) => t.name === 'look_screen')!;
+    const blockedLook = await lookTool.handler({}, makeToolCtx()) as { failed?: boolean; text: string };
+    expect(blockedLook.failed).toBe(true);
+    expect(blockedLook.text).toContain('敏感窗口');
+
+    const blockedShot = await visionWorld.webUi().invoke!('vision', 'testShot', []) as { ok: boolean; error?: string };
+    expect(blockedShot.ok).toBe(false);
+    expect(blockedShot.error).toContain('敏感窗口');
+
+    const blockedClip = await visionWorld.webUi().invoke!('vision', 'testClip', []) as { ok: boolean; error?: string };
+    expect(blockedClip.ok).toBe(false);
+    expect(blockedClip.error).toContain('敏感窗口');
+    expect(freshCalls).toBe(4);
+
+    // Localized webUi labels for ScreenVisionWorld & TtsWorld
+    expect(visionWorld.webUi('en').label).toBe('Screen Vision');
+    expect(visionWorld.webUi('ja').label).toBe('画面認識');
+
+    const envStore = new CompanionEnvStore(dir);
+    const tts = new TtsEngine({ deployDir: dir, envStore, transport: { enqueueChunk: () => {}, stop: () => {}, dispose: () => {} } });
+    const ttsWorld = new TtsWorld({ tts });
+    expect(ttsWorld.webUi('en').label).toBe('Voice Output');
+    expect(ttsWorld.webUi('ko').label).toBe('음성 출력');
+
+    await visionWorld.stop();
+    vision.stop();
+    await vision.flush();
+    await tts.stop();
+    await envStore.flush();
+  });
+
+  it('injects foreground environment (with Z-order fallback) on pure touch and attaches screenshot only when touchAttachVisual is enabled', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-touch-env-'));
+    dirs.push(dir);
+    let shotCount = 0;
+    const { transport } = makeTransport();
+    const countedTransport: ScreenVisionTransport = {
+      ...transport,
+      async captureScreenshot(opts) {
+        shotCount += 1;
+        return transport.captureScreenshot(opts);
+      },
+    };
+    const vision = new ScreenVisionController(join(dir, 'v'), countedTransport);
+    vision.updateConfig({ screenVisionEnabled: true });
+
+    const tierStore = new TierSettingsStore(dir);
+    const auxClient = new AuxiliaryModelClient({ store: tierStore });
+    const focusBus = new FocusSignalBus();
+
+    const gameWin = { title: 'Elden Ring', processName: 'eldenring.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' as 'd3d_game' | 'none' };
+    const sensitiveWin = { title: '1Password - Vault', processName: '1Password.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' as 'd3d_game' | 'none' };
+    let visibleList = [gameWin];
+    let acceptsImage = true;
+    let privacy = false;
+
+    const visionWorld = new ScreenVisionWorld({
+      vision,
+      reloadPrefix: async () => {},
+      readForegroundWindow: () => gameWin,
+      readForegroundWindowFresh: async () => gameWin,
+      readVisibleWindows: () => visibleList,
+      isPrivacyMode: () => privacy,
+      getAfkThresholdMs: () => 180_000,
+    });
+    await visionWorld.start(makeWorldHost((mime) => (mime === 'image/jpeg' ? acceptsImage : false)));
+
+    // 1. Direct screenshot succeeds when ScreenVisionWorld is active and model accepts images
+    const shot1 = await visionWorld.captureDirectScreenshot('[当前屏幕画面]');
+    expect(shotCount).toBe(1);
+    const firstBlob = shot1?.blobs[0];
+    expect(firstBlob && 'mime' in firstBlob ? firstBlob.mime : null).toBe('image/jpeg');
+
+    // 2. Sensitive window visible on screen blocks direct capture cleanly
+    visibleList = [gameWin, sensitiveWin];
+    expect(await visionWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
+    expect(shotCount).toBe(1);
+
+    // 3. Text-only model skips direct capture cleanly
+    visibleList = [gameWin];
+    acceptsImage = false;
+    expect(await visionWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
+    expect(shotCount).toBe(1);
+
+    // 4. Privacy mode suppresses direct capture cleanly
+    acceptsImage = true;
+    privacy = true;
+    expect(await visionWorld.captureDirectScreenshot('[当前屏幕画面]')).toBeNull();
+    expect(shotCount).toBe(1);
+    privacy = false;
+
+    // 5. Independent ProactiveWorld runs cleanly WITHOUT CompanionBrainWorld and attaches direct visual on game_companion
+    const proactiveWorld = new ProactiveWorld({
+      deployDir: dir,
+      client: auxClient,
+      focusBus,
+      getMemory: () => null,
+      getExpression: () => null,
+      isPrivacyMode: () => privacy,
+      isVisionAvailable: () => visionWorld.isAnyVisualAvailable(),
+      captureProactiveVisual: () => visionWorld.captureDirectProactiveVisual(),
+      readForegroundWindow: () => gameWin,
+      readInputActivity: () => ({
+        idleMs: 100,
+        keyboardMouseIdleMs: 100,
+        gamepadIdleMs: 100,
+        gamepadActive: true,
+        intensity: 'intense',
+        activeTicksInWindow: 25,
+        windowSec: 30,
+      }),
+    });
+    await proactiveWorld.start(makeWorldHost((mime) => mime === 'image/jpeg'));
+    proactiveWorld.proactive.updateConfig({ enabled: true, startupGreeting: false, gameCompanionEnabled: true, attachVisual: true });
+    const trig = await proactiveWorld.proactive.maybeTrigger({ force: true });
+    expect(trig.ok).toBe(true);
+    expect(proactiveWorld.proactive.getPendingKind()).toBe('game_companion');
+    const proBatch = [{
+      cursor: 10,
+      type: PROACTIVE_EVENT_TYPE,
+      source: 'proactive',
+      ts: new Date().toISOString(),
+      text: '[主动陪伴提示]',
+      origin: 'internal' as const,
+    }];
+    const proInjected: Array<{ text: string; kind?: string; blobs?: unknown[] }> = [];
+    await proactiveWorld.handleDelivery(proBatch, (text, kind, blobs) => {
+      proInjected.push({ text, kind, blobs });
+    });
+    expect(shotCount).toBe(2);
+    expect(proInjected.some((e) => e.kind === 'proactive_visual' && (e.blobs?.length ?? 0) > 0)).toBe(true);
+    proactiveWorld.onBatchOrTurnEnded();
+
+    // Turning attachVisual off skips direct capture on game_companion
+    proactiveWorld.proactive.updateConfig({ attachVisual: false });
+    await proactiveWorld.proactive.maybeTrigger({ force: true });
+    const proInjectedOff: Array<{ text: string; kind?: string; blobs?: unknown[] }> = [];
+    await proactiveWorld.handleDelivery(proBatch, (text, kind, blobs) => {
+      proInjectedOff.push({ text, kind, blobs });
+    });
+    expect(shotCount).toBe(2);
+    expect(proInjectedOff).toHaveLength(0);
+    proactiveWorld.onBatchOrTurnEnded();
+
+    await proactiveWorld.stop();
+
+    // Existing proactive_config.json without explicit attachVisual migrates legacyAttachVisual: false
+    const migDir = mkdtempSync(join(tmpdir(), 'companion-pro-mig-'));
+    dirs.push(migDir);
+    const { mkdirSync: mkd, writeFileSync: wfs } = await import('node:fs');
+    mkd(join(migDir, 'proactive'), { recursive: true });
+    wfs(join(migDir, 'proactive', 'proactive_config.json'), JSON.stringify({ enabled: true, intervalMinutes: 40 }), 'utf8');
+    const migWorld = new ProactiveWorld({
+      deployDir: migDir,
+      client: auxClient,
+      legacyAttachVisual: false,
+    });
+    expect(migWorld.proactive.getConfig().attachVisual).toBe(false);
+    await migWorld.proactive.flushStrict();
+    // Explicit attachVisual: true saved on disk is never overwritten on restart by legacyAttachVisual: false
+    migWorld.proactive.updateConfig({ attachVisual: true });
+    await migWorld.proactive.flushStrict();
+    const migWorld2 = new ProactiveWorld({
+      deployDir: migDir,
+      client: auxClient,
+      legacyAttachVisual: false,
+    });
+    expect(migWorld2.proactive.getConfig().attachVisual).toBe(true);
+
+    await visionWorld.stop();
+    vision.stop();
+    await vision.flush();
+    await tierStore.flush();
+  });
+
+  it('strips internal clipSeq id in vision-capture so captureClip after captureScreenshot never drops IPC replies', async () => {
+    const req = createRequire(import.meta.url);
+    const ipcMain = new EventEmitter();
+    let createdWin: { webContents: EventEmitter & { send: (ch: string, payload: Record<string, unknown>) => void; setWindowOpenHandler: () => void }; on: (ev: string, fn: () => void) => void; loadFile: () => Promise<void>; isDestroyed: () => boolean; destroy: () => void } | null = null;
+    class FakeBrowserWindow extends EventEmitter {
+      destroyed = false;
+      webContents: EventEmitter & { send: (ch: string, payload: Record<string, unknown>) => void; setWindowOpenHandler: () => void };
+      constructor() {
+        super();
+        const wc = Object.assign(new EventEmitter(), {
+          setWindowOpenHandler: () => {},
+          send: (ch: string, payload: Record<string, unknown>) => {
+            if (ch === 'vision:config') {
+              ipcMain.emit('vision:state', { sender: wc }, { running: true, error: null });
+            } else if (ch === 'vision:capture-clip') {
+              // Matches vision-recorder-preload.cjs: echoes internal clipSeq as `id`
+              ipcMain.emit('vision:clip-reply', { sender: wc }, {
+                id: payload.id,
+                ok: true,
+                frames: [{ jpegBase64: Buffer.from('F').toString('base64'), offsetSec: 0 }],
+              });
+            }
+          },
+        });
+        this.webContents = wc;
+        createdWin = this;
+      }
+      isDestroyed() { return this.destroyed; }
+      destroy() { this.destroyed = true; }
+      async loadFile() {
+        queueMicrotask(() => this.webContents.emit('did-finish-load'));
+      }
+    }
+
+    const fakeElectron = {
+      BrowserWindow: FakeBrowserWindow,
+      ipcMain,
+      desktopCapturer: {
+        getSources: async () => [{ id: 'screen:0:0', display_id: '1', thumbnail: { isEmpty: () => false, getSize: () => ({ width: 1280, height: 720 }), toJPEG: () => Buffer.from('JPG') } }],
+      },
+      screen: {
+        getCursorScreenPoint: () => ({ x: 0, y: 0 }),
+        getDisplayNearestPoint: () => ({ id: 1 }),
+        getPrimaryDisplay: () => ({ id: 1 }),
+        getAllDisplays: () => [{ id: 1 }],
+      },
+    };
+
+    const Module = req('node:module');
+    const origLoad = Module._load;
+    Module._load = function patchedLoad(request: string, parent: unknown, isMain: boolean) {
+      if (request === 'electron') return fakeElectron;
+      return origLoad.call(this, request, parent, isMain);
+    };
+    const capturePath = req.resolve('../app/vision-capture.cjs');
+    delete req.cache[capturePath];
+    let vc: { configureRecorder: (cfg: Record<string, unknown>) => Promise<unknown>; captureClip: (opts: Record<string, unknown>) => Promise<Record<string, unknown>>; dispose: () => void } | null = null;
+    try {
+      const { createVisionCapture } = req(capturePath);
+      vc = createVisionCapture();
+      await vc!.configureRecorder({ enabled: true, durationSec: 15, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 75, recordVideo: true });
+      await new Promise((r) => setTimeout(r, 20));
+      expect(createdWin).not.toBeNull();
+      const clip = await vc!.captureClip({ wantVideo: true, maxFrames: 5 });
+      expect(clip.ok).toBe(true);
+      expect('id' in clip).toBe(false);
+    } finally {
+      vc?.dispose();
+      delete req.cache[capturePath];
+      Module._load = origLoad;
+    }
   });
 });

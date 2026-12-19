@@ -49,4 +49,11 @@ module.exports = {
   dataQuit: '退出',
   dataChooseTitle: '选择 Coopanion 的数据文件夹',
   dataChooseInvalid: (dir) => `这个文件夹里没有 Coopanion 的数据：\n${dir}\n\n请选择安装目录，或安装目录下的 data 文件夹。`,
+
+  /** 启动时检测到其他设备上传了较新的 WebDAV 备份 */
+  webdavUpdateTitle: '检测到其他设备的较新 WebDAV 备份',
+  webdavUpdateDetail: (file, size, when) => `云端存在其他设备上传的新快照：\n${file}\n大小：${size} · 时间：${when}\n\n选择「立即恢复」将下载校验并自动重启 Core 应用数据，本机现有数据会另存为本地回滚副本。`,
+  webdavUpdateRestore: '立即恢复',
+  webdavUpdateLater: '暂不恢复',
+  webdavUpdateFailed: (err) => `恢复云端备份失败：${err}`,
 };

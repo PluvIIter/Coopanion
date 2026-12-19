@@ -7,8 +7,8 @@
  *   providers (Anthropic Claude, Google Gemini, ChatGPT OAuth, Zhipu GLM Responses, DeepSeek, OpenAI,
  *   etc.) AND native `thinking` controls.
  * - When a chat tier is in `custom` mode (or standalone without Cortico), requests run via an
- *   OpenAI-compatible `/chat/completions` client that honors `thinking` (`reasoning_effort` with
- *   automatic graceful fallback if upstream rejects the field).
+ *   OpenAI-compatible `/chat/completions` client that honors `thinking` (`reasoning_effort`) and
+ *   surfaces upstream HTTP 400/422 errors directly without silent parameter stripping.
  *
  * Hard invariants:
  * 1. Every chat call MUST specify `maxCompletionTokens` and `timeoutMs` (compile-time required).
@@ -16,6 +16,7 @@
  * 3. Per-tier circuit breaker with half-open single-probe guard protects background loops.
  * 4. `chatJson()` and `embed()` degrade gracefully to `null` when disabled, unconfigured, or failing.
  */
+import { createHash } from 'node:crypto';
 import { extractJson, stripThinkingBlocks, truncateToTokens } from './budget.ts';
 import type {
   ChatTierDraftOverride,
@@ -125,6 +126,14 @@ export function dotProduct(a: Float32Array, b: Float32Array): number {
   return sum;
 }
 
+export interface AuxiliaryUsageEntry {
+  tier: TierName;
+  model: string;
+  promptTokens: number;
+  completionTokens: number;
+  diagnostic?: boolean;
+}
+
 export interface AuxiliaryClientDeps {
   store: TierSettingsStore;
   /** Optional native Cortico primary provider invoker for `inherit` mode (supports all 14 providers + thinking). */
@@ -133,6 +142,19 @@ export interface AuxiliaryClientDeps {
   now?: () => number;
   failureThreshold?: number;
   cooldownMs?: number;
+  /** Optional usage callback invoked for custom chat and remote embedding HTTP calls. */
+  onUsage?: (entry: AuxiliaryUsageEntry) => void;
+}
+
+export type AuxiliaryModelClientOptions = AuxiliaryClientDeps;
+
+function hashApiKey(apiKey: string | undefined): string {
+  if (!apiKey) return '';
+  return createHash('sha256').update(apiKey).digest('hex').slice(0, 16);
+}
+
+function sanitizeTimeoutMs(timeoutMs: number, fallback = 15_000): number {
+  return Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : fallback;
 }
 
 export class AuxiliaryModelClient {
@@ -142,13 +164,31 @@ export class AuxiliaryModelClient {
   private readonly cooldownMs: number;
   private readonly breakers = new Map<TierName, BreakerState>();
   private readonly lastEndpointKey = new Map<TierName, string>();
+  private breakerEpoch = 0;
+  private readonly tierEpoch = new Map<TierName, number>();
 
   constructor(private readonly deps: AuxiliaryClientDeps) {
     this.fetchImpl = deps.fetchImpl ?? globalThis.fetch;
     this.now = deps.now ?? Date.now;
     this.failureThreshold = deps.failureThreshold ?? DEFAULT_FAILURE_THRESHOLD;
     this.cooldownMs = deps.cooldownMs ?? DEFAULT_COOLDOWN_MS;
-    deps.store.onChange(() => this.breakers.clear());
+    deps.store.onChange(() => {
+      this.breakers.clear();
+      this.breakerEpoch += 1;
+    });
+  }
+
+  private currentEpoch(tier: TierName): number {
+    return this.breakerEpoch + (this.tierEpoch.get(tier) ?? 0);
+  }
+
+  private emitUsage(entry: AuxiliaryUsageEntry): void {
+    if (!this.deps.onUsage) return;
+    try {
+      this.deps.onUsage(entry);
+    } catch {
+      /* isolate usage hook failure */
+    }
   }
 
   /** Returns true when a tier's circuit breaker is currently tripped open (or a half-open probe is in flight). */
@@ -161,14 +201,22 @@ export class AuxiliaryModelClient {
 
   /** Resets a tier's circuit breaker manually. */
   resetBreaker(tier?: TierName): void {
-    if (tier) this.breakers.delete(tier);
-    else this.breakers.clear();
+    if (tier) {
+      this.breakers.delete(tier);
+      this.tierEpoch.set(tier, (this.tierEpoch.get(tier) ?? 0) + 1);
+    } else {
+      this.breakers.clear();
+      this.breakerEpoch += 1;
+    }
   }
 
-  /** Automatically resets breaker when an inherited primary provider changes endpoint/model. */
+  /** Automatically resets breaker when an inherited primary provider changes endpoint/model/key. */
   private syncEndpointKey(tier: TierName, key: string): void {
     const prev = this.lastEndpointKey.get(tier);
-    if (prev !== undefined && prev !== key) this.breakers.delete(tier);
+    if (prev !== undefined && prev !== key) {
+      this.breakers.delete(tier);
+      this.tierEpoch.set(tier, (this.tierEpoch.get(tier) ?? 0) + 1);
+    }
     this.lastEndpointKey.set(tier, key);
   }
 
@@ -203,7 +251,8 @@ export class AuxiliaryModelClient {
   }
 
   private combineSignals(timeoutMs: number, external?: AbortSignal): AbortSignal {
-    const timeout = AbortSignal.timeout(Math.max(50, timeoutMs));
+    const safeMs = sanitizeTimeoutMs(timeoutMs);
+    const timeout = AbortSignal.timeout(Math.max(50, safeMs));
     return external ? AbortSignal.any([timeout, external]) : timeout;
   }
 
@@ -219,7 +268,7 @@ export class AuxiliaryModelClient {
     if (!ep) return null;
     this.syncEndpointKey(
       opts.tier,
-      `${ep.source}|${ep.providerName ?? ''}|${ep.baseUrl ?? ''}|${ep.model}|${(ep.apiKey ?? '').length}`,
+      `${ep.source}|${ep.providerName ?? ''}|${ep.baseUrl ?? ''}|${ep.model}|${hashApiKey(ep.apiKey)}`,
     );
     if (!this.tryAcquire(opts.tier)) return null;
     return this.chatWithEndpoint(opts.tier, ep, opts);
@@ -243,6 +292,8 @@ export class AuxiliaryModelClient {
     controls: { updateBreaker?: boolean; diagnostic?: boolean } = {},
   ): Promise<ChatCompletionResult | null> {
     const updateBreaker = controls.updateBreaker !== false;
+    const epoch = this.currentEpoch(tier);
+    const safeTimeoutMs = sanitizeTimeoutMs(opts.timeoutMs);
     const maxMsgTokens = opts.maxMessageInputTokens ?? 4000;
     const messages: ChatMessage[] = opts.messages.map((m) => ({
       role: m.role,
@@ -252,91 +303,59 @@ export class AuxiliaryModelClient {
 
     // Native Cortico multi-provider delegation for `inherit` mode (supports Claude/Gemini/ChatGPT OAuth/GLM/etc.)
     if (ep.source === 'inherit' && this.deps.primaryInvoker) {
-      const signal = this.combineSignals(opts.timeoutMs, opts.signal);
+      const signal = this.combineSignals(safeTimeoutMs, opts.signal);
       try {
         const res = await this.deps.primaryInvoker({
           tier,
           messages,
           maxCompletionTokens: Math.max(16, opts.maxCompletionTokens),
-          timeoutMs: opts.timeoutMs,
+          timeoutMs: safeTimeoutMs,
           thinking: useThinking,
           jsonMode: opts.jsonMode,
           diagnostic: controls.diagnostic,
           signal,
         });
-        if (updateBreaker) this.recordSuccess(tier);
+        if (updateBreaker && this.currentEpoch(tier) === epoch) this.recordSuccess(tier);
         return {
           ...res,
           text: stripThinkingBlocks(res.text),
         };
       } catch (err) {
         if (opts.signal?.aborted) {
-          if (updateBreaker) this.releaseProbeOnAbort(tier);
+          if (updateBreaker && this.currentEpoch(tier) === epoch) this.releaseProbeOnAbort(tier);
           return null;
         }
-        if (updateBreaker) this.recordFailure(tier);
+        if (updateBreaker && this.currentEpoch(tier) === epoch) this.recordFailure(tier);
         throw err;
       }
     }
 
     if (!ep.baseUrl) {
-      if (updateBreaker) this.releaseProbeOnAbort(tier);
+      if (updateBreaker && this.currentEpoch(tier) === epoch) this.releaseProbeOnAbort(tier);
       return null;
     }
 
-    const buildBody = (flags: { useLegacyMaxTokens: boolean; sendReasoning: boolean; sendResponseFormat: boolean }): Record<string, unknown> => {
-      const body: Record<string, unknown> = {
-        model: ep.model,
-        messages,
-        stream: false,
-      };
-      if (flags.useLegacyMaxTokens) body.max_tokens = Math.max(16, opts.maxCompletionTokens);
-      else body.max_completion_tokens = Math.max(16, opts.maxCompletionTokens);
-      if (flags.sendResponseFormat && opts.jsonMode) body.response_format = { type: 'json_object' };
-      if (flags.sendReasoning && useThinking) {
-        body.reasoning_effort = 'medium';
-      }
-      return body;
+    const body: Record<string, unknown> = {
+      model: ep.model,
+      messages,
+      stream: false,
+      max_completion_tokens: Math.max(16, opts.maxCompletionTokens),
     };
+    if (opts.jsonMode) body.response_format = { type: 'json_object' };
+    if (useThinking) body.reasoning_effort = 'medium';
 
-    const startedAt = this.now();
     const url = `${ep.baseUrl}/chat/completions`;
-    const run = async (flags: { useLegacyMaxTokens: boolean; sendReasoning: boolean; sendResponseFormat: boolean }) => {
-      const remaining = Math.max(50, opts.timeoutMs - (this.now() - startedAt));
-      return this.fetchImpl(url, {
-        method: 'POST',
-        headers: this.headersFor(ep.apiKey ?? ''),
-        body: JSON.stringify(buildBody(flags)),
-        signal: this.combineSignals(remaining, opts.signal),
-      });
-    };
 
     try {
-      const flags = { useLegacyMaxTokens: false, sendReasoning: useThinking, sendResponseFormat: Boolean(opts.jsonMode) };
-      let res = await run(flags);
-      // Gracefully fall back if an OpenAI-compatible gateway rejects `max_completion_tokens`, `reasoning_effort`, or `response_format`
-      for (let retry = 0; retry < 3 && res.status === 400; retry += 1) {
-        const errText = await res.text().catch(() => '');
-        if (!flags.useLegacyMaxTokens && /max_completion_tokens/i.test(errText)) {
-          flags.useLegacyMaxTokens = true;
-          res = await run(flags);
-          continue;
-        }
-        if (flags.sendReasoning && /reasoning_effort|reasoning/i.test(errText)) {
-          flags.sendReasoning = false;
-          res = await run(flags);
-          continue;
-        }
-        if (flags.sendResponseFormat && /response_format|json_object|json/i.test(errText)) {
-          flags.sendResponseFormat = false;
-          res = await run(flags);
-          continue;
-        }
-        throw new Error(`HTTP 400: ${errText.slice(0, 200)}`);
-      }
+      const res = await this.fetchImpl(url, {
+        method: 'POST',
+        headers: this.headersFor(ep.apiKey ?? ''),
+        body: JSON.stringify(body),
+        signal: this.combineSignals(safeTimeoutMs, opts.signal),
+      });
       if (!res.ok) {
-        const body = await res.text().catch(() => '');
-        throw new Error(`HTTP ${res.status}: ${body.slice(0, 200)}`);
+        const errBody = await res.text().catch(() => '');
+        throw new Error(`HTTP ${res.status}: ${errBody.slice(0, 200)}`);
       }
       const data = await res.json() as {
         model?: string;
@@ -356,19 +375,29 @@ export class AuxiliaryModelClient {
             .map((p) => (p && typeof p === 'object' && typeof p.text === 'string' ? p.text : ''))
             .join('')
           : '';
-      if (updateBreaker) this.recordSuccess(tier);
+      if (updateBreaker && this.currentEpoch(tier) === epoch) this.recordSuccess(tier);
+      const resolvedModel = data.model ?? ep.model;
+      const promptTokens = data.usage?.prompt_tokens ?? 0;
+      const completionTokens = data.usage?.completion_tokens ?? 0;
+      this.emitUsage({
+        tier,
+        model: resolvedModel,
+        promptTokens,
+        completionTokens,
+        ...(controls.diagnostic ? { diagnostic: true } : {}),
+      });
       return {
         text: stripThinkingBlocks(rawText),
-        model: data.model ?? ep.model,
-        promptTokens: data.usage?.prompt_tokens ?? 0,
-        completionTokens: data.usage?.completion_tokens ?? 0,
+        model: resolvedModel,
+        promptTokens,
+        completionTokens,
       };
     } catch (err) {
       if (opts.signal?.aborted) {
-        if (updateBreaker) this.releaseProbeOnAbort(tier);
+        if (updateBreaker && this.currentEpoch(tier) === epoch) this.releaseProbeOnAbort(tier);
         return null;
       }
-      if (updateBreaker) this.recordFailure(tier);
+      if (updateBreaker && this.currentEpoch(tier) === epoch) this.recordFailure(tier);
       throw err;
     }
   }
@@ -386,7 +415,7 @@ export class AuxiliaryModelClient {
     if (opts.texts.length === 0) return [];
     const ep = this.deps.store.resolveEmbedding();
     if (!ep) return null;
-    this.syncEndpointKey('embedding', `${ep.baseUrl}|${ep.model}|${ep.dimensions ?? ''}`);
+    this.syncEndpointKey('embedding', `${ep.baseUrl}|${ep.model}|${ep.dimensions ?? ''}|${hashApiKey(ep.apiKey)}`);
     if (!this.tryAcquire('embedding')) return null;
     try {
       return await this.embedWithEndpoint(ep, opts);
@@ -398,8 +427,11 @@ export class AuxiliaryModelClient {
   private async embedWithEndpoint(
     ep: ResolvedEmbeddingEndpoint,
     opts: EmbeddingOptions,
-    updateBreaker = true,
+    controls: { updateBreaker?: boolean; diagnostic?: boolean } = {},
   ): Promise<Float32Array[] | null> {
+    const updateBreaker = controls.updateBreaker !== false;
+    const epoch = this.currentEpoch('embedding');
+    const safeTimeoutMs = sanitizeTimeoutMs(opts.timeoutMs);
     const maxTokens = opts.maxTextTokens ?? 1024;
     const input = opts.texts.map((t) => truncateToTokens(t, maxTokens) || ' ');
     const body: Record<string, unknown> = { model: ep.model, input };
@@ -410,13 +442,16 @@ export class AuxiliaryModelClient {
         method: 'POST',
         headers: this.headersFor(ep.apiKey),
         body: JSON.stringify(body),
-        signal: this.combineSignals(opts.timeoutMs, opts.signal),
+        signal: this.combineSignals(safeTimeoutMs, opts.signal),
       });
       if (!res.ok) {
         const text = await res.text().catch(() => '');
         throw new Error(`Embedding HTTP ${res.status}: ${text.slice(0, 200)}`);
       }
-      const data = await res.json() as { data?: Array<{ index?: number; embedding?: number[] }> };
+      const data = await res.json() as {
+        data?: Array<{ index?: number; embedding?: number[] }>;
+        usage?: { prompt_tokens?: number; total_tokens?: number };
+      };
       const rows = [...(data.data ?? [])].sort((a, b) => (a.index ?? 0) - (b.index ?? 0));
       if (rows.length !== input.length) {
         throw new Error(`Embedding count mismatch: expected ${input.length}, got ${rows.length}`);
@@ -427,14 +462,22 @@ export class AuxiliaryModelClient {
         }
         return l2Normalize(r.embedding);
       });
-      if (updateBreaker) this.recordSuccess('embedding');
+      if (updateBreaker && this.currentEpoch('embedding') === epoch) this.recordSuccess('embedding');
+      const promptTokens = data.usage?.prompt_tokens ?? data.usage?.total_tokens ?? 0;
+      this.emitUsage({
+        tier: 'embedding',
+        model: ep.model,
+        promptTokens,
+        completionTokens: 0,
+        ...(controls.diagnostic ? { diagnostic: true } : {}),
+      });
       return vectors;
     } catch (err) {
       if (opts.signal?.aborted) {
-        if (updateBreaker) this.releaseProbeOnAbort('embedding');
+        if (updateBreaker && this.currentEpoch('embedding') === epoch) this.releaseProbeOnAbort('embedding');
         return null;
       }
-      if (updateBreaker) this.recordFailure('embedding');
+      if (updateBreaker && this.currentEpoch('embedding') === epoch) this.recordFailure('embedding');
       throw err;
     }
   }
@@ -447,7 +490,7 @@ export class AuxiliaryModelClient {
     const opts: TestConnectivityOptions = typeof timeoutOrOpts === 'number'
       ? { timeoutMs: timeoutOrOpts }
       : timeoutOrOpts;
-    const timeoutMs = opts.timeoutMs ?? 15_000;
+    const timeoutMs = sanitizeTimeoutMs(opts.timeoutMs ?? 15_000);
     const isDraftProbe = opts.draft !== undefined;
     const t0 = this.now();
     if (!isDraftProbe) this.resetBreaker(tier);
@@ -455,7 +498,7 @@ export class AuxiliaryModelClient {
       if (tier === 'embedding') {
         const ep = this.deps.store.resolveEmbedding(opts.draft as EmbeddingTierDraftOverride | undefined);
         if (!ep) return { ok: false, latencyMs: 0, error: '向量模型未启用或接口地址/模型名未填写完整' };
-        const vecs = await this.embedWithEndpoint(ep, { texts: ['ping'], timeoutMs }, !isDraftProbe);
+        const vecs = await this.embedWithEndpoint(ep, { texts: ['ping'], timeoutMs }, { updateBreaker: !isDraftProbe, diagnostic: true });
         const dims = vecs?.[0]?.length ?? 0;
         const mismatch = ep.dimensions !== null && dims > 0 && dims !== ep.dimensions;
         return { ok: dims > 0, latencyMs: this.now() - t0, model: ep.model, dimensions: dims, dimensionsMismatch: mismatch };

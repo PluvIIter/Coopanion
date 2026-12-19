@@ -77,14 +77,14 @@ export interface NoticeAssembly {
   refreshTools: () => Promise<void>;
   /** The instance, once created, for the introduction to hand its record to. */
   onCreate?: (world: NoticeWorld) => void;
-  /** Optional auxiliary model tier RPC handler (get/save/test). */
-  tiers?: {
-    get(): unknown;
-    save(patch: unknown): unknown;
-    test(tier: unknown, draft?: unknown): Promise<unknown>;
-  };
   /** Its name when Core assembles the Worlds, in the app language of that moment (core/i18n `noticeLabel`). */
   label: () => string;
+  /** Optional global auxiliary model tier RPC handler (get/save/test), hosted on `world:coopanion` so it stays available even when `world:companion-brain` is off. */
+  tiers?: {
+    get(): unknown;
+    save(patch: unknown): Promise<unknown>;
+    test(tier: unknown, draft?: unknown): Promise<unknown>;
+  };
 }
 
 type Version = [number, number, number];
@@ -458,7 +458,7 @@ export class NoticeWorld implements World {
       label: coreText(language).noticeLabel,
       panels: [
         { id: 'alarms', title: panelText(language).title, getMethods: ['list'] },
-        ...(this.a.tiers ? [{ id: 'tiers', title: '辅助模型', getMethods: ['get'] }] : []),
+        ...(this.a.tiers ? [{ id: 'tiers', title: TIERS_PANEL_TITLE[language] ?? TIERS_PANEL_TITLE.en, getMethods: ['get'] }] : []),
       ],
       invoke: async (panel, method, args) => this.invoke(panel, method, args),
     };
@@ -607,6 +607,20 @@ export class NoticeWorld implements World {
     }, { trigger: 'debounce' });
   }
 }
+
+const TIERS_PANEL_TITLE: Readonly<Record<Language, string>> = {
+  zh: '辅助模型',
+  'zh-Hant': '輔助模型',
+  en: 'Auxiliary Models',
+  ja: '補助モデル',
+  ko: '보조 모델',
+  fr: 'Modèles auxiliaires',
+  de: 'Hilfsmodelle',
+  'es-419': 'Modelos auxiliares',
+  'pt-BR': 'Modelos auxiliares',
+  it: 'Modelli ausiliari',
+  ru: 'Вспомогательные модели',
+};
 
 const DESCRIBE: WorldDescribe = {
   tools: describeTools(ALARM_TOOL_DECLS, {

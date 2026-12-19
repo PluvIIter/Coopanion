@@ -72,21 +72,29 @@ const css = spawnSync(process.execPath, [cli, '-i', entry, '-o', join(OUT, 'dist
 if (css.status !== 0) process.exit(css.status ?? 1);
 rmSync(entry);
 
+const WORLD_PACKAGES = [
+  'cortico-world-desktop-pet',
+  'cortico-world-web-search',
+  'cortico-world-pomodoro',
+];
 const pet = join(ROOT, 'packages', 'cortico-world-desktop-pet');
-const panel = spawnSync(process.execPath, [join(pet, 'scripts', 'build-webui.mjs')], { cwd: pet, stdio: 'inherit' });
-if (panel.status !== 0) process.exit(panel.status ?? 1);
+for (const pkgName of WORLD_PACKAGES) {
+  const pkgDir = join(ROOT, 'packages', pkgName);
+  const panel = spawnSync(process.execPath, [join(pkgDir, 'scripts', 'build-webui.mjs')], { cwd: pkgDir, stdio: 'inherit' });
+  if (panel.status !== 0) process.exit(panel.status ?? 1);
+}
 
 const esbuild = await import('esbuild');
 const PANEL_BUNDLES = [
   { entry: join(ROOT, 'core', 'webui', 'client.ts'), outDir: join(ROOT, 'build', 'panels', 'coopanion') },
   { entry: join(ROOT, 'core', 'webui', 'companion-brain-client.ts'), outDir: join(ROOT, 'build', 'panels', 'companion-brain') },
+  { entry: join(ROOT, 'core', 'webui', 'proactive-client.ts'), outDir: join(ROOT, 'build', 'panels', 'proactive') },
   { entry: join(ROOT, 'core', 'webui', 'screen-vision-client.ts'), outDir: join(ROOT, 'build', 'panels', 'screen-vision') },
   { entry: join(ROOT, 'core', 'webui', 'tts-client.ts'), outDir: join(ROOT, 'build', 'panels', 'tts') },
-  { entry: join(ROOT, 'core', 'webui', 'web-search-client.ts'), outDir: join(ROOT, 'build', 'panels', 'web-search') },
-  { entry: join(ROOT, 'core', 'webui', 'pomodoro-client.ts'), outDir: join(ROOT, 'build', 'panels', 'pomodoro') },
+  { entry: join(ROOT, 'core', 'webui', 'webdav-sync-client.ts'), outDir: join(ROOT, 'build', 'panels', 'webdav-sync') },
 ];
+rmSync(join(ROOT, 'build', 'panels'), { recursive: true, force: true });
 for (const b of PANEL_BUNDLES) {
-  rmSync(b.outDir, { recursive: true, force: true });
   await esbuild.build({
     entryPoints: [{ in: b.entry, out: 'webui' }],
     outdir: b.outDir,

@@ -1,9 +1,6 @@
 /**
  * User Directives ("别再提 XX" / "以后不要叫我 XX") extraction, persistence, prompt injection,
  * and zero-LLM hard gate for proactive outreach.
- *
- * Security & privacy invariant:
- * - `checkHardGate()` NEVER logs or returns matched forbidden keywords — only `{ blocked, hitCount }`.
  */
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -19,19 +16,46 @@ export interface UserDirective {
   expiresAt: string | null;
 }
 
+export interface HardGateMatch {
+  directiveId: string;
+  rule: string;
+  keyword: string;
+}
+
+export interface HardGateResult {
+  blocked: boolean;
+  hitCount: number;
+  matches: HardGateMatch[];
+}
+
 const DEFAULT_AUTO_TTL_DAYS = 90;
 const DIRECTIVES_PREFIX_BUDGET_TOKENS = 400;
-const CJK_CHAR_RE = /[\u3400-\u9fff]/;
+const MAX_DIRECTIVES = 100;
 /** Fast pre-filter: only invoke recognition LLM when user message contains a boundary cue. */
 const DIRECTIVE_CUE_RE = /(?:别再|不要再|少提|别提|别叫我|不要叫我|别喊我|以后别|以后不要|少说|别问我|讨厌你(?:提|说|问)|stop\s+(?:mentioning|asking|calling)|don'?t\s+(?:mention|bring\s+up|call\s+me))/i;
+const ASCII_WORD_KW_RE = /^[a-z0-9][a-z0-9 _-]*[a-z0-9]$/i;
 
 function isValidKeyword(k: string): boolean {
-  return k.length >= 2 || (k.length === 1 && CJK_CHAR_RE.test(k));
+  return k.trim().length >= 2;
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function keywordMatchesText(draftLower: string, rawKw: string): boolean {
+  const kw = rawKw.trim().toLowerCase();
+  if (kw.length < 2) return false;
+  if (ASCII_WORD_KW_RE.test(kw)) {
+    return new RegExp(`(?<![a-z0-9])${escapeRegExp(kw)}(?![a-z0-9])`).test(draftLower);
+  }
+  return draftLower.includes(kw);
 }
 
 export class UserDirectivesStore {
   private readonly file: string;
   private readonly writer = new FileWriteQueue();
+  private loadBlocked = false;
   private items: UserDirective[];
 
   constructor(dir: string) {
@@ -39,10 +63,18 @@ export class UserDirectivesStore {
     this.items = this.load();
   }
 
+  isLoadBlocked(): boolean {
+    return this.loadBlocked;
+  }
+
   private load(): UserDirective[] {
     try {
       const res = readFileSafe(this.file);
-      if (res.readError) throw res.readError;
+      if (res.readError) {
+        this.loadBlocked = true;
+        console.error('[companion-expression] startup read error for user_directives.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
+        return [];
+      }
       if (!res.exists || res.content === null) return [];
       const nowMs = Date.now();
       const raw = JSON.parse(res.content) as unknown;
@@ -53,10 +85,25 @@ export class UserDirectivesStore {
     }
   }
 
-  private save(): void {
-    const nowMs = Date.now();
-    this.items = this.items.filter((d) => !d.expiresAt || Date.parse(d.expiresAt) > nowMs);
+  private save(nowMs = Date.now()): void {
+    const safeNowMs = Number.isFinite(nowMs) ? nowMs : Date.now();
+    this.items = this.items.filter((d) => !d.expiresAt || Date.parse(d.expiresAt) > safeNowMs);
+    if (this.items.length > MAX_DIRECTIVES) {
+      const manual = this.items.filter((d) => d.source === 'manual');
+      const auto = this.items.filter((d) => d.source !== 'manual');
+      const keepManual = manual.slice(-MAX_DIRECTIVES);
+      const keepAuto = auto.slice(-Math.max(0, MAX_DIRECTIVES - keepManual.length));
+      this.items = [...keepManual, ...keepAuto];
+    }
+    if (this.loadBlocked) {
+      console.error('[companion-expression] refused to overwrite user_directives.json because startup read failed');
+      return;
+    }
     void this.writer.writeAtomic(this.file, `${JSON.stringify(this.items, null, 2)}\n`);
+  }
+
+  markSeq(): number {
+    return this.writer.markSeq();
   }
 
   flush(): Promise<void> {
@@ -65,6 +112,10 @@ export class UserDirectivesStore {
 
   flushStrict(): Promise<void> {
     return this.writer.flushStrict();
+  }
+
+  flushStrictSince(sinceSeq: number): Promise<void> {
+    return this.writer.flushStrictSince(sinceSeq);
   }
 
   listActive(nowMs = Date.now()): UserDirective[] {
@@ -144,15 +195,16 @@ export class UserDirectivesStore {
       : [];
 
     // Avoid duplicate rule text
-    const active = this.listActive(Date.parse(nowIso));
+    const nowMs = Date.parse(nowIso) || Date.now();
+    const active = this.listActive(nowMs);
     const dup = active.find((d) => d.rule === rule);
     if (dup) {
       dup.keywords = [...new Set([...dup.keywords, ...keywords])];
-      this.save();
+      this.save(nowMs);
       return dup;
     }
 
-    const expiresAt = new Date((Date.parse(nowIso) || Date.now()) + DEFAULT_AUTO_TTL_DAYS * 86_400_000).toISOString();
+    const expiresAt = new Date(nowMs + DEFAULT_AUTO_TTL_DAYS * 86_400_000).toISOString();
     const created: UserDirective = {
       id: `dir_${randomUUID().slice(0, 8)}`,
       rule,
@@ -162,23 +214,24 @@ export class UserDirectivesStore {
       expiresAt,
     };
     this.items.push(created);
-    this.save();
+    this.save(nowMs);
     return created;
   }
 
   /**
    * Hard zero-LLM gate for proactive outreach drafts.
-   * Returns only `{ blocked, hitCount }` — never leaks forbidden keywords into logs or responses.
+   * Returns `{ blocked, hitCount, matches }` so callers know which directive rule/keyword triggered.
    */
-  checkHardGate(draftText: string, nowMs = Date.now()): { blocked: boolean; hitCount: number } {
+  checkHardGate(draftText: string, nowMs = Date.now()): HardGateResult {
     const lower = draftText.toLowerCase();
-    let hitCount = 0;
+    const matches: HardGateMatch[] = [];
     for (const d of this.listActive(nowMs)) {
-      if (d.keywords.some((kw) => isValidKeyword(kw) && lower.includes(kw.toLowerCase()))) {
-        hitCount += 1;
+      const hitKw = d.keywords.find((kw) => keywordMatchesText(lower, kw));
+      if (hitKw !== undefined) {
+        matches.push({ directiveId: d.id, rule: d.rule, keyword: hitKw });
       }
     }
-    return { blocked: hitCount > 0, hitCount };
+    return { blocked: matches.length > 0, hitCount: matches.length, matches };
   }
 
   renderPrefixBlock(nowMs = Date.now()): string {

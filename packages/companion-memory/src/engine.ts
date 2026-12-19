@@ -34,6 +34,8 @@ export interface MemoryEngineOptions extends MemoryStoreOptions {
   readConstitution?: () => string;
   /** Called whenever durable prefix-visible memory changes so Core can reload the system prefix. */
   onPrefixUpdated?: () => void | Promise<void>;
+  /** When false, defers pending-outbox crash recovery until `start()` is called (used by Worlds that may stay disabled). */
+  autoStart?: boolean;
 }
 
 export type WorkshopAction =
@@ -44,6 +46,7 @@ export type WorkshopAction =
   | { type: 'restorePersonaVersion'; id: string; versionIndex: number }
   | { type: 'editFact'; id: string; text: string }
   | { type: 'archiveFact'; id: string }
+  | { type: 'editPinned'; id: string; text: string }
   | { type: 'deletePinned'; id: string }
   | { type: 'addPinned'; text: string; category: PinnedCategory; lifetimeDays: PinnedLifetimeDays }
   | { type: 'suppressReflection'; id: string }
@@ -62,7 +65,14 @@ export class MemoryEngine {
     this.store = new MemoryStore(opts);
     this.queue = new BackgroundQueue();
     this.passive = new PassiveRecallTracker(this.store.getConfig().passiveCooldownTurns);
-    // Crash recovery: replay any unfinished outbox jobs left over from a prior abnormal exit
+    if (opts.autoStart !== false) {
+      this.start();
+    }
+  }
+
+  /** Resumes the background queue and replays any unfinished outbox jobs left over from a prior exit. */
+  start(): void {
+    this.queue.resume();
     if (this.store.getConfig().enabled && this.store.readPendingOutbox().length > 0) {
       this.scheduleMaintenance();
     }
@@ -262,11 +272,12 @@ export class MemoryEngine {
     const promoted = await runPersonaPromotion(this.store, this.opts.client, signal, nowIso);
     if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, refined, promoted, disputed: 0, backfilled: 0 };
 
-    // Periodic rebuttal scan (every 6h when due)
+    // Periodic rebuttal scan (every 6h when due); skip user rows already evaluated by Stage 2 in this same pass
     const cursors = this.store.getCursors();
     const lastRebuttalMs = cursors.lastRebuttalScanAt ? (Date.parse(cursors.lastRebuttalScanAt) || 0) : 0;
+    const stage2SeqSet = s1.stage2EvaluatedUserSeqs.length > 0 ? new Set(s1.stage2EvaluatedUserSeqs) : undefined;
     const disputed = nowMs - lastRebuttalMs >= REBUTTAL_SCAN_INTERVAL_MS
-      ? await runPeriodicRebuttalScan(this.store, this.opts.client, signal, nowIso)
+      ? await runPeriodicRebuttalScan(this.store, this.opts.client, signal, nowIso, stage2SeqSet ? { excludeSeqs: stage2SeqSet } : undefined)
       : 0;
     if (signal?.aborted) return { addedFacts: s1.addedFacts.length, synthesized: synthesized.length, refined, promoted, disputed, backfilled: 0 };
 
@@ -492,6 +503,19 @@ export class MemoryEngine {
           }
           break;
         }
+        case 'editPinned': {
+          const pin = this.store.getPinned().find((p) => p.id === action.id);
+          const nextText = typeof action.text === 'string' ? action.text.trim() : '';
+          if (pin && nextText && nextText !== pin.text) {
+            pin.history.push({ text: pin.text, replacedAt: nowIso });
+            if (pin.history.length > 8) pin.history.splice(0, pin.history.length - 8);
+            pin.text = nextText;
+            pin.rev += 1;
+            this.store.savePinned('Edited pinned fact');
+            prefixDirty = true;
+          }
+          break;
+        }
         case 'deletePinned': {
           const pin = this.store.getPinned().find((p) => p.id === action.id);
           if (pin) {
@@ -545,6 +569,15 @@ export class MemoryEngine {
                 entry.versionHistory.push({ text: entry.text, replacedAt: nowIso, reason: '矛盾仲裁采纳新记忆' });
                 if (entry.versionHistory.length > 8) entry.versionHistory.splice(0, entry.versionHistory.length - 8);
                 entry.text = item.candidateText;
+                if (entry.archived) {
+                  entry.archived = false;
+                  entry.disputation = 0;
+                  entry.lastDisputedAt = nowIso;
+                  if (entry.reinforcement < 1.0) {
+                    entry.reinforcement = 1.0;
+                    entry.lastReinforcedAt = nowIso;
+                  }
+                }
                 delete entry.embedding; // Clear stale vector
                 entry.updatedAt = nowIso;
                 this.store.savePersona('Resolved contradiction in favor of new memory');

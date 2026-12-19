@@ -1,17 +1,13 @@
 /**
  * `companion-brain` World & Native Cortico Bridge:
- * Cleanly integrates Layer 1 (`companion-memory`), Layer 2 (`companion-expression`),
- * and Layer 3 (`companion-proactive`) using Cortico's NATIVE extension points:
+ * Cleanly integrates Layer 1 (`companion-memory`) and Layer 2 (`companion-expression`)
+ * using Cortico's NATIVE extension points:
  *
  * - `Persona.systemSegments()` -> commits rendered prefix IDs ONLY when the real session prefix builds
  *   (so WebUI read-only prompt inspection never corrupts `lastRenderedIds`).
- * - `Persona.onDelivery(ctx)` -> observes deduplicated user messages (excluding dismissed `pet_ask`),
- *   user touches, and proactive batches, AND injects passive memory hints ONCE per real user batch
- *   via `core.injectInternal(hint, 'memory_hint')` (zero `bus.push` monkey-patching, zero consecutive
- *   `user` 400s, zero broken `roundReasoning()`, zero multi-round duplicate injection, <=350ms cap).
- * - `Persona.ioTools()` (`pet_say` wrapper) -> validates proactive speech against user directives &
- *   anti-repeat BEFORE display (anti-bypass) and records assistant speech / confirms proactive delivery
- *   ONLY when `pet_say` actually succeeds (zero `toolLog.write` monkey-patching).
+ * - `Persona.onDelivery(ctx)` -> observes deduplicated user messages (excluding dismissed `pet_ask`)
+ *   and injects passive memory hints ONCE per real user batch via `core.injectInternal(hint, 'memory_hint')`.
+ * - `Persona.ioTools()` (`pet_say` / `pet_ask` wrapper) -> records assistant speech ONLY on success.
  * - `wrapResponseClientForSlop()` -> single-purpose, synchronous, non-destructive assistant-only
  *   SlopFilter decorator (never inserts `user` items or modifies `reasoning`).
  */
@@ -19,27 +15,20 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { ResponseClient } from 'cortico/core/generation.ts';
-import type { EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
+import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { Language } from 'cortico/core/language.ts';
+import { pick } from 'cortico/core/language.ts';
 import type { ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
 import { BackgroundQueue, type AuxiliaryModelClient } from 'companion-runtime';
 import { ExpressionGuard, type ExpressionConfig } from 'companion-expression';
-import { MemoryEngine, type WorkshopAction } from 'companion-memory';
-import {
-  FocusSignalBus,
-  ProactiveEngine,
-  type ForegroundWindowInfo,
-  type InputActivitySnapshot,
-  type ProactiveConfig,
-} from 'companion-proactive';
+import { MemoryEngine, type PinnedCategory, type PinnedLifetimeDays, type WorkshopAction } from 'companion-memory';
 import type { CompanionBrainBridge } from './persona.ts';
-import { isSensitiveWindow, type ScreenVisionController } from './screen-vision.ts';
 
 export const COMPANION_BRAIN_ID = 'companion-brain';
 
 const ENV_PROMPT_PATH = fileURLToPath(new URL('./companion-brain-env.md', import.meta.url));
-const PROACTIVE_TICK_MS = 60_000;
+const REVIEW_TICK_MS = 60_000;
 /** Daily habitual phrase mining cadence (24 hours, gated on idle). */
 const DAILY_HABITUAL_INTERVAL_MS = 24 * 3600_000;
 /** Weekly behavior introspection cadence (7 days). */
@@ -62,6 +51,40 @@ export const RECALL_MEMORY_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   },
 };
 
+export const MANAGE_MEMORY_TOOL_DECL: Omit<ToolDef, 'handler'> = {
+  name: 'manage_memory',
+  tags: ['write'],
+  description: 'Correct, retire, or pin entries in the auto-extracted structured memory shown in the system prefix or returned by recall_memory. Use whenever a structured memory entry is outdated, wrong, or contradicted by the user.',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: {
+        type: 'string',
+        enum: ['edit', 'delete', 'pin'],
+        description: 'Action to perform: edit an entry text by ID, delete/retire an outdated or wrong entry by ID, or pin a new durable commitment/fact.',
+      },
+      target: {
+        type: 'string',
+        enum: ['persona', 'fact', 'reflection', 'pinned'],
+        description: 'Memory layer for edit/delete (required for edit and delete; edit supports persona, fact, pinned).',
+      },
+      id: { type: 'string', description: 'Entry ID shown in brackets (e.g. p_xxxx, f_xxxx, r_xxxx, pin_xxxx); required for edit and delete.' },
+      text: { type: 'string', description: 'Updated text (for edit) or commitment text (for pin).' },
+      category: {
+        type: 'string',
+        enum: ['explicit', 'plan', 'health_safety', 'identity', 'promise'],
+        description: 'Optional category for pin (default explicit).',
+      },
+      lifetimeDays: {
+        type: 'integer',
+        enum: [3, 14, 90, 365],
+        description: 'Optional retention days for pin (default 14).',
+      },
+    },
+    required: ['action'],
+  },
+};
+
 export interface GitSnapshotHistoryView {
   available: boolean;
   commits: Array<{ hash: string; fullHash: string; author: string; date: string; message: string }>;
@@ -73,8 +96,6 @@ export interface CompanionBrainAssembly {
   /** Lazy resolver returning `loaded.memoryDir` so snapshot/constitution/Git always target the exact same directory. */
   getWorkspaceDir: () => string | null;
   client: AuxiliaryModelClient;
-  /** Returns true when desktop-pet is connected and event bus is not paused (safe to deliver proactive outreach). */
-  canDeliverProactive?: () => boolean;
   /** Optional Git auto-commit callback for `MEMORY_SNAPSHOT.md`. */
   onSnapshotWritten?: (message: string) => void | Promise<void>;
   /** Optional Git history & rollback delegates from `CoopanionPersona`. */
@@ -82,26 +103,9 @@ export interface CompanionBrainAssembly {
   rollbackGitSnapshot?: (rev: string) => Promise<{ ok: boolean; hash?: string; error?: string }>;
   /** Reloads Cortico's system prefix after durable memory/expression updates. */
   reloadPrefix: () => Promise<void>;
-  /** Optional desktop activity summary (called ONLY when proactive privacyMode is false). */
-  readActivitySummary?: () => string | null;
-  /** Optional structured foreground window sensor (strictly respects `includeTitle`). */
-  readForegroundWindow?: (includeTitle: boolean) => ForegroundWindowInfo;
-  /** Optional full keyboard/mouse/gamepad + intensity sensor. */
-  readInputActivity?: (windowSec: number) => InputActivitySnapshot;
-  /** Optional fullscreen application/game detector. */
-  isFullscreenActive?: () => boolean;
-  /** Optional OS keyboard/mouse/gamepad idle duration in ms (used for AFK deferral & idle habitual mining). */
+  /** Optional OS keyboard/mouse/gamepad idle duration in ms (used to gate idle habitual mining). */
   getSystemIdleMs?: () => number | null;
-  /** Optional check returning true when the user is actively speaking into the mic. */
-  isVoiceActive?: () => boolean;
-  /** Optional user typing/recording busy detector. */
-  isUserBusy?: () => boolean;
-  /** Shared plugin FocusSignal bus (used by Pomodoro & future focus plugins). */
-  focusBus?: FocusSignalBus;
-  /** Read-only handle to check whether `world:screen-vision` is active when enriching proactive prompts. */
-  vision?: ScreenVisionController;
-  /** Notifies `world:screen-vision` immediately when proactive `privacyMode` or AFK threshold changes. */
-  onProactivePrivacyChange?: () => void;
+  language?: () => Language;
   onActiveChange?: (world: CompanionBrainWorld | null) => void;
 }
 
@@ -129,19 +133,16 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
   readonly id = COMPANION_BRAIN_ID;
   readonly memory: MemoryEngine;
   readonly expression: ExpressionGuard;
-  readonly proactive: ProactiveEngine;
 
   private host: WorldHost | null = null;
   private running = false;
   private loopIdle = true;
-  private proactiveTimer: ReturnType<typeof setInterval> | null = null;
+  private reviewTimer: ReturnType<typeof setInterval> | null = null;
   private readonly auxQueue = new BackgroundQueue();
   private lastHabitualAt: number;
   private lastBehaviorAt: number;
   private nextHabitualCheckAt = 0;
   private nextBehaviorCheckAt = 0;
-  /** Per-batch proactive state: `mixedWithUser` distinguishes a user+proactive collision batch from pure outreach. */
-  private activeProactiveBatch: { spoken: boolean; mixedWithUser: boolean } | null = null;
   private directiveSeq = 0;
 
   constructor(private readonly a: CompanionBrainAssembly) {
@@ -149,6 +150,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       engineDir: join(a.deployDir, 'memory-engine'),
       workspaceDir: a.getWorkspaceDir,
       client: a.client,
+      autoStart: false,
       readConstitution: () => this.readConstitution(),
       onProjectionChanged: a.onSnapshotWritten,
       onPrefixUpdated: () => {
@@ -162,46 +164,6 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     this.lastHabitualAt = savedHabitual ? (Date.parse(savedHabitual) || 0) : 0;
     const savedReview = this.expression.behavior.getLastReviewedAt();
     this.lastBehaviorAt = savedReview ? (Date.parse(savedReview) || 0) : 0;
-
-    this.proactive = new ProactiveEngine({
-      dir: join(a.deployDir, 'proactive'),
-      memory: this.memory,
-      expression: this.expression,
-      client: a.client,
-      readActivitySummary: a.readActivitySummary,
-      readForegroundWindow: a.readForegroundWindow,
-      readInputActivity: a.readInputActivity,
-      isFullscreenActive: a.isFullscreenActive,
-      getSystemIdleMs: a.getSystemIdleMs,
-      isVoiceActive: a.isVoiceActive,
-      isUserBusy: a.isUserBusy,
-      focusBus: a.focusBus,
-      canDeliver: () => this.loopIdle && (a.canDeliverProactive?.() ?? true),
-      deliver: (payload) => {
-        if (!this.host || !this.running || !this.loopIdle) return false;
-        if (this.a.canDeliverProactive && !this.a.canDeliverProactive()) return false;
-        this.host.pushDeferred({
-          type: 'companion-brain.proactive',
-          origin: 'internal',
-          render: () => {
-            // Drop silently if preempted by user engagement before delivery!
-            if (!this.running || !this.proactive.hasPendingDelivery()) return null;
-            const privacy = this.proactive.getConfig().privacyMode;
-            const visionActive = Boolean(this.a.vision?.isWorldEnabled());
-            const vCfg = visionActive ? this.a.vision?.getConfig() : undefined;
-            const enabledVisionTools: string[] = [];
-            if (!privacy && vCfg?.screenVisionEnabled) enabledVisionTools.push('look_screen');
-            if (!privacy && vCfg?.rollingVideoEnabled) enabledVisionTools.push('look_recent_video');
-            if (payload.kind === 'game_companion' && vCfg?.proactiveAttachVisual && enabledVisionTools.length > 0) {
-              return `[主动陪伴提示] 当前处于游戏/娱乐陪玩态。你可以先调用 ${enabledVisionTools.join(' 或 ')} 看一眼当前画面，再结合画面内容与下面已通过审校的参考台词，经 pet_say 自然搭一句简短的话（保留自然语气与表情，不要偏离主题或触发用户禁令）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`;
-            }
-            return `[主动陪伴提示] 请直接经 pet_say 说出以下已通过禁令与防复读审核的台词（可保留你的自然语气与表情动作，但不要偏离主题或引入额外敏感话题）：「${payload.text}」。若此刻不适合打扰，可直接调用 end_turn。`;
-          },
-        }, { trigger: 'flush' });
-        // Deferred commit: cooldown & anti-repeat are recorded ONLY when `pet_say` actually succeeds!
-        return 'queued';
-      },
-    });
   }
 
   get isRunning(): boolean {
@@ -218,10 +180,16 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
 
   /** Strictly read-only so WebUI prompt preview never mutates `lastRenderedIds`. */
   envPromptVars(): Record<string, string> {
-    const parts = [
-      this.memory.renderPrefixReadOnly(),
-      this.expression.renderPrefixBlock(),
-    ].filter(Boolean);
+    const memoryPart = this.memory.renderPrefixReadOnly();
+    const exprPart = this.expression.renderPrefixBlock();
+    const parts: string[] = [];
+    if (memoryPart) {
+      parts.push(
+        '> 说明：下方条目由后台自动从历史对话提炼，与工作区文件（PARTNER.md、todo.md 等）分工互补。已在此出现的条目无需重复抄写入工作区；若发现某条过时、有误或与用户刚说的内容矛盾，请直接调用 `manage_memory` 按方括号内的 ID 修正或移除。',
+        memoryPart,
+      );
+    }
+    if (exprPart) parts.push(exprPart);
     return {
       'brain.section': parts.length > 0 ? `## 情感记忆与表达守则\n\n${parts.join('\n\n')}` : '',
     };
@@ -236,28 +204,16 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
     this.loopIdle = phase.state === 'idle';
   }
 
-  /** Native `Persona.onDelivery` hook: processes deduplicated batch events and injects passive recall ONCE per user batch. */
+  /** Native `Persona.onDelivery` hook: processes deduplicated user messages and injects passive recall ONCE per user batch. */
   async handleDelivery(
     events: readonly EventEnvelope[],
-    injectInternal: (text: string, kind?: string) => void,
+    injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void,
   ): Promise<void> {
     if (!this.running || events.length === 0) return;
 
     const userUtterances: Array<{ text: string; source: string }> = [];
-    let sawTouch = false;
-    let sawProactive = false;
-
     for (const ev of events) {
-      if (ev.type === 'companion-brain.proactive') {
-        sawProactive = true;
-        continue;
-      }
-      if (ev.type === 'desktop-pet.touch') {
-        sawTouch = true;
-        continue;
-      }
       if (ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || ev.type === 'desktop-pet.answer') {
-        // Ignore dismissed `pet_ask` bubbles (user closed without answering)
         if (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed === true) continue;
         const metaText = ev.meta && typeof ev.meta.text === 'string' ? ev.meta.text.trim() : '';
         const clean = metaText || extractUserEventText(ev.text);
@@ -265,32 +221,9 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       }
     }
 
-    if (sawTouch && userUtterances.length === 0) {
-      this.proactive.noteUserEngagement();
-    }
-
     if (userUtterances.length > 0) {
-      // If a deferred proactive event was already rendered into this exact batch alongside user input,
-      // arm directive-only validation (`mixedWithUser: true`) so user replies are NEVER blocked by proactive anti-repeat
-      // and are still recorded as `engaged: true`!
-      this.activeProactiveBatch = sawProactive ? { spoken: false, mixedWithUser: true } : null;
-      this.proactive.abortPendingDelivery();
       for (const u of userUtterances) {
         this.onUserMessage(u.text, u.source, false);
-      }
-      // Inject compact 1-line foreground context when world:screen-vision is active, enabled, not in strict privacyMode, and NOT a sensitive window
-      if (this.a.vision?.isWorldEnabled() && this.a.vision.getConfig().foregroundContextEnabled && !this.proactive.getConfig().privacyMode) {
-        const sc = this.proactive.assessCurrentScene();
-        const sensitiveHit = isSensitiveWindow(
-          { title: sc.title, processName: sc.processName },
-          this.a.vision.getConfig().sensitivePatterns,
-        );
-        if (!sensitiveHit && (sc.processName || sc.title)) {
-          // User literally just spoke or typed on this turn, so never label an active voice turn as "离席"
-          const sceneText = sc.scene === 'entertainment_game' ? '游戏/娱乐' : sc.scene === 'deep_work' ? '工作/专注' : '日常';
-          const appLabel = [sc.title, sc.processName ? `(${sc.processName})` : ''].filter(Boolean).join(' ');
-          injectInternal(`[当前前台] ${appLabel} · 场景：${sceneText}${sc.gamepadActive ? ' · 手柄活跃' : ''}`, 'foreground_context');
-        }
       }
       // Inject passive recall hint ONCE for this real user batch (bounded <= 350ms for embedding)
       const latest = userUtterances[userUtterances.length - 1]!.text;
@@ -298,52 +231,20 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
       if (hint) {
         injectInternal(hint, 'memory_hint');
       }
-    } else if (sawProactive) {
-      this.activeProactiveBatch = { spoken: false, mixedWithUser: false };
     }
-  }
-
-  /** Anti-bypass guard run inside `pet_say` / `pet_ask` BEFORE showing speech on a proactive outreach turn. */
-  validateProactiveSpeech(script: string): string | null {
-    if (!this.activeProactiveBatch) return null;
-    const clean = stripPetMarkup(script);
-    if (!clean) return null;
-    if (this.activeProactiveBatch.mixedWithUser) {
-      // User-initiated turn with a collided proactive hint: enforce user directives ONLY (never block real user replies with proactive anti-repeat)
-      if (this.expression.checkProactiveDirectives(clean).blocked) {
-        return '[blocked] 回复内容触发了用户设定的禁令词，已拦截。请换一种说法回应用户。';
-      }
-      return null;
-    }
-    const check = this.proactive.validateOutboundSpeech(clean);
-    if (!check.ok) {
-      return check.reason === 'blocked_directive'
-        ? '[blocked] 这句主动搭话触发了用户设定的禁令词，已拦截。请直接调用 end_turn 保持安静。'
-        : '[blocked] 这句主动搭话与近期内容过于重复，已拦截。请直接调用 end_turn 保持安静。';
-    }
-    return null;
   }
 
   /** Called ONLY after `pet_say` / `pet_ask` succeeds without `failed: true`. */
-  onAssistantSpeechDelivered(script: string, toolName = 'pet_say'): void {
+  onAssistantSpeechDelivered(script: string, toolName = 'pet_say', opts?: { engaged?: boolean }): void {
     if (!this.running) return;
     const clean = stripPetMarkup(script);
     if (!clean) return;
-    const isPureProactive = this.activeProactiveBatch !== null && !this.activeProactiveBatch.mixedWithUser;
-    if (isPureProactive) {
-      this.activeProactiveBatch!.spoken = true;
-      this.proactive.confirmPendingDelivery(clean);
-    }
-    this.memory.recordAssistantTurn(clean, toolName, !isPureProactive);
+    this.memory.recordAssistantTurn(clean, toolName, opts?.engaged ?? true);
   }
 
-  /** Resets per-batch proactive state cleanly at turn/batch end and triggers due extraction AFTER assistant finishes replying. */
-  onBatchOrTurnEnded(): void {
-    if (this.activeProactiveBatch && !this.activeProactiveBatch.spoken) {
-      this.proactive.abortPendingDelivery();
-    }
-    this.activeProactiveBatch = null;
-    if (this.running) {
+  /** Triggers due memory maintenance AFTER assistant finishes replying. */
+  onBatchOrTurnEnded(scheduleMaintenance = true): void {
+    if (scheduleMaintenance && this.running) {
       this.memory.scheduleMaintenanceIfDue();
     }
   }
@@ -359,32 +260,118 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           return this.memory.recall({ query, time, limit });
         },
       },
+      {
+        ...MANAGE_MEMORY_TOOL_DECL,
+        handler: async (args) => this.handleManageMemoryTool(args),
+      },
     ];
   }
 
-  webUi(_language: Language = 'zh'): WorldWebUiDecl {
+  private async handleManageMemoryTool(args: Record<string, unknown>): Promise<string | { text: string; failed: true }> {
+    const action = typeof args.action === 'string' ? args.action.trim() : '';
+    const target = typeof args.target === 'string' ? args.target.trim() : '';
+    const id = typeof args.id === 'string' ? args.id.trim() : '';
+    const text = typeof args.text === 'string' ? args.text.trim() : '';
+
+    if (action === 'pin') {
+      if (!text) return { text: 'Missing non-empty text for pin action.', failed: true };
+      const allowedCats = ['explicit', 'plan', 'health_safety', 'identity', 'promise'] as const;
+      const cat: PinnedCategory = allowedCats.includes(args.category as PinnedCategory)
+        ? (args.category as PinnedCategory)
+        : 'explicit';
+      const allowedDays = [3, 14, 90, 365] as const;
+      const days: PinnedLifetimeDays = allowedDays.includes(args.lifetimeDays as PinnedLifetimeDays)
+        ? (args.lifetimeDays as PinnedLifetimeDays)
+        : 14;
+      await this.memory.applyWorkshopAction({ type: 'addPinned', text, category: cat, lifetimeDays: days });
+      return `Pinned structured memory (${cat}, ${days}d): ${text}`;
+    }
+
+    if (action === 'edit') {
+      if (!id || !text) return { text: 'Both id and non-empty text are required for edit.', failed: true };
+      if (target === 'persona') {
+        if (!this.memory.store.getPersona().some((p) => p.id === id)) {
+          return { text: `Persona memory ${id} not found.`, failed: true };
+        }
+        await this.memory.applyWorkshopAction({ type: 'editPersona', id, text });
+        return `Updated persona memory ${id}.`;
+      }
+      if (target === 'fact') {
+        if (!this.memory.store.getFacts().some((f) => f.id === id)) {
+          return { text: `Active fact ${id} not found.`, failed: true };
+        }
+        await this.memory.applyWorkshopAction({ type: 'editFact', id, text });
+        return `Updated fact ${id}.`;
+      }
+      if (target === 'pinned') {
+        if (!this.memory.store.getPinned().some((p) => p.id === id)) {
+          return { text: `Pinned memory ${id} not found.`, failed: true };
+        }
+        await this.memory.applyWorkshopAction({ type: 'editPinned', id, text });
+        return `Updated pinned memory ${id}.`;
+      }
+      return { text: `Unsupported edit target "${target}". Use persona, fact, or pinned.`, failed: true };
+    }
+
+    if (action === 'delete') {
+      if (!id) return { text: 'Entry id is required for delete.', failed: true };
+      if (target === 'persona') {
+        if (!this.memory.store.getPersona().some((p) => p.id === id)) {
+          return { text: `Persona memory ${id} not found.`, failed: true };
+        }
+        await this.memory.applyWorkshopAction({ type: 'suppressPersona', id });
+        return `Retired persona memory ${id}.`;
+      }
+      if (target === 'fact') {
+        if (!this.memory.store.getFacts().some((f) => f.id === id)) {
+          return { text: `Active fact ${id} not found.`, failed: true };
+        }
+        await this.memory.applyWorkshopAction({ type: 'archiveFact', id });
+        return `Archived fact ${id}.`;
+      }
+      if (target === 'reflection') {
+        if (!this.memory.store.getReflections().some((r) => r.id === id)) {
+          return { text: `Reflection ${id} not found.`, failed: true };
+        }
+        await this.memory.applyWorkshopAction({ type: 'suppressReflection', id });
+        return `Retired reflection ${id}.`;
+      }
+      if (target === 'pinned') {
+        if (!this.memory.store.getPinned().some((p) => p.id === id)) {
+          return { text: `Pinned memory ${id} not found.`, failed: true };
+        }
+        await this.memory.applyWorkshopAction({ type: 'deletePinned', id });
+        return `Removed pinned memory ${id}.`;
+      }
+      return { text: `Unsupported delete target "${target}". Use persona, fact, reflection, or pinned.`, failed: true };
+    }
+
+    return { text: `Unsupported action "${action}". Use edit, delete, or pin.`, failed: true };
+  }
+
+  webUi(language: Language = 'zh'): WorldWebUiDecl {
+    const ui = pick(language, BRAIN_UI_LABELS);
     return {
-      label: '情感与记忆',
+      label: ui.label,
       promptDocs: [
         {
           key: 'companion-brain.envPrompt',
-          title: '情感记忆与表达守则',
-          description: '动态注入四层科学记忆（常驻承诺、长期印象、反思）与表达守则（用户禁令、口头禅规避、行为提醒）。',
+          title: ui.envTitle,
+          description: ui.envDesc,
           path: ENV_PROMPT_PATH,
           role: 'envPrompt',
           vars: [
             {
               name: 'brain.section',
-              description: '当前待注入的长期记忆与表达守则段落；无条目时为空。',
+              description: ui.varDesc,
               multiline: true,
             },
           ],
         },
       ],
       panels: [
-        { id: 'memory', title: '记忆工坊', getMethods: ['snapshot', 'gitHistory'] },
-        { id: 'expression', title: '表达与防崩', getMethods: ['snapshot'] },
-        { id: 'proactive', title: '主动陪伴', getMethods: ['status'] },
+        { id: 'memory', title: ui.memory, getMethods: ['snapshot', 'gitHistory'] },
+        { id: 'expression', title: ui.expression, getMethods: ['snapshot'] },
       ],
       invoke: async (panel, method, args) => this.invokePanel(panel, method, args),
     };
@@ -398,17 +385,22 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
 
   private async invokePanel(panel: string, method: string, args: unknown[]): Promise<unknown> {
     if (panel === 'memory') {
-      if (method === 'snapshot') return this.memory.getWorkshopSnapshot();
-      if (method === 'action') return this.memory.applyWorkshopAction(args[0] as WorkshopAction);
+      if (method === 'snapshot') return { ...this.memory.getWorkshopSnapshot(), worldRunning: this.running };
+      if (method === 'action') {
+        const res = await this.memory.applyWorkshopAction(args[0] as WorkshopAction);
+        return { ...res, worldRunning: this.running };
+      }
       if (method === 'gitHistory') return (await this.a.listGitSnapshots?.()) ?? { available: false, commits: [], tags: [] };
       if (method === 'gitRollback') {
         const rev = typeof args[0] === 'string' ? args[0].trim() : '';
         if (!rev) throw new Error('请指定要回滚的版本号');
         // Run Git tree reset AND structured memory restore atomically inside MemoryEngine's exclusive queue
         // so no in-flight maintenance pass can overwrite `.companion-state/memory-state.json` between the two steps!
+        let gitChanged = false;
         const res = await this.memory.runExclusive('workspace-git-rollback', async () => {
           const r = await (this.a.rollbackGitSnapshot?.(rev) ?? Promise.resolve({ ok: false, error: 'Git 快照未启用' }));
           if (r.ok) {
+            gitChanged = true;
             const restored = await this.memory.store.restoreFromWorkspaceSnapshot();
             if (!restored) {
               return { ok: false, hash: r.hash, error: '工作区已回滚，但结构化记忆快照恢复失败，请检查 .companion-state/memory-state.json' };
@@ -417,31 +409,33 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           }
           return r;
         }, { checkFlush: false });
-        if (res.ok) this.triggerReloadAsync();
+        // Always reload system prefix whenever Git rolled back workspace files, even if structured snapshot restore failed
+        if (gitChanged) this.triggerReloadAsync();
         return res;
       }
       throw new Error(`no method ${method}`);
     }
     if (panel === 'expression') {
-      if (method === 'snapshot') return this.expression.getSnapshot();
+      const exprSnap = () => ({ ...this.expression.getSnapshot(), worldRunning: this.running });
+      if (method === 'snapshot') return exprSnap();
       if (method === 'setConfig') {
         this.expression.updateConfig((args[0] ?? {}) as Partial<ExpressionConfig>);
         await this.expression.flushStrict();
         this.triggerReloadAsync();
-        return this.expression.getSnapshot();
+        return exprSnap();
       }
       if (method === 'addDirective') {
         const arg = (args[0] ?? {}) as { rule?: string; keywords?: string[] };
         this.expression.directives.addManual(String(arg.rule ?? ''), Array.isArray(arg.keywords) ? arg.keywords.map(String) : []);
         await this.expression.flushStrict();
         this.triggerReloadAsync();
-        return this.expression.getSnapshot();
+        return exprSnap();
       }
       if (method === 'removeDirective') {
         this.expression.directives.remove(String(args[0] ?? ''));
         await this.expression.flushStrict();
         this.triggerReloadAsync();
-        return this.expression.getSnapshot();
+        return exprSnap();
       }
       if (method === 'setHabitualOverride') {
         const arg = (args[0] ?? {}) as { phrase?: string; action?: 'allow' | 'ban' | 'clear' };
@@ -449,13 +443,13 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
         this.expression.habitual.setOverride(String(arg.phrase ?? ''), act);
         await this.expression.flushStrict();
         this.triggerReloadAsync();
-        return this.expression.getSnapshot();
+        return exprSnap();
       }
       if (method === 'removeBehaviorNote') {
         this.expression.behavior.remove(String(args[0] ?? ''));
         await this.expression.flushStrict();
         this.triggerReloadAsync();
-        return this.expression.getSnapshot();
+        return exprSnap();
       }
       if (method === 'toggleSlopRule') {
         const arg = (args[0] ?? {}) as { id?: string; enabled?: boolean };
@@ -463,7 +457,7 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           this.expression.toggleSlopRule(arg.id.trim(), Boolean(arg.enabled));
           await this.expression.flushStrict();
         }
-        return this.expression.getSnapshot();
+        return exprSnap();
       }
       if (method === 'addSlopRule') {
         const arg = (args[0] ?? {}) as { name?: string; pattern?: string; flags?: string; replacements?: string[] };
@@ -474,29 +468,18 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           replacements: Array.isArray(arg.replacements) ? arg.replacements.map(String) : [],
         });
         await this.expression.flushStrict();
-        return this.expression.getSnapshot();
+        return exprSnap();
       }
       if (method === 'removeSlopRule') {
         this.expression.removeCustomSlopRule(String(args[0] ?? ''));
         await this.expression.flushStrict();
-        return this.expression.getSnapshot();
+        return exprSnap();
       }
       if (method === 'runReviewNow') {
         await this.runExpressionReviewNow();
         await this.expression.flushStrict();
-        return this.expression.getSnapshot();
+        return exprSnap();
       }
-      throw new Error(`no method ${method}`);
-    }
-    if (panel === 'proactive') {
-      if (method === 'status') return this.proactive.getStatus();
-      if (method === 'save') {
-        this.proactive.updateConfig((args[0] ?? {}) as Partial<ProactiveConfig>);
-        await this.proactive.flushStrict();
-        this.a.onProactivePrivacyChange?.();
-        return this.proactive.getStatus();
-      }
-      if (method === 'triggerNow') return this.proactive.maybeTrigger({ force: true });
       throw new Error(`no method ${method}`);
     }
     throw new Error(`no panel ${panel}`);
@@ -505,7 +488,6 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
   /** Called when a real user utterance arrives. */
   onUserMessage(text: string, source: string, autoSchedule = true): void {
     if (!this.running) return;
-    this.proactive.noteUserEngagement();
     this.memory.recordUserTurn(text, source, new Date().toISOString(), { autoSchedule });
     const seq = ++this.directiveSeq;
     this.auxQueue.enqueue(`directive:${seq}`, async (signal) => {
@@ -586,17 +568,21 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
   }
 
   async start(host: WorldHost): Promise<void> {
+    if (this.running) {
+      this.host = host;
+      return;
+    }
     this.host = host;
     this.running = true;
+    this.auxQueue.resume();
+    this.memory.start();
     this.a.onActiveChange?.(this);
     const now0 = Date.now();
     this.nextHabitualCheckAt = this.lastHabitualAt > 0 ? this.lastHabitualAt + DAILY_HABITUAL_INTERVAL_MS : now0 + 5 * 60_000;
     this.nextBehaviorCheckAt = this.lastBehaviorAt > 0 ? this.lastBehaviorAt + WEEKLY_REVIEW_INTERVAL_MS : now0 + 10 * 60_000;
-    this.proactiveTimer = setInterval(() => {
+    if (this.reviewTimer) clearInterval(this.reviewTimer);
+    this.reviewTimer = setInterval(() => {
       if (!this.running) return;
-      void this.proactive.maybeTrigger().catch((err) => {
-        console.warn('[companion-brain] proactive tick failed:', err instanceof Error ? err.message : String(err));
-      });
       const now = Date.now();
       const idleMs = this.a.getSystemIdleMs?.() ?? null;
       const isIdleForAux = this.loopIdle && (idleMs === null || idleMs >= 10_000);
@@ -612,43 +598,130 @@ export class CompanionBrainWorld implements World, CompanionBrainBridge {
           await this.runWeeklyBehaviorNow(signal);
         });
       }
-    }, PROACTIVE_TICK_MS);
-    this.proactiveTimer.unref();
+    }, REVIEW_TICK_MS);
+    this.reviewTimer.unref();
   }
 
   async stop(): Promise<void> {
     this.running = false;
-    this.activeProactiveBatch = null;
     this.a.onActiveChange?.(null);
-    if (this.proactiveTimer) clearInterval(this.proactiveTimer);
-    this.proactiveTimer = null;
+    if (this.reviewTimer) clearInterval(this.reviewTimer);
+    this.reviewTimer = null;
     this.host = null;
-    this.proactive.dispose();
-    await Promise.all([this.memory.stop(), this.auxQueue.stop(), this.expression.flush(), this.proactive.flush()]);
+    await Promise.all([this.memory.stop(), this.auxQueue.stop(), this.expression.flush()]);
   }
 }
 
 const DESCRIBE: WorldDescribe = {
-  tools: describeTools([RECALL_MEMORY_TOOL_DECL], {
+  tools: describeTools([RECALL_MEMORY_TOOL_DECL, MANAGE_MEMORY_TOOL_DECL], {
     recall_memory: {
       zh: '按关键词或时间范围检索长期历史记忆（BM25 关键词 + 可选向量混合召回）。',
       en: 'Search long-term memory by keyword and/or time window.',
     },
-  }),
-  events: [
-    {
-      type: 'companion-brain.proactive',
-      description: { zh: '主动陪伴引擎通过全部防打扰与禁令门控后投递的一次主动搭话提示。', en: 'Approved proactive companion prompt.' },
-      trigger: 'flush',
+    manage_memory: {
+      zh: '修正、移除过时或有误的结构化长期记忆条目，或钉选重要事项。',
+      en: 'Correct, retire, or pin entries in structured long-term memory.',
     },
-  ],
+  }),
+  events: [],
+};
+
+const BRAIN_UI_LABELS = {
+  zh: {
+    label: '情感与记忆',
+    envTitle: '情感记忆与表达守则',
+    envDesc: '动态注入四层科学记忆（常驻承诺、长期印象、反思）与表达守则（用户禁令、口头禅规避、行为提醒）。',
+    varDesc: '当前待注入的长期记忆与表达守则段落；无条目时为空。',
+    memory: '记忆工坊',
+    expression: '表达与防崩',
+  },
+  en: {
+    label: 'Memory & Mood',
+    envTitle: 'Memory & Expression Guidelines',
+    envDesc: 'Injects structured long-term memory (pinned commitments, impressions, reflections) and expression rules (user directives, habitual phrases, behavior notes).',
+    varDesc: 'Long-term memory and expression rules injected into the system prefix; empty when none.',
+    memory: 'Memory Workshop',
+    expression: 'Expression Guard',
+  },
+  'zh-Hant': {
+    label: '情感與記憶',
+    envTitle: '情感記憶與表達守則',
+    envDesc: '動態注入四層記憶（常駐承諾、長期印象、反思）與表達守則（使用者禁令、口頭禪規避、行為提醒）。',
+    varDesc: '目前待注入的長期記憶與表達守則段落；無條目時為空。',
+    memory: '記憶工坊',
+    expression: '表達與防崩',
+  },
+  ja: {
+    label: '感情と記憶',
+    envTitle: '感情記憶と表現ルール',
+    envDesc: '長期記憶（固定の約束・印象・振り返り）と表現ルール（ユーザー禁止事項・口癖回避・行動メモ）を注入します。',
+    varDesc: 'システムプレフィックスに注入する長期記憶と表現ルール。項目がない場合は空になります。',
+    memory: '記憶工房',
+    expression: '表現ガード',
+  },
+  ko: {
+    label: '감정과 기억',
+    envTitle: '감정 기억 및 표현 규칙',
+    envDesc: '장기 기억(고정 약속, 인상, 회고)과 표현 규칙(사용자 금지 사항, 말버릇 회피, 행동 메모)을 주입합니다.',
+    varDesc: '시스템 접두사에 주입되는 장기 기억과 표현 규칙. 항목이 없으면 비어 있습니다.',
+    memory: '기억 공방',
+    expression: '표현 가드',
+  },
+  fr: {
+    label: 'Mémoire et humeur',
+    envTitle: 'Mémoire et règles d’expression',
+    envDesc: 'Injecte la mémoire à long terme (engagements épinglés, impressions, réflexions) et les règles d’expression (consignes, tics de langage, notes).',
+    varDesc: 'Bloc mémoire et règles d’expression injecté dans le préfixe système ; vide s’il n’y a aucune entrée.',
+    memory: 'Atelier mémoire',
+    expression: 'Garde d’expression',
+  },
+  de: {
+    label: 'Gedächtnis & Stimmung',
+    envTitle: 'Gedächtnis- & Ausdrucksregeln',
+    envDesc: 'Fügt Langzeitgedächtnis (angeheftete Zusagen, Eindrücke, Reflexionen) und Ausdrucksregeln (Vorgaben, Floskeln, Verhaltenshinweise) ein.',
+    varDesc: 'Langzeitgedächtnis und Ausdrucksregeln für den System-Präfix; leer, wenn keine Einträge vorhanden sind.',
+    memory: 'Gedächtnis-Werkstatt',
+    expression: 'Ausdrucksschutz',
+  },
+  'es-419': {
+    label: 'Memoria y ánimo',
+    envTitle: 'Memoria y reglas de expresión',
+    envDesc: 'Inyecta memoria a largo plazo (compromisos fijados, impresiones, reflexiones) y reglas de expresión (directivas, muletillas, notas).',
+    varDesc: 'Bloque de memoria y reglas de expresión inyectado en el prefijo del sistema; vacío si no hay entradas.',
+    memory: 'Taller de memoria',
+    expression: 'Control de expresión',
+  },
+  'pt-BR': {
+    label: 'Memória e humor',
+    envTitle: 'Memória e regras de expressão',
+    envDesc: 'Injeta memória de longo prazo (compromissos fixados, impressões, reflexões) e regras de expressão (diretivas, vícios de linguagem, notas).',
+    varDesc: 'Bloco de memória e regras de expressão injetado no prefixo do sistema; vazio quando não há itens.',
+    memory: 'Oficina de memória',
+    expression: 'Guarda de expressão',
+  },
+  it: {
+    label: 'Memoria e umore',
+    envTitle: 'Memoria e regole di espressione',
+    envDesc: 'Inserisce memoria a lungo termine (impegni fissati, impressioni, riflessioni) e regole di espressione (direttive, intercalari, note).',
+    varDesc: 'Blocco di memoria e regole di espressione inserito nel prefisso di sistema; vuoto se non ci sono voci.',
+    memory: 'Laboratorio memoria',
+    expression: 'Controllo espressione',
+  },
+  ru: {
+    label: 'Память и настрой',
+    envTitle: 'Память и правила речи',
+    envDesc: 'Подставляет долгосрочную память (закреплённые обещания, впечатления, размышления) и правила речи (запреты, слова-паразиты, заметки).',
+    varDesc: 'Блок долгосрочной памяти и правил речи для системного префикса; пусто, если записей нет.',
+    memory: 'Мастерская памяти',
+    expression: 'Контроль речи',
+  },
 };
 
 export function companionBrainDefinition(assembly: CompanionBrainAssembly): WorldDefinition<WorldSection> {
   return {
     id: COMPANION_BRAIN_ID,
-    label: '情感与记忆',
-    defaults: () => ({ enabled: true }),
+    get label() { return pick(assembly.language?.() ?? 'zh', BRAIN_UI_LABELS).label; },
+    defaults: () => ({ enabled: false }),
     create: () => new CompanionBrainWorld(assembly),
     describe: DESCRIBE,
   };
@@ -662,11 +735,19 @@ interface SlopTarget {
   parsedArgs?: Record<string, unknown>;
 }
 
+interface SlopInspectItem {
+  type?: unknown;
+  role?: unknown;
+  name?: unknown;
+  arguments?: unknown;
+  content?: unknown;
+}
+
 /** Synchronously & non-destructively rewrites repeated AI clichés in assistant text, `pet_say`, and `pet_ask` args only (preserving annotations & non-text parts). */
-function rewriteItemListSlop<T>(
+function rewriteItemListSlop<T, I extends SlopInspectItem>(
   list: readonly T[],
-  getItem: (entry: T) => Record<string, unknown> | null,
-  replaceItem: (entry: T, nextItem: Record<string, unknown>) => T,
+  getItem: (entry: T) => I | null,
+  replaceItem: (entry: T, nextItem: I) => T,
   brain: CompanionBrainWorld,
 ): { items: T[]; changed: boolean } {
   const targets: SlopTarget[] = [];
@@ -740,13 +821,14 @@ function rewriteItemListSlop<T>(
 export function wrapResponseClientForSlop(
   base: ResponseClient,
   getBrain: () => CompanionBrainWorld | null,
+  isVisible?: () => boolean,
 ): ResponseClient {
   const apply = (
     request: Parameters<ResponseClient['respond']>[0],
     options: Parameters<ResponseClient['respond']>[1],
   ) => {
     const brain = getBrain();
-    if (!brain || !brain.isRunning) return { request, options };
+    if (!brain || !brain.isRunning || (isVisible && !isVisible())) return { request, options };
     const hasContext = Array.isArray(options?.context);
     const hasInput = Array.isArray(request.input);
     if (!hasContext && !hasInput) return { request, options };
@@ -757,10 +839,10 @@ export function wrapResponseClientForSlop(
       && options!.context!.length === (request.input as unknown[]).length
       && options!.context!.every((rec, idx) => (rec.item as unknown) === (request.input as unknown[])[idx])
     ) {
-      const res = rewriteItemListSlop(
+      const res = rewriteItemListSlop<ContextRecord, ContextRecord['item']>(
         options!.context!,
-        (rec) => rec.item as unknown as Record<string, unknown>,
-        (rec, nextItem) => ({ ...rec, item: nextItem as unknown as ContextRecord['item'] }),
+        (rec) => rec.item,
+        (rec, nextItem) => ({ ...rec, item: nextItem }),
         brain,
       );
       if (!res.changed) return { request, options };
@@ -771,18 +853,18 @@ export function wrapResponseClientForSlop(
     }
 
     const nextContext = hasContext
-      ? rewriteItemListSlop(
+      ? rewriteItemListSlop<ContextRecord, ContextRecord['item']>(
           options!.context!,
-          (rec) => rec.item as unknown as Record<string, unknown>,
-          (rec, nextItem) => ({ ...rec, item: nextItem as unknown as ContextRecord['item'] }),
+          (rec) => rec.item,
+          (rec, nextItem) => ({ ...rec, item: nextItem }),
           brain,
         )
       : undefined;
 
     const nextInput = hasInput
-      ? rewriteItemListSlop(
+      ? rewriteItemListSlop<unknown, SlopInspectItem>(
           request.input as unknown[],
-          (it) => (it && typeof it === 'object' ? it as Record<string, unknown> : null),
+          (it) => (it && typeof it === 'object' ? (it as SlopInspectItem) : null),
           (_it, nextItem) => nextItem,
           brain,
         )
@@ -795,7 +877,7 @@ export function wrapResponseClientForSlop(
   };
 
   return {
-    bind: base.bind ? () => wrapResponseClientForSlop(base.bind!(), getBrain) : undefined,
+    bind: base.bind ? () => wrapResponseClientForSlop(base.bind!(), getBrain, isVisible) : undefined,
     respond: async (request, options) => {
       const { request: nextReq, options: nextOpts } = apply(request, options);
       return base.respond(nextReq, nextOpts);

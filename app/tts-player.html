@@ -1,6 +1,10 @@
 <!doctype html>
 <html>
-<head><meta charset="utf-8"><title>TTS Streaming Audio Player</title></head>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline'; media-src blob:; connect-src blob:;">
+<title>TTS Streaming Audio Player</title>
+</head>
 <body>
 <script>
 (() => {
@@ -10,19 +14,34 @@
   let currentGen = 0;
   let nextSeq = 0;
   let reportedPlaying = false;
+  let reportedSeq = -1;
+  let reportedGen = -1;
   let activePlayer = null;
   let activeSeq = -1;
+  let seqGapTimer = null;
   const sentences = new Map();
+  const STALL_TIMEOUT_MS = 15_000;
+  const SEQ_GAP_GRACE_MS = 1_500;
 
   // Shared Web Audio context for 0ms-gap PCM / streaming WAV playback across chunks & sentences
   let audioCtx = null;
   let masterGain = null;
   let pcmNextTime = 0;
 
-  function setReportedPlaying(next) {
-    if (reportedPlaying === next) return;
+  function clearSeqGapTimer() {
+    if (seqGapTimer) {
+      clearTimeout(seqGapTimer);
+      seqGapTimer = null;
+    }
+  }
+
+  function setReportedPlaying(next, seq = -1) {
+    const normSeq = next && Number.isInteger(seq) && seq >= 0 ? seq : -1;
+    if (reportedPlaying === next && reportedSeq === normSeq && reportedGen === currentGen) return;
     reportedPlaying = next;
-    api.reportPlayback?.(next);
+    reportedSeq = normSeq;
+    reportedGen = currentGen;
+    api.reportPlayback?.(next, currentGen, normSeq >= 0 ? normSeq : undefined);
   }
 
   function clampVol(v) {
@@ -114,8 +133,13 @@
     let audio = null;
     let url = null;
     let settled = false;
+    let stallTimer = null;
 
     const cleanup = () => {
+      if (stallTimer) {
+        clearInterval(stallTimer);
+        stallTimer = null;
+      }
       if (audio) {
         const a = audio;
         audio = null;
@@ -137,6 +161,25 @@
       if (!aborted) onDone();
     };
 
+    const armStallWatchdog = () => {
+      if (stallTimer || !audio) return;
+      let lastTime = audio.currentTime || 0;
+      let lastProgressAt = Date.now();
+      stallTimer = setInterval(() => {
+        if (aborted || settled || !audio) {
+          if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
+          return;
+        }
+        const cur = audio.currentTime || 0;
+        if (cur > lastTime + 0.01) {
+          lastTime = cur;
+          lastProgressAt = Date.now();
+        } else if (Date.now() - lastProgressAt > STALL_TIMEOUT_MS) {
+          finish();
+        }
+      }, 3_000);
+    };
+
     return {
       push(bytes) {
         if (!aborted && bytes.byteLength > 0) chunks.push(bytes);
@@ -154,6 +197,7 @@
           audio.volume = clampVol(volume);
           audio.onended = finish;
           audio.onerror = finish;
+          armStallWatchdog();
           audio.play().catch(finish);
         } catch {
           finish();
@@ -175,13 +219,19 @@
     let hasAppended = false;
     let startedPlaying = false;
     let totalAppended = 0;
+    let evictRetried = false;
     const pendingBuffers = [];
     let mediaSource = null;
     let sourceBuffer = null;
     let audio = null;
     let url = null;
+    let stallTimer = null;
 
     const cleanup = () => {
+      if (stallTimer) {
+        clearInterval(stallTimer);
+        stallTimer = null;
+      }
       if (sourceBuffer) {
         try { sourceBuffer.onupdateend = null; sourceBuffer.onerror = null; } catch {}
         sourceBuffer = null;
@@ -212,6 +262,25 @@
       if (!aborted) onDone();
     };
 
+    const armStallWatchdog = () => {
+      if (stallTimer || !audio) return;
+      let lastTime = audio.currentTime || 0;
+      let lastProgressAt = Date.now();
+      stallTimer = setInterval(() => {
+        if (aborted || settled || !audio) {
+          if (stallTimer) { clearInterval(stallTimer); stallTimer = null; }
+          return;
+        }
+        const cur = audio.currentTime || 0;
+        if (cur > lastTime + 0.01) {
+          lastTime = cur;
+          lastProgressAt = Date.now();
+        } else if (Date.now() - lastProgressAt > STALL_TIMEOUT_MS) {
+          finish();
+        }
+      }, 3_000);
+    };
+
     const pumpMse = () => {
       if (aborted || settled || !sourceBuffer || sourceBuffer.updating) return;
       if (pendingBuffers.length > 0) {
@@ -221,7 +290,19 @@
             sourceBuffer.appendBuffer(merged);
             hasAppended = true;
             totalAppended += merged.byteLength;
-          } catch {
+            evictRetried = false;
+          } catch (err) {
+            if (err && err.name === 'QuotaExceededError' && !evictRetried && audio && sourceBuffer && !sourceBuffer.updating) {
+              evictRetried = true;
+              pendingBuffers.unshift(merged);
+              const removeEnd = Math.max(0, (audio.currentTime || 0) - 1);
+              if (removeEnd > 0) {
+                try {
+                  sourceBuffer.remove(0, removeEnd);
+                  return;
+                } catch {}
+              }
+            }
             finish();
           }
           return;
@@ -235,6 +316,7 @@
         if (mediaSource && mediaSource.readyState === 'open') {
           try { mediaSource.endOfStream(); } catch { finish(); }
         }
+        armStallWatchdog();
       }
     };
 
@@ -274,11 +356,13 @@
       push(bytes) {
         if (aborted || settled || bytes.byteLength === 0) return;
         pendingBuffers.push(bytes);
+        armStallWatchdog();
         pumpMse();
       },
       end() {
         if (aborted || settled) return;
         ended = true;
+        armStallWatchdog();
         pumpMse();
       },
       abort() {
@@ -304,6 +388,9 @@
       bitsPerSample: 16,
     };
     let leftover = new Uint8Array(0);
+    let stallTimer = null;
+    let awaitingResume = false;
+    const preResumeChunks = [];
     const activeSources = new Set();
 
     const ctx = ensureAudioContext(volume);
@@ -311,7 +398,15 @@
       return createBlobPlayer(isWav ? 'audio/wav' : 'audio/pcm', volume, onDone);
     }
 
+    const clearWatchdog = () => {
+      if (stallTimer) {
+        clearInterval(stallTimer);
+        stallTimer = null;
+      }
+    };
+
     const stopSources = () => {
+      clearWatchdog();
       for (const src of activeSources) {
         src.onended = null;
         try { src.stop(); src.disconnect(); } catch {}
@@ -322,7 +417,28 @@
     const finish = () => {
       if (settled) return;
       settled = true;
+      clearWatchdog();
       if (!aborted) onDone();
+    };
+
+    const armStallWatchdog = () => {
+      if (stallTimer) return;
+      let lastCtxTime = ctx.currentTime || 0;
+      let lastProgressAt = Date.now();
+      stallTimer = setInterval(() => {
+        if (aborted || settled) {
+          clearWatchdog();
+          return;
+        }
+        const cur = ctx.currentTime || 0;
+        if (cur > lastCtxTime + 0.01 && cur < pcmNextTime + 2) {
+          lastCtxTime = cur;
+          lastProgressAt = Date.now();
+        } else if (Date.now() - lastProgressAt > STALL_TIMEOUT_MS) {
+          stopSources();
+          finish();
+        }
+      }, 3_000);
     };
 
     const schedulePcm = (rawBytes) => {
@@ -343,7 +459,14 @@
       if (usableBytes === 0) return;
 
       const frameCount = usableBytes / frameBytes;
-      const audioBuf = ctx.createBuffer(fmt.channels, frameCount, fmt.sampleRate);
+      let audioBuf;
+      try {
+        audioBuf = ctx.createBuffer(fmt.channels, frameCount, fmt.sampleRate);
+      } catch {
+        stopSources();
+        finish();
+        return;
+      }
       const dv = new DataView(combined.buffer, combined.byteOffset, usableBytes);
 
       for (let ch = 0; ch < fmt.channels; ch++) {
@@ -393,56 +516,104 @@
       }
     };
 
+    const processBytes = (bytes) => {
+      if (aborted || settled || bytes.byteLength === 0) return;
+      if (fallbackBlob) {
+        fallbackBlob.push(bytes);
+        return;
+      }
+      if (!headerReady) {
+        wavHeaderBuf = wavHeaderBuf.byteLength > 0 ? concatUint8([wavHeaderBuf, bytes]) : bytes;
+        const parsed = parseWavHeader(wavHeaderBuf);
+        if (parsed.status === 'need_more') return;
+        if (parsed.status === 'unsupported') {
+          switchToBlobFallback();
+          return;
+        }
+        fmt = {
+          audioFormat: parsed.audioFormat,
+          channels: parsed.channels,
+          sampleRate: parsed.sampleRate,
+          bitsPerSample: parsed.bitsPerSample,
+        };
+        // Treat finite RIFF data sizes strictly so trailing metadata chunks (LIST/INFO/id3) never decode as PCM noise;
+        // streaming WAV sentinels (0 or >= 0x7FFF0000 such as 0x7FFFFFFF / 0xFFFFFFFF) stay unbounded.
+        remainingDataBytes = parsed.dataSize > 0 && parsed.dataSize < 0x7FFF0000 ? parsed.dataSize : null;
+        headerReady = true;
+        const pcmTail = wavHeaderBuf.subarray(parsed.dataOffset);
+        wavHeaderBuf = new Uint8Array(0);
+        schedulePcm(pcmTail);
+        return;
+      }
+      schedulePcm(bytes);
+    };
+
+    const finalizeEnded = () => {
+      if (aborted || settled) return;
+      if (fallbackBlob) {
+        fallbackBlob.end();
+        return;
+      }
+      if (!headerReady && wavHeaderBuf.byteLength > 0) {
+        switchToBlobFallback();
+        fallbackBlob.end();
+        return;
+      }
+      if (activeSources.size === 0) {
+        finish();
+      } else {
+        armStallWatchdog();
+      }
+    };
+
+    // If AudioContext is suspended, race resume() with a 1500ms timeout so playback never freezes indefinitely
+    if (ctx.state === 'suspended') {
+      awaitingResume = true;
+      let resumeTimer = null;
+      void Promise.race([
+        ctx.resume().then(() => true, () => false),
+        new Promise((r) => { resumeTimer = setTimeout(() => r(false), 1500); }),
+      ]).then((resumed) => {
+        if (resumeTimer) clearTimeout(resumeTimer);
+        awaitingResume = false;
+        if (aborted || settled) {
+          preResumeChunks.length = 0;
+          return;
+        }
+        const pending = preResumeChunks.splice(0);
+        if (!resumed || ctx.state !== 'running') {
+          if (isWav) {
+            fallbackBlob = createBlobPlayer('audio/wav', volume, finish);
+            for (const c of pending) fallbackBlob.push(c);
+            if (ended) fallbackBlob.end();
+          } else {
+            finish();
+          }
+          return;
+        }
+        for (const c of pending) processBytes(c);
+        if (ended) finalizeEnded();
+      });
+    }
+
     return {
       push(bytes) {
         if (aborted || settled || bytes.byteLength === 0) return;
-        if (fallbackBlob) {
-          fallbackBlob.push(bytes);
+        if (awaitingResume) {
+          preResumeChunks.push(bytes);
           return;
         }
-        if (!headerReady) {
-          wavHeaderBuf = wavHeaderBuf.byteLength > 0 ? concatUint8([wavHeaderBuf, bytes]) : bytes;
-          const parsed = parseWavHeader(wavHeaderBuf);
-          if (parsed.status === 'need_more') return;
-          if (parsed.status === 'unsupported') {
-            switchToBlobFallback();
-            return;
-          }
-          fmt = {
-            audioFormat: parsed.audioFormat,
-            channels: parsed.channels,
-            sampleRate: parsed.sampleRate,
-            bitsPerSample: parsed.bitsPerSample,
-          };
-          // Treat finite RIFF data sizes strictly so trailing metadata chunks (LIST/INFO/id3) never decode as PCM noise;
-          // streaming WAV sentinels (0 or >= 0x7FFF0000 such as 0x7FFFFFFF / 0xFFFFFFFF) stay unbounded.
-          remainingDataBytes = parsed.dataSize > 0 && parsed.dataSize < 0x7FFF0000 ? parsed.dataSize : null;
-          headerReady = true;
-          const pcmTail = wavHeaderBuf.subarray(parsed.dataOffset);
-          wavHeaderBuf = new Uint8Array(0);
-          schedulePcm(pcmTail);
-          return;
-        }
-        schedulePcm(bytes);
+        processBytes(bytes);
       },
       end() {
         if (aborted || settled) return;
         ended = true;
-        if (fallbackBlob) {
-          fallbackBlob.end();
-          return;
-        }
-        if (!headerReady && wavHeaderBuf.byteLength > 0) {
-          switchToBlobFallback();
-          fallbackBlob.end();
-          return;
-        }
-        if (activeSources.size === 0) {
-          finish();
-        }
+        if (awaitingResume) return;
+        finalizeEnded();
       },
       abort() {
         aborted = true;
+        preResumeChunks.length = 0;
         stopSources();
         if (fallbackBlob) fallbackBlob.abort();
         pcmNextTime = 0;
@@ -504,6 +675,7 @@
 
   function pump() {
     if (activePlayer) {
+      clearSeqGapTimer();
       const activeSentence = sentences.get(activeSeq);
       if (activeSentence && !activeSentence.ended) {
         drainSentenceParts(activeSentence, activePlayer);
@@ -514,14 +686,40 @@
     const sentence = sentences.get(nextSeq);
     if (!sentence || !sentence.parts.has(0)) {
       if (sentences.size === 0) {
+        clearSeqGapTimer();
         pcmNextTime = 0;
         setReportedPlaying(false);
+        return;
+      }
+      // Recover cleanly if a prior seq was lost across a renderer restart instead of deadlocking forever
+      if (!seqGapTimer) {
+        const expectedGen = currentGen;
+        seqGapTimer = setTimeout(() => {
+          seqGapTimer = null;
+          if (expectedGen !== currentGen || activePlayer || sentences.size === 0) return;
+          let minReadySeq = Infinity;
+          for (const [k, s] of sentences) {
+            if (s.parts.has(0) && k < minReadySeq) minReadySeq = k;
+          }
+          if (Number.isFinite(minReadySeq)) {
+            for (const k of [...sentences.keys()]) {
+              if (k < minReadySeq) sentences.delete(k);
+            }
+            nextSeq = minReadySeq;
+            pump();
+          } else {
+            sentences.clear();
+            pcmNextTime = 0;
+            setReportedPlaying(false);
+          }
+        }, SEQ_GAP_GRACE_MS);
       }
       return;
     }
 
+    clearSeqGapTimer();
     const firstPart = sentence.parts.get(0);
-    setReportedPlaying(true);
+    setReportedPlaying(true, sentence.seq);
     activeSeq = sentence.seq;
     const player = createStreamPlayer(sentence, firstPart, currentGen);
     activePlayer = player;
@@ -533,6 +731,7 @@
     if (gen >= currentGen) {
       currentGen = gen;
       nextSeq = 0;
+      clearSeqGapTimer();
       sentences.clear();
       abortActive();
       setReportedPlaying(false);
@@ -542,14 +741,18 @@
   api.onChunk((chunk) => {
     if (!chunk || typeof chunk.audioBase64 !== 'string') return;
     const gen = Number(chunk.generationId) || 0;
+    const seq = Number(chunk.seq) || 0;
     if (gen < currentGen) return;
-    if (gen > currentGen) {
+    if (currentGen === 0 && activePlayer === null && sentences.size === 0) {
       currentGen = gen;
-      nextSeq = 0;
+      nextSeq = seq;
+    } else if (gen > currentGen) {
+      currentGen = gen;
+      nextSeq = seq;
+      clearSeqGapTimer();
       sentences.clear();
       abortActive();
     }
-    const seq = Number(chunk.seq) || 0;
     if (seq < nextSeq) return;
     let sentence = sentences.get(seq);
     if (!sentence) {

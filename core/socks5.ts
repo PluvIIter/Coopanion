@@ -32,6 +32,7 @@ export function isLoopbackHost(host: string): boolean {
   const h = cleanHostname(host);
   if (!h) return false;
   return h === 'localhost'
+    || h.endsWith('.localhost')
     || h === '0.0.0.0'
     || h === '::1'
     || h === '0:0:0:0:0:0:0:1'
@@ -50,10 +51,16 @@ export function matchesNoProxy(host: string, noProxyRaw = process.env.NO_PROXY |
     const entry = rawEntry.trim().toLowerCase();
     if (!entry) continue;
     if (entry === '*') return true;
-    // Strip optional wildcard prefix (`*.local`, `.local`) and optional :port from non-IPv6 entries
-    const cleaned = entry.startsWith('[')
-      ? cleanHostname(entry.replace(/:\d+$/, ''))
-      : entry.replace(/:\d+$/, '').replace(/^\*\./, '').replace(/^\./, '');
+    let cleaned: string;
+    if (entry.startsWith('[')) {
+      cleaned = cleanHostname(entry.replace(/\]:\d+$/, ']'));
+    } else {
+      // Only strip :port when there is a single colon so bare IPv6 entries (`fd00::10`, `fe80::1`, `::1`) stay intact
+      const stripped = (entry.match(/:/g)?.length ?? 0) === 1
+        ? entry.replace(/:\d+$/, '')
+        : entry;
+      cleaned = cleanHostname(stripped.replace(/^\*\./, '').replace(/^\./, ''));
+    }
     if (!cleaned) continue;
     if (h === cleaned || h.endsWith(`.${cleaned}`)) return true;
   }
@@ -208,6 +215,7 @@ export function openSocks5TunnelCallback(
 
   const onAbort = () => fail(new Error('SOCKS5 tunnel aborted'));
   const cleanup = () => {
+    socket.pause();
     socket.removeListener('data', onData);
     socket.removeListener('error', onError);
     socket.removeListener('close', onClose);
@@ -228,6 +236,16 @@ export function openSocks5TunnelCallback(
     settled = true;
     cleanup();
     if (leftover.length > 0) socket.unshift(leftover);
+    // cleanup() paused the socket before unshift() so leftover bytes are never dropped in flowing mode;
+    // since pause() leaves readableFlowing === false, auto-resume once the caller attaches its first 'data' listener.
+    const onNewListener = (event: string | symbol) => {
+      if (event !== 'data') return;
+      socket.removeListener('newListener', onNewListener);
+      queueMicrotask(() => {
+        if (!socket.destroyed && socket.listenerCount('data') > 0) socket.resume();
+      });
+    };
+    socket.on('newListener', onNewListener);
     cb(null, socket);
   };
 
@@ -427,7 +445,8 @@ function extractNodeTargetPort(options: { host?: string | null; port?: number | 
 /** Creates a `node:http.Agent` and `node:https.Agent` that tunnel non-local targets via SOCKS5/SOCKS5H. */
 export function createSocks5NodeAgents(proxyUrl: string, timeoutMs = 15_000): { httpAgent: http.Agent; httpsAgent: https.Agent } {
   const parsed = parseSocks5ProxyUrl(proxyUrl);
-  const createHttpConnection = (options: http.ClientRequestArgs, cb: (err: Error | null, stream: Duplex) => void) => {
+  type CreateConnCb = (err: Error | null, stream?: Duplex) => void;
+  const createHttpConnection = (options: http.ClientRequestArgs, cb: CreateConnCb) => {
     const host = extractNodeTargetHost(options);
     const port = extractNodeTargetPort(options, 80);
     if (matchesNoProxy(host)) {
@@ -436,11 +455,11 @@ export function createSocks5NodeAgents(proxyUrl: string, timeoutMs = 15_000): { 
       return;
     }
     openSocks5TunnelCallback(parsed, host, port, timeoutMs, (err, socket) => {
-      if (err || !socket) cb(err ?? new Error('SOCKS5 tunnel failed'), new net.Socket());
+      if (err || !socket) cb(err ?? new Error('SOCKS5 tunnel failed'));
       else cb(null, socket);
     });
   };
-  const createHttpsConnection = (options: https.RequestOptions & { servername?: string }, cb: (err: Error | null, stream: Duplex) => void) => {
+  const createHttpsConnection = (options: https.RequestOptions & { servername?: string }, cb: CreateConnCb) => {
     const host = extractNodeTargetHost(options);
     const port = extractNodeTargetPort(options, 443);
     const servername = (options.servername || (net.isIP(host) ? '' : host)).replace(/^\[|\]$/g, '');
@@ -455,7 +474,7 @@ export function createSocks5NodeAgents(proxyUrl: string, timeoutMs = 15_000): { 
       return;
     }
     openSocks5TunnelCallback(parsed, host, port, timeoutMs, (err, socket) => {
-      if (err || !socket) { cb(err ?? new Error('SOCKS5 tunnel failed'), new net.Socket()); return; }
+      if (err || !socket) { cb(err ?? new Error('SOCKS5 tunnel failed')); return; }
       const tlsSocket = tls.connect({
         ...(options as tls.ConnectionOptions),
         socket,
@@ -466,13 +485,15 @@ export function createSocks5NodeAgents(proxyUrl: string, timeoutMs = 15_000): { 
   };
   class SocksHttpAgent extends http.Agent {
     override createConnection(options: http.ClientRequestArgs, cb?: (err: Error | null, stream: Duplex) => void): Duplex | null | undefined {
-      if (cb) createHttpConnection(options, cb);
+      if (!cb) throw new Error('SOCKS5 agent requires an async callback in createConnection');
+      createHttpConnection(options, cb as CreateConnCb);
       return undefined;
     }
   }
   class SocksHttpsAgent extends https.Agent {
     override createConnection(options: https.RequestOptions, cb?: (err: Error | null, stream: Duplex) => void): Duplex | null | undefined {
-      if (cb) createHttpsConnection(options, cb);
+      if (!cb) throw new Error('SOCKS5 agent requires an async callback in createConnection');
+      createHttpsConnection(options, cb as CreateConnCb);
       return undefined;
     }
   }

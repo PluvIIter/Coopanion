@@ -28,6 +28,7 @@ function normalizeText(s: string): string {
 export class AntiRepeatLedger {
   private readonly file: string;
   private readonly writer = new FileWriteQueue();
+  private loadBlocked = false;
   private records: OutreachRecord[];
 
   constructor(dir: string) {
@@ -35,10 +36,18 @@ export class AntiRepeatLedger {
     this.records = this.load();
   }
 
+  isLoadBlocked(): boolean {
+    return this.loadBlocked;
+  }
+
   private load(): OutreachRecord[] {
     try {
       const res = readFileSafe(this.file);
-      if (res.readError) throw res.readError;
+      if (res.readError) {
+        this.loadBlocked = true;
+        console.error('[companion-proactive] startup read error for proactive_history.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
+        return [];
+      }
       if (!res.exists || res.content === null) return [];
       const parsed = JSON.parse(res.content) as unknown;
       return Array.isArray(parsed) ? (parsed as OutreachRecord[]) : [];
@@ -49,6 +58,10 @@ export class AntiRepeatLedger {
   }
 
   private save(): void {
+    if (this.loadBlocked) {
+      console.error('[companion-proactive] refused to overwrite proactive_history.json because startup read failed');
+      return;
+    }
     void this.writer.writeAtomic(this.file, `${JSON.stringify(this.records.slice(-MAX_HISTORY), null, 2)}\n`);
   }
 
@@ -58,6 +71,18 @@ export class AntiRepeatLedger {
 
   flushStrict(): Promise<void> {
     return this.writer.flushStrict();
+  }
+
+  /** Lightweight topic-cooldown check (zero BM25 overhead; only enforces when `topicCooldownMs > 0`). */
+  isTopicOnCooldown(
+    topicKey: string,
+    topicCooldownMs = DEFAULT_TOPIC_COOLDOWN_MS,
+    nowMs = Date.now(),
+  ): boolean {
+    if (!topicKey || topicCooldownMs <= 0) return false;
+    return this.records.some(
+      (r) => r.topicKey === topicKey && nowMs - (Date.parse(r.deliveredAt) || 0) < topicCooldownMs,
+    );
   }
 
   /** Checks whether `draftText` / `topicKey` violates any of the 3 anti-repeat layers. Does NOT write to disk. */
@@ -75,12 +100,9 @@ export class AntiRepeatLedger {
       return { allowed: false, reason: 'exact_repeat' };
     }
 
-    // Layer 3: Topic cooldown
-    if (topicKey) {
-      const topicHit = this.records.find(
-        (r) => r.topicKey === topicKey && nowMs - (Date.parse(r.deliveredAt) || 0) < topicCooldownMs,
-      );
-      if (topicHit) return { allowed: false, reason: 'topic_cooldown' };
+    // Layer 3: Topic cooldown (only enforced when topicCooldownMs > 0 to avoid backward clock-skew false triggers)
+    if (this.isTopicOnCooldown(topicKey, topicCooldownMs, nowMs)) {
+      return { allowed: false, reason: 'topic_cooldown' };
     }
 
     // Layer 2: Corpus-size-invariant BM25 similarity over recent outreach corpus

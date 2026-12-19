@@ -1,0 +1,41 @@
+{
+  "name": "cortico-world-web-search",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cortico World: live web search (Gemini Google Search, DeepSeek/compatible search, Tavily, Bocha, SearXNG) and SSRF-protected webpage reader",
+  "author": "Pal AI Lab",
+  "license": "AGPL-3.0-or-later",
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "web-search"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css"
+  },
+  "files": [
+    "src",
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build-webui.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "companion-runtime": "workspace:*",
+    "cortico-provider-coo": "workspace:*",
+    "undici": "7.29.1"
+  }
+}

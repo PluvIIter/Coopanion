@@ -45,7 +45,7 @@ cooStyle.textContent = COO_CSS;
 document.head.append(cooStyle, skinStyle, accentStyle, bubbleStyle);
 
 const prefs = {
-  roam: 'calm', sound: true, theme: document.documentElement.dataset.theme, scale: 1, bubbleSize: 1, fontSize: 1, bubbleSpeed: 1, sayBubbleHoldSec: 0, glow: 7, user: '', mic: false, micDevice: '', bot: null,
+  roam: 'calm', roamBehaviors: {}, windowPlay: true, idleActions: { enabled: true, frequency: 1, cooldownScale: 1, minIntervalSec: 0 }, sound: true, theme: document.documentElement.dataset.theme, scale: 1, bubbleSize: 1, fontSize: 1, bubbleSpeed: 1, sayBubbleHoldSec: 0, glow: 7, user: '', mic: false, micDevice: '', bot: null,
   /** Voice input: switched on, recognizer ready, why not, how to talk, and the mode in force. */
   voice: { enabled: false, ready: false, detail: null, hint: '', mode: 'hold' },
   /** The actions shown as buttons beside the pet on hover. */
@@ -153,8 +153,28 @@ host?.onFloor?.((next) => {
   clipFigure();
   body?.set({ bounds: bounds() });
 });
-// the window reads the windows on its display only while the body on screen asks for them (`watchWindows`)
-host?.onWindows?.((desk) => body?.setWindows(desk));
+// the window reads the windows on its display only while the body on screen asks for them (`watchWindows`),
+// switching to faster polling while the body is standing on a window, airborne or dragged
+const BUILTIN_WINDOW_PACKS = new Set(['coo', 'kitten', 'whale']);
+let lastDesk = null, watchedWinOn = false, watchedWinFast = false;
+function syncWindowWatch() {
+  const want = windowShown && !!body && body.needsWindows && (
+    prefs.windowPlay
+    || (shownPack && !BUILTIN_WINDOW_PACKS.has(shownPack.id))
+    || (shownPack?.moves?.length ?? 0) > 0
+  );
+  const l = at();
+  const fast = want && (!!l?.onWindow || l?.mode === 'air' || l?.mode === 'drag');
+  if (want === watchedWinOn && fast === watchedWinFast) return;
+  watchedWinOn = want;
+  watchedWinFast = fast;
+  if (!want) {
+    lastDesk = null;
+    body?.setWindows(null);
+  }
+  host?.watchWindows?.(want, fast);
+}
+host?.onWindows?.((desk) => { lastDesk = desk; body?.setWindows(desk); });
 let fittedWidth = innerWidth;
 addEventListener('resize', () => {
   if (!host && tabPack) tabS = tabFit(tabPack);
@@ -180,6 +200,7 @@ function connect() {
     stopMic();
     talkKeyDown = false;
     setExternalTtsSpeaking(false);
+    resetExternalTtsCues();
     // a key let go of while the World was away never reports its release
     pauseHeld = false;
     // the World gave up on these steps when the page went; it asks again once the page is back
@@ -194,7 +215,7 @@ function connect() {
 let windowShown = true;
 function reportVisibility() { if (host) send({ t: 'visibility', hidden: !windowShown }); }
 // the page itself always reads as visible (its window does not throttle it): the window process says when it is hidden
-host?.onShown?.((shown) => { windowShown = shown; sfx.setShown(shown); reportVisibility(); if (!shown) pinSlider(null); });
+host?.onShown?.((shown) => { windowShown = shown; sfx.setShown(shown); reportVisibility(); syncWindowWatch(); if (!shown) pinSlider(null); });
 /** Clicks pass through because a fullscreen window covers the pet's display and the setting says so; the window process decides. */
 let fullscreenThrough = false;
 host?.onFullscreenThrough?.((on) => { fullscreenThrough = on; });
@@ -368,7 +389,8 @@ async function swapBody(s) {
   });
   if (wanted !== s.figure) { next.dispose(); return; }
   holder.body = next;
-  next.set({ roam: prefs.roam, ...bodyState });
+  next.set({ roam: prefs.roam, roamBehaviors: prefs.roamBehaviors, windowPlay: prefs.windowPlay, idleActions: prefs.idleActions, ...bodyState });
+  if (lastDesk) next.setWindows(lastDesk);
   // the old body fades out as the new one fades in; the first one drops in as it is
   const old = body;
   body = next;
@@ -384,9 +406,9 @@ async function swapBody(s) {
     swapIn(next, stage, next.layout ?? was, ratio);
     smoothFor(SWAP_MS);
   }
-  host?.watchWindows?.(next.needsWindows);
   words = new Map(pack.vocab.map((w) => [w.id, w]));
   shownPack = pack;
+  syncWindowWatch();
   lightFor(s);
   sfx.usePack(pack.base, pack.sounds, pack.voice);
   reportFigure(s.figure, true, null, s.figure === 'coo' ? null : s.scheme, next.words);
@@ -452,6 +474,9 @@ function applyPrefs(p) {
   // while a card is tried on, the config's skin waits until the step ends
   if (p.skin) { if (worn) worn = normalizeSkin(p.skin); else putOn(normalizeSkin(p.skin)); }
   if (p.roam) { prefs.roam = p.roam; body?.set({ roam: p.roam }); }
+  if (p.roamBehaviors && typeof p.roamBehaviors === 'object' && !Array.isArray(p.roamBehaviors)) { prefs.roamBehaviors = { ...prefs.roamBehaviors, ...p.roamBehaviors }; body?.set({ roamBehaviors: prefs.roamBehaviors }); }
+  if (typeof p.windowPlay === 'boolean') { prefs.windowPlay = p.windowPlay; body?.set({ windowPlay: p.windowPlay }); syncWindowWatch(); }
+  if (p.idleActions && typeof p.idleActions === 'object') { prefs.idleActions = { ...prefs.idleActions, ...p.idleActions }; body?.set({ idleActions: prefs.idleActions }); }
   if (typeof p.sound === 'boolean') { prefs.sound = p.sound; sfx.set(p.sound); }
   if (p.sounds && typeof p.sounds === 'object') sfx.configure({ kinds: p.sounds, snoreSeconds: p.sounds.snoreSeconds, panByPosition: p.sounds.panByPosition, volume: p.sounds.volume });
   if (p.speech && typeof p.speech === 'object') speech.configure(p.speech);
@@ -524,7 +549,7 @@ function onOrder(m) {
     case 'hide': host?.hide?.(); break;
     case 'type': openTyping(); break;
     case 'throughPause': pauseHeld = m.on === true; stepLend(); break;
-    case 'say': dropAsks(); queue.push({ kind: 'say', id: m.id, beats: m.beats, i: -1 }); holdRoam(20); break;
+    case 'say': dropAsks(); queue.push({ kind: 'say', id: m.id, beats: m.beats, i: -1, ttsSync: m.ttsSync === true }); holdRoam(20); break;
     case 'ask': dropAsks(); queue.push({ kind: 'ask', id: m.id, question: m.question, options: m.options || [], own: m.own !== false }); holdRoam(20); break;
     case 'confirm': dropAsks(); rushLines(); queue.push({ kind: 'ask', confirm: true, id: m.id, question: m.question, options: m.options, own: false }); holdRoam(20); break;
     case 'walk': walk(m); break;
@@ -536,6 +561,7 @@ function onOrder(m) {
     case 'listen': onListen(m); break;
     case 'talk-key': hushForTalkKey(m.down === true); break;
     case 'tts-speaking': setExternalTtsSpeaking(m.speaking === true); break;
+    case 'tts-cue': onExternalTtsCue(m); break;
     // a message sent from the chat page, once the bot has it, and one taken back before delivery
     case 'said': if (prefs.saidBubbles) addLine('chat', typeof m.text === 'string' ? m.text : '', false, { images: Number(m.images) || 0, cursor: m.cursor ?? null }); break;
     case 'said-withdrawn': withdrawLine(m.cursor); break;
@@ -680,7 +706,10 @@ function closeBubble() {
   for (const a of bubble.getAnimations?.({ subtree: true }) ?? []) if (!isCssAnimation(a)) a.cancel();
   bubble.hidden = true; bubble.innerHTML = '';
   // the lines it answered fade a moment after (stepLines)
-  if (item) item.endedAt = T;
+  if (item) {
+    item.endedAt = T;
+    if (item.id) ttsCues.delete(item.id);
+  }
   item = null;
   speech.stop();
 }
@@ -812,18 +841,47 @@ function headInUse() {
 
 let externalTtsSpeaking = false;
 let externalTtsTalkAcc = 0;
+const TTS_DONE_TAIL_HOLD = 0.5;
+const TTS_CUE_WAIT_TIMEOUT = 15;
+const TTS_BEAT_HOLD_MAX = 30;
+const ttsCues = new Map();
 function setExternalTtsSpeaking(on) {
   externalTtsSpeaking = on;
   if (!on) externalTtsTalkAcc = 0;
 }
+function onExternalTtsCue(m) {
+  const sayId = typeof m?.sayId === 'string' ? m.sayId : '';
+  if (!sayId) return;
+  const phase = m.phase === 'playing' || m.phase === 'done' || m.phase === 'fallback' ? m.phase : null;
+  if (!phase) return;
+  const beatIndex = Number.isInteger(m.beatIndex) && m.beatIndex >= 0 ? m.beatIndex : 0;
+  const prev = ttsCues.get(sayId);
+  if (prev) {
+    if (prev.phase === 'done' || prev.phase === 'fallback') return;
+    if (phase === 'playing' && prev.phase === 'playing' && beatIndex < prev.beatIndex) return;
+  }
+  if (ttsCues.size >= 32 && !prev) {
+    const oldest = ttsCues.keys().next().value;
+    if (oldest !== undefined) ttsCues.delete(oldest);
+  }
+  ttsCues.set(sayId, { phase, beatIndex, at: T });
+}
+function resetExternalTtsCues() {
+  ttsCues.clear();
+  for (const q of [item, ...queue]) {
+    if (q?.kind === 'say') q.ttsSync = false;
+  }
+}
 
 function stepDialog(dt) {
-  if (externalTtsSpeaking) {
+  if (externalTtsSpeaking && windowShown && at() && !at().busy) {
     externalTtsTalkAcc += dt;
     if (externalTtsTalkAcc >= 0.13) {
       externalTtsTalkAcc = 0;
       body?.talk();
     }
+  } else {
+    externalTtsTalkAcc = 0;
   }
   if (!item && queue.length && at() && !at().busy && (!headInUse() || queue.some((q) => q.confirm))) startItem(queue.shift());
   const it = item;
@@ -831,33 +889,69 @@ function stepDialog(dt) {
   if (it.kind === 'say') {
     if (it.skippedAt !== undefined) { if (T - it.skippedAt >= LINE_FADE) closeBubble(); return; }
     const held = heldByCursor(it);
-    if (it.i < 0 || it.beatDone) {
-      if (it.beatDone) {
-        if (held) it.holdUntil += dt;
-        // Keep the final speech bubble visible while external TTS voice is still reading aloud (only when no next bubble/ask is queued!)
-        if (externalTtsSpeaking && !it.rush && queue.length === 0 && it.i === it.beats.length - 1) {
-          it.holdUntil = Math.max(it.holdUntil, T + 0.5);
+    let advanceTo = null;
+    if (it.ttsSync && !it.rush && it.i >= 0) {
+      const curBeat = it.beats[it.i];
+      if (curBeat?.text) {
+        const cue = ttsCues.get(it.id);
+        const waitTimedOut = !cue && T - (it.sayOpenedAt ?? T) >= TTS_CUE_WAIT_TIMEOUT;
+        const beatTimedOut = cue?.phase === 'playing' && T - Math.max(it.beatOpenedAt ?? T, cue.at) >= TTS_BEAT_HOLD_MAX;
+        if (cue?.phase === 'fallback' || waitTimedOut || beatTimedOut) {
+          it.ttsSync = false;
+          if (it.beatDone && (waitTimedOut || beatTimedOut)) it.holdUntil = Math.min(it.holdUntil, T + 1.2);
+        } else if (!held && cue?.phase === 'playing' && cue.beatIndex > it.i) {
+          // Audio has moved to a later beat: fire skipped intermediate actions and jump directly to that beat
+          const targetIdx = Math.min(cue.beatIndex, it.beats.length - 1);
+          for (let k = it.i + 1; k < targetIdx; k++) {
+            for (const a of it.beats[k]?.actions || []) acts.push(a);
+          }
+          advanceTo = targetIdx;
         }
-        // a question or guide card waiting behind the line ends a fixed hold where the automatic one would
-        const cut = !it.rush && queue.some((q) => q.kind === 'ask' || q.kind === 'dialog') ? it.extraHold : 0;
-        if (T < it.holdUntil - cut) return;
       }
-      it.i++;
+    }
+    if (advanceTo !== null || it.i < 0 || it.beatDone) {
+      if (advanceTo === null && it.beatDone) {
+        if (held) it.holdUntil += dt;
+        const curBeat = it.beats[it.i];
+        if (it.ttsSync && !it.rush && curBeat?.text) {
+          const cue = ttsCues.get(it.id);
+          if (!cue || (cue.phase === 'playing' && cue.beatIndex <= it.i)) return;
+          if (cue.phase === 'done') {
+            if (held) return;
+            const last = it.i === it.beats.length - 1;
+            const targetAt = Math.max(it.beatDoneAt ?? T, cue.at) + (last ? TTS_DONE_TAIL_HOLD : 0.35);
+            if (T < targetAt) return;
+          }
+        } else {
+          // Keep the final speech bubble visible while external TTS voice is still reading aloud (only when no next bubble/ask is queued!)
+          if (externalTtsSpeaking && !it.rush && queue.length === 0 && it.i === it.beats.length - 1) {
+            it.holdUntil = Math.max(it.holdUntil, T + 0.5);
+          }
+          // a question or guide card waiting behind the line ends a fixed hold where the automatic one would
+          const cut = !it.rush && queue.some((q) => q.kind === 'ask' || q.kind === 'dialog') ? it.extraHold : 0;
+          if (T < it.holdUntil - cut) return;
+        }
+      }
+      it.i = advanceTo !== null ? advanceTo : it.i + 1;
       it.beatDone = false;
+      it.beatDoneAt = undefined;
       if (it.i >= it.beats.length) { closeBubble(); return; }
       const b = it.beats[it.i];
       let lead = 0;
       for (const a of b.actions || []) { acts.push(a); lead = .45; }
       it.shown = 0; it.acc = 0; it.fired = 0; it.startAt = T + lead;
+      it.sayOpenedAt ??= T;
+      it.beatOpenedAt = T;
       if (b.text) { openBubble('say', '<p class="b-text"></p>'); fitLine(b.text); sfx.pop(); } else { bubble.hidden = true; }
       return;
     }
     const b = it.beats[it.i];
     if (T < it.startAt) return;
-    if (!b.text) { it.beatDone = true; it.holdUntil = T + .8 / prefs.bubbleSpeed; it.extraHold = 0; return; }
+    if (!b.text) { it.beatDone = true; it.beatDoneAt = T; it.holdUntil = T + .8 / prefs.bubbleSpeed; it.extraHold = 0; return; }
     typeText(it, b.text, dt, b.anchors || []);
     if (it.shown >= b.text.length && !it.beatDone) {
       it.beatDone = true;
+      it.beatDoneAt = T;
       const last = it.i === it.beats.length - 1;
       // the lines this answers fade a moment after its last line is written out (stepLines)
       if (last) it.writtenAt ??= T;
@@ -2802,6 +2896,9 @@ async function moveToCursorDisplay(moved, settled) {
   try {
     // the blank frame is on screen before the window moves
     for (let i = 0; i < 2; i++) await new Promise((r) => requestAnimationFrame(r));
+    // clear previous display's window coordinates before dropping onto the new display
+    lastDesk = null;
+    body?.setWindows(null);
     const to = await host.followCursor().catch(() => null);
     if (!to) return null;
     moved?.(to);
@@ -3140,6 +3237,7 @@ function frame(steps, now, last) {
       stepSlider();
       stepFade();
       stepLend();
+      syncWindowWatch();
       layout(dt);
       stepInputShape();
       // the frame's own time, so the layer shows frames as far apart as they were drawn

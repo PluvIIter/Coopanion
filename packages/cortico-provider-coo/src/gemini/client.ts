@@ -5,7 +5,7 @@
  */
 import type { Logger } from 'cortico/core/types.ts';
 import { nullLogger } from 'cortico/core/util.ts';
-import type { GenerateOptions, Generation } from 'cortico/core/generation.ts';
+import { type GenerateOptions, type Generation } from 'cortico/core/generation.ts';
 import type { Request } from 'cortico/protocol/open-responses/index.ts';
 import { OpenAIHttpClient } from 'cortico/providers/transport/chat.ts';
 import { LLMError } from 'cortico/providers/transport/errors.ts';
@@ -33,12 +33,13 @@ export class GeminiProvider extends OpenAIHttpClient {
 
   /**
    * The method depends on the model and on streaming, so the path is set per request.
-   * `super.respond` reads `chatPath` and builds the body before its first await, so concurrent
-   * requests cannot observe each other's path.
+   * `super.respond` reads `chatPath` before its first await, so concurrent requests cannot
+   * observe each other's path.
    */
   override respond(request: Request, options: GenerateOptions = {}): Promise<Generation> {
     const method = options.onEvent ? 'streamGenerateContent?alt=sse' : 'generateContent';
-    this.chatPath = `/models/${encodeURIComponent(request.model ?? '')}:${method}`;
+    const modelId = (request.model ?? '').replace(/^models\//, '');
+    this.chatPath = `/models/${encodeURIComponent(modelId)}:${method}`;
     return super.respond(request, options);
   }
 

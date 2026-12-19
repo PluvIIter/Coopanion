@@ -52,8 +52,9 @@ async function pageText(code) {
  * the system timer's default resolution.
  */
 const CURSOR_EVERY_MS = process.platform === 'win32' ? 15 : 100;
-/** Milliseconds between the reads of the other windows, while the page asks for them. */
+/** Milliseconds between the reads of the other windows, while the page asks for them (fast while pet stands on a window or flies). */
 const WINDOWS_EVERY_MS = 700;
+const WINDOWS_FAST_MS = 110;
 /** Milliseconds between the reads of a bar that comes out over the bottom of the window (screen-bars.cjs `rise`). */
 const BAR_EVERY_MS = 15;
 /** Where the cursor reports come as often (Windows), the bar is read on their tick: one timer wakes the process for both. */
@@ -331,7 +332,7 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
   // the other windows, read only while the page asks (its body's pack needs them) and sent when they change:
   // their tops, and the whole windows with their ids, order and foreground flag
   const windows = createWindowSource({ screen });
-  let windowTimer = null, sentWindows = '';
+  let windowTimer = null, sentWindows = '', watchingWindows = false, windowsFast = false;
   const readWindows = () => {
     if (!win || !win.isVisible() || win.webContents.isCrashed()) return;
     const rects = windows.list(hwndOf(win));
@@ -344,11 +345,20 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
     sentWindows = json;
     win.webContents.send('pet:windows', desk);
   };
-  const watchWindows = (on) => {
+  const watchWindows = (on, fast = false) => {
+    const nextOn = !!on;
+    const nextFast = nextOn && !!fast;
+    if (nextOn === watchingWindows && nextFast === windowsFast) return;
+    const wasOn = watchingWindows;
+    watchingWindows = nextOn;
+    windowsFast = nextFast;
     clearInterval(windowTimer);
     windowTimer = null;
-    sentWindows = '';
-    if (on && windows.available) { windowTimer = setInterval(readWindows, WINDOWS_EVERY_MS); readWindows(); }
+    if (!nextOn) { sentWindows = ''; return; }
+    if (windows.available) {
+      windowTimer = setInterval(readWindows, nextFast ? WINDOWS_FAST_MS : WINDOWS_EVERY_MS);
+      if (!wasOn) { sentWindows = ''; readWindows(); }
+    }
   };
 
   /** The display the window belongs on: the one it was moved to, or the primary display once that one is gone. */
@@ -372,6 +382,7 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
     fastRise(false);
     rise = area.rise?.() ?? 0;
     sendFloor();
+    if (watchingWindows && windows.available) { sentWindows = ''; readWindows(); }
     return area;
   };
 
@@ -442,7 +453,10 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
     // The page cannot tell for itself that it is hidden (background throttling is off, so it always reads as
     // visible and keeps getting frames): the window tells it, so it stops drawing, and for the settings window's
     // 「在桌面上 / 已隐藏」.
-    win.on('show', () => win?.webContents.send('pet:shown', true));
+    win.on('show', () => {
+      win?.webContents.send('pet:shown', true);
+      if (watchingWindows && windows.available) { sentWindows = ''; readWindows(); }
+    });
     win.on('hide', () => { win?.webContents.send('pet:shown', false); mouse.release(); });
     // Zoom stays at 1: the cursor below is sent in DIPs and the page hit-tests with them as CSS pixels,
     // so any zoom flips the window between click-through and interactive. A drawing tablet's shortcut
@@ -551,7 +565,7 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
   onPet('pet:hideFromCapture', (_e, on) => win.setContentProtection(!!on));
   onPet('pet:clickThrough', (_e, on) => { trayThrough = !!on; lockMouse(); });
   onPet('pet:lendClicks', (_e, on) => { clicksLent = !!on; lockMouse(); });
-  onPet('pet:watchWindows', (_e, on) => watchWindows(!!on));
+  onPet('pet:watchWindows', (_e, on, fast) => watchWindows(!!on, !!fast));
   onPet('pet:openDress', () => openDress());
   let language = 'zh';
   onPet('pet:language', (_e, code) => {

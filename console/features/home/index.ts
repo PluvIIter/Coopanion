@@ -23,6 +23,7 @@ import { invokePanel } from '../../base/api.ts';
 import { LANGUAGE } from '../../base/language.ts';
 import type { Page, PageContext } from '../../base/page.ts';
 import { intro } from '../intro.ts';
+import { motionLevel } from '../../base/motion.ts';
 import { revealWhenPainted } from '../frame-reveal.ts';
 import { schemesCard } from '../schemes/index.ts';
 import { CHATGPT_TEXT, openInBrowser } from '../chatgpt/index.ts';
@@ -35,6 +36,7 @@ import {
 import { S } from './strings.ts';
 
 const PET_PAGE = 'world:desktop-pet';
+const COOPANION_PAGE = 'world:coopanion';
 
 interface PetState { connected: boolean; onDesktop?: boolean; url: string | null }
 
@@ -143,7 +145,7 @@ async function mount(ctx: PageContext): Promise<void> {
   const protocolSelect = ui.select({
     value: '',
     options: [
-      { value: '', label: '自动（跟随供应商）' },
+      { value: '', label: S.protocolAuto },
       { value: 'chat', label: 'OpenAI Chat (/chat/completions)' },
       { value: 'responses', label: 'OpenAI Responses (/responses)' },
       { value: 'anthropic', label: 'Anthropic Messages' },
@@ -154,15 +156,15 @@ async function mount(ctx: PageContext): Promise<void> {
   const reasoningSelect = ui.select({
     value: 'high',
     options: [
-      { value: 'off', label: '不思考' },
-      { value: 'low', label: '低（快）' },
-      { value: 'medium', label: '中（均衡）' },
-      { value: 'high', label: '高（标准）' },
-      { value: 'max', label: '最高（深度）' },
+      { value: 'off', label: S.reasoningOff },
+      { value: 'low', label: S.reasoningLow },
+      { value: 'medium', label: S.reasoningMedium },
+      { value: 'high', label: S.reasoningHigh },
+      { value: 'max', label: S.reasoningMax },
     ],
     onChange: () => { reasoningDirty = true; },
   });
-  const resetUrlBtn = ui.button('恢复默认', {
+  const resetUrlBtn = ui.button(S.resetDefault, {
     size: 'sm',
     onClick: () => {
       urlInput.value = '';
@@ -174,11 +176,11 @@ async function mount(ctx: PageContext): Promise<void> {
     },
   });
   resetUrlBtn.hidden = true;
-  const urlField = ui.field('自定义接口地址（可选，支持中转 API）', urlInput);
+  const urlField = ui.field(S.customUrlLabel, urlInput);
   urlField.classList.add('home-urlfield');
-  const protocolField = ui.field('接口协议', protocolSelect);
+  const protocolField = ui.field(S.protocolLabel, protocolSelect);
   protocolField.classList.add('home-protofield');
-  const reasoningField = ui.field('思考强度', reasoningSelect);
+  const reasoningField = ui.field(S.reasoningLabel, reasoningSelect);
   reasoningField.classList.add('home-reasonfield');
   const urlRow = ui.rowbar();
   urlRow.classList.add('home-urlrow');
@@ -188,26 +190,26 @@ async function mount(ctx: PageContext): Promise<void> {
   const safetySelect = ui.select({
     value: 'default',
     options: [
-      { value: 'default', label: '默认过滤' },
-      { value: 'relaxed', label: '宽松（防误杀）' },
+      { value: 'default', label: S.geminiSafetyDefault },
+      { value: 'relaxed', label: S.geminiSafetyRelaxed },
     ],
     onChange: () => { geminiDirty = true; },
   });
   const mediaResSelect = ui.select({
     value: 'default',
     options: [
-      { value: 'default', label: '默认清晰度' },
-      { value: 'low', label: '低（省 Token）' },
-      { value: 'medium', label: '中（均衡）' },
-      { value: 'high', label: '高（看清小字）' },
+      { value: 'default', label: S.mediaResolutionDefault },
+      { value: 'low', label: S.mediaResolutionLow },
+      { value: 'medium', label: S.mediaResolutionMedium },
+      { value: 'high', label: S.mediaResolutionHigh },
     ],
     onChange: () => { geminiDirty = true; },
   });
-  const googleSearchSw = ui.checkbox('直挂 Google 搜索', { onChange: () => { geminiDirty = true; } });
-  const urlContextSw = ui.checkbox('直挂 URL 网页直读', { onChange: () => { geminiDirty = true; } });
-  const safetyField = ui.field('Gemini 安全过滤', safetySelect);
+  const googleSearchSw = ui.checkbox(S.googleSearchLabel, { onChange: () => { geminiDirty = true; } });
+  const urlContextSw = ui.checkbox(S.urlContextLabel, { onChange: () => { geminiDirty = true; } });
+  const safetyField = ui.field(S.geminiSafetyLabel, safetySelect);
   safetyField.classList.add('home-geminiselect');
-  const mediaResField = ui.field('画面清晰度', mediaResSelect);
+  const mediaResField = ui.field(S.mediaResolutionLabel, mediaResSelect);
   mediaResField.classList.add('home-geminiselect');
   const geminiChecks = ui.h('div', 'home-geminichecks');
   geminiChecks.append(googleSearchSw.el, urlContextSw.el);
@@ -277,9 +279,9 @@ async function mount(ctx: PageContext): Promise<void> {
     modelInput.value = inUse() && active.model ? active.model : v.model;
     modelList.replaceChildren(...[v.model, ...(v.models ?? [])].map((m) => Object.assign(document.createElement('option'), { value: m })));
     urlInput.value = '';
-    urlInput.placeholder = `留空使用官方地址：${site.baseUrl}`;
+    urlInput.placeholder = S.customUrlPlaceholder(site.baseUrl);
     const autoOpt = protocolSelect.options[0];
-    if (autoOpt) autoOpt.textContent = `自动（默认：${PROTO_LABELS[site.protocol]}）`;
+    if (autoOpt) autoOpt.textContent = S.protocolAutoDefault(PROTO_LABELS[site.protocol]);
     protocolSelect.value = '';
     const defReasoning: ReasoningLevel = (v.defaultEffort && v.defaultEffort !== 'none') ? v.defaultEffort : 'high';
     reasoningSelect.value = defReasoning;
@@ -335,14 +337,23 @@ async function mount(ctx: PageContext): Promise<void> {
     requestMode('advanced');
     ctx.router.navigate(['providers']);
   }, opts);
-  const tiersLink = ui.h('a', 'home-link', LANGUAGE === 'zh' ? '辅助模型（记忆 / 向量）' : 'Auxiliary models');
-  tiersLink.href = '#/models';
-  tiersLink.addEventListener('click', async (e) => {
-    if (readMode() === 'advanced') return;
+  const tiersFold = ui.foldSheet('home-tiers', {
+    title: S.auxModelsLink,
+    defaultOpen: false,
+  });
+  const tiersBox = ui.h('div');
+  tiersFold.body.append(tiersBox);
+
+  const tiersLink = ui.h('a', 'home-link', S.auxModelsLink);
+  tiersLink.href = '#';
+  tiersLink.hidden = typeof ctx.mountPanel !== 'function';
+  tiersLink.addEventListener('click', (e) => {
     e.preventDefault();
-    if (!await ui.confirm({ title: S.toAdvancedTitle, body: S.toAdvancedBody })) return;
-    requestMode('advanced');
-    ctx.router.navigate(['models']);
+    (tiersFold.el as HTMLDetailsElement).open = true;
+    tiersFold.el.scrollIntoView({
+      behavior: motionLevel(root.ownerDocument.defaultView) === 'low' ? 'instant' : 'smooth',
+      block: 'start',
+    });
   }, opts);
   const links = ui.rowbar();
   links.classList.add('home-links');
@@ -410,7 +421,11 @@ async function mount(ctx: PageContext): Promise<void> {
   };
 
   const refreshModel = async () => {
-    renderStatus(await readStatus(signal));
+    try {
+      const next = await readStatus(signal);
+      if (signal.aborted) return;
+      renderStatus(next);
+    } catch { /* ignore transient poll errors and aborts */ }
   };
 
   const showTest = (r: ConnectResult, line = modelMsg) => {
@@ -449,6 +464,7 @@ async function mount(ctx: PageContext): Promise<void> {
         baseUrl: urlInput.value,
         protocol: protocolSelect.value as Protocol | '',
         reasoningEffort: reasoningSelect.value as ReasoningLevel,
+        language: LANGUAGE,
         ...(isGeminiProtocol() ? {
           safetyMode: safetySelect.value as GeminiSafetyMode,
           mediaResolution: mediaResSelect.value as GeminiMediaResolution,
@@ -496,6 +512,7 @@ async function mount(ctx: PageContext): Promise<void> {
     try {
       petState = await invokePanel<PetState>(PET_PAGE, 'pet', 'state', [], opts);
     } catch { petState = null; }
+    if (signal.aborted) return;
     const onDesktop = petState?.onDesktop === true;
     petPill.textContent = onDesktop ? S.petShown : S.petHidden;
     petPill.className = `pill ${onDesktop ? 'on' : 'off'}`;
@@ -511,19 +528,37 @@ async function mount(ctx: PageContext): Promise<void> {
     // a hidden window comes back by opening it again
     await petCall('closeWindow');
     await petCall('openWindow');
-    setTimeout(() => void refreshPet(), 1500);
+    ctx.lifecycle.timeout(() => void refreshPet(), 1500);
   });
   hidePet.addEventListener('click', async () => {
     await petCall('hideWindow');
-    setTimeout(() => void refreshPet(), 400);
+    ctx.lifecycle.timeout(() => void refreshPet(), 400);
   });
   dress.addEventListener('click', () => ctx.router.navigate(['dress']));
 
   /* ---------- color scheme ---------- */
   root.append(schemesCard(ctx, S.schemeTitle));
 
-  await Promise.all([refreshModel(), refreshPet()]);
-  ctx.lifecycle.interval(() => { void refreshModel(); void refreshPet(); }, 2000);
+  /* ---------- auxiliary models (always-mounted world:coopanion tiers panel) ---------- */
+  const mountTiers = typeof ctx.mountPanel === 'function'
+    ? (() => {
+      root.append(tiersFold.el);
+      return ctx.mountPanel(COOPANION_PAGE, 'tiers', tiersBox).then((d) => ctx.lifecycle.own(d)).catch(() => {
+        if (!signal.aborted) {
+          tiersFold.el.remove();
+          tiersLink.hidden = true;
+        }
+      });
+    })()
+    : Promise.resolve();
+
+  await Promise.all([refreshModel(), refreshPet(), mountTiers]);
+  ctx.lifecycle.interval(() => {
+    if (!root.ownerDocument.hidden) {
+      void refreshModel();
+      void refreshPet();
+    }
+  }, 2000);
 }
 
 export const homePage: Page = {

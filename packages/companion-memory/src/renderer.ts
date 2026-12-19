@@ -18,7 +18,7 @@ export const REFLECTION_BUDGET_TOKENS = 600;
 /** Gentle 5-hour mention cooldown: recently surfaced non-protected memories rotate behind fresh ones. */
 export const MENTION_COOLDOWN_MS = 5 * 3600_000;
 
-function recentlyMentionedPenalty(lastIso: string | undefined, nowMs: number): number {
+export function recentlyMentionedPenalty(lastIso: string | undefined, nowMs: number): number {
   if (!lastIso) return 0;
   const elapsed = nowMs - (Date.parse(lastIso) || 0);
   if (elapsed >= 0 && elapsed < MENTION_COOLDOWN_MS) return 1.0;
@@ -36,7 +36,7 @@ const ENTITY_TITLES: Record<MemoryEntity, string> = {
   relationship: '彼此相处',
 };
 
-const CATEGORY_LABELS: Record<string, string> = {
+export const CATEGORY_LABELS: Record<string, string> = {
   explicit: '明确交代',
   plan: '日程安排',
   health_safety: '健康安全',
@@ -73,7 +73,7 @@ export function renderMemoryPrefix(store: MemoryStore, nowMs = Date.now()): Rend
   if (livePinned.length > 0) {
     const lines = takeWithinBudget(
       livePinned,
-      (p) => `- [${CATEGORY_LABELS[p.category] ?? p.category}] ${truncateToTokens(p.text, 120)}（记于 ${p.createdAt.slice(0, 10)}，有效至 ${p.expiresAt.slice(0, 10)}）`,
+      (p) => `- [${p.id} | ${CATEGORY_LABELS[p.category] ?? p.category}] ${truncateToTokens(p.text, 120)}（记于 ${p.createdAt.slice(0, 10)}，有效至 ${p.expiresAt.slice(0, 10)}）`,
       PINNED_BUDGET_TOKENS,
       renderedIds,
     );
@@ -100,7 +100,7 @@ export function renderMemoryPrefix(store: MemoryStore, nowMs = Date.now()): Rend
     };
     let used = 0;
     for (const p of activePersona) {
-      const line = `- ${truncateToTokens(p.text, 120)}`;
+      const line = `- [${p.id}] ${truncateToTokens(p.text, 120)}`;
       const cost = estimateTokens(line) + 2;
       if (used + cost > PERSONA_BUDGET_TOKENS) continue;
       selectedByEntity[p.entity].push(line);
@@ -133,7 +133,7 @@ export function renderMemoryPrefix(store: MemoryStore, nowMs = Date.now()): Rend
   if (reflections.length > 0) {
     const lines = takeWithinBudget(
       reflections,
-      (r) => `- ${r.status === 'pending' ? '[待确认印象] ' : ''}${truncateToTokens(r.text, 120)}`,
+      (r) => `- [${r.id}${r.status === 'pending' ? ' | 待确认印象' : ''}] ${truncateToTokens(r.text, 120)}`,
       REFLECTION_BUDGET_TOKENS,
       renderedIds,
     );

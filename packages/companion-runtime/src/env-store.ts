@@ -77,6 +77,19 @@ export class CompanionEnvStore {
     return fromEnv ? fromEnv.trim() : '';
   }
 
+  /** Reads a secret stored in `.env.companion` only (ignores `process.env` fallback). */
+  getStored(key: string): string {
+    return this.ensureLoaded()[key] ?? '';
+  }
+
+  /** Restores a single key in the in-memory cache without queueing a disk write (used for failed-write rollback). */
+  restoreMemory(key: string, value: string | null | undefined): void {
+    if (!this.cache) return;
+    const cleaned = value?.trim() ?? '';
+    if (cleaned) this.cache[key] = cleaned;
+    else delete this.cache[key];
+  }
+
   /** True when `key` has a non-empty value in `.env.companion` or `process.env`. */
   has(key: string): boolean {
     return this.get(key).length > 0;
@@ -124,13 +137,23 @@ export class CompanionEnvStore {
     this.persistedDirty = true;
     const gen = ++this.writeGen;
     const beforeSeq = this.writer.markSeq();
-    void this.writer.writeAtomic(this.filePath, serializeDotEnv(next), { secret: true }).catch(() => {});
+    void this.writer.writeAtomic(this.filePath, serializeDotEnv(next), { secret: true });
     void this.writer.flushStrictSince(beforeSeq).then(() => {
       if (this.writeGen === gen) this.persistedDirty = false;
     }, () => {
       // Keep persistedDirty = true so a subsequent retry with the same secret re-enqueues a disk write
     });
     return true;
+  }
+
+  /** Returns the current write sequence watermark for pairing with `flushStrictSince()`. */
+  markSeq(): number {
+    return this.writer.markSeq();
+  }
+
+  /** Awaits all queued writes and throws if any write after `sinceSeq` failed. */
+  flushStrictSince(sinceSeq: number): Promise<void> {
+    return this.writer.flushStrictSince(sinceSeq);
   }
 
   /** Awaits all queued writes to `.env.companion` (non-throwing, for shutdown). */

@@ -1,7 +1,7 @@
 /**
  * Independent Pluggable World Plugin: `world:screen-vision` (屏幕视觉)
  *
- * Strictly decoupled from both `world:companion-brain` (memory/expression/proactive)
+ * Strictly decoupled from `world:companion-brain` (memory/expression), `world:proactive`,
  * and desktop-pet CUA (keyboard/mouse control):
  * - Exposes read-only `look_screen` & `look_recent_video` tools ONLY when this World AND the
  *   respective capability toggles are enabled.
@@ -10,9 +10,9 @@
  *   this plugin guarantees zero background recording and zero memory footprint.
  */
 import type { Language } from 'cortico/core/language.ts';
-import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
+import type { BlobInput, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import type { ForegroundWindowInfo, InputActivitySnapshot } from 'companion-proactive';
+import type { ForegroundWindowInfo } from 'companion-proactive';
 import type { ScreenVisionConfig, ScreenVisionController } from '../screen-vision.ts';
 
 export const SCREEN_VISION_WORLD_ID = 'screen-vision';
@@ -20,7 +20,7 @@ export const SCREEN_VISION_WORLD_ID = 'screen-vision';
 export const LOOK_SCREEN_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   name: 'look_screen',
   tags: ['read', 'snapshot'],
-  description: 'Capture one read-only screenshot of the user\'s current screen along with the foreground window title and app name. Use whenever the user asks about what is currently on their screen (e.g. a game puzzle/boss/map, code error, webpage, or UI). Never moves or clicks the mouse.',
+  description: 'Capture one read-only screenshot of the user\'s current screen along with the foreground window title and app name. Use whenever the user asks about what is currently on their screen (e.g. a game puzzle/boss/map, code error, webpage, or UI). Never moves or clicks the mouse. The screenshot may include the desktop pet overlay and its bubbles.',
   parameters: {
     type: 'object',
     properties: {},
@@ -31,7 +31,7 @@ export const LOOK_SCREEN_TOOL_DECL: Omit<ToolDef, 'handler'> = {
 export const LOOK_RECENT_VIDEO_TOOL_DECL: Omit<ToolDef, 'handler'> = {
   name: 'look_recent_video',
   tags: ['read', 'snapshot'],
-  description: 'Fetch the last N seconds of screen activity from the rolling memory video buffer (as a short video clip on video-capable models like Gemini, or evenly spaced keyframe images on image-only models). Use when the user asks about something that just happened over the past several seconds (e.g. how they died in a game, what combo/action just occurred, or a fast animation).',
+  description: 'Fetch the last N seconds of screen activity from the rolling memory video buffer (as a short video clip on video-capable models like Gemini, or evenly spaced keyframe images on image-only models). Use when the user asks about something that just happened over the past several seconds (e.g. how they died in a game, what combo/action just occurred, or a fast animation). The capture may include the desktop pet overlay and its bubbles.',
   parameters: {
     type: 'object',
     properties: {
@@ -43,15 +43,18 @@ export const LOOK_RECENT_VIDEO_TOOL_DECL: Omit<ToolDef, 'handler'> = {
 
 export interface ScreenVisionWorldAssembly {
   vision: ScreenVisionController;
-  /** Reads whether proactive privacyMode is currently locking out visual perception. */
+  /** Reads whether global privacyMode is currently locking out visual perception. */
   isPrivacyMode: () => boolean;
-  /** Reads current AFK threshold (minutes) used to auto-pause rolling video when away. */
+  /** Reads current AFK threshold (ms) used to auto-pause rolling video when away. */
   getAfkThresholdMs: () => number;
   readForegroundWindow: (includeTitle: boolean) => ForegroundWindowInfo;
-  readInputActivity?: (windowSec: number) => InputActivitySnapshot;
+  /** Optional fresh async foreground reader (avoids stale cache on macOS/Linux before capture). */
+  readForegroundWindowFresh?: (includeTitle: boolean) => Promise<ForegroundWindowInfo>;
+  /** Optional Z-order visible window scanner to catch sensitive windows behind transparent overlays or on secondary monitors. */
+  readVisibleWindows?: (includeTitle: boolean) => ForegroundWindowInfo[];
   getSystemIdleMs?: () => number | null;
+  language?: () => Language;
   reloadPrefix: () => Promise<void>;
-  onConfigChange?: () => void;
   onActiveChange?: (world: ScreenVisionWorld | null) => void;
 }
 
@@ -65,17 +68,41 @@ export class ScreenVisionWorld implements World {
 
   envPromptVars(): null { return null; }
 
+  private async readCaptureWindows(privacy: boolean): Promise<{
+    winInfo: ForegroundWindowInfo;
+    visibleWindows: ForegroundWindowInfo[] | undefined;
+  }> {
+    const winInfo = this.a.readForegroundWindowFresh
+      ? await this.a.readForegroundWindowFresh(!privacy)
+      : this.a.readForegroundWindow(!privacy);
+    const visibleWindows = !privacy ? this.a.readVisibleWindows?.(true) : undefined;
+    return { winInfo, visibleWindows };
+  }
+
   /** Synchronizes background Electron rolling recorder with AFK, privacy, and sensitive-window state. */
   syncRecorder(): void {
     if (!this.running) return;
     if (!this.a.vision.isRecorderNeededOrRunning()) return;
     const privacy = this.a.isPrivacyMode();
     const winInfo = this.a.readForegroundWindow(!privacy);
-    const input = this.a.readInputActivity?.(30);
-    const idleMs = input?.idleMs ?? this.a.getSystemIdleMs?.() ?? null;
+    const visibleWindows = !privacy ? this.a.readVisibleWindows?.(true) : undefined;
+    const idleMs = this.a.getSystemIdleMs?.() ?? null;
     const afkMs = this.a.getAfkThresholdMs();
     const isAway = afkMs > 0 && idleMs !== null && idleMs >= afkMs;
-    this.a.vision.syncRecorderState({ privacyMode: privacy, isAway, windowInfo: winInfo });
+    const recordVideo = this.host?.modelFacts.accepts('video/webm') === true;
+    this.a.vision.syncRecorderState({
+      privacyMode: privacy,
+      isAway,
+      windowInfo: winInfo,
+      visibleWindows,
+      recordVideo,
+    });
+  }
+
+  private captureBlockedReason(): string | null {
+    if (!this.running || !this.a.vision.isWorldEnabled()) return '屏幕视觉扩展已停用';
+    if (this.a.isPrivacyMode()) return '隐私模式已开启，已跳过画面采集';
+    return null;
   }
 
   tools(): ToolDef[] {
@@ -85,9 +112,14 @@ export class ScreenVisionWorld implements World {
       out.push({
         ...LOOK_SCREEN_TOOL_DECL,
         handler: async () => {
-          const privacy = this.a.isPrivacyMode();
-          const winInfo = this.a.readForegroundWindow(!privacy);
-          const res = await this.a.vision.captureScreen(winInfo, privacy);
+          const blockedBefore = this.captureBlockedReason();
+          if (blockedBefore) return { text: blockedBefore, failed: true };
+          const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+          const blockedMid = this.captureBlockedReason();
+          if (blockedMid) return { text: blockedMid, failed: true };
+          const res = await this.a.vision.captureScreen(winInfo, this.a.isPrivacyMode(), visibleWindows);
+          const blockedAfter = this.captureBlockedReason();
+          if (blockedAfter) return { text: blockedAfter, failed: true };
           if (!res.ok || !res.bytes) {
             return { text: res.error ?? '未能获取当前屏幕截图', failed: true };
           }
@@ -104,16 +136,22 @@ export class ScreenVisionWorld implements World {
       out.push({
         ...LOOK_RECENT_VIDEO_TOOL_DECL,
         handler: async (args) => {
-          const privacy = this.a.isPrivacyMode();
-          const winInfo = this.a.readForegroundWindow(!privacy);
+          const blockedBefore = this.captureBlockedReason();
+          if (blockedBefore) return { text: blockedBefore, failed: true };
+          const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+          const blockedMid = this.captureBlockedReason();
+          if (blockedMid) return { text: blockedMid, failed: true };
           const acceptsVideo = this.host?.modelFacts.accepts('video/webm') === true;
           const maxFrames = typeof args.maxFrames === 'number' ? Math.max(2, Math.min(6, Math.round(args.maxFrames))) : 5;
           const res = await this.a.vision.captureRecentReplay({
             windowInfo: winInfo,
-            privacyMode: privacy,
+            privacyMode: this.a.isPrivacyMode(),
             modelAcceptsVideo: acceptsVideo,
             maxFrames,
+            visibleWindows,
           });
+          const blockedAfter = this.captureBlockedReason();
+          if (blockedAfter) return { text: blockedAfter, failed: true };
           if (!res.ok) {
             return { text: res.error ?? '未能获取最近录屏回放', failed: true };
           }
@@ -152,16 +190,18 @@ export class ScreenVisionWorld implements World {
     this.syncRecorder();
     return {
       ...this.a.vision.getStatus(),
+      worldRunning: this.running && this.a.vision.isWorldEnabled(),
       modelAcceptsVideo: this.host?.modelFacts.accepts('video/webm') === true,
       privacyMode: this.a.isPrivacyMode(),
     };
   }
 
-  webUi(_language: Language = 'zh'): WorldWebUiDecl {
+  webUi(language: Language = 'zh'): WorldWebUiDecl {
+    const ui = SCREEN_VISION_UI_TEXT[language] ?? SCREEN_VISION_UI_TEXT.en;
     return {
-      label: '屏幕视觉',
+      label: ui.label,
       panels: [
-        { id: 'vision', title: '屏幕视觉', getMethods: ['status'] },
+        { id: 'vision', title: ui.title, getMethods: ['status'] },
       ],
       invoke: async (panel, method, args) => {
         if (panel !== 'vision') throw new Error(`no panel ${panel}`);
@@ -170,7 +210,6 @@ export class ScreenVisionWorld implements World {
           const { toolsChanged } = this.a.vision.updateConfig((args[0] ?? {}) as Partial<ScreenVisionConfig>);
           await this.a.vision.flushStrict();
           this.syncRecorder();
-          this.a.onConfigChange?.();
           if (toolsChanged) {
             void this.a.reloadPrefix().catch((err) => {
               console.warn('[screen-vision] reloadPrefix failed:', err instanceof Error ? err.message : String(err));
@@ -179,9 +218,14 @@ export class ScreenVisionWorld implements World {
           return this.buildStatus();
         }
         if (method === 'testShot') {
-          const privacy = this.a.isPrivacyMode();
-          const winInfo = this.a.readForegroundWindow(!privacy);
-          const res = await this.a.vision.captureScreen(winInfo, privacy);
+          const blockedBefore = this.captureBlockedReason();
+          if (blockedBefore) return { ok: false, bytes: 0, error: blockedBefore };
+          const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+          const blockedMid = this.captureBlockedReason();
+          if (blockedMid) return { ok: false, bytes: 0, error: blockedMid };
+          const res = await this.a.vision.captureScreen(winInfo, this.a.isPrivacyMode(), visibleWindows);
+          const blockedAfter = this.captureBlockedReason();
+          if (blockedAfter) return { ok: false, bytes: 0, error: blockedAfter };
           return {
             ok: res.ok,
             width: res.width,
@@ -191,14 +235,20 @@ export class ScreenVisionWorld implements World {
           };
         }
         if (method === 'testClip') {
-          const privacy = this.a.isPrivacyMode();
-          const winInfo = this.a.readForegroundWindow(!privacy);
+          const blockedBefore = this.captureBlockedReason();
+          if (blockedBefore) return { ok: false, videoBytes: 0, frameCount: 0, error: blockedBefore };
+          const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+          const blockedMid = this.captureBlockedReason();
+          if (blockedMid) return { ok: false, videoBytes: 0, frameCount: 0, error: blockedMid };
           const acceptsVideo = this.host?.modelFacts.accepts('video/webm') === true;
           const res = await this.a.vision.captureRecentReplay({
             windowInfo: winInfo,
-            privacyMode: privacy,
+            privacyMode: this.a.isPrivacyMode(),
             modelAcceptsVideo: acceptsVideo,
+            visibleWindows,
           });
+          const blockedAfter = this.captureBlockedReason();
+          if (blockedAfter) return { ok: false, videoBytes: 0, frameCount: 0, error: blockedAfter };
           return {
             ok: res.ok,
             mode: res.mode,
@@ -213,14 +263,114 @@ export class ScreenVisionWorld implements World {
     };
   }
 
+  /** True when this World is active and on-demand screenshot capture is enabled. */
+  isScreenshotAvailable(): boolean {
+    return this.running && this.a.vision.isWorldEnabled() && this.a.vision.getConfig().screenVisionEnabled;
+  }
+
+  /** True when this World is active and either screenshot or rolling video capture is enabled. */
+  isAnyVisualAvailable(): boolean {
+    if (!this.running || !this.a.vision.isWorldEnabled()) return false;
+    const cfg = this.a.vision.getConfig();
+    return cfg.screenVisionEnabled || cfg.rollingVideoEnabled;
+  }
+
+  /**
+   * Captures a single screenshot directly for an opting-in consumer (e.g. pet touch interaction).
+   * Enforces privacy mode, model image capability, and sensitive-window filtering uniformly.
+   */
+  async captureDirectScreenshot(captionPrefix = '[当前屏幕画面] 已附带当前屏幕截图'): Promise<{ text: string; blobs: BlobInput[] } | null> {
+    if (!this.isScreenshotAvailable() || this.a.isPrivacyMode()) return null;
+    if (this.host?.modelFacts?.accepts?.('image/jpeg') === false) return null;
+    try {
+      const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+      if (this.captureBlockedReason()) return null;
+      const res = await this.a.vision.captureScreen(winInfo, this.a.isPrivacyMode(), visibleWindows);
+      if (this.captureBlockedReason() || !res.ok || !res.bytes) return null;
+      const text = `${captionPrefix}（${res.width ?? '?'}×${res.height ?? '?'}）。`;
+      return {
+        text,
+        blobs: [{
+          bytes: res.bytes,
+          mime: 'image/jpeg',
+          name: 'screen.jpg',
+          fallbackText: text,
+        }],
+      };
+    } catch (err) {
+      console.warn('[screen-vision] direct screenshot failed:', err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  }
+
+  /**
+   * Captures recent rolling video/keyframes (or falls back to a current screenshot) directly
+   * for opting-in consumers such as proactive game companion.
+   */
+  async captureDirectProactiveVisual(): Promise<{ text: string; blobs: BlobInput[] } | null> {
+    if (!this.running || !this.a.vision.isWorldEnabled() || this.a.isPrivacyMode()) return null;
+    const cfg = this.a.vision.getConfig();
+    const acceptsVideo = this.host?.modelFacts?.accepts?.('video/webm') === true;
+    const acceptsImage = this.host?.modelFacts?.accepts?.('image/jpeg') !== false;
+    if (cfg.rollingVideoEnabled && (acceptsVideo || acceptsImage)) {
+      try {
+        const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+        if (this.captureBlockedReason()) return null;
+        const clip = await this.a.vision.captureRecentReplay({
+          windowInfo: winInfo,
+          visibleWindows,
+          privacyMode: this.a.isPrivacyMode(),
+          modelAcceptsVideo: acceptsVideo,
+          maxFrames: 4,
+        });
+        if (this.captureBlockedReason()) return null;
+        if (clip.ok && clip.mode === 'video' && clip.videoBytes && acceptsVideo) {
+          const text = `[当前屏幕回放] 已附带最近约 ${clip.durationSec ?? cfg.videoDurationSec} 秒的屏幕录像片段。`;
+          return {
+            text,
+            blobs: [{
+              bytes: clip.videoBytes,
+              mime: clip.videoMime ?? 'video/webm',
+              name: 'recent_screen.webm',
+              fallbackText: text,
+            }],
+          };
+        }
+        if (clip.ok && clip.frames && clip.frames.length > 0 && acceptsImage) {
+          const text = `[当前屏幕回放] 已附带最近约 ${clip.durationSec ?? cfg.videoDurationSec} 秒的 ${clip.frames.length} 张连续关键帧。`;
+          return {
+            text,
+            blobs: clip.frames.map((frame, i) => ({
+              bytes: frame.bytes,
+              mime: 'image/jpeg',
+              name: `frame_${i + 1}.jpg`,
+              fallbackText: `关键帧 ${i + 1} (${frame.offsetSec}s)`,
+            })),
+          };
+        }
+      } catch (err) {
+        console.warn('[screen-vision] direct proactive clip capture failed:', err instanceof Error ? err.message : String(err));
+      }
+    }
+    if (cfg.screenVisionEnabled && acceptsImage) {
+      return this.captureDirectScreenshot('[当前屏幕画面] 已附带当前屏幕截图');
+    }
+    return null;
+  }
+
   async start(host: WorldHost): Promise<void> {
+    if (this.running) {
+      this.host = host;
+      this.syncRecorder();
+      return;
+    }
     try {
       this.host = host;
       this.running = true;
       this.a.vision.setWorldEnabled(true);
       this.a.onActiveChange?.(this);
-      this.a.onConfigChange?.();
       this.syncRecorder();
+      if (this.syncTimer) clearInterval(this.syncTimer);
       this.syncTimer = setInterval(() => {
         if (this.running) this.syncRecorder();
       }, 1_000);
@@ -231,7 +381,6 @@ export class ScreenVisionWorld implements World {
       if (this.syncTimer) { clearInterval(this.syncTimer); this.syncTimer = null; }
       this.a.vision.setWorldEnabled(false);
       this.a.onActiveChange?.(null);
-      this.a.onConfigChange?.();
       throw err;
     }
   }
@@ -244,10 +393,23 @@ export class ScreenVisionWorld implements World {
     this.host = null;
     // Immediately pause & destroy Electron hidden recorder window so disabling this World leaves ZERO background recording
     this.a.vision.setWorldEnabled(false);
-    this.a.onConfigChange?.();
     await this.a.vision.flush();
   }
 }
+
+const SCREEN_VISION_UI_TEXT: Readonly<Record<Language, { label: string; title: string }>> = {
+  zh: { label: '屏幕视觉', title: '屏幕视觉' },
+  'zh-Hant': { label: '螢幕視覺', title: '螢幕視覺' },
+  en: { label: 'Screen Vision', title: 'Screen Vision' },
+  ja: { label: '画面認識', title: '画面認識' },
+  ko: { label: '화면 인식', title: '화면 인식' },
+  fr: { label: 'Vision d’écran', title: 'Vision d’écran' },
+  de: { label: 'Bildschirmerkennung', title: 'Bildschirmerkennung' },
+  'es-419': { label: 'Visión de pantalla', title: 'Visión de pantalla' },
+  'pt-BR': { label: 'Visão de tela', title: 'Visão de tela' },
+  it: { label: 'Visione schermo', title: 'Visione schermo' },
+  ru: { label: 'Зрение экрана', title: 'Зрение экрана' },
+};
 
 const DESCRIBE: WorldDescribe = {
   tools: describeTools([LOOK_SCREEN_TOOL_DECL, LOOK_RECENT_VIDEO_TOOL_DECL], {
@@ -266,14 +428,16 @@ const DESCRIBE: WorldDescribe = {
 export function screenVisionWorldDefinition(assembly: ScreenVisionWorldAssembly): WorldDefinition<WorldSection> {
   return {
     id: SCREEN_VISION_WORLD_ID,
-    label: '屏幕视觉',
-    defaults: () => ({ enabled: true }),
+    get label() {
+      const lang = assembly.language?.() ?? 'zh';
+      return (SCREEN_VISION_UI_TEXT[lang] ?? SCREEN_VISION_UI_TEXT.en).label;
+    },
+    defaults: () => ({ enabled: false }),
     create: () => {
       // A freshly constructed World is not started yet (Cortico also calls `create()` inside `stopSlot()` /
-      // `deactivateNow()` / `startFailed()`). Reset active handle & pet capture flags until `start()` succeeds.
+      // `deactivateNow()` / `startFailed()`). Reset active handle until `start()` succeeds.
       assembly.vision.setWorldEnabled(false);
       assembly.onActiveChange?.(null);
-      assembly.onConfigChange?.();
       return new ScreenVisionWorld(assembly);
     },
     describe: DESCRIBE,

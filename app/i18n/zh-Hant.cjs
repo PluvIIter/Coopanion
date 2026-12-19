@@ -39,4 +39,10 @@ module.exports = {
   dataQuit: '結束',
   dataChooseTitle: '選擇存放 Coopanion 資料的資料夾',
   dataChooseInvalid: (dir) => `這個資料夾裡沒有 Coopanion 的資料：\n${dir}\n\n請選擇安裝目錄，或安裝目錄下的 data 資料夾。`,
+
+  webdavUpdateTitle: '偵測到其他裝置的較新 WebDAV 備份',
+  webdavUpdateDetail: (file, size, when) => `雲端存在其他裝置上傳的新快照：\n${file}\n大小：${size} · 時間：${when}\n\n選擇「立即還原」將下載驗證並自動重啟 Core 套用資料，本機現有資料會另存為回滾副本。`,
+  webdavUpdateRestore: '立即還原',
+  webdavUpdateLater: '暫不還原',
+  webdavUpdateFailed: (err) => `還原雲端備份失敗：${err}`,
 };

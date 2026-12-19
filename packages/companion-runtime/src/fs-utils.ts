@@ -102,9 +102,17 @@ export async function atomicWriteFileAsync(file: string, content: string, opts?:
   }
 }
 
-export async function appendFileAsync(file: string, content: string): Promise<void> {
+export async function appendFileAsync(file: string, content: string, maxAttempts = 5): Promise<void> {
   await mkdir(dirname(file), { recursive: true });
-  await appendFile(file, content, 'utf8');
+  for (let i = 0; ; i++) {
+    try {
+      await appendFile(file, content, 'utf8');
+      return;
+    } catch (err) {
+      if (i + 1 >= maxAttempts || !isRetryableFsError(err)) throw err;
+      await sleepMs(20 * (i + 1));
+    }
+  }
 }
 
 /**
@@ -121,6 +129,7 @@ export class FileWriteQueue {
   private draining = false;
   private writeSeq = 0;
   private completedSeq = 0;
+  private lastStrictCheckedSeq = 0;
   private waiters: Array<{ targetSeq: number; resolve: () => void }> = [];
   private readonly failedSeqs = new Map<number, unknown>();
   private lastError: unknown = null;
@@ -234,11 +243,23 @@ export class FileWriteQueue {
 
   /**
    * Strict RPC save flush: awaits up to the write sequence enqueued before this call, and throws if
-   * any write in `(completedSeqAtCall, targetSeq]` failed — race-free under concurrent saves and
-   * immune to stale background write errors from earlier turns.
+   * any write in `(lastStrictCheckedSeq, targetSeq]` failed. Advances the strict watermark so
+   * already-completed failures before this call are caught, concurrent callers isolate their own
+   * windows, and a reported failure never poisons unrelated future saves.
    */
   async flushStrict(): Promise<void> {
-    return this.flushStrictSince(this.completedSeq);
+    const sinceSeq = this.lastStrictCheckedSeq;
+    const targetSeq = this.writeSeq;
+    if (targetSeq > this.lastStrictCheckedSeq) {
+      this.lastStrictCheckedSeq = targetSeq;
+    }
+    await this.waitForSeq(targetSeq);
+    for (let s = targetSeq; s > sinceSeq; s--) {
+      if (this.failedSeqs.has(s)) {
+        const err = this.failedSeqs.get(s);
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+    }
   }
 
   getLastError(): unknown {

@@ -130,6 +130,7 @@ const GAME_PATH_RE = /[\\/](?:steamapps[\\/]common|epic games|wegameapps|hoyopla
 const GAME_ENGINE_EXE_RE = /(?:-win64-shipping|-win32-shipping|unitycrashhandler|unrealengine|godot|yuzu|ryujinx|pcsx2|rpcs3|dolphin|retroarch|cemu|ppsspp|mumuplayer|ldplayer|bluestacks)\.exe$/i;
 
 const DEEP_WORK_EXES = new Set([
+  // Windows
   'code.exe', 'cursor.exe', 'windsurf.exe', 'antigravity.exe',
   'idea64.exe', 'pycharm64.exe', 'webstorm64.exe', 'goland64.exe', 'clion64.exe', 'rider64.exe', 'datagrip64.exe', 'studio64.exe',
   'devenv.exe', 'sublime_text.exe', 'zed.exe', 'neovide.exe', 'windowsterminal.exe', 'powershell.exe', 'pwsh.exe', 'wt.exe',
@@ -137,9 +138,18 @@ const DEEP_WORK_EXES = new Set([
   'obsidian.exe', 'notion.exe', 'typora.exe', 'logseq.exe', 'figma.exe', 'blender.exe', 'photoshop.exe', 'illustrator.exe', 'premiere.exe', 'afterfx.exe', 'davinci resolve.exe', 'acad.exe',
   'wemeetapp.exe', 'zoom.exe', 'ms-teams.exe', 'teams.exe', 'webexmta.exe',
   'lark.exe', 'feishu.exe', 'dingtalk.exe', 'wxwork.exe', 'slack.exe',
+  // macOS / Linux executables & bundle names
+  'code', 'visual studio code', 'cursor', 'windsurf', 'antigravity', 'xcode',
+  'idea', 'intellij idea', 'pycharm', 'webstorm', 'goland', 'clion', 'rider', 'datagrip', 'android studio',
+  'sublime text', 'sublime_text', 'zed', 'neovide', 'nvim', 'vim', 'emacs',
+  'terminal', 'iterm2', 'alacritty', 'kitty', 'wezterm', 'ghostty', 'gnome-terminal', 'konsole',
+  'microsoft word', 'microsoft excel', 'microsoft powerpoint', 'pages', 'numbers', 'keynote', 'libreoffice',
+  'obsidian', 'notion', 'typora', 'logseq', 'figma', 'blender', 'adobe photoshop', 'adobe illustrator', 'adobe premiere pro', 'final cut pro', 'davinci resolve',
+  'zoom.us', 'zoom', 'microsoft teams', 'teams', 'tencentmeeting', 'wemeet', 'feishu', 'lark', 'dingtalk', 'slack', 'wecom',
 ]);
 
 const ENTERTAINMENT_EXES = new Set([
+  // Windows
   'steam.exe', 'steamwebhelper.exe', 'epicgameslauncher.exe', 'wegame.exe', 'tgp_daemon.exe',
   'hoyoplay.exe', 'battle.net.exe', 'riotclientux.exe', 'goggalaxy.exe',
   'potplayermini64.exe', 'potplayermini.exe', 'vlc.exe', 'mpv.exe', 'iina', 'plex.exe', 'kodi.exe',
@@ -147,12 +157,18 @@ const ENTERTAINMENT_EXES = new Set([
   'yuanshen.exe', 'genshinimpact.exe', 'starrail.exe', 'zenlesszonezero.exe', 'wuthering waves.exe',
   'eldenring.exe', 'cyberpunk2077.exe', 'b1-win64-shipping.exe', 'league of legends.exe', 'valorant.exe',
   'cs2.exe', 'dota2.exe', 'r5apex.exe', 'overwatch.exe', 'minecraft.exe', 'baldursgate3.exe', 'bg3.exe', 'bg3_dx11.exe',
+  // macOS / Linux executables & bundle names
+  'steam', 'steam_osx', 'epic games launcher', 'vlc', 'mpv', 'plex', 'kodi', 'quicktime player',
+  'bilibili', 'iqiyi', 'tencentvideo', 'youku', 'spotify', 'music', 'neteasemusic', 'qqmusic',
+  'cs2', 'dota2', 'minecraft', 'minecraft-launcher', 'retroarch', 'dolphin', 'ryujinx', 'rpcs3',
 ]);
 
 const BROWSER_EXES = new Set([
   'chrome.exe', 'msedge.exe', 'firefox.exe', 'brave.exe', 'arc.exe', 'opera.exe', 'vivaldi.exe',
   'zen.exe', 'floorp.exe', 'waterfox.exe',
-  '360chrome.exe', '360se.exe', 'qqbrowser.exe', 'safari', 'google chrome', 'microsoft edge',
+  '360chrome.exe', '360se.exe', 'qqbrowser.exe',
+  'safari', 'google chrome', 'microsoft edge', 'chrome', 'google-chrome', 'chromium', 'firefox',
+  'brave', 'brave browser', 'arc', 'opera', 'vivaldi', 'zen', 'microsoft-edge',
 ]);
 
 /** Cache key for AI scene classification: browsers key by `(process, title)` so one tab never poisons the whole browser. */
@@ -209,10 +225,11 @@ export interface ClassifySceneParams {
 export function classifyScene(params: ClassifySceneParams): SceneAssessment {
   const nowMs = params.nowMs ?? Date.now();
   const { windowInfo, input, rules, focusLock } = params;
-  const procName = windowInfo.processName?.trim() || null;
+  // Defensively scrub window title / process identity when privacyMode is enabled
+  const procName = params.privacyMode ? null : (windowInfo.processName?.trim() || null);
   const procLower = procName?.toLowerCase() ?? '';
-  const pathLower = windowInfo.processPath?.toLowerCase() ?? '';
-  const title = windowInfo.title?.trim() || null;
+  const pathLower = params.privacyMode ? '' : (windowInfo.processPath?.toLowerCase() ?? '');
+  const title = params.privacyMode ? null : (windowInfo.title?.trim() || null);
   const titleLower = title?.toLowerCase() ?? '';
 
   const build = (scene: ActivityScene, source: SceneSource, reason: string): SceneAssessment => ({
@@ -324,7 +341,7 @@ export async function classifyUnknownAppWithAi(
         content: `进程名：${info.processName ?? '未知'}\n窗口标题：${info.title ?? '未知'}\n全屏：${info.fullscreen ? '是' : '否'}`,
       },
     ],
-    maxCompletionTokens: 60,
+    maxCompletionTokens: 256,
     timeoutMs: 8_000,
     signal,
   });

@@ -9,6 +9,8 @@ import type { Alarm } from '../alarms.ts';
 import type { AlarmsState } from '../notice.ts';
 import { panelText } from './strings.ts';
 import './style.css';
+import './companion-brain/styles.css';
+import { tiersPanel } from './companion-brain/tiers-panel.ts';
 
 /** `MM-DD HH:MM` in `timezone`, as Coo reads its alarms (`localLabel` in alarms.ts). */
 function clock(timezone: string): { format(ms: number): string } {
@@ -132,58 +134,5 @@ const alarmsPanel: WebUiPanel = {
   },
 };
 
-const tiersSummaryPanel: WebUiPanel = {
-  mount(ctx) {
-    const { ui, root } = ctx;
-    const card = ui.sheet({
-      title: '辅助模型与在线向量',
-      desc: '记忆整理（memory）、轻量判定（recognition）与可选在线向量模型（embedding）配置与草稿连通测试。',
-    });
-    const summary = ui.msgline('正在加载辅助模型配置…');
-    const bar = ui.rowbar();
-    bar.style.justifyContent = 'space-between';
-    bar.style.marginTop = '10px';
-    const goBtn = ui.button('打开「辅助模型」配置页', {
-      size: 'sm',
-      variant: 'primary',
-      onClick: () => {
-        const win = root.ownerDocument.defaultView;
-        if (win) {
-          // Ensure console switches into advanced mode before navigating so Normal mode never redirects back to Home
-          win.dispatchEvent(new CustomEvent('companion-mode-request', { detail: 'advanced' }));
-          win.location.hash = '#/models';
-        }
-      },
-    });
-    bar.append(summary, goBtn);
-    card.body.append(bar);
-    root.appendChild(card.el);
-
-    const refresh = async () => {
-      try {
-        const view = await ctx.invoke<{
-          primary?: { available?: boolean; model?: string };
-          memory?: { mode?: string; model?: string };
-          recognition?: { mode?: string; model?: string };
-          embedding?: { enabled?: boolean; model?: string };
-        }>('get');
-        if (ctx.signal.aborted) return;
-        const mem = view?.memory?.mode === 'custom' ? `自定义(${view.memory.model || '未填'})` : '跟随主模型';
-        const rec = view?.recognition?.mode === 'custom' ? `自定义(${view.recognition.model || '未填'})` : '跟随主模型';
-        const emb = view?.embedding?.enabled ? `在线向量(${view.embedding.model || '未填'})` : '纯 BM25';
-        summary.classList.remove('bad');
-        summary.textContent = `记忆整理：${mem} · 轻量判定：${rec} · 检索模式：${emb}`;
-      } catch (err) {
-        if (!ctx.signal.aborted) {
-          summary.classList.add('bad');
-          summary.textContent = `读取辅助模型状态失败：${err instanceof Error ? err.message : String(err)}`;
-        }
-      }
-    };
-    void refresh();
-    ctx.interval(() => { if (!root.ownerDocument.hidden) void refresh(); }, 8000);
-  },
-};
-
-const bundle: WebUiClientBundle = { panels: { alarms: alarmsPanel, tiers: tiersSummaryPanel } };
+const bundle: WebUiClientBundle = { panels: { alarms: alarmsPanel, tiers: tiersPanel } };
 export default bundle;

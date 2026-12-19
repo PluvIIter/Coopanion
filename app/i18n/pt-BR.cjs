@@ -39,4 +39,10 @@ module.exports = {
   dataQuit: 'Sair',
   dataChooseTitle: 'Escolha a pasta de dados do Coopanion',
   dataChooseInvalid: (dir) => `Esta pasta não tem dados do Coopanion:\n${dir}\n\nEscolha a pasta de instalação ou a pasta data dentro dela.`,
+
+  webdavUpdateTitle: 'Backup WebDAV mais recente de outro dispositivo',
+  webdavUpdateDetail: (file, size, when) => `Um snapshot mais recente foi enviado por outro dispositivo:\n${file}\nTamanho: ${size} · Data: ${when}\n\n«Restaurar agora» baixa, valida e reinicia o Core. Seus dados locais atuais ficam preservados em uma cópia de rollback.`,
+  webdavUpdateRestore: 'Restaurar agora',
+  webdavUpdateLater: 'Agora não',
+  webdavUpdateFailed: (err) => `Falha ao restaurar backup na nuvem: ${err}`,
 };

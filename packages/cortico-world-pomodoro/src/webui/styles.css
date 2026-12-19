@@ -1,0 +1,103 @@
+.pomo-panel .companion-row {
+  display: grid;
+  grid-template-columns: 120px minmax(0, 1fr);
+  gap: 12px;
+  align-items: baseline;
+  padding: 12px 0;
+}
+.pomo-panel .companion-row[hidden] {
+  display: none;
+}
+.pomo-panel .companion-row:has(> .companion-control > .check:first-child) {
+  align-items: start;
+}
+.pomo-panel .companion-label {
+  font-size: 14px;
+  line-height: 1.6;
+  color: var(--ink-soft, #5c5c60);
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+.pomo-panel .companion-control > input {
+  width: 100%;
+  max-width: 320px;
+}
+.pomo-panel .companion-control > .home-note {
+  margin: 6px 0 0;
+  font-size: 12.5px;
+  line-height: 1.55;
+  color: var(--ink-soft, #5c5c60);
+}
+.pomo-panel .companion-control > .home-note.bad {
+  color: var(--danger, #b45950);
+}
+.pomo-panel .companion-control > .check {
+  gap: 10px;
+  font-size: 14px;
+}
+.pomo-panel .companion-control > .check > input {
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  position: relative;
+  width: 34px;
+  height: 20px;
+  margin: 0;
+  border-radius: 10px;
+  background: var(--line-2, #d0d2d0);
+  cursor: pointer;
+  transition: background var(--motion-fast, .15s);
+}
+.pomo-panel .companion-control > .check > input::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / .3);
+  transition: transform var(--motion-fast, .15s);
+}
+.pomo-panel .companion-control > .check > input:checked {
+  background: var(--accent, #00a870);
+}
+.pomo-panel .companion-control > .check > input:checked::after {
+  transform: translateX(14px);
+}
+.pomo-panel .companion-control > .check > input:focus-visible {
+  outline: 2px solid var(--accent, #00a870);
+  outline-offset: 2px;
+}
+.pomo-panel .companion-rangebox {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 4px;
+}
+.pomo-panel .companion-rangebox > input[type="number"] {
+  width: 96px;
+}
+.pomo-panel .companion-rangeval {
+  min-width: 44px;
+  font-size: 13px;
+  color: var(--ink-soft, #5c5c60);
+  font-variant-numeric: tabular-nums;
+}
+.pomo-panel .companion-btn-outline {
+  border: 1px solid var(--border, var(--line, #e3e4e3));
+  background: var(--surface, var(--sheet, #fbfbfb));
+  color: var(--ink-soft, #5c5c60);
+}
+.pomo-panel .companion-btn-outline:hover:enabled {
+  border-color: var(--border-strong, var(--line-strong, #aeb0ae));
+  background: var(--hover, var(--sheet-2, #f2f3f2));
+  color: var(--foreground, var(--ink, #1b1a1e));
+}
+@media (max-width: 640px) {
+  .pomo-panel .companion-row {
+    grid-template-columns: 1fr;
+    gap: 4px;
+  }
+}

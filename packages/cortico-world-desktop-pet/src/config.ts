@@ -99,6 +99,64 @@ export function speechFor(s: SpeechSettings): { enabled: boolean; pitchHz: numbe
 }
 
 export type RoamMode = 'free' | 'calm' | 'off';
+
+/** Built-in autonomous roaming actions and expressions (mirrors ROAM_*_KEYS in web/kit/body.js). */
+export const ROAM_ACTION_KEYS = ['walk', 'run', 'look', 'jump', 'sit', 'sleep'] as const;
+export type RoamActionKey = typeof ROAM_ACTION_KEYS[number];
+export const ROAM_EXPR_KEYS = ['happy', 'wink', 'love', 'sleepy', 'surprised', 'shy'] as const;
+export type RoamExprKey = typeof ROAM_EXPR_KEYS[number];
+export const ROAM_BEHAVIOR_KEYS = [...ROAM_ACTION_KEYS, ...ROAM_EXPR_KEYS] as const;
+export type RoamBehaviorKey = typeof ROAM_BEHAVIOR_KEYS[number];
+export type RoamBehaviorsSettings = Record<RoamBehaviorKey, boolean>;
+export const ROAM_BEHAVIORS_DEFAULTS: RoamBehaviorsSettings = Object.fromEntries(
+  ROAM_BEHAVIOR_KEYS.map((k) => [k, true]),
+) as RoamBehaviorsSettings;
+
+/** Normalized autonomous roaming behavior toggles sent to the pet page (strict boolean; defaults true). */
+export function roamBehaviorsFor(s?: Partial<Record<RoamBehaviorKey, unknown>> | null): RoamBehaviorsSettings {
+  const out = { ...ROAM_BEHAVIORS_DEFAULTS };
+  if (s && typeof s === 'object' && !Array.isArray(s)) {
+    for (const k of ROAM_BEHAVIOR_KEYS) {
+      if (typeof s[k] === 'boolean') out[k] = s[k];
+    }
+  }
+  return out;
+}
+
+/** User settings controlling pack-declared idle actions (`opts.words[id].idle` in web/kit/body.js). */
+export interface IdleActionsSettings {
+  /** Allow figure packs to play their declared idle actions automatically while roaming. */
+  enabled: boolean;
+  /** Selection weight multiplier for pack idle actions (IDLE_ACTION_FREQ_MIN..IDLE_ACTION_FREQ_MAX). */
+  frequency: number;
+  /** Cooldown interval multiplier for pack idle actions (IDLE_ACTION_COOLDOWN_MIN..IDLE_ACTION_COOLDOWN_MAX). */
+  cooldownScale: number;
+  /** Minimum cooldown floor in seconds between pack idle actions (0..IDLE_ACTION_MIN_SEC_MAX; 0 follows the pack's own cooldown). */
+  minIntervalSec: number;
+}
+export const IDLE_ACTION_FREQ_MIN = 0.25, IDLE_ACTION_FREQ_MAX = 3;
+export const IDLE_ACTION_COOLDOWN_MIN = 0.25, IDLE_ACTION_COOLDOWN_MAX = 4;
+export const IDLE_ACTION_MIN_SEC_MAX = 300;
+export const IDLE_ACTIONS_DEFAULTS: IdleActionsSettings = {
+  enabled: true,
+  frequency: 1,
+  cooldownScale: 1,
+  minIntervalSec: 0,
+};
+
+/** Clamped pack idle-action settings as sent to the pet page. */
+export function idleActionsFor(s?: Partial<IdleActionsSettings> | null): IdleActionsSettings {
+  const clampStep = (v: unknown, min: number, max: number, step: number, fallback: number) =>
+    typeof v === 'number' && Number.isFinite(v)
+      ? Math.round(Math.min(max, Math.max(min, v)) / step) * step
+      : fallback;
+  return {
+    enabled: s?.enabled !== false,
+    frequency: clampStep(s?.frequency, IDLE_ACTION_FREQ_MIN, IDLE_ACTION_FREQ_MAX, 0.25, IDLE_ACTIONS_DEFAULTS.frequency),
+    cooldownScale: clampStep(s?.cooldownScale, IDLE_ACTION_COOLDOWN_MIN, IDLE_ACTION_COOLDOWN_MAX, 0.25, IDLE_ACTIONS_DEFAULTS.cooldownScale),
+    minIntervalSec: clampStep(s?.minIntervalSec, 0, IDLE_ACTION_MIN_SEC_MAX, 1, IDLE_ACTIONS_DEFAULTS.minIntervalSec),
+  };
+}
 /** Which side of each palette the pet pages draw: dark = light figure for dark surroundings. */
 export type PetTheme = 'dark' | 'light';
 /** `window.motion`: how much the interface moves (web/motion-level.js). */
@@ -218,6 +276,12 @@ export interface DesktopPetConfigSection extends WorldSection {
     exportOverlay: boolean;
   };
   roam: RoamMode;
+  /** Per-behavior toggles for autonomous roaming actions and expressions. */
+  roamBehaviors: RoamBehaviorsSettings;
+  /** Walk on, jump between, and bump into floating desktop windows. */
+  windowPlay: boolean;
+  /** Automatic playback and tuning for figure-pack-declared idle actions (`opts.words[id].idle`). */
+  idleActions: IdleActionsSettings;
   /** All of the pet's sounds; `sounds` picks among them while this is on. */
   sound: boolean;
   sounds: SoundSettings;
@@ -341,6 +405,9 @@ export const DESKTOP_PET_DEFAULTS: DesktopPetConfigSection = {
   user: '',
   window: { enabled: true, electronFile: '', scale: 1, bubbleSize: 1, fontSize: 1, bubbleSpeed: 1, sayBubbleHoldSec: 0, glow: GLOW_DEFAULT, frameRate: 60, lockFrameRate: false, motion: 'system', fade: 0, fadeWhenFullscreen: false, fullscreenFade: 40, hideWhenFullscreen: false, passWhenFullscreen: false, overTaskbar: true, hideFromCapture: false, exportOverlay: false },
   roam: 'calm',
+  roamBehaviors: { ...ROAM_BEHAVIORS_DEFAULTS },
+  windowPlay: true,
+  idleActions: { ...IDLE_ACTIONS_DEFAULTS },
   sound: true,
   sounds: { move: true, touch: true, face: true, snore: true, talk: true, ui: true, alert: true, snoreSeconds: 0, panByPosition: true, volume: 100 },
   speech: { enabled: false, pitch: 'mid', pitchHz: SPEECH_PITCH_HZ.mid, speed: 'mid', unitsPerSecond: SPEECH_RATE.mid },
@@ -395,6 +462,14 @@ export function desktopPetConfigGroups(language: Language = 'zh'): ConfigGroup[]
       properties: {
         [`${K}.user`]: { type: 'string', title: c.user.title, description: c.user.description(userMax), 'x-hot': true },
         [`${K}.roam`]: { type: 'string', title: c.roam.title, enum: ['free', 'calm', 'off'], description: c.roam.description, 'x-hot': true },
+        ...Object.fromEntries(ROAM_BEHAVIOR_KEYS.map((key) => [`${K}.roamBehaviors.${key}`, {
+          type: 'boolean' as const, title: c.roamBehaviors[key].title, description: c.roamBehaviors[key].description, 'x-hot': true,
+        }])),
+        [`${K}.windowPlay`]: { type: 'boolean', title: c.windowPlay.title, description: c.windowPlay.description, 'x-hot': true },
+        [`${K}.idleActions.enabled`]: { type: 'boolean', title: c.idleActionsEnabled.title, description: c.idleActionsEnabled.description, 'x-hot': true },
+        [`${K}.idleActions.frequency`]: { type: 'number', title: c.idleActionsFrequency.title, description: c.idleActionsFrequency.description, minimum: IDLE_ACTION_FREQ_MIN, maximum: IDLE_ACTION_FREQ_MAX, multipleOf: 0.25, 'x-hot': true },
+        [`${K}.idleActions.cooldownScale`]: { type: 'number', title: c.idleActionsCooldownScale.title, description: c.idleActionsCooldownScale.description, minimum: IDLE_ACTION_COOLDOWN_MIN, maximum: IDLE_ACTION_COOLDOWN_MAX, multipleOf: 0.25, 'x-hot': true },
+        [`${K}.idleActions.minIntervalSec`]: { type: 'integer', title: c.idleActionsMinIntervalSec.title, description: c.idleActionsMinIntervalSec.description, minimum: 0, maximum: IDLE_ACTION_MIN_SEC_MAX, 'x-suffix': c.snoreSeconds.suffix, 'x-hot': true },
         [`${K}.theme`]: { type: 'string', title: c.theme.title, enum: ['dark', 'light'], description: c.theme.description, 'x-hot': true },
         [`${K}.rememberPosition`]: { type: 'boolean', title: c.rememberPosition.title, description: c.rememberPosition.description, 'x-hot': true },
         [`${K}.hoverButtons`]: { type: 'string', title: c.hoverButtons.title, description: c.hoverButtons.description(MAX_HOVER_BUTTONS, PET_ACTIONS.join(', ')), 'x-hot': true },

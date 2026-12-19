@@ -39,4 +39,10 @@ module.exports = {
   dataQuit: '종료',
   dataChooseTitle: 'Coopanion 데이터 폴더 선택',
   dataChooseInvalid: (dir) => `이 폴더에는 Coopanion 데이터가 없습니다:\n${dir}\n\n설치 폴더나 그 안의 data 폴더를 선택하세요.`,
+
+  webdavUpdateTitle: '다른 기기의 새 WebDAV 백업을 감지했습니다',
+  webdavUpdateDetail: (file, size, when) => `다른 기기에서 업로드한 새 스냅샷이 있습니다:\n${file}\n크기: ${size} · 시각: ${when}\n\n「지금 복원」을 선택하면 내려받아 검증한 뒤 Core를 재시작해 적용합니다. 현재 로컬 데이터는 롤백 폴더에 보관됩니다.`,
+  webdavUpdateRestore: '지금 복원',
+  webdavUpdateLater: '나중에',
+  webdavUpdateFailed: (err) => `클라우드 백업 복원 실패: ${err}`,
 };

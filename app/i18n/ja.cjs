@@ -39,4 +39,10 @@ module.exports = {
   dataQuit: '終了',
   dataChooseTitle: 'Coopanion のデータフォルダーを選択',
   dataChooseInvalid: (dir) => `このフォルダーには Coopanion のデータがありません：\n${dir}\n\nインストールフォルダー、またはその中の data フォルダーを選んでください。`,
+
+  webdavUpdateTitle: '他の端末の新しい WebDAV バックアップを検出しました',
+  webdavUpdateDetail: (file, size, when) => `他の端末から新しいスナップショットがアップロードされています：\n${file}\nサイズ：${size} · 時刻：${when}\n\n「今すぐ復元」を選ぶとダウンロード・検証後に Core を再起動して適用します。現在のローカルデータはロールバック用に残ります。`,
+  webdavUpdateRestore: '今すぐ復元',
+  webdavUpdateLater: '今はしない',
+  webdavUpdateFailed: (err) => `クラウドバックアップの復元に失敗しました：${err}`,
 };

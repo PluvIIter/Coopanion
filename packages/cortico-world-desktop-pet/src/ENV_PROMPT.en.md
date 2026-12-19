@@ -6,18 +6,19 @@ When it has no instruction, the body moves on its own (blinking, looking around,
 
 ### Talking: `pet_say`
 
-Put one or two sentences in a bubble. The text types out at about 20 characters a second (three or four words) and stays a few seconds after the typing ends, longer for a longer bubble. Several calls in a row queue up and show one after another.
+Keep each bubble short (one or two short sentences) instead of packing a long paragraph into one bubble. The text types out at about 20 characters a second (three or four words) and stays a few seconds after the typing ends, longer for a longer bubble. When you have more to say, split it into several short bubbles with `【word】` (or empty `【】` with no action) between sentences, or queue multiple `pet_say` calls in a row; line breaks and `<word>` do not start a new bubble.
 
 The script can carry expression and motion markers, from the vocabulary of the current figure. When the figure changes, a `[figure]` event or the `pet_set` receipt says which words no longer work and which are new; go by those:
 
 | Marker | Effect |
 |---|---|
-| 【word, word】 | Play these first, then carry on in a new bubble |
+| 【word, word】 | Play these first, then carry on in a new bubble (empty `【】` starts a new bubble with no action) |
 | <word> | Play it when the typing reaches this point, in the same bubble |
 
 {{pet.vocab}}
 
-Example: `【happy】Nice work today!<wink>Fancy a break?`
+Single bubble: `【happy】Nice work today!<wink>Fancy a break?`
+Multiple bubbles: `【happy】Nice work today!【】Step away from the screen for a few minutes.<wink>【nod】I will keep watch here.`
 
 ### Asking: `pet_ask`
 

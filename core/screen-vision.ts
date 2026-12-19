@@ -8,8 +8,8 @@
  *   in Electron (`app/vision-capture.cjs`), auto-paused when AFK or on sensitive windows.
  *   Exposes `look_recent_video` tool: delivers native `video/webm` to video-capable models (Gemini),
  *   and automatically degrades to 4–6 evenly spaced JPEG keyframes for image-only models (OpenAI/Claude/DeepSeek).
- * - `foregroundContextEnabled` (default true): attaches a compact 1-line `[当前前台]` context on user turns
- *   when proactive `privacyMode === false`.
+ * Pure visual capability controller — exposes read-only tools and guarded capture helpers;
+ * consumer behavior policies (touch visual attach, proactive visual attach, foreground text) live in their owning modules.
  */
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -19,13 +19,11 @@ import type { ForegroundWindowInfo } from 'companion-proactive';
 export interface ScreenVisionConfig {
   /** Master switch for read-only on-demand screen perception (`look_screen`). */
   screenVisionEnabled: boolean;
-  /** Attach a compact 1-line foreground app/window context on user turns (ignored when privacyMode is on). */
-  foregroundContextEnabled: boolean;
   /** Master switch for background RAM rolling video ring buffer (`look_recent_video`). */
   rollingVideoEnabled: boolean;
   /** Rolling buffer duration in seconds (10–30). */
   videoDurationSec: number;
-  /** Rolling buffer frame rate in fps (1–5). */
+  /** Rolling buffer frame rate in fps (1–15). */
   videoFps: number;
   /** Max captured width in pixels (640–1920). */
   maxWidth: number;
@@ -33,23 +31,28 @@ export interface ScreenVisionConfig {
   maxHeight: number;
   /** JPEG compression quality (40–95). */
   jpegQuality: number;
-  /** Allow game-companion proactive triggers to hint/inspect the screen when vision is enabled. */
-  proactiveAttachVisual: boolean;
   /** Extra case-insensitive sensitive window/process keywords to skip capture. */
   sensitivePatterns: string[];
 }
 
+export interface LegacyVisionPolicyFlags {
+  foregroundContextEnabled?: boolean;
+  touchAttachVisual?: boolean;
+  proactiveAttachVisual?: boolean;
+}
+
+export const VIDEO_FPS_MIN = 1;
+export const VIDEO_FPS_MAX = 15;
+
 export function defaultScreenVisionConfig(): ScreenVisionConfig {
   return {
     screenVisionEnabled: false,
-    foregroundContextEnabled: true,
     rollingVideoEnabled: false,
     videoDurationSec: 15,
     videoFps: 2,
     maxWidth: 1280,
     maxHeight: 720,
     jpegQuality: 75,
-    proactiveAttachVisual: true,
     sensitivePatterns: [],
   };
 }
@@ -85,6 +88,8 @@ export interface ScreenVisionTransport {
     maxWidth: number;
     maxHeight: number;
     jpegQuality: number;
+    /** When false (image-only model), only captures periodic JPEG keyframes without running dual MediaRecorders. */
+    recordVideo?: boolean;
   }): void;
   captureClip(opts: { wantVideo: boolean; maxFrames: number }): Promise<RollingClipResult>;
   onStateChange?(listener: (state: VisionRecorderStateEvent) => void): () => void;
@@ -109,7 +114,7 @@ function sanitizePatterns(raw: unknown): string[] {
   )].slice(0, 40);
 }
 
-/** Checks whether the foreground window matches built-in or user-defined sensitive privacy patterns. */
+/** Checks whether a window matches built-in or user-defined sensitive privacy patterns. */
 export function isSensitiveWindow(info: Pick<ForegroundWindowInfo, 'title' | 'processName'>, extraPatterns: readonly string[] = []): string | null {
   const hay = `${info.processName ?? ''} ${info.title ?? ''}`.trim();
   if (!hay) return null;
@@ -119,6 +124,23 @@ export function isSensitiveWindow(info: Pick<ForegroundWindowInfo, 'title' | 'pr
   for (const pat of extraPatterns) {
     const needle = pat.trim().toLowerCase();
     if (needle && lower.includes(needle)) return pat;
+  }
+  return null;
+}
+
+/** Checks the foreground window plus any visible top-level windows (behind pet/settings or on other monitors) for sensitive patterns. */
+export function findSensitiveWindow(
+  primary: Pick<ForegroundWindowInfo, 'title' | 'processName'>,
+  extraPatterns: readonly string[] = [],
+  visibleWindows?: readonly Pick<ForegroundWindowInfo, 'title' | 'processName'>[],
+): string | null {
+  const hit = isSensitiveWindow(primary, extraPatterns);
+  if (hit) return hit;
+  if (visibleWindows) {
+    for (const win of visibleWindows) {
+      const visHit = isSensitiveWindow(win, extraPatterns);
+      if (visHit) return visHit;
+    }
   }
   return null;
 }
@@ -184,7 +206,13 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
           resolve({ ok: false, error: '截屏超时，请重试' });
         }, 8_000);
         pendingShot.set(id, { resolve, timer });
-        process.send!({ type: 'companion:vision-screenshot', id, ...opts });
+        try {
+          process.send!({ type: 'companion:vision-screenshot', id, ...opts });
+        } catch (err) {
+          clearTimeout(timer);
+          pendingShot.delete(id);
+          resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
       });
     },
 
@@ -203,10 +231,16 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
         const id = ++seq;
         const timer = setTimeout(() => {
           pendingClip.delete(id);
-          resolve({ ok: false, error: '读取环形录屏缓冲超时' });
+          resolve({ ok: false, error: '读取环形录屏缓冲超时（宿主进程未响应）' });
         }, 10_000);
         pendingClip.set(id, { resolve, timer });
-        process.send!({ type: 'companion:vision-clip', id, ...opts });
+        try {
+          process.send!({ type: 'companion:vision-clip', id, ...opts });
+        } catch (err) {
+          clearTimeout(timer);
+          pendingClip.delete(id);
+          resolve({ ok: false, error: err instanceof Error ? err.message : String(err) });
+        }
       });
     },
 
@@ -227,10 +261,13 @@ export function createElectronVisionTransport(): ScreenVisionTransport {
   };
 }
 
+const WORLD_DISABLED_REASON = '屏幕视觉扩展已停用';
+
 export class ScreenVisionController {
   private readonly cfgFile: string;
   private readonly writer = new FileWriteQueue();
   private config: ScreenVisionConfig;
+  private legacyPolicyFlags: LegacyVisionPolicyFlags = {};
   private lastRecorderKey = '';
   private pausedReason: string | null = null;
   private recorderRunning = false;
@@ -271,14 +308,17 @@ export class ScreenVisionController {
       return def;
     }
     try {
-      const parsed = JSON.parse(res.content) as Partial<ScreenVisionConfig>;
+      const parsed = JSON.parse(res.content) as Partial<ScreenVisionConfig & LegacyVisionPolicyFlags>;
+      this.legacyPolicyFlags = {
+        ...(typeof parsed.foregroundContextEnabled === 'boolean' ? { foregroundContextEnabled: parsed.foregroundContextEnabled } : {}),
+        ...(typeof parsed.touchAttachVisual === 'boolean' ? { touchAttachVisual: parsed.touchAttachVisual } : {}),
+        ...(typeof parsed.proactiveAttachVisual === 'boolean' ? { proactiveAttachVisual: parsed.proactiveAttachVisual } : {}),
+      };
       return {
         screenVisionEnabled: typeof parsed.screenVisionEnabled === 'boolean' ? parsed.screenVisionEnabled : def.screenVisionEnabled,
-        foregroundContextEnabled: typeof parsed.foregroundContextEnabled === 'boolean' ? parsed.foregroundContextEnabled : def.foregroundContextEnabled,
         rollingVideoEnabled: typeof parsed.rollingVideoEnabled === 'boolean' ? parsed.rollingVideoEnabled : def.rollingVideoEnabled,
-        proactiveAttachVisual: typeof parsed.proactiveAttachVisual === 'boolean' ? parsed.proactiveAttachVisual : def.proactiveAttachVisual,
         videoDurationSec: clampInt(parsed.videoDurationSec, 10, 30, def.videoDurationSec),
-        videoFps: clampInt(parsed.videoFps, 1, 5, def.videoFps),
+        videoFps: clampInt(parsed.videoFps, VIDEO_FPS_MIN, VIDEO_FPS_MAX, def.videoFps),
         maxWidth: clampInt(parsed.maxWidth, 640, 1920, def.maxWidth),
         maxHeight: clampInt(parsed.maxHeight, 360, 1080, def.maxHeight),
         jpegQuality: clampInt(parsed.jpegQuality, 40, 95, def.jpegQuality),
@@ -294,7 +334,7 @@ export class ScreenVisionController {
   setWorldEnabled(enabled: boolean): void {
     this.worldEnabled = enabled;
     if (!enabled) {
-      this.pausedReason = '屏幕视觉插件已停用';
+      this.pausedReason = WORLD_DISABLED_REASON;
       this.lastRecorderKey = '';
       this.recorderRunning = false;
       this.recorderError = null;
@@ -308,13 +348,18 @@ export class ScreenVisionController {
         maxHeight: this.config.maxHeight,
         jpegQuality: this.config.jpegQuality,
       });
-    } else if (this.pausedReason === '屏幕视觉插件已停用') {
+    } else if (this.pausedReason === WORLD_DISABLED_REASON) {
       this.pausedReason = null;
     }
   }
 
   isWorldEnabled(): boolean {
     return this.worldEnabled;
+  }
+
+  /** Returns legacy consumer-policy flags read from pre-refactor `vision_config.json`, if any. */
+  getLegacyPolicyFlags(): LegacyVisionPolicyFlags {
+    return { ...this.legacyPolicyFlags };
   }
 
   getConfig(): ScreenVisionConfig {
@@ -350,11 +395,9 @@ export class ScreenVisionController {
     const next: ScreenVisionConfig = {
       ...this.config,
       ...(typeof patch.screenVisionEnabled === 'boolean' ? { screenVisionEnabled: patch.screenVisionEnabled } : {}),
-      ...(typeof patch.foregroundContextEnabled === 'boolean' ? { foregroundContextEnabled: patch.foregroundContextEnabled } : {}),
       ...(typeof patch.rollingVideoEnabled === 'boolean' ? { rollingVideoEnabled: patch.rollingVideoEnabled } : {}),
-      ...(typeof patch.proactiveAttachVisual === 'boolean' ? { proactiveAttachVisual: patch.proactiveAttachVisual } : {}),
       videoDurationSec: clampInt(patch.videoDurationSec, 10, 30, this.config.videoDurationSec),
-      videoFps: clampInt(patch.videoFps, 1, 5, this.config.videoFps),
+      videoFps: clampInt(patch.videoFps, VIDEO_FPS_MIN, VIDEO_FPS_MAX, this.config.videoFps),
       maxWidth: clampInt(patch.maxWidth, 640, 1920, this.config.maxWidth),
       maxHeight: clampInt(patch.maxHeight, 360, 1080, this.config.maxHeight),
       jpegQuality: clampInt(patch.jpegQuality, 40, 95, this.config.jpegQuality),
@@ -375,9 +418,15 @@ export class ScreenVisionController {
   }
 
   /** Synchronizes background rolling recorder with AFK, privacy, and sensitive-window state. */
-  syncRecorderState(opts: { privacyMode: boolean; isAway: boolean; windowInfo: ForegroundWindowInfo }): void {
+  syncRecorderState(opts: {
+    privacyMode: boolean;
+    isAway: boolean;
+    windowInfo: ForegroundWindowInfo;
+    visibleWindows?: readonly ForegroundWindowInfo[];
+    recordVideo?: boolean;
+  }): void {
     if (!this.worldEnabled) {
-      this.pausedReason = '屏幕视觉插件已停用';
+      this.pausedReason = WORLD_DISABLED_REASON;
       if (this.lastRecorderKey !== '' || this.recorderRunning) {
         this.lastRecorderKey = '';
         this.recorderRunning = false;
@@ -391,6 +440,7 @@ export class ScreenVisionController {
           maxWidth: this.config.maxWidth,
           maxHeight: this.config.maxHeight,
           jpegQuality: this.config.jpegQuality,
+          recordVideo: opts.recordVideo ?? true,
         });
       }
       return;
@@ -403,7 +453,7 @@ export class ScreenVisionController {
     } else if (opts.isAway) {
       reason = '检测到已离席，已自动暂停后台录屏省电';
     } else {
-      const sensitive = isSensitiveWindow(opts.windowInfo, this.config.sensitivePatterns);
+      const sensitive = findSensitiveWindow(opts.windowInfo, this.config.sensitivePatterns, opts.visibleWindows);
       if (sensitive) reason = `检测到敏感窗口（${sensitive}），已自动暂停后台录屏`;
     }
     this.pausedReason = reason;
@@ -415,6 +465,7 @@ export class ScreenVisionController {
       maxWidth: this.config.maxWidth,
       maxHeight: this.config.maxHeight,
       jpegQuality: this.config.jpegQuality,
+      recordVideo: opts.recordVideo ?? true,
     };
     if (!this.config.rollingVideoEnabled) {
       // Master switch is OFF: send `enabled: false` once if previously active, then reset `lastRecorderKey = ''` so 1 Hz polling stops immediately!
@@ -447,7 +498,11 @@ export class ScreenVisionController {
     }
   }
 
-  async captureScreen(windowInfo: ForegroundWindowInfo, privacyMode: boolean): Promise<{
+  async captureScreen(
+    windowInfo: ForegroundWindowInfo,
+    privacyMode: boolean,
+    visibleWindows?: readonly ForegroundWindowInfo[],
+  ): Promise<{
     ok: boolean;
     bytes?: Buffer;
     width?: number;
@@ -455,7 +510,7 @@ export class ScreenVisionController {
     error?: string;
   }> {
     if (!this.worldEnabled) {
-      return { ok: false, error: '屏幕视觉插件已停用' };
+      return { ok: false, error: WORLD_DISABLED_REASON };
     }
     if (!this.config.screenVisionEnabled) {
       return { ok: false, error: '屏幕视觉感知开关未开启' };
@@ -463,9 +518,9 @@ export class ScreenVisionController {
     if (privacyMode) {
       return { ok: false, error: '隐私模式已开启，已拒绝截屏' };
     }
-    const sensitive = isSensitiveWindow(windowInfo, this.config.sensitivePatterns);
+    const sensitive = findSensitiveWindow(windowInfo, this.config.sensitivePatterns, visibleWindows);
     if (sensitive) {
-      return { ok: false, error: `当前前台为敏感窗口（命中「${sensitive}」），已自动跳过截屏保护隐私` };
+      return { ok: false, error: `当前检测到敏感窗口（命中「${sensitive}」），已自动跳过截屏保护隐私` };
     }
     const res = await this.transport.captureScreenshot({
       maxWidth: this.config.maxWidth,
@@ -488,6 +543,7 @@ export class ScreenVisionController {
     privacyMode: boolean;
     modelAcceptsVideo: boolean;
     maxFrames?: number;
+    visibleWindows?: readonly ForegroundWindowInfo[];
   }): Promise<{
     ok: boolean;
     mode?: 'video' | 'keyframes';
@@ -498,7 +554,7 @@ export class ScreenVisionController {
     error?: string;
   }> {
     if (!this.worldEnabled) {
-      return { ok: false, error: '屏幕视觉插件已停用' };
+      return { ok: false, error: WORLD_DISABLED_REASON };
     }
     if (!this.config.rollingVideoEnabled) {
       return { ok: false, error: '后台环形录屏开关未开启' };
@@ -506,9 +562,9 @@ export class ScreenVisionController {
     if (opts.privacyMode) {
       return { ok: false, error: '隐私模式已开启，已拒绝读取录屏回放' };
     }
-    const sensitive = isSensitiveWindow(opts.windowInfo, this.config.sensitivePatterns);
+    const sensitive = findSensitiveWindow(opts.windowInfo, this.config.sensitivePatterns, opts.visibleWindows);
     if (sensitive) {
-      return { ok: false, error: `当前前台为敏感窗口（命中「${sensitive}」），已自动保护隐私跳过回放` };
+      return { ok: false, error: `当前检测到敏感窗口（命中「${sensitive}」），已自动保护隐私跳过回放` };
     }
     const res = await this.transport.captureClip({
       wantVideo: opts.modelAcceptsVideo,
@@ -533,10 +589,16 @@ export class ScreenVisionController {
     if (frames.length === 0) {
       return { ok: false, error: '环形录屏尚未采集到可用画面帧，请稍后再试' };
     }
+    const offsets = frames.map((f) => f.offsetSec);
+    const minOff = Math.min(...offsets);
+    const maxOff = Math.max(...offsets);
+    const actualSpanSec = frames.length > 1
+      ? Math.max(1, Math.round(maxOff - minOff))
+      : Math.max(1, Math.round(maxOff));
     return {
       ok: true,
       mode: 'keyframes',
-      durationSec: this.config.videoDurationSec,
+      durationSec: res.durationSec ?? actualSpanSec,
       frames,
     };
   }

@@ -34,6 +34,8 @@
     "companion-runtime": "workspace:*",
     "cortico-provider-coo": "workspace:*",
     "cortico-world-desktop-pet": "workspace:*",
+    "cortico-world-pomodoro": "workspace:*",
+    "cortico-world-web-search": "workspace:*",
     "express": "^4.22.3",
     "koffi": "3.3.1",
     "pnpm": "11.28.6",

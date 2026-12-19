@@ -33,6 +33,18 @@ export interface ProactiveConfig {
   privacyMode: boolean;
   /** Base idle minutes before considering proactive outreach. */
   intervalMinutes: number;
+  /** Add per-cycle cooldown jitter within `[naturalRhythmMinMultiplier, naturalRhythmMaxMultiplier]`. */
+  naturalRhythm: boolean;
+  /** Minimum multiplier applied to cycle cooldown when `naturalRhythm` is enabled (0.30–2.50). */
+  naturalRhythmMinMultiplier: number;
+  /** Maximum multiplier applied to cycle cooldown when `naturalRhythm` is enabled (0.30–2.50). */
+  naturalRhythmMaxMultiplier: number;
+  /** Wait a random buffer after returning from `away` or `deep_work` before speaking up. */
+  recoveryBufferEnabled: boolean;
+  /** Minimum recovery buffer wait in seconds (0–600). */
+  recoveryBufferMinSeconds: number;
+  /** Maximum recovery buffer wait in seconds (0–600). */
+  recoveryBufferMaxSeconds: number;
   /** Quiet hours start (0-23, local time). */
   quietStartHour: number;
   /** Quiet hours end (0-23, local time). */
@@ -51,6 +63,8 @@ export interface ProactiveConfig {
   sceneAwareEnabled: boolean;
   /** Allow speaking during games/entertainment (including fullscreen games) with accelerated companion pacing. */
   gameCompanionEnabled: boolean;
+  /** Attach recent screen video/screenshot directly on game-companion outreach when `world:screen-vision` is active. */
+  attachVisual: boolean;
   /** Cooldown multiplier applied in `entertainment_game` mode (0.15–1.0). */
   gameCooldownMultiplier: number;
   /** Minimum cooldown floor (minutes) in game companion mode so outreach stays lively without spamming. */
@@ -70,6 +84,12 @@ export function defaultProactiveConfig(): ProactiveConfig {
     enabled: true,
     privacyMode: false,
     intervalMinutes: 45,
+    naturalRhythm: true,
+    naturalRhythmMinMultiplier: 0.75,
+    naturalRhythmMaxMultiplier: 1.3,
+    recoveryBufferEnabled: true,
+    recoveryBufferMinSeconds: 30,
+    recoveryBufferMaxSeconds: 150,
     quietStartHour: 23,
     quietEndHour: 8,
     startupGreeting: true,
@@ -79,6 +99,7 @@ export function defaultProactiveConfig(): ProactiveConfig {
     afkMinutes: 3,
     sceneAwareEnabled: true,
     gameCompanionEnabled: true,
+    attachVisual: true,
     gameCooldownMultiplier: 0.4,
     gameMinIntervalMinutes: 8,
     workQuietEnabled: true,
@@ -100,11 +121,42 @@ export type ProactiveReasonCode =
   | 'cooldown_active'
   | 'in_flight'
   | 'no_candidate'
-  | 'draft_empty'
   | 'blocked_directive'
   | 'blocked_anti_repeat'
   | 'preempted_by_user'
   | 'delivery_failed';
+
+export type ProactiveCountdownKind =
+  | 'disabled'
+  | 'in_flight'
+  | 'away'
+  | 'quiet_hours'
+  | 'delivery_unavailable'
+  | 'deep_work_quiet'
+  | 'fullscreen_active'
+  | 'user_busy'
+  | 'recovery_buffer'
+  | 'backoff'
+  | 'cooldown'
+  | 'startup_warmup'
+  | 'ready';
+
+export interface ProactiveCountdownSnapshot {
+  /** Authoritative active gate or timer state matching `maybeTrigger` precedence. */
+  kind: ProactiveCountdownKind;
+  /** Remaining ms for the active wait (`cooldown`, `recovery_buffer`, `backoff`, `startup_warmup`), or 0 when ready/blocked. */
+  remainingMs: number;
+  /** Remaining ms on the main cycle cooldown (`Math.max(0, cooldownMs - sinceLast)`), always reported even while away/quiet. */
+  cooldownRemainingMs: number;
+  /** Effective cycle cooldown length in minutes for the current scene & streak. */
+  effectiveCooldownMinutes: number;
+  /** Remaining ms on an active recovery buffer hold, or 0. */
+  recoveryRemainingMs: number;
+  /** Remaining ms on rejection/abort backoff (`nextAttemptAt`), or 0. */
+  backoffRemainingMs: number;
+  /** Server clock ms when this snapshot was computed. */
+  computedAtMs: number;
+}
 
 export interface ProactiveOutcome {
   ok: boolean;
@@ -126,18 +178,35 @@ export interface ProactiveCandidate {
 
 export type DeliverResult = boolean | 'queued';
 
+export interface ProactiveDeliveryPayload {
+  kind: ProactiveCandidate['kind'];
+  topicKey: string;
+  /** Objective situation + memory cue handed directly to the main model so it composes its own speech. */
+  contextHint: string;
+  scene: SceneAssessment;
+  angle?: string;
+}
+
 export interface ProactiveEngineDeps {
   dir: string;
-  memory: MemoryEngine;
-  expression: ExpressionGuard;
+  /** Optional static memory engine (or use `getMemory` for dynamic World toggling). */
+  memory?: MemoryEngine | null;
+  /** Optional dynamic getter for `MemoryEngine` (returns null when memory World is disabled). */
+  getMemory?: () => MemoryEngine | null;
+  /** Optional static expression guard (or use `getExpression` for dynamic World toggling). */
+  expression?: ExpressionGuard | null;
+  /** Optional dynamic getter for `ExpressionGuard` (returns null when expression World is disabled). */
+  getExpression?: () => ExpressionGuard | null;
+  /** Optional global privacy mode reader; when supplied, overrides local `config.privacyMode`. */
+  isPrivacyMode?: () => boolean;
   client: AuxiliaryModelClient;
   /**
-   * Delivers an approved proactive prompt/message to the user.
+   * Delivers an approved proactive context cue to the host/main model.
    * Return `true` if immediately displayed, `'queued'` if enqueued for `pet_say` (call `confirmPendingDelivery`
    * on actual speech or `abortPendingDelivery` on silence/failure), or `false` if rejected.
    */
-  deliver: (payload: { text: string; kind: ProactiveCandidate['kind']; topicKey: string }) => Promise<DeliverResult> | DeliverResult;
-  /** Optional pre-check before calling the draft LLM (e.g. pet hidden, disconnected, or Core paused) to avoid burning tokens when undeliverable. */
+  deliver: (payload: ProactiveDeliveryPayload) => Promise<DeliverResult> | DeliverResult;
+  /** Optional pre-check before triggering (e.g. pet hidden, disconnected, or Core paused). */
   canDeliver?: () => boolean;
   /** Optional desktop activity snapshot reader — called ONLY when `privacyMode === false`. */
   readActivitySummary?: () => string | null;
@@ -155,18 +224,26 @@ export interface ProactiveEngineDeps {
   isUserBusy?: () => boolean;
   /** Optional external plugin FocusSignal bus (defaults to a fresh internal bus). */
   focusBus?: FocusSignalBus;
+  /** When false, defers FocusSignalBus subscription until `attachFocusBus()` is called on World start. */
+  autoAttachFocusBus?: boolean;
   now?: () => number;
+  /** Optional PRNG returning [0, 1) for deterministic tests (defaults to `Math.random`). */
+  random?: () => number;
 }
 
 const GREETING_ANGLES = ['warm_hello', 'day_curiosity', 'gentle_checkin', 'light_mood'] as const;
 
 function clampInt(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' && typeof val !== 'string') return fallback;
+  if (typeof val === 'string' && val.trim() === '') return fallback;
   const n = typeof val === 'number' ? val : Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
 function clampFloat(val: unknown, min: number, max: number, fallback: number): number {
+  if (typeof val !== 'number' && typeof val !== 'string') return fallback;
+  if (typeof val === 'string' && val.trim() === '') return fallback;
   const n = typeof val === 'number' ? val : Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.round(n * 100) / 100));
@@ -182,11 +259,16 @@ export function isWithinQuietHours(hour: number, startHour: number, endHour: num
 export class ProactiveEngine {
   private readonly cfgFile: string;
   private readonly writer = new FileWriteQueue();
+  private configLoadBlocked = false;
   private config: ProactiveConfig;
   readonly ledger: AntiRepeatLedger;
   readonly focusBus: FocusSignalBus;
   private readonly now: () => number;
-  private readonly unsubFocusBus: () => void;
+  private readonly random: () => number;
+  private cycleJitterFactor = 1;
+  private suppressedByScene = false;
+  private recoveryHoldUntil = 0;
+  private unsubFocusBus: (() => void) | null = null;
   private readonly aiSceneCache = new Map<string, { scene: Exclude<ActivityScene, 'away'>; expiresAtMs: number }>();
   private readonly aiSceneNegativeCache = new Map<string, number>();
   private aiClassifyInFlight = false;
@@ -204,20 +286,20 @@ export class ProactiveEngine {
   private nextAttemptAt = 0;
   /** Per-topic cooldown after Hard Gate 1/2 rejection so a directive-blocked pin doesn't starve or burn tokens. */
   private readonly rejectedUntilByTopic = new Map<string, number>();
-  private pendingDelivery: { candidate: ProactiveCandidate; draft: string; queuedAt: number } | null = null;
+  private pendingDelivery: { candidate: ProactiveCandidate; contextHint: string; queuedAt: number; confirmed?: boolean } | null = null;
 
   constructor(private readonly deps: ProactiveEngineDeps) {
     mkdirSync(deps.dir, { recursive: true });
     this.now = deps.now ?? Date.now;
+    this.random = deps.random ?? Math.random;
     this.cfgFile = join(deps.dir, 'proactive_config.json');
     this.config = this.loadConfig();
+    this.cycleJitterFactor = this.rollJitterFactor();
     this.ledger = new AntiRepeatLedger(deps.dir);
     this.focusBus = deps.focusBus ?? new FocusSignalBus();
-    this.unsubFocusBus = this.focusBus.onEvent((event) => {
-      if (event.kind === 'break_started') {
-        this.nextAttemptAt = 0;
-      }
-    });
+    if (deps.autoAttachFocusBus !== false) {
+      this.attachFocusBus();
+    }
     const startMs = this.now();
     this.launchedAt = startMs;
     this.lastUserActivityAt = startMs;
@@ -225,19 +307,52 @@ export class ProactiveEngine {
   }
 
   private sanitizeConfig(base: ProactiveConfig, patch?: Partial<ProactiveConfig>): ProactiveConfig {
-    if (!patch) return { ...base, sceneRules: base.sceneRules.map((r) => ({ ...r })) };
+    if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+      return { ...base, sceneRules: base.sceneRules.map((r) => ({ ...r })) };
+    }
+    const parsedRhythmMin = clampFloat(patch.naturalRhythmMinMultiplier, 0.3, 2.5, Number.NaN);
+    const parsedRhythmMax = clampFloat(patch.naturalRhythmMaxMultiplier, 0.3, 2.5, Number.NaN);
+    const hasRhythmMin = Number.isFinite(parsedRhythmMin);
+    const hasRhythmMax = Number.isFinite(parsedRhythmMax);
+    let rhythmMin = hasRhythmMin ? parsedRhythmMin : base.naturalRhythmMinMultiplier;
+    let rhythmMax = hasRhythmMax ? parsedRhythmMax : base.naturalRhythmMaxMultiplier;
+    if (rhythmMin > rhythmMax) {
+      if (hasRhythmMin && !hasRhythmMax) rhythmMax = rhythmMin;
+      else if (hasRhythmMax && !hasRhythmMin) rhythmMin = rhythmMax;
+      else [rhythmMin, rhythmMax] = [rhythmMax, rhythmMin];
+    }
+
+    const parsedRecMin = clampInt(patch.recoveryBufferMinSeconds, 0, 600, Number.NaN);
+    const parsedRecMax = clampInt(patch.recoveryBufferMaxSeconds, 0, 600, Number.NaN);
+    const hasRecMin = Number.isFinite(parsedRecMin);
+    const hasRecMax = Number.isFinite(parsedRecMax);
+    let recMin = hasRecMin ? parsedRecMin : base.recoveryBufferMinSeconds;
+    let recMax = hasRecMax ? parsedRecMax : base.recoveryBufferMaxSeconds;
+    if (recMin > recMax) {
+      if (hasRecMin && !hasRecMax) recMax = recMin;
+      else if (hasRecMax && !hasRecMin) recMin = recMax;
+      else [recMin, recMax] = [recMax, recMin];
+    }
+
     return {
       ...base,
       ...(typeof patch.enabled === 'boolean' ? { enabled: patch.enabled } : {}),
       ...(typeof patch.privacyMode === 'boolean' ? { privacyMode: patch.privacyMode } : {}),
+      ...(typeof patch.naturalRhythm === 'boolean' ? { naturalRhythm: patch.naturalRhythm } : {}),
+      ...(typeof patch.recoveryBufferEnabled === 'boolean' ? { recoveryBufferEnabled: patch.recoveryBufferEnabled } : {}),
       ...(typeof patch.startupGreeting === 'boolean' ? { startupGreeting: patch.startupGreeting } : {}),
       ...(typeof patch.breakReminder === 'boolean' ? { breakReminder: patch.breakReminder } : {}),
       ...(typeof patch.afkDeferEnabled === 'boolean' ? { afkDeferEnabled: patch.afkDeferEnabled } : {}),
       ...(typeof patch.sceneAwareEnabled === 'boolean' ? { sceneAwareEnabled: patch.sceneAwareEnabled } : {}),
       ...(typeof patch.gameCompanionEnabled === 'boolean' ? { gameCompanionEnabled: patch.gameCompanionEnabled } : {}),
+      ...(typeof patch.attachVisual === 'boolean' ? { attachVisual: patch.attachVisual } : {}),
       ...(typeof patch.workQuietEnabled === 'boolean' ? { workQuietEnabled: patch.workQuietEnabled } : {}),
       ...(typeof patch.aiSceneClassifierEnabled === 'boolean' ? { aiSceneClassifierEnabled: patch.aiSceneClassifierEnabled } : {}),
       intervalMinutes: clampInt(patch.intervalMinutes, 5, 480, base.intervalMinutes),
+      naturalRhythmMinMultiplier: rhythmMin,
+      naturalRhythmMaxMultiplier: rhythmMax,
+      recoveryBufferMinSeconds: recMin,
+      recoveryBufferMaxSeconds: recMax,
       breakMinutes: clampInt(patch.breakMinutes, 20, 360, base.breakMinutes),
       quietStartHour: clampInt(patch.quietStartHour, 0, 23, base.quietStartHour),
       quietEndHour: clampInt(patch.quietEndHour, 0, 23, base.quietEndHour),
@@ -253,7 +368,11 @@ export class ProactiveEngine {
     const def = defaultProactiveConfig();
     try {
       const res = readFileSafe(this.cfgFile);
-      if (res.readError) throw res.readError;
+      if (res.readError) {
+        this.configLoadBlocked = true;
+        console.error('[companion-proactive] startup read error for proactive_config.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
+        return def;
+      }
       if (!res.exists || res.content === null) return def;
       const parsed = JSON.parse(res.content) as Partial<ProactiveConfig>;
       return this.sanitizeConfig(def, parsed);
@@ -270,12 +389,45 @@ export class ProactiveEngine {
     };
   }
 
+  private rollJitterFactor(cfg: ProactiveConfig = this.config): number {
+    const raw = this.random();
+    const u = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0.5;
+    const lo = Math.min(cfg.naturalRhythmMinMultiplier, cfg.naturalRhythmMaxMultiplier);
+    const hi = Math.max(cfg.naturalRhythmMinMultiplier, cfg.naturalRhythmMaxMultiplier);
+    return Math.round((lo + u * (hi - lo)) * 1000) / 1000;
+  }
+
+  private rollRecoveryBufferMs(cfg: ProactiveConfig = this.config): number {
+    const raw = this.random();
+    const u = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0.5;
+    const lo = Math.min(cfg.recoveryBufferMinSeconds, cfg.recoveryBufferMaxSeconds);
+    const hi = Math.max(cfg.recoveryBufferMinSeconds, cfg.recoveryBufferMaxSeconds);
+    return Math.round((lo + u * (hi - lo)) * 1000);
+  }
+
   updateConfig(patch: Partial<ProactiveConfig>): ProactiveConfig {
+    const prev = this.config;
     const next = this.sanitizeConfig(this.config, patch);
-    void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`).catch((err) => {
-      console.warn('[companion-proactive] failed to write proactive_config.json:', err instanceof Error ? err.message : String(err));
-    });
+    if (this.configLoadBlocked) {
+      console.error('[companion-proactive] refused to overwrite proactive_config.json because startup read failed');
+    } else {
+      void this.writer.writeAtomic(this.cfgFile, `${JSON.stringify(next, null, 2)}\n`);
+    }
     this.config = next;
+    if (
+      (!prev.naturalRhythm && next.naturalRhythm)
+      || (next.naturalRhythm && (
+        next.naturalRhythmMinMultiplier !== prev.naturalRhythmMinMultiplier
+        || next.naturalRhythmMaxMultiplier !== prev.naturalRhythmMaxMultiplier
+      ))
+    ) {
+      this.cycleJitterFactor = this.rollJitterFactor(next);
+    }
+    if (!next.recoveryBufferEnabled) {
+      this.recoveryHoldUntil = 0;
+    } else if (this.recoveryHoldUntil > 0 && next.recoveryBufferMaxSeconds !== prev.recoveryBufferMaxSeconds) {
+      this.recoveryHoldUntil = Math.min(this.recoveryHoldUntil, this.now() + next.recoveryBufferMaxSeconds * 1000);
+    }
     return this.getConfig();
   }
 
@@ -289,15 +441,46 @@ export class ProactiveEngine {
     await Promise.all([this.writer.flushStrict(), this.ledger.flushStrict()]);
   }
 
-  /** Detaches FocusSignalBus listeners cleanly when the hosting World stops or restarts. */
-  dispose(): void {
-    this.unsubFocusBus();
+  /** Subscribes to FocusSignalBus events idempotently (called on World start). */
+  attachFocusBus(): void {
+    if (this.unsubFocusBus) return;
+    this.unsubFocusBus = this.focusBus.onEvent((event) => {
+      if (event.kind === 'break_started') {
+        this.nextAttemptAt = 0;
+        this.recoveryHoldUntil = 0;
+        this.suppressedByScene = false;
+      }
+    });
   }
 
-  /** Validates final speech text before display on a proactive turn (prevents main-LLM rewrite bypass). */
+  /** Detaches FocusSignalBus listeners cleanly when the hosting World stops or restarts. */
+  dispose(): void {
+    this.unsubFocusBus?.();
+    this.unsubFocusBus = null;
+  }
+
+  private currentMemory(): MemoryEngine | null {
+    return this.deps.getMemory ? this.deps.getMemory() : (this.deps.memory ?? null);
+  }
+
+  private currentExpression(): ExpressionGuard | null {
+    return this.deps.getExpression ? this.deps.getExpression() : (this.deps.expression ?? null);
+  }
+
+  private isPrivacyActive(): boolean {
+    return this.deps.isPrivacyMode ? this.deps.isPrivacyMode() : this.config.privacyMode;
+  }
+
+  /** Validates final speech text before display on a proactive turn (enforces user directives + 3-layer anti-repeat). */
   validateOutboundSpeech(text: string): { ok: true } | { ok: false; reason: 'blocked_directive' | 'blocked_anti_repeat' } {
     const nowMs = this.now();
-    if (this.deps.expression.checkProactiveDirectives(text, nowMs).blocked) {
+    const expr = this.currentExpression();
+    if (expr && expr.checkProactiveDirectives(text, nowMs).blocked) {
+      const topicKey = this.pendingDelivery?.candidate.topicKey;
+      if (topicKey) {
+        this.pruneRejectedTopics(nowMs);
+        this.rejectedUntilByTopic.set(topicKey, nowMs + 2 * 3600_000);
+      }
       return { ok: false, reason: 'blocked_directive' };
     }
     const topicKey = this.pendingDelivery?.candidate.topicKey ?? '';
@@ -310,12 +493,15 @@ export class ProactiveEngine {
   /** Commits cooldown, streak, and anti-repeat ledger ONLY once `pet_say` has actually succeeded. */
   confirmPendingDelivery(actualText?: string): boolean {
     const pending = this.pendingDelivery;
-    if (!pending) return false;
+    if (!pending || pending.confirmed) return false;
+    pending.confirmed = true;
     this.pendingDelivery = null;
     const nowMs = this.now();
-    const spoken = (actualText?.trim() || pending.draft).trim();
+    const spoken = (actualText?.trim() || pending.contextHint).trim();
     this.lastProactiveAt = nowMs;
+    this.nextAttemptAt = 0;
     this.unansweredStreak += 1;
+    this.cycleJitterFactor = this.rollJitterFactor();
     if (pending.candidate.kind === 'startup_greeting') this.greetingSentThisSession = true;
     this.ledger.recordDelivered({
       text: spoken,
@@ -344,6 +530,11 @@ export class ProactiveEngine {
     return this.pendingDelivery !== null;
   }
 
+  /** Returns the pending candidate kind while a queued proactive delivery is active, or null. */
+  getPendingKind(): ProactiveCandidate['kind'] | null {
+    return this.hasPendingDelivery() ? (this.pendingDelivery?.candidate.kind ?? null) : null;
+  }
+
   /** Called whenever the user talks, types, or actively interacts: resets backoff, clears pending proactive queue, & preempts in-flight drafts. */
   noteUserEngagement(): void {
     const cur = this.now();
@@ -355,17 +546,31 @@ export class ProactiveEngine {
     this.lastUserActivityAt = cur;
     this.unansweredStreak = 0;
     this.nextAttemptAt = 0;
+    this.cycleJitterFactor = this.rollJitterFactor();
+    this.suppressedByScene = false;
+    this.recoveryHoldUntil = 0;
     // Once the user initiates conversation on their own, never send a delayed "just opened the app" startup greeting later
     this.greetingSentThisSession = true;
     this.pendingDelivery = null;
   }
 
   private readWindowInfo(): ForegroundWindowInfo {
+    const privacy = this.isPrivacyActive();
     if (this.deps.readForegroundWindow) {
-      return this.deps.readForegroundWindow(!this.config.privacyMode);
+      const info = this.deps.readForegroundWindow(!privacy);
+      if (privacy) {
+        return {
+          title: null,
+          processName: null,
+          processPath: null,
+          fullscreen: info.fullscreen,
+          fullscreenKind: info.fullscreenKind,
+        };
+      }
+      return info;
     }
     const fullscreen = this.deps.isFullscreenActive?.() ?? false;
-    const title = this.config.privacyMode ? null : (this.deps.readActivitySummary?.() ?? null);
+    const title = privacy ? null : (this.deps.readActivitySummary?.() ?? null);
     return {
       title,
       processName: null,
@@ -398,7 +603,7 @@ export class ProactiveEngine {
       input: this.readInputSnapshot(),
       afkDeferEnabled: this.config.afkDeferEnabled,
       afkMinutes: this.config.afkMinutes,
-      privacyMode: this.config.privacyMode,
+      privacyMode: this.isPrivacyActive(),
       rules: this.config.sceneRules,
       focusLock: this.focusBus.getActiveLock(nowMs),
       aiCache: this.aiSceneCache,
@@ -409,11 +614,10 @@ export class ProactiveEngine {
   private computeEffectiveCooldownMinutes(scene?: SceneAssessment): number {
     const mult = Math.min(4, 2 ** this.unansweredStreak);
     let mins = this.config.intervalMinutes * mult;
-    if (
-      this.config.sceneAwareEnabled
+    const isGame = this.config.sceneAwareEnabled
       && this.config.gameCompanionEnabled
-      && scene?.scene === 'entertainment_game'
-    ) {
+      && scene?.scene === 'entertainment_game';
+    if (isGame) {
       mins = Math.round(mins * this.config.gameCooldownMultiplier);
       if (scene.intensity === 'intense') {
         mins = Math.round(mins * 0.75);
@@ -421,21 +625,156 @@ export class ProactiveEngine {
       const gameFloor = Math.min(this.config.intervalMinutes, this.config.gameMinIntervalMinutes);
       mins = Math.max(gameFloor, mins);
     }
+    if (this.config.naturalRhythm) {
+      const floor = isGame
+        ? Math.min(this.config.intervalMinutes, this.config.gameMinIntervalMinutes)
+        : Math.min(5, this.config.intervalMinutes);
+      mins = Math.max(floor, Math.round(mins * this.cycleJitterFactor));
+    }
     return mins;
+  }
+
+  /** Read-only snapshot of the exact remaining countdown and active admission gate (zero side effects). */
+  private computeCountdown(
+    nowMs: number,
+    scene: SceneAssessment,
+    windowInfo: ForegroundWindowInfo,
+  ): ProactiveCountdownSnapshot {
+    const effectiveCooldownMinutes = this.computeEffectiveCooldownMinutes(scene);
+    const cooldownMs = effectiveCooldownMinutes * 60_000;
+    const sinceLast = Math.max(0, nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt));
+    const cooldownRemainingMs = Math.max(0, cooldownMs - sinceLast);
+    const recoveryRemainingMs = this.config.recoveryBufferEnabled
+      ? Math.max(0, this.recoveryHoldUntil - nowMs)
+      : 0;
+    const hasActivePending = this.pendingDelivery !== null && nowMs - this.pendingDelivery.queuedAt <= 5 * 60_000;
+    const hasExpiredPending = this.pendingDelivery !== null && !hasActivePending;
+    const effectiveNextAttemptAt = hasExpiredPending
+      ? Math.max(this.nextAttemptAt, nowMs + 10 * 60_000)
+      : this.nextAttemptAt;
+    const backoffRemainingMs = Math.max(0, effectiveNextAttemptAt - nowMs);
+    const base = {
+      cooldownRemainingMs,
+      effectiveCooldownMinutes,
+      recoveryRemainingMs,
+      backoffRemainingMs,
+      computedAtMs: nowMs,
+    };
+
+    if (this.inFlight || hasActivePending) {
+      return { ...base, kind: 'in_flight', remainingMs: 0 };
+    }
+    if (!this.config.enabled) {
+      return { ...base, kind: 'disabled', remainingMs: 0 };
+    }
+    if (this.config.afkDeferEnabled && scene.scene === 'away') {
+      return { ...base, kind: 'away', remainingMs: 0 };
+    }
+    if (isWithinQuietHours(new Date(nowMs).getHours(), this.config.quietStartHour, this.config.quietEndHour)) {
+      return { ...base, kind: 'quiet_hours', remainingMs: 0 };
+    }
+    if (this.deps.canDeliver && !this.deps.canDeliver()) {
+      return { ...base, kind: 'delivery_unavailable', remainingMs: 0 };
+    }
+
+    if (this.config.sceneAwareEnabled) {
+      if (scene.scene === 'deep_work' && this.config.workQuietEnabled) {
+        return { ...base, kind: 'deep_work_quiet', remainingMs: 0 };
+      }
+      if (scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) {
+        if (this.deps.isVoiceActive?.()) {
+          return { ...base, kind: 'user_busy', remainingMs: 0 };
+        }
+      } else {
+        if (windowInfo.fullscreen) {
+          return { ...base, kind: 'fullscreen_active', remainingMs: 0 };
+        }
+        if (this.deps.isVoiceActive?.() || this.deps.isUserBusy?.()) {
+          return { ...base, kind: 'user_busy', remainingMs: 0 };
+        }
+      }
+    } else {
+      if (windowInfo.fullscreen) {
+        return { ...base, kind: 'fullscreen_active', remainingMs: 0 };
+      }
+      if (this.deps.isVoiceActive?.() || this.deps.isUserBusy?.()) {
+        return { ...base, kind: 'user_busy', remainingMs: 0 };
+      }
+    }
+
+    if (recoveryRemainingMs > 0) {
+      return { ...base, kind: 'recovery_buffer', remainingMs: recoveryRemainingMs };
+    }
+    if (this.suppressedByScene && this.config.recoveryBufferEnabled && this.config.recoveryBufferMaxSeconds > 0) {
+      return { ...base, kind: 'recovery_buffer', remainingMs: 0 };
+    }
+
+    let startupGreetingEligible = false;
+    if (
+      this.config.startupGreeting
+      && !this.greetingSentThisSession
+      && this.engagementSeq === 0
+      && this.lastProactiveAt === 0
+    ) {
+      const localDay = new Intl.DateTimeFormat('en-CA').format(new Date(nowMs));
+      const greetKey = `greeting:${localDay}`;
+      const rejected = (this.rejectedUntilByTopic.get(greetKey) ?? 0) > nowMs;
+      if (!rejected && !this.ledger.isTopicOnCooldown(greetKey, undefined, nowMs)) {
+        startupGreetingEligible = true;
+      }
+    }
+    if (startupGreetingEligible) {
+      const warmupMs = Math.max(0, 15_000 - Math.max(0, nowMs - this.launchedAt));
+      const waitMs = Math.max(warmupMs, backoffRemainingMs);
+      if (waitMs > 0) {
+        return {
+          ...base,
+          kind: backoffRemainingMs > warmupMs ? 'backoff' : 'startup_warmup',
+          remainingMs: waitMs,
+        };
+      }
+      return { ...base, kind: 'ready', remainingMs: 0 };
+    }
+
+    const waitMs = Math.max(cooldownRemainingMs, backoffRemainingMs);
+    if (waitMs > 0) {
+      return {
+        ...base,
+        kind: backoffRemainingMs > cooldownRemainingMs ? 'backoff' : 'cooldown',
+        remainingMs: waitMs,
+      };
+    }
+    return { ...base, kind: 'ready', remainingMs: 0 };
   }
 
   getStatus(): {
     config: ProactiveConfig;
     unansweredStreak: number;
     effectiveCooldownMinutes: number;
+    countdown: ProactiveCountdownSnapshot;
     currentScene: SceneAssessment;
     recentOutreach: ReturnType<AntiRepeatLedger['getRecent']>;
   } {
-    const currentScene = this.assessCurrentScene();
+    const nowMs = this.now();
+    const windowInfo = this.readWindowInfo();
+    const input = this.readInputSnapshot();
+    const currentScene = classifyScene({
+      windowInfo,
+      input,
+      afkDeferEnabled: this.config.afkDeferEnabled,
+      afkMinutes: this.config.afkMinutes,
+      privacyMode: this.isPrivacyActive(),
+      rules: this.config.sceneRules,
+      focusLock: this.focusBus.getActiveLock(nowMs),
+      aiCache: this.aiSceneCache,
+      nowMs,
+    });
+    const countdown = this.computeCountdown(nowMs, currentScene, windowInfo);
     return {
       config: this.getConfig(),
       unansweredStreak: this.unansweredStreak,
-      effectiveCooldownMinutes: this.computeEffectiveCooldownMinutes(currentScene),
+      effectiveCooldownMinutes: countdown.effectiveCooldownMinutes,
+      countdown,
       currentScene,
       recentOutreach: this.ledger.getRecent(10),
     };
@@ -461,6 +800,17 @@ export class ProactiveEngine {
     }
   }
 
+  private pruneRejectedTopics(nowMs: number): void {
+    for (const [k, until] of this.rejectedUntilByTopic) {
+      if (until <= nowMs) this.rejectedUntilByTopic.delete(k);
+    }
+    while (this.rejectedUntilByTopic.size > 200) {
+      const oldest = this.rejectedUntilByTopic.keys().next().value;
+      if (oldest === undefined) break;
+      this.rejectedUntilByTopic.delete(oldest);
+    }
+  }
+
   private isTopicRejected(topicKey: string, nowMs: number, force: boolean): boolean {
     if (force) return false;
     const until = this.rejectedUntilByTopic.get(topicKey) ?? 0;
@@ -473,11 +823,13 @@ export class ProactiveEngine {
 
   /** Picks the highest-value proactive candidate right now, strictly honoring privacyMode, scene & topic cooldowns. */
   selectCandidate(nowMs: number, force = false, scene?: SceneAssessment): ProactiveCandidate | null {
+    this.pruneRejectedTopics(nowMs);
+
     // 1. Startup greeting (once per day/session; check ledger FIRST so relaunch within 12h never starves other candidates)
     if (this.config.startupGreeting && !this.greetingSentThisSession) {
       const localDay = new Intl.DateTimeFormat('en-CA').format(new Date(nowMs));
       const greetKey = `greeting:${localDay}`;
-      if (!this.isTopicRejected(greetKey, nowMs, force) && this.ledger.check('greeting', greetKey, nowMs).allowed) {
+      if (!this.isTopicRejected(greetKey, nowMs, force) && !this.ledger.isTopicOnCooldown(greetKey, undefined, nowMs)) {
         const angle = this.ledger.pickNextGreetingAngle(GREETING_ANGLES);
         const hour = new Date(nowMs).getHours();
         const period = hour < 11 ? '上午' : hour < 14 ? '中午' : hour < 18 ? '下午' : '晚上';
@@ -488,13 +840,14 @@ export class ProactiveEngine {
           contextHint: `现在是${period}，刚打开应用不久。角度：${angle}。自然地打个简短招呼，不要说“好久不见”或客服腔。`,
         };
       }
-      if (!this.ledger.check('greeting', greetKey, nowMs).allowed) {
+      if (this.ledger.isTopicOnCooldown(greetKey, undefined, nowMs)) {
         this.greetingSentThisSession = true;
       }
     }
 
     // 2. Live Pinned Commitments / Upcoming Plans (honors explicit YYYY-MM-DD date in text if present, else expiresAt)
-    const livePinned = this.deps.memory.store.getLivePinned(nowMs);
+    const mem = this.currentMemory();
+    const livePinned = mem ? mem.store.getLivePinned(nowMs) : [];
     const soonPin = livePinned.find((p) => {
       const pinKey = `pin:${p.id}`;
       if (this.isTopicRejected(pinKey, nowMs, force)) return false;
@@ -505,7 +858,7 @@ export class ProactiveEngine {
         if (Number.isFinite(parsedDay)) targetMs = parsedDay;
       }
       const rem = targetMs - nowMs;
-      return rem >= -12 * 3600_000 && rem <= 48 * 3600_000 && this.ledger.check(p.text, pinKey, nowMs).allowed;
+      return rem >= -12 * 3600_000 && rem <= 48 * 3600_000 && !this.ledger.isTopicOnCooldown(pinKey, undefined, nowMs);
     });
     if (soonPin) {
       return {
@@ -519,7 +872,7 @@ export class ProactiveEngine {
     const continuousMin = (nowMs - this.sessionStartAt) / 60_000;
     const breakCooldownMs = 3 * 3600_000;
     if (this.config.breakReminder && continuousMin >= this.config.breakMinutes) {
-      if (!this.isTopicRejected('break:reminder', nowMs, force) && this.ledger.check('break', 'break:reminder', nowMs, breakCooldownMs).allowed) {
+      if (!this.isTopicRejected('break:reminder', nowMs, force) && !this.ledger.isTopicOnCooldown('break:reminder', breakCooldownMs, nowMs)) {
         return {
           kind: 'break_reminder',
           topicKey: 'break:reminder',
@@ -529,31 +882,45 @@ export class ProactiveEngine {
       }
     }
 
-    // 3.5 Game / Entertainment Companion Check-in (faster lively pacing when gaming/watching)
+    // 3.5 Game / Entertainment Companion Check-in (verifiable sensor signals only; zero speculative narration)
     if (
       this.config.sceneAwareEnabled
       && this.config.gameCompanionEnabled
       && scene?.scene === 'entertainment_game'
     ) {
       const gameCooldownMs = force ? 0 : this.config.gameMinIntervalMinutes * 60_000;
-      if (!this.isTopicRejected('companion:game', nowMs, force) && this.ledger.check('game', 'companion:game', nowMs, gameCooldownMs).allowed) {
-        const what = scene.title || scene.processName || '正在玩游戏或看娱乐内容';
+      if (!this.isTopicRejected('companion:game', nowMs, force) && !this.ledger.isTopicOnCooldown('companion:game', gameCooldownMs, nowMs)) {
+        const signals: string[] = [];
+        if (scene.title) signals.push(`前台窗口：${scene.title}`);
+        else if (scene.processName) signals.push(`前台进程：${scene.processName}`);
+        if (scene.fullscreen) signals.push('全屏状态');
+        if (scene.gamepadActive) signals.push('检测到手柄输入');
+        const intensityLabel = scene.intensity === 'intense'
+          ? '高频输入'
+          : scene.intensity === 'medium'
+            ? '持续输入'
+            : scene.intensity === 'low'
+              ? '低频输入'
+              : '暂无输入';
+        signals.push(`近期输入频率：${intensityLabel}`);
+        const durMin = Math.max(0, Math.round((nowMs - this.sessionStartAt) / 60_000));
+        if (durMin > 0) signals.push(`本次连续活动约 ${durMin} 分钟`);
         const paceNote = scene.intensity === 'intense'
-          ? '对方此刻操作非常密集，像在激战或关键时刻。说一句很短、轻快、不挡视线也不打断节奏的陪玩鼓励或自然吐槽。'
-          : '对方正在轻松娱乐或打游戏。用陪玩伴侣的口吻顺口搭一句简短有趣的话，不要说教、不要催休息。';
+          ? '说一句很短、轻快、不打断操作节奏的话。'
+          : '顺口搭一句简短轻松的话，不要说教、不要催休息。';
         return {
           kind: 'game_companion',
           topicKey: 'companion:game',
           topicCooldownMs: gameCooldownMs,
-          contextHint: `当前娱乐场景：${what}${scene.gamepadActive ? '（使用手柄中）' : ''}。${paceNote}`,
+          contextHint: `当前可观测状态：${signals.join('，')}。${paceNote}`,
         };
       }
     }
 
     // 4. Gentle Check-in (reads activity summary ONLY when privacyMode === false; stable key with 2h cooldown unless forced)
     const checkinCooldown = force ? 0 : 2 * 3600_000;
-    const activity = this.config.privacyMode ? null : (this.deps.readActivitySummary?.() ?? null);
-    if ((activity || force) && !this.isTopicRejected('checkin:gentle', nowMs, force) && this.ledger.check('checkin', 'checkin:gentle', nowMs, checkinCooldown).allowed) {
+    const activity = this.isPrivacyActive() ? null : (this.deps.readActivitySummary?.() ?? null);
+    if ((activity || force) && !this.isTopicRejected('checkin:gentle', nowMs, force) && !this.ledger.isTopicOnCooldown('checkin:gentle', checkinCooldown, nowMs)) {
       return {
         kind: 'gentle_checkin',
         topicKey: 'checkin:gentle',
@@ -565,8 +932,8 @@ export class ProactiveEngine {
     }
 
     // Fallback check-in using durable persona/reflections even in privacy mode (read-only so lastRenderedIds is untouched)
-    const rendered = this.deps.memory.renderPrefixReadOnly(nowMs);
-    if (rendered && !this.isTopicRejected('checkin:gentle', nowMs, force) && this.ledger.check('checkin', 'checkin:gentle', nowMs, checkinCooldown).allowed) {
+    const rendered = mem ? mem.renderPrefixReadOnly(nowMs) : '';
+    if (rendered && !this.isTopicRejected('checkin:gentle', nowMs, force) && !this.ledger.isTopicOnCooldown('checkin:gentle', checkinCooldown, nowMs)) {
       return {
         kind: 'gentle_checkin',
         topicKey: 'checkin:gentle',
@@ -583,18 +950,19 @@ export class ProactiveEngine {
    * while STILL enforcing User Directives, Anti-Repeat, and Preemption!
    */
   async maybeTrigger(opts: { force?: boolean; signal?: AbortSignal } = {}): Promise<ProactiveOutcome> {
-    const nowMs = this.now();
+    let nowMs = this.now();
     if (this.inFlight || this.hasPendingDelivery()) return { ok: false, reasonCode: 'in_flight' };
     if (!this.config.enabled && !opts.force) return { ok: false, reasonCode: 'disabled' };
 
-    const windowInfo = this.readWindowInfo();
-    const inputSnap = this.readInputSnapshot();
+    const expectedSeq = this.engagementSeq;
+    let windowInfo = this.readWindowInfo();
+    let inputSnap = this.readInputSnapshot();
     let scene = classifyScene({
       windowInfo,
       input: inputSnap,
       afkDeferEnabled: this.config.afkDeferEnabled,
       afkMinutes: this.config.afkMinutes,
-      privacyMode: this.config.privacyMode,
+      privacyMode: this.isPrivacyActive(),
       rules: this.config.sceneRules,
       focusLock: this.focusBus.getActiveLock(nowMs),
       aiCache: this.aiSceneCache,
@@ -610,6 +978,7 @@ export class ProactiveEngine {
 
       // 0a. Strict AFK infinite deferral (no keyboard, mouse, or gamepad activity >= afkMinutes)
       if (this.config.afkDeferEnabled && scene.scene === 'away') {
+        this.suppressedByScene = true;
         return { ok: false, reasonCode: 'user_away', scene: 'away' };
       }
 
@@ -625,10 +994,11 @@ export class ProactiveEngine {
       }
 
       // 0c. Optional AI classification for unknown apps ONLY when past earliest possible cooldown (guarded + negative-cached)
+      let ranAiClassify = false;
       if (
         this.config.sceneAwareEnabled
         && this.config.aiSceneClassifierEnabled
-        && !this.config.privacyMode
+        && !this.isPrivacyActive()
         && !this.aiClassifyInFlight
         && scene.source === 'fallback'
       ) {
@@ -641,9 +1011,11 @@ export class ProactiveEngine {
             this.computeEffectiveCooldownMinutes({ ...scene, scene: 'entertainment_game' }),
           ) * 60_000
           : this.computeEffectiveCooldownMinutes(scene) * 60_000;
-        const mayTriggerSoon = nowMs >= this.nextAttemptAt && (sinceLastAny >= earliestCooldownMs || (this.config.startupGreeting && !this.greetingSentThisSession && this.engagementSeq === 0 && this.lastProactiveAt === 0 && nowMs - this.launchedAt >= 15_000));
+        const recoveryClear = !this.config.recoveryBufferEnabled || nowMs >= this.recoveryHoldUntil;
+        const mayTriggerSoon = nowMs >= this.nextAttemptAt && recoveryClear && (sinceLastAny >= earliestCooldownMs || (this.config.startupGreeting && !this.greetingSentThisSession && this.engagementSeq === 0 && this.lastProactiveAt === 0 && nowMs - this.launchedAt >= 15_000));
         if (key && negUntil <= nowMs && mayTriggerSoon) {
           this.aiClassifyInFlight = true;
+          ranAiClassify = true;
           try {
             const aiScene = await classifyUnknownAppWithAi(this.deps.client, windowInfo, opts.signal);
             const curNow = this.now();
@@ -651,7 +1023,6 @@ export class ProactiveEngine {
               this.aiSceneNegativeCache.delete(key);
               this.pruneAiCache(curNow);
               this.aiSceneCache.set(key, { scene: aiScene, expiresAtMs: curNow + 6 * 3600_000 });
-              scene = { ...scene, scene: aiScene, source: 'ai_cache', reason: `AI 智能归类（${windowInfo.processName}）` };
             } else {
               this.pruneAiCache(curNow);
               this.aiSceneNegativeCache.set(key, curNow + 30 * 60_000);
@@ -667,9 +1038,44 @@ export class ProactiveEngine {
         }
       }
 
+      // Re-validate preemption, abort signal, clock, sensors, focus lock & admission gates after async AI classification
+      if (ranAiClassify) {
+        if (opts.signal?.aborted || this.engagementSeq !== expectedSeq) {
+          return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
+        }
+        nowMs = this.now();
+        windowInfo = this.readWindowInfo();
+        inputSnap = this.readInputSnapshot();
+        scene = classifyScene({
+          windowInfo,
+          input: inputSnap,
+          afkDeferEnabled: this.config.afkDeferEnabled,
+          afkMinutes: this.config.afkMinutes,
+          privacyMode: this.isPrivacyActive(),
+          rules: this.config.sceneRules,
+          focusLock: this.focusBus.getActiveLock(nowMs),
+          aiCache: this.aiSceneCache,
+          nowMs,
+        });
+        if (inputSnap.idleMs !== null && inputSnap.idleMs >= 15 * 60_000) {
+          this.sessionStartAt = nowMs;
+        }
+        if (this.config.afkDeferEnabled && scene.scene === 'away') {
+          this.suppressedByScene = true;
+          return { ok: false, reasonCode: 'user_away', scene: 'away' };
+        }
+        if (isWithinQuietHours(new Date(nowMs).getHours(), this.config.quietStartHour, this.config.quietEndHour)) {
+          return { ok: false, reasonCode: 'quiet_hours', scene: scene.scene };
+        }
+        if (this.deps.canDeliver && !this.deps.canDeliver()) {
+          return { ok: false, reasonCode: 'delivery_failed', scene: scene.scene };
+        }
+      }
+
       // 0d. Scene-aware admission vs legacy fullscreen/busy rules
       if (this.config.sceneAwareEnabled) {
         if (scene.scene === 'deep_work' && this.config.workQuietEnabled) {
+          this.suppressedByScene = true;
           return { ok: false, reasonCode: 'deep_work_quiet', scene: 'deep_work' };
         }
         if (scene.scene === 'entertainment_game' && this.config.gameCompanionEnabled) {
@@ -695,6 +1101,17 @@ export class ProactiveEngine {
         }
       }
 
+      if (this.suppressedByScene) {
+        this.suppressedByScene = false;
+        if (this.config.recoveryBufferEnabled) {
+          this.recoveryHoldUntil = Math.max(this.recoveryHoldUntil, nowMs + this.rollRecoveryBufferMs());
+        }
+      }
+
+      if (this.config.recoveryBufferEnabled && nowMs < this.recoveryHoldUntil) {
+        return { ok: false, reasonCode: 'cooldown_active', scene: scene.scene };
+      }
+
       // Startup greeting fires shortly after launch (>= 15s warm-up) ONLY if no outreach has succeeded yet,
       // no rejection backoff is active, and today's greeting has neither been sent nor rejected
       let startupGreetingReady = false;
@@ -709,7 +1126,7 @@ export class ProactiveEngine {
         const localDay = new Intl.DateTimeFormat('en-CA').format(new Date(nowMs));
         const greetKey = `greeting:${localDay}`;
         if (!this.isTopicRejected(greetKey, nowMs, false)) {
-          if (this.ledger.check('greeting', greetKey, nowMs).allowed) {
+          if (!this.ledger.isTopicOnCooldown(greetKey, undefined, nowMs)) {
             startupGreetingReady = true;
           } else {
             this.greetingSentThisSession = true;
@@ -741,114 +1158,100 @@ export class ProactiveEngine {
       return { ok: false, reasonCode: 'in_flight', scene: scene.scene };
     }
     this.inFlight = true;
-    const expectedSeq = this.engagementSeq;
     try {
-      // Generate a concise candidate draft with directives & avoid-list injected (read-only render!)
-      const memoryBlock = this.deps.memory.renderPrefixReadOnly(nowMs);
-      const exprBlock = this.deps.expression.renderPrefixBlock(nowMs);
-      const draftRes = await this.deps.client.chat({
-        tier: 'recognition',
-        messages: [
-          {
-            role: 'system',
-            content: [
-              '你是桌宠伴侣的主动搭话起草器。只写 1~2 句简短、自然、口语化的主动搭话正文，直接输出台词本身，不要解释、不要加引号、不要客服腔。',
-              memoryBlock,
-              exprBlock,
-            ].filter(Boolean).join('\n\n'),
-          },
-          { role: 'user', content: candidate.contextHint },
-        ],
-        maxCompletionTokens: 120,
-        timeoutMs: 12_000,
-        signal: opts.signal,
-      });
-
-      const draft = draftRes?.text.trim() ?? '';
-      if (!draft) {
-        if (!opts.force) this.nextAttemptAt = this.now() + 15 * 60_000;
-        return { ok: false, reasonCode: 'draft_empty' };
-      }
-
-      // HARD GATE 1: User Directives (BEFORE any anti-repeat or logging; silent drop + topic backoff to prevent 60s spin)
-      const dirCheck = this.deps.expression.checkProactiveDirectives(draft, this.now());
-      if (dirCheck.blocked) {
+      // HARD GATE 1 (pre-wake): Drop candidate topics whose own cue already hits a user directive before waking the main model
+      const expr = this.currentExpression();
+      const cueCheck = expr
+        ? expr.checkProactiveDirectives(candidate.contextHint, this.now())
+        : { blocked: false, hitCount: 0 };
+      if (cueCheck.blocked) {
         if (!opts.force) {
           const t = this.now();
+          this.pruneRejectedTopics(t);
           this.rejectedUntilByTopic.set(candidate.topicKey, t + 2 * 3600_000);
           this.nextAttemptAt = t + 10 * 60_000;
         }
-        return { ok: false, reasonCode: 'blocked_directive', directiveHitCount: dirCheck.hitCount };
+        return { ok: false, reasonCode: 'blocked_directive', directiveHitCount: cueCheck.hitCount, topicKey: candidate.topicKey, scene: scene.scene };
       }
 
-      // HARD GATE 2: 3-Layer Anti-Repeat (uses the EXACT same `topicCooldownMs` as `selectCandidate`!)
-      const topicCooldown = opts.force ? 0 : candidate.topicCooldownMs;
-      const repeatCheck = this.ledger.check(draft, candidate.topicKey, this.now(), topicCooldown);
-      if (!repeatCheck.allowed) {
+      // HARD GATE 2 (pre-wake): Enforce candidate topic cooldown consistently before waking the main model
+      const topicCooldown = opts.force ? 0 : (candidate.topicCooldownMs ?? 12 * 3600_000);
+      if (this.ledger.isTopicOnCooldown(candidate.topicKey, topicCooldown, this.now())) {
         if (!opts.force) {
           const t = this.now();
+          this.pruneRejectedTopics(t);
           this.rejectedUntilByTopic.set(candidate.topicKey, t + 60 * 60_000);
           this.nextAttemptAt = t + 15 * 60_000;
         }
-        return { ok: false, reasonCode: 'blocked_anti_repeat', topicKey: candidate.topicKey };
+        return { ok: false, reasonCode: 'blocked_anti_repeat', topicKey: candidate.topicKey, scene: scene.scene };
       }
 
       // HARD GATE 3: Atomic Round Preemption check
       if (this.engagementSeq !== expectedSeq) {
-        return { ok: false, reasonCode: 'preempted_by_user' };
+        return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
       }
 
-      // Pre-arm `pendingDelivery` BEFORE calling `deliver()` so any synchronous or immediate `render()` sees it reliably
-      const queuedEntry = { candidate, draft, queuedAt: this.now() };
+      // Pre-arm `pendingDelivery` BEFORE calling `deliver()` so any synchronous or immediate `render()` sees it reliably.
+      // The main model composes the actual utterance in its own voice; `validateOutboundSpeech()` enforces directives
+      // and 3-layer anti-repeat on the final speech right before display.
+      const queuedEntry: { candidate: ProactiveCandidate; contextHint: string; queuedAt: number; confirmed?: boolean } = {
+        candidate,
+        contextHint: candidate.contextHint,
+        queuedAt: this.now(),
+      };
       this.pendingDelivery = queuedEntry;
       let delivered: DeliverResult;
       try {
         delivered = await this.deps.deliver({
-          text: draft,
           kind: candidate.kind,
           topicKey: candidate.topicKey,
+          contextHint: candidate.contextHint,
+          scene,
+          ...(candidate.angle ? { angle: candidate.angle } : {}),
         });
       } catch (err) {
         if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
         console.warn('[companion-proactive] deliver() failed:', err instanceof Error ? err.message : String(err));
         if (!opts.force) this.nextAttemptAt = this.now() + 5 * 60_000;
-        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey };
+        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey, scene: scene.scene };
       }
 
       if (this.engagementSeq !== expectedSeq) {
         if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
-        return { ok: false, reasonCode: 'preempted_by_user' };
+        return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
       }
       if (!delivered) {
         if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
         if (!opts.force) this.nextAttemptAt = this.now() + 5 * 60_000;
-        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey };
+        return { ok: false, reasonCode: 'delivery_failed', topicKey: candidate.topicKey, scene: scene.scene };
       }
 
       if (delivered === 'queued') {
         // Hold accounting until `pet_say` / `pet_ask` actually succeeds (prevents false cooldown burn on silence/failure)
-        return { ok: true, reasonCode: 'queued', text: draft, topicKey: candidate.topicKey };
+        return { ok: true, reasonCode: 'queued', text: candidate.contextHint, topicKey: candidate.topicKey, scene: scene.scene };
       }
 
-      // Direct-delivery hosts: clear queued hold & commit accounting immediately
+      // Direct-delivery hosts: if `deliver()` already called `confirmPendingDelivery()` synchronously, avoid double-commit
+      if (queuedEntry.confirmed) {
+        return { ok: true, reasonCode: 'delivered', text: candidate.contextHint, topicKey: candidate.topicKey, scene: scene.scene };
+      }
       if (this.pendingDelivery === queuedEntry) this.pendingDelivery = null;
-      const deliveredAt = new Date(this.now()).toISOString();
-      this.lastProactiveAt = this.now();
+      queuedEntry.confirmed = true;
+      const deliveredNow = this.now();
+      const deliveredAt = new Date(deliveredNow).toISOString();
+      this.lastProactiveAt = deliveredNow;
       this.nextAttemptAt = 0;
       this.unansweredStreak += 1;
+      this.cycleJitterFactor = this.rollJitterFactor();
       if (candidate.kind === 'startup_greeting') this.greetingSentThisSession = true;
       this.ledger.recordDelivered({
-        text: draft,
+        text: candidate.contextHint,
         topicKey: candidate.topicKey,
         ...(candidate.angle ? { angle: candidate.angle } : {}),
         deliveredAt,
       });
 
-      return { ok: true, reasonCode: 'delivered', text: draft, topicKey: candidate.topicKey };
-    } catch (err) {
-      console.warn('[companion-proactive] draft generation failed:', err instanceof Error ? err.message : String(err));
-      if (!opts.force) this.nextAttemptAt = this.now() + 15 * 60_000;
-      return { ok: false, reasonCode: 'draft_empty' };
+      return { ok: true, reasonCode: 'delivered', text: candidate.contextHint, topicKey: candidate.topicKey, scene: scene.scene };
     } finally {
       this.inFlight = false;
     }

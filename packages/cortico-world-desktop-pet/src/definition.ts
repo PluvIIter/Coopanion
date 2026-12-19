@@ -100,8 +100,12 @@ export interface DesktopPetAssembly {
   onCuaAnswer?(answer: Answer): void;
   /** Suppresses built-in babble/syllable talk audio while external TTS or mute mode is active. */
   suppressTalkSound?(): boolean;
-  /** Forces `hideFromCapture` while read-only screen vision or rolling video is active. */
-  forceHideFromCapture?(): boolean;
+  /** Suppresses VAD-triggered interruption in `always` mic mode while external TTS is protected. */
+  suppressVadInterrupt?(): boolean;
+  /** When true, marks `pet_say` bubbles for external speech-cue beat pacing. */
+  syncBubbleWithSpeech?(): boolean;
+  /** Called right after a spoken `pet_say` is sent to the pet page, carrying its id and beat texts. */
+  onSayDispatched?(info: { id: string; beatTexts: string[] }): void;
   /** Called when the user skips an active speech bubble early. */
   onBubbleSkipped?(): void;
   /** Called when the user activates the voice talk key. */
@@ -142,7 +146,9 @@ export function desktopPetDefinition(assembly: DesktopPetAssembly = {}): WorldDe
         language: () => assembly.language?.() ?? 'zh',
         onCuaAnswer: (answer) => assembly.onCuaAnswer?.(answer),
         suppressTalkSound: assembly.suppressTalkSound,
-        forceHideFromCapture: assembly.forceHideFromCapture,
+        suppressVadInterrupt: assembly.suppressVadInterrupt,
+        syncBubbleWithSpeech: assembly.syncBubbleWithSpeech,
+        onSayDispatched: assembly.onSayDispatched,
         onBubbleSkipped: assembly.onBubbleSkipped,
         onTalkKeyDown: assembly.onTalkKeyDown,
       });

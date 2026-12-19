@@ -13,6 +13,16 @@
  * happens to the body is told through `opts.onEvent`; the page around the frame does the rest.
  */
 export { createRig } from './rig.js';
+import {
+  buildWindowWorld,
+  findBlockingWall,
+  findLandingLedge,
+  pickJumpLedge,
+  planJumpOffLedge,
+  planJumpToLedge,
+  syncSurface,
+  WALL_COOLDOWN_SEC,
+} from './window-physics.js';
 
 export const f = n => Math.round(n * 10) / 10;
 export const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
@@ -87,6 +97,10 @@ export const KIT_EXPRESSIONS = ['neutral', 'happy', 'wink', 'love', 'shy', 'surp
   'smug', 'pout', 'worried', 'determined', 'flustered', 'scared', 'excited', 'cry', 'confused'];
 export const KIT_MOTIONS = ['stand', 'jump', 'hop', 'look', 'turn', 'nod', 'shake', 'spin', 'sit', 'sleep', 'dizzy', 'walk', 'run',
   'wave', 'bow', 'shiver', 'flap', 'dance'];
+/** Built-in autonomous roaming actions and expressions that can be toggled individually. */
+export const ROAM_ACTION_KEYS = ['walk', 'run', 'look', 'jump', 'sit', 'sleep'];
+export const ROAM_EXPR_KEYS = ['happy', 'wink', 'love', 'sleepy', 'surprised', 'shy'];
+export const ROAM_BEHAVIOR_KEYS = [...ROAM_ACTION_KEYS, ...ROAM_EXPR_KEYS];
 /** The tone each face plays as it comes on (the host's synthesized sounds, web/sound.js), filed as a face sound. */
 const FACE_TONES = {
   happy: 'happy', wink: 'wink', love: 'love', surprised: 'surprised', angry: 'angry', sad: 'sad', shy: 'shy', sleepy: 'yawn',
@@ -114,7 +128,7 @@ const boxAround = (a, b) => {
  * `figure.poke`, `figure.particles`, `figure.holdsAltitude` and `figure.anchors.head`; `opts.travelSpeed`; the body's
  * `toStage` and `travelTarget`. What the layout, the bounds, `set` and the manifest gained is not listed.
  */
-export const FEATURES = new Set(['drawsPose', 'outline', 'poke', 'particles', 'holdsAltitude', 'anchors.head', 'travelSpeed', 'toStage', 'travelTarget']);
+export const FEATURES = new Set(['drawsPose', 'outline', 'poke', 'particles', 'holdsAltitude', 'anchors.head', 'travelSpeed', 'toStage', 'travelTarget', 'words.idle']);
 /** Where a picked-up body hangs from, in logo units: the scruff, over the middle line. */
 const SCRUFF_Y = 36;
 
@@ -133,9 +147,12 @@ const SCRUFF_Y = 36;
  * `opts.travelSpeed({ run, elapsed, remaining })` sets the desired speed in stage pixels per second.
  * Elapsed time is in seconds and remaining distance in stage pixels. The body eases toward that speed.
  * `opts.words` are the pack's own words, beyond the kit's (KIT_EXPRESSIONS, KIT_MOTIONS):
- *   `{ id: { expression: { like, seconds?, sound? } } }` holds a face that takes its eyes and marks from the kit's
+ *   `{ id: { expression: { like, seconds?, sound? }, idle? } }` holds a face that takes its eyes and marks from the kit's
  *   face `like` (the figure gets the word as `frame.face` and may draw it its own way);
- *   `{ id: { motion: { seconds, face?, sound? } } }` is a gesture the figure draws from `frame.gesture`.
+ *   `{ id: { motion: { seconds, face?, sound? }, idle? } }` is a gesture the figure draws from `frame.gesture`
+ *   (`seconds` may be a positive number or a function returning one, for outfits whose animations differ in length).
+ *   Optional `idle` lets the word enter `decide()`'s autonomous idle pool: `true`, `{ weight?, calmWeight?, cooldown?, when? }`,
+ *   or a function returning that object (or falsy when unavailable). `cooldown` is seconds (`number` or `[min, max]`).
  * `opts.figure` draws the body: `figure.draw(petG, face, frame)` keeps its own elements inside `petG` (logo space,
  * feet at y=256), once for every frame drawn, rest included, so it should write only what changed. Its frame adds
  * the face's name, the mode, how long the mode has run, the talk level, drowsiness, how far the body sits, and
@@ -169,16 +186,53 @@ export function createPet(els, opts) {
   const words = opts.words || {};
   let W = 0, H = 0, floorY = 0, S = .42, T = 0;
   let roam = opts.roam ?? 'free';
+  let windowPlay = opts.windowPlay === true;
+  const DEFAULT_ROAM_BEHAVIORS = Object.fromEntries(ROAM_BEHAVIOR_KEYS.map((k) => [k, true]));
+  const normRoamBehaviors = (v, base = DEFAULT_ROAM_BEHAVIORS) => {
+    const out = { ...base };
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      for (const k of ROAM_BEHAVIOR_KEYS) {
+        if (typeof v[k] === 'boolean') out[k] = v[k];
+      }
+    }
+    return out;
+  };
+  let roamBehaviors = normRoamBehaviors(opts.roamBehaviors);
+  let autoMode = false, autoExpr = false;
+  const DEFAULT_IDLE_ACTIONS = { enabled: true, frequency: 1, cooldownScale: 1, minIntervalSec: 0 };
+  const normIdleActions = (v, base = DEFAULT_IDLE_ACTIONS) => ({
+    enabled: typeof v?.enabled === 'boolean' ? v.enabled : base.enabled,
+    frequency: typeof v?.frequency === 'number' && Number.isFinite(v.frequency) ? clamp(v.frequency, 0.25, 3) : base.frequency,
+    cooldownScale: typeof v?.cooldownScale === 'number' && Number.isFinite(v.cooldownScale) ? clamp(v.cooldownScale, 0.25, 4) : base.cooldownScale,
+    minIntervalSec: typeof v?.minIntervalSec === 'number' && Number.isFinite(v.minIntervalSec) ? clamp(Math.round(v.minIntervalSec), 0, 300) : base.minIntervalSec,
+  });
+  let idleActions = normIdleActions(opts.idleActions);
+  const idleWordCooldowns = new Map();
+  let nextIdleActionAt = 0;
   let skin = opts.skin || null;
+  let skinKey = JSON.stringify(skin);
   let hold = 0; // until T: an order from outside is in progress, free roaming waits
   const freeGround = opts.ground === 'free';
+  let surface = null;
+  let ignoreLedgeWinId = null;
+  let pendingWalk = null;
+  const wallCooldowns = new Map();
+  const setWallCooldown = (key, expiry) => {
+    if (wallCooldowns.size >= 32) {
+      for (const [k, exp] of wallCooldowns) {
+        if (exp <= T) wallCooldowns.delete(k);
+      }
+    }
+    wallCooldowns.set(key, expiry);
+  };
+  let cachedDesk = null, cachedSurfaceId = null, cachedWorld = { ledges: [], walls: [], windowsById: new Map() };
   const startFacing = opts.startFacing === -1 ? -1 : 1;
   const pet = {
     x: 260, fy: 0, gy: 0, gvy: 0, targetY: 0, vx: 0, vy: 0, facing: startFacing, faceVis: startFacing, mode: 'idle', modeT: 0, dur: 0, target: 0,
     speed: 0, stride: 0, lift: 0, bob: 0, phase: 0, lastHalf: 0, lean: 0, tilt: 0, tiltV: 0,
     sq: 0, sqv: 0, sitK: 0, stretch: 0, low: 0, gap: [50, 50], look: [0, 0], drowse: 0,
     feet: STAND.map(l => [l[2], l[3]]), blinkT: 1.5, blinkAge: 9, expr: null, exprUntil: 0,
-    nextAt: 1.2, emitAt: 0, airKind: 'jump', turned: false, startle: false, lastAct: '',
+    nextAt: 1.2, emitAt: 0, airKind: 'jump', turned: false, startle: false, lastAct: '', wallHit: false,
     turnAcc: 0, dx: 0, dy: 0, jumpV: 700, jumpVx: 0, xf: null, blushK: 0,
     eyeSig: '', eyeCur: null, eyePrev: null, eyeDims: [[16, 16, 0, 0], [16, 16, 0, 0]], swapAge: 9,
     glance: [0, 0], glanceAt: 0, swing: 0, swingV: 0, prevA: null, velX: 0, talkK: 0, sfxAt: 0, skid: false, cue: 0,
@@ -223,8 +277,45 @@ export function createPet(els, opts) {
   /** The highest ground line a free body stands on: its box's top stays on the stage. */
   const minY = () => Math.min(maxY(), above() + EDGE_INSET);
   const clampY = (y) => clamp(y, minY(), maxY());
-  /** Where the feet rest: the floor, or a free body's own ground line. */
-  const groundY = () => (freeGround ? pet.gy : floorY);
+  /** Where the feet rest: the floor, a standing window ledge, or a free body's own ground line. */
+  const groundY = () => (freeGround ? pet.gy : (surface ? surface.y : floorY));
+  const bodyDims = () => {
+    const [l, r] = sideReach(undefined, pet.facing);
+    return { halfLeft: l * S, halfRight: r * S, height: above() };
+  };
+  const worldDims = () => {
+    const hw = halfWidth() * S;
+    return { halfLeft: hw, halfRight: hw, height: above() };
+  };
+  function windowWorld() {
+    if (freeGround || !windowPlay) return { ledges: [], walls: [], windowsById: new Map() };
+    const b = opts.bounds();
+    const desk = Array.isArray(b.ledges) && Array.isArray(b.windows) ? b : null;
+    if (!desk) return { ledges: [], walls: [], windowsById: new Map() };
+    const sid = surface?.windowId ?? null;
+    if (desk !== cachedDesk || sid !== cachedSurfaceId) {
+      cachedDesk = desk;
+      cachedSurfaceId = sid;
+      cachedWorld = buildWindowWorld(desk, { W, H, floorY }, worldDims(), sid);
+    }
+    return cachedWorld;
+  }
+  function dropFromSurface(kind = 'drop', vx = 0, vy = 0, ignoreWinId = null) {
+    surface = null;
+    ignoreLedgeWinId = ignoreWinId;
+    pet.gy = floorY;
+    pet.vx = vx;
+    pet.vy = vy;
+    pet.airKind = kind;
+    pet.wallHit = false;
+    setMode('air');
+  }
+  function startJumpTo(plan, ignoreWinId = null) {
+    ignoreLedgeWinId = ignoreWinId;
+    pet.facing = plan.facing;
+    pet.wallHit = false;
+    setMode('crouch', { jumpV: plan.jumpV, jumpVx: plan.jumpVx });
+  }
   /** Where the body stands, for a walk's events and a drop's: a free body says how far down too. */
   const at = () => ({ x: Math.round(pet.x), ...(freeGround ? { y: Math.round(pet.gy) } : {}) });
   const faceDef = n => FACES[n] ?? FACES[words[n]?.expression?.like] ?? FACES.neutral;
@@ -232,13 +323,14 @@ export function createPet(els, opts) {
   function resize() {
     const b = opts.bounds();
     W = b.W; H = b.H; floorY = b.floorY; S = b.S;
+    cachedDesk = null;
     if (!pet.placed && W > 0) {
       pet.x = opts.startX != null ? opts.startX : W * .7; pet.placed = true;
       pet.gy = freeGround && opts.startY != null ? opts.startY : floorY;
       if (opts.enter === 'drop') { pet.fy = -8; pet.vy = 0; pet.vx = 0; pet.airKind = 'drop'; setMode('air'); }
     }
     pet.x = clamp(pet.x, minX(), maxX());
-    pet.gy = freeGround ? clampY(pet.gy) : floorY;
+    pet.gy = freeGround ? clampY(pet.gy) : (surface ? clamp(surface.y, minY(), floorY) : floorY);
     if (pet.mode !== 'air' && pet.mode !== 'drag') pet.fy = pet.gy;
   }
 
@@ -271,20 +363,42 @@ export function createPet(els, opts) {
   }
 
   function setMode(m, o = {}) {
+    autoMode = false;
     const prev = pet.mode;
     // an arrival clears walkId before going idle, so anything else that ends a walk (a turn, a bow, listening) cuts it short
     if ((prev === 'walk' || prev === 'run') && pet.walkId) {
       onEvent('interrupted', { walkId: pet.walkId, ...at(), by: m });
       pet.walkId = 0;
     }
+    // a bot walk that hopped off a window stays alive while airborne/landing; any other mode change interrupts it
+    if (pendingWalk && m !== 'air' && m !== 'land') {
+      const pw = pendingWalk;
+      pendingWalk = null;
+      onEvent('interrupted', { walkId: pw.walkId, ...at(), by: m });
+    }
     // a walk or run asked for as a word is done once the body stops going, whatever stopped it
     if ((prev === 'walk' || prev === 'run') && pet.walkWord && m !== prev) { onEvent('done', { word: pet.walkWord }); pet.walkWord = null; }
+    // walking, jumping, sitting, sleeping, dragging or going dizzy interrupts a standing pack gesture immediately
+    if (pet.pulse && words[pet.pulse.kind]?.motion && m !== 'idle' && m !== 'look' && m !== 'land') {
+      pet.pulse = null;
+    }
     pet.mode = m; pet.modeT = 0; pet.turned = false; pet.startle = false; pet.skid = false; pet.cue = 0;
     Object.assign(pet, o);
     if (prev !== m) onEvent('mode', { mode: m });
   }
   const busy = () => pet.mode === 'drag' || pet.mode === 'air' || pet.mode === 'crouch';
   function pickTarget(minDist) {
+    if (surface && windowPlay && !freeGround) {
+      const lo = Math.max(minX(-1), surface.safeX0);
+      const hi = Math.min(maxX(1), surface.safeX1);
+      if (hi - lo > 24) {
+        for (let i = 0; i < 8; i++) {
+          const x = rnd(lo, hi);
+          if (Math.abs(x - pet.x) > Math.min(minDist, (hi - lo) * 0.45)) return x;
+        }
+        return Math.abs(pet.x - lo) > Math.abs(hi - pet.x) ? lo : hi;
+      }
+    }
     for (let i = 0; i < 12; i++) {
       const x = walkEnd(rnd(minX(-1), maxX(1)));
       if (Math.abs(x - pet.x) > minDist) return x;
@@ -294,10 +408,50 @@ export function createPet(els, opts) {
   /** A ground line to walk to: anywhere for a free body, else where it stands. */
   const pickY = () => (freeGround ? rnd(minY(), maxY()) : pet.gy);
 
+  function resolveMotionSeconds(m) {
+    const raw = typeof m?.seconds === 'function' ? m.seconds() : m?.seconds;
+    return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 2;
+  }
+
+  function resolveIdleWord(def, calm) {
+    if (!def || (!def.motion && !def.expression) || !def.idle) return null;
+    const raw = typeof def.idle === 'function' ? def.idle() : def.idle;
+    if (!raw) return null;
+    const cfg = raw === true ? {} : raw;
+    if (typeof cfg !== 'object') return null;
+    if (typeof cfg.when === 'function' && !cfg.when()) return null;
+    const dur = def.motion
+      ? resolveMotionSeconds(def.motion)
+      : (typeof def.expression?.seconds === 'number' && Number.isFinite(def.expression.seconds) && def.expression.seconds > 0
+        ? def.expression.seconds
+        : 3.2);
+    const baseW = typeof cfg.weight === 'number' && Number.isFinite(cfg.weight) && cfg.weight > 0 ? cfg.weight : 6;
+    const calmW = typeof cfg.calmWeight === 'number' && Number.isFinite(cfg.calmWeight) && cfg.calmWeight >= 0
+      ? cfg.calmWeight
+      : Math.max(1, baseW * 0.5);
+    const weight = (calm ? calmW : baseW) * idleActions.frequency;
+    if (!(weight > 0)) return null;
+    let minCd = def.motion ? Math.max(20, dur * 3) : 20;
+    let maxCd = def.motion ? Math.max(45, dur * 5) : 45;
+    if (typeof cfg.cooldown === 'number' && Number.isFinite(cfg.cooldown) && cfg.cooldown >= 0) {
+      minCd = cfg.cooldown;
+      maxCd = cfg.cooldown;
+    } else if (Array.isArray(cfg.cooldown) && cfg.cooldown.length >= 2) {
+      const a = Number(cfg.cooldown[0]), b = Number(cfg.cooldown[1]);
+      if (Number.isFinite(a) && Number.isFinite(b) && a >= 0 && b >= 0) {
+        minCd = Math.min(a, b);
+        maxCd = Math.max(a, b);
+      }
+    }
+    const lo = Math.max(idleActions.minIntervalSec, minCd * idleActions.cooldownScale);
+    const hi = Math.max(lo, maxCd * idleActions.cooldownScale);
+    return { weight, lo, hi, dur };
+  }
+
   /** Runs a motion. Returns false when the body cannot take it now (in the air, being dragged). */
   function act(a) {
     if (busy()) return false;
-    pet.expr = null; pet.lastAct = a;
+    pet.expr = null; autoExpr = false; pet.lastAct = a;
     const seated = pet.mode === 'sleep' || pet.mode === 'sit';
     switch (a) {
       case 'stand': setMode(seated ? 'wake' : 'idle', seated ? { startle: false } : {}); pet.nextAt = T + 3; break;
@@ -322,9 +476,11 @@ export function createPet(els, opts) {
         // a gesture of the pack's own, drawn by its figure from frame.gesture
         const m = words[a]?.motion;
         if (!m) return false;
+        const dur = resolveMotionSeconds(m);
         if (!seated) setMode('idle');
-        pulse(a, m.seconds);
-        if (m.face) holdFace(m.face, m.seconds);
+        pulse(a, dur);
+        pet.nextAt = Math.max(pet.nextAt, T + dur + .6);
+        if (m.face) holdFace(m.face, dur);
         if (m.sound) play(m.sound, 'move');
       }
     }
@@ -332,14 +488,18 @@ export function createPet(els, opts) {
   }
   function pulse(kind, dur) { pet.pulse = { kind, t0: T, dur }; }
   /** A motion's own face, without the expression's sound and bounce (act() has just cleared any held face). */
-  function holdFace(n, seconds) { pet.expr = n; pet.exprUntil = T + seconds; pet.nextAt = Math.max(pet.nextAt, pet.exprUntil + .6); }
+  function holdFace(n, seconds) { autoExpr = false; pet.expr = n; pet.exprUntil = T + seconds; pet.nextAt = Math.max(pet.nextAt, pet.exprUntil + .6); }
 
   function setExpr(n, seconds) {
     if (n === 'sleep') { act('sleep'); return; }
     if (busy()) return;
+    autoExpr = false;
     if (n === 'dragged') {
       pet.expr = null;
-      pet.vy = -1150; pet.vx = rnd(-120, 120); pet.airKind = 'throw'; pet.sqv -= 3;
+      surface = null;
+      ignoreLedgeWinId = null;
+      if (!freeGround) pet.gy = floorY;
+      pet.vy = -1150; pet.vx = rnd(-120, 120); pet.airKind = 'throw'; pet.wallHit = false; pet.sqv -= 3;
       play('whoosh', 'move'); play('jump', 'move');
       setMode('air'); return;
     }
@@ -385,7 +545,7 @@ export function createPet(els, opts) {
     if (busy()) return false;
     if (pet.mode === 'sleep' || pet.mode === 'sit') setMode('wake', { startle: true });
     const targetY = freeGround && typeof y === 'number' && Number.isFinite(y) ? y : pet.gy;
-    pet.expr = null;
+    pet.expr = null; autoExpr = false;
     if (Math.hypot(walkEnd(x) - pet.x, walkTarget(targetY) - pet.gy) < 2) { onEvent('arrived', { walkId, ...at() }); return true; }
     setMode(run ? 'run' : 'walk', { target: x, targetY, walkId });
     return true;
@@ -396,6 +556,11 @@ export function createPet(els, opts) {
   /** Stops the walk `walkId` where the pet stands; it reports the walk 'interrupted'. A finished walk is left alone. */
   function stopWalk(walkId) {
     if ((pet.mode === 'walk' || pet.mode === 'run') && pet.walkId === walkId) setMode('idle');
+    else if (pendingWalk && pendingWalk.walkId === walkId) {
+      const pw = pendingWalk;
+      pendingWalk = null;
+      onEvent('interrupted', { walkId: pw.walkId, ...at(), by: 'idle' });
+    }
   }
 
   function faceName() {
@@ -416,15 +581,61 @@ export function createPet(els, opts) {
 
   function decide() {
     const calm = roam === 'calm';
-    const opts2 = [['walk', calm ? 10 : 28], ['run', calm ? 0 : 12], ['look', 14], ['jump', calm ? 2 : 8], ['sit', 16], ['expr', 12], ['wait', calm ? 30 : 10]]
-      .filter(o => o[1] > 0 && (o[0] !== pet.lastAct || o[0] === 'wait'));
+    const world = windowWorld();
+    const canHopWindow = !freeGround && windowPlay && world.ledges.length > 0;
+    const idleWordEntries = [];
+    const idleWordMap = new Map();
+    if (idleActions.enabled && T >= nextIdleActionAt) {
+      for (const [wId, def] of Object.entries(words)) {
+        if ((idleWordCooldowns.get(wId) ?? 0) > T) continue;
+        const spec = resolveIdleWord(def, calm);
+        if (!spec) continue;
+        const key = `word:${wId}`;
+        idleWordMap.set(key, { wId, spec });
+        idleWordEntries.push([key, spec.weight]);
+      }
+    }
+    const enabledExprs = ROAM_EXPR_KEYS.filter((k) => roamBehaviors[k]);
+    const opts2 = [
+      ['walk', roamBehaviors.walk ? (calm ? 10 : 28) : 0],
+      ['run', roamBehaviors.run && !calm && !surface ? 12 : 0],
+      ['look', roamBehaviors.look ? 14 : 0],
+      ['jump', roamBehaviors.jump ? (calm ? 2 : 8) : 0],
+      ['sit', roamBehaviors.sit ? 16 : 0],
+      ['expr', enabledExprs.length > 0 ? 12 : 0],
+      ['wait', calm ? 30 : 10],
+      ...(canHopWindow ? [['hopWindow', surface ? (calm ? 4 : 12) : (calm ? 8 : 20)]] : []),
+      ...(surface && windowPlay ? [['jumpDown', calm ? 10 : 18]] : []),
+      ...idleWordEntries,
+    ].filter(o => o[1] > 0 && (o[0] !== pet.lastAct || o[0] === 'wait'));
     let r = Math.random() * opts2.reduce((a, o) => a + o[1], 0), pick = 'wait';
     for (const o of opts2) { if ((r -= o[1]) < 0) { pick = o[0]; break; } }
-    if (pick === 'look') { setMode('look'); pet.lastAct = 'look'; }
-    else if (pick === 'expr') { setExpr(['happy', 'wink', 'love', 'sleepy', 'surprised', 'shy'][Math.floor(Math.random() * 6)]); pet.lastAct = 'expr'; }
+    const customIdle = idleWordMap.get(pick);
+    if (customIdle) {
+      if (doWord(customIdle.wId)) {
+        pet.lastAct = pick;
+        const cd = rnd(customIdle.spec.lo, customIdle.spec.hi);
+        idleWordCooldowns.set(customIdle.wId, T + customIdle.spec.dur + cd);
+        nextIdleActionAt = T + customIdle.spec.dur + Math.max(idleActions.minIntervalSec, Math.min(cd, 8 * idleActions.cooldownScale));
+      } else {
+        pick = 'wait';
+      }
+    } else if (pick === 'hopWindow') {
+      const plan = pickJumpLedge(pet.x, groundY(), world.ledges, surface?.windowId ?? null, bodyDims());
+      if (plan) { pet.lastAct = 'hopWindow'; startJumpTo(plan); }
+      else if (roamBehaviors.look) { pick = 'look'; setMode('look'); autoMode = true; pet.lastAct = 'look'; }
+      else { pick = 'wait'; }
+    } else if (pick === 'jumpDown') {
+      const fromWinId = surface?.windowId ?? null;
+      const plan = planJumpOffLedge(pet.x, surface, { W, H, floorY }, bodyDims());
+      if (plan) { pet.lastAct = 'jumpDown'; startJumpTo(plan, fromWinId); }
+      else { dropFromSurface('jump', pet.facing * 140, -320, fromWinId); }
+    } else if (pick === 'look') { setMode('look'); autoMode = true; pet.lastAct = 'look'; }
+    else if (pick === 'expr') { setExpr(enabledExprs[Math.floor(Math.random() * enabledExprs.length)]); autoExpr = true; pet.lastAct = 'expr'; }
     // a sit she chose decides up front whether it ends in sleep, so she only gets drowsy when she will fall asleep
-    else if (pick === 'sit') { setMode('sit', { dur: rnd(6, 9), willSleep: Math.random() < .6 }); pet.lastAct = 'sit'; }
-    else if (pick !== 'wait') act(pick);
+    else if (pick === 'sit') { setMode('sit', { dur: rnd(6, 9), willSleep: roamBehaviors.sleep && Math.random() < .6 }); autoMode = true; pet.lastAct = 'sit'; }
+    else if (pick !== 'wait') { if (act(pick)) autoMode = true; }
+    if (pick === 'wait') pet.lastAct = 'wait';
     if (pet.mode === 'idle' && T >= pet.nextAt) pet.nextAt = T + rnd(2, 4);
   }
 
@@ -444,6 +655,33 @@ export function createPet(els, opts) {
     if (!(dt > 0 && dt < Infinity)) return;
     T += dt; pet.modeT += dt;
     A = anchors();
+    if (!freeGround && surface && pet.mode !== 'drag' && pet.mode !== 'air') {
+      if (!windowPlay) {
+        if ((pet.mode === 'walk' || pet.mode === 'run') && pet.walkId) {
+          pendingWalk = { walkId: pet.walkId, target: pet.target, targetY: pet.targetY, run: pet.mode === 'run' };
+          pet.walkId = 0;
+        }
+        dropFromSurface('drop', 0, 0);
+      } else {
+        const b = opts.bounds();
+        const synced = syncSurface(surface, b, { W, H, floorY }, pet.x, bodyDims());
+        if (synced.kind === 'drop') {
+          if ((pet.mode === 'walk' || pet.mode === 'run') && pet.walkId) {
+            pendingWalk = { walkId: pet.walkId, target: pet.target, targetY: pet.targetY, run: pet.mode === 'run' };
+            pet.walkId = 0;
+          }
+          dropFromSurface('drop', 0, 0);
+        } else if (synced.kind === 'follow') {
+          surface = synced.surface;
+          if (synced.dx) {
+            pet.x = clamp(pet.x + synced.dx, minX(), maxX());
+            if (pet.mode === 'walk' || pet.mode === 'run') pet.target += synced.dx;
+          }
+          pet.gy = synced.y;
+          pet.fy = synced.y;
+        }
+      }
+    }
     const m = pet.mode, mt = pet.modeT;
     // an extent that follows the skin, or a lopsided body turning round, can widen the body where it stands; carried and flying bodies keep to the edges on their own
     if (m !== 'drag' && m !== 'air') pet.x = clamp(pet.x, minX(), maxX());
@@ -474,7 +712,7 @@ export function createPet(els, opts) {
           if (pet.turnAcc > .9) { pet.facing *= -1; pet.turnAcc = 0; }
         } else pet.turnAcc = 0;
         if (pet.listening) { lookT = [3, -4]; tiltT = -7; leanT = -2; }
-        if (free && !pet.listening && T > pet.nextAt && !(pet.expr && T < pet.exprUntil)) decide();
+        if (free && !pet.listening && T > pet.nextAt && !(pet.expr && T < pet.exprUntil) && !pet.pulse) decide();
         break;
       }
       case 'walk': case 'run': {
@@ -493,7 +731,62 @@ export function createPet(els, opts) {
         const desired = opts.travelSpeed?.({ run, elapsed: mt, remaining: dist }) ?? vT * smooth(ramp);
         pet.speed = lerp(pet.speed, desired, ease(run ? 6 : 9, dt));
         const go = Math.min(dist, pet.speed * dt);
+        const prevX = pet.x;
         if (dist > 0) { pet.x += d / dist * go; pet.gy += dy / dist * go; pet.fy = pet.gy; }
+        if (!freeGround && windowPlay && dist > 0) {
+          const dims = bodyDims();
+          const world = windowWorld();
+          if (!pet.walkId) {
+            const hit = findBlockingWall({
+              prevX,
+              nextX: pet.x,
+              fy: pet.fy,
+              surface,
+              walls: world.walls,
+              body: dims,
+              mode: m,
+              now: T,
+              cooldowns: wallCooldowns,
+            });
+            if (hit) {
+              if (!run && hit.climbRise <= 180) {
+                const targetLedge = world.ledges.find((l) => l.windowId === hit.window.id);
+                const plan = targetLedge ? planJumpToLedge(prevX, pet.fy, targetLedge, dims) : null;
+                if (plan) {
+                  pet.x = prevX;
+                  pet.speed = 0;
+                  startJumpTo(plan);
+                  break;
+                }
+              } else if (run) {
+                setWallCooldown(hit.key, T + WALL_COOLDOWN_SEC);
+                pet.x = clamp(hit.stopX, minX(), maxX());
+                pet.speed = 0;
+                pet.facing *= -1;
+                pet.sqv += 2.2;
+                play('land', 'move', false);
+                setMode('idle');
+                setExpr('surprised', 1.1);
+                pet.nextAt = T + rnd(1.0, 2.0);
+                break;
+              }
+            }
+          }
+          if (surface && (pet.x < surface.x0 + 6 || pet.x > surface.x1 - 6)) {
+            if (!pet.walkId) {
+              pet.x = clamp(pet.x, surface.x0 + 8, surface.x1 - 8);
+              pet.speed = 0;
+              if (roamBehaviors.look) { setMode('look'); autoMode = true; }
+              else setMode('idle');
+              pet.nextAt = T + rnd(1.0, 2.2);
+              break;
+            }
+            pendingWalk = { walkId: pet.walkId, target: pet.target, targetY: pet.targetY, run };
+            pet.walkId = 0;
+            dropFromSurface('jump', dir * Math.max(90, pet.speed * 0.7), -120, surface.windowId);
+            break;
+          }
+        }
         const k = clamp(pet.speed / vMax, 0, 1);
         strideT *= .4 + .6 * k; liftT *= .4 + .6 * k;
         pet.phase += Math.PI * 2 * rate * dt * Math.max(.35, k);
@@ -528,7 +821,7 @@ export function createPet(els, opts) {
         drowseT = pet.willSleep && free ? clamp((mt - (pet.dur - 1.6)) / 1.2, 0, 1) : .15;
         if (pet.drowse > .5) leanT = 7 * pet.drowse * Math.pow(Math.max(0, Math.sin(T * 1.3)), 6);
         if (free && mt > pet.dur) {
-          if (pet.willSleep) setMode('sleep', { dur: rnd(8, 12) });
+          if (pet.willSleep) { setMode('sleep', { dur: rnd(8, 12) }); autoMode = true; }
           else { setMode('idle'); pet.sqv -= 1.2; pet.nextAt = T + rnd(1.5, 3); }
         }
         break;
@@ -555,13 +848,16 @@ export function createPet(els, opts) {
       case 'crouch': {
         sqT = .24; sitT = .3;
         if (mt > .16) {
-          pet.vy = -pet.jumpV; pet.vx = pet.jumpVx; pet.airKind = 'jump'; pet.sqv -= 2.6;
+          surface = null;
+          if (!freeGround) pet.gy = floorY;
+          pet.vy = -pet.jumpV; pet.vx = pet.jumpVx; pet.airKind = 'jump'; pet.wallHit = false; pet.sqv -= 2.6;
           play('jump', 'move');
           setMode('air');
         }
         break;
       }
       case 'air': {
+        const prevX = pet.x, prevFy = pet.fy;
         pet.vy += 2300 * dt;
         pet.vx *= Math.exp(-dt * .4);
         pet.x += pet.vx * dt; pet.fy += pet.vy * dt;
@@ -575,10 +871,45 @@ export function createPet(els, opts) {
         if (pet.x < minX()) { pet.x = minX(); pet.vx = Math.abs(pet.vx) * .55; pet.sqv += .6; }
         if (pet.x > maxX()) { pet.x = maxX(); pet.vx = -Math.abs(pet.vx) * .55; pet.sqv += .6; }
         if (pet.fy - above() < 0 && pet.vy < 0) { pet.fy = above(); pet.vy = Math.abs(pet.vy) * .3; }
+        if (!freeGround && windowPlay) {
+          const dims = bodyDims();
+          const world = windowWorld();
+          if (pet.airKind === 'throw') {
+            const hit = findBlockingWall({
+              prevX,
+              nextX: pet.x,
+              fy: pet.fy,
+              surface: null,
+              walls: world.walls,
+              body: dims,
+              mode: 'air',
+              now: T,
+              cooldowns: wallCooldowns,
+            });
+            if (hit) {
+              setWallCooldown(hit.key, T + WALL_COOLDOWN_SEC);
+              pet.x = clamp(hit.stopX, minX(), maxX());
+              const impactX = Math.abs(pet.vx);
+              pet.vx = -pet.vx * .55;
+              pet.sqv += clamp(impactX * .0022, .8, 2.8);
+              play('land', 'move', impactX > 500);
+              if (impactX > 520) pet.wallHit = true;
+            }
+          }
+          if (pet.vy > 0) {
+            const landed = findLandingLedge(prevFy, pet.fy, pet.x, world.ledges, dims, ignoreLedgeWinId);
+            if (landed) {
+              surface = landed;
+              pet.gy = landed.y;
+              land();
+              break;
+            }
+          }
+        }
         sqT = -Math.min(.12, Math.abs(pet.vy) / 6000);
         tiltT = clamp(pet.vx * .025, -30, 30);
         tk = 70; tc = 8;
-        if (pet.fy >= pet.gy && pet.vy > 0) land();
+        if (pet.fy >= pet.gy && pet.vy > 0) { surface = null; land(); }
         break;
       }
       case 'land': {
@@ -732,15 +1063,26 @@ export function createPet(els, opts) {
   }
 
   function land() {
-    const impact = pet.vy, kind = pet.airKind;
-    pet.fy = pet.gy; pet.vy = 0; pet.vx = 0; pet.gvy = 0;
+    const impact = pet.vy, kind = pet.airKind, hitWall = pet.wallHit;
+    pet.fy = pet.gy; pet.vy = 0; pet.vx = 0; pet.gvy = 0; pet.wallHit = false; ignoreLedgeWinId = null;
     pet.sqv += clamp(impact * .0024, .8, 4.5);
-    play('land', 'move', kind !== 'jump' && impact > 1000);
+    play('land', 'move', kind !== 'jump' && (impact > 1000 || hitWall));
     dustAt(128, impact > 900 ? 7 : 3, 70);
-    if (kind === 'throw' && impact > 1000) { setMode('dizzy'); onEvent('touch', { kind: 'crash' }); return; }
+    if (kind === 'throw' && (impact > 1000 || hitWall)) { setMode('dizzy'); onEvent('touch', { kind: 'crash' }); return; }
+    if (pendingWalk) {
+      const pw = pendingWalk;
+      pendingWalk = null;
+      if (Math.hypot(walkEnd(pw.target) - pet.x, walkTarget(pw.targetY) - pet.gy) < 2) {
+        setMode('land');
+        onEvent('arrived', { walkId: pw.walkId, ...at() });
+      } else {
+        setMode(pw.run ? 'run' : 'walk', { target: pw.target, targetY: pw.targetY, walkId: pw.walkId });
+      }
+      return;
+    }
     setMode('land');
-    if (kind === 'throw') { pet.expr = 'surprised'; pet.exprUntil = T + .9; pet.nextAt = T + 2; }
-    else if (kind === 'drop') { pet.expr = 'happy'; pet.exprUntil = T + 1.6; pet.nextAt = T + 2.6; }
+    if (kind === 'throw') { autoExpr = false; pet.expr = 'surprised'; pet.exprUntil = T + .9; pet.nextAt = T + 2; }
+    else if (kind === 'drop') { autoExpr = false; pet.expr = 'happy'; pet.exprUntil = T + 1.6; pet.nextAt = T + 2.6; }
     else pet.nextAt = T + rnd(.8, 2);
   }
 
@@ -855,7 +1197,10 @@ export function createPet(els, opts) {
   /** Picks the body up by the scruff; it then follows the pointer until let go of. */
   function grab() {
     const scruff = toStage(128, SCRUFF_Y);
-    pet.expr = null;
+    surface = null;
+    ignoreLedgeWinId = null;
+    if (!freeGround) pet.gy = floorY;
+    pet.expr = null; autoExpr = false;
     setMode('drag', { dx: scruff.x, dy: scruff.y });
     play('grab', 'touch');
     pet.sqv -= 1.2; pet.tiltV = 0;
@@ -910,10 +1255,14 @@ export function createPet(els, opts) {
         pet.gy = clampY(low); pet.fy = Math.min(pet.gy, foot.y);
         pet.vx = clamp(v.x, -1800, 1800); pet.gvy = clamp(v.y, -1800, 1800) * .6; pet.vy = -Math.min(1400, speed * .6);
       } else {
+        surface = null;
+        ignoreLedgeWinId = null;
+        pet.gy = floorY;
         pet.fy = Math.min(floorY, foot.y);
         pet.vx = clamp(v.x, -1800, 1800); pet.vy = clamp(v.y, -1800, 1400);
       }
       pet.airKind = 'throw';
+      pet.wallHit = false;
       if (speed > 700) play('whoosh', 'move');
       setMode('air');
       onEvent('touch', speed > 700 ? { kind: 'throw', x: Math.round(pet.x) } : { kind: 'drop', ...at() });
@@ -954,7 +1303,8 @@ export function createPet(els, opts) {
     pet.x = clamp(p.x, minX(), maxX());
     pet.fy = Math.min(freeGround ? maxY() : floorY, p.y + (256 - SCRUFF_Y) * S);
     if (freeGround) pet.gy = clampY(pet.fy);
-    pet.vx = 0; pet.vy = 0; pet.gvy = 0;
+    else { surface = null; ignoreLedgeWinId = null; pet.gy = floorY; }
+    pet.vx = 0; pet.vy = 0; pet.gvy = 0; pet.wallHit = false;
     if (freeGround && custom?.holdsAltitude) setMode('idle');
     else { pet.airKind = 'drop'; setMode('air'); }
     onEvent('touch', { kind: 'drop', ...at() });
@@ -991,7 +1341,7 @@ export function createPet(els, opts) {
     const reachRight = narrow ? Math.max(right * S, box.x + box.w - pet.x) : right * S;
     const reach = narrow ? Math.max(half * S, reachLeft, reachRight) : half * S;
     return {
-      x: pet.x, ...(freeGround ? { y: pet.gy } : {}), facing: pet.facing, mode: pet.mode, busy: busy(), pressing: !!press, cursor: pet.cursor,
+      x: pet.x, ...(freeGround ? { y: pet.gy } : {}), onWindow: !!surface, facing: pet.facing, mode: pet.mode, busy: busy(), pressing: !!press, cursor: pet.cursor,
       moving: !!press || MOVING_MODES.has(pet.mode) || !!pet.pulse || Math.abs(pet.faceVis - pet.facing) > .05,
       box, hit: hits(), bubble: anchor(), ...(custom?.anchors?.head && { head: toStage(...custom.anchors.head) }), side: { x: side.x, y: side.y, reach, reachLeft, reachRight },
     };
@@ -1016,13 +1366,24 @@ export function createPet(els, opts) {
     get walkBounds() { return { minX: minX(-1), maxX: maxX(1) }; },
     /** A free body stands anywhere on the stage (`opts.ground`). */
     freeGround,
-    setSkin(s) { skin = s; custom?.setSkin?.(s); },
+    setSkin(s) {
+      const nextKey = JSON.stringify(s || null);
+      skin = s;
+      cachedDesk = null;
+      if (nextKey !== skinKey) {
+        skinKey = nextKey;
+        idleWordCooldowns.clear();
+        nextIdleActionAt = 0;
+      }
+      custom?.setSkin?.(s);
+    },
     /** Swaps the body's drawing (see `opts.figure`). */
     setFigure(fig) {
       if (fig === custom) return;
       // a swapped-out figure may hold a WebGL context; release it now instead of waiting for GC
       custom?.dispose?.();
       custom = fig;
+      cachedDesk = null;
       custom.setSkin?.(skin);
       A = anchors();
       petG.textContent = '';
@@ -1032,6 +1393,50 @@ export function createPet(els, opts) {
     get skin() { return skin; },
     setRoam(r) { roam = r; if (r !== 'off') pet.nextAt = T + 1; },
     get roam() { return roam; },
+    setRoamBehaviors(cfg) {
+      const next = cfg && typeof cfg === 'object' && !Array.isArray(cfg)
+        ? normRoamBehaviors(cfg, roamBehaviors)
+        : roamBehaviors;
+      roamBehaviors = next;
+      if (autoMode) {
+        const cancelToIdle = () => { setMode('idle'); pet.nextAt = Math.max(pet.nextAt, T + rnd(1, 2)); };
+        if (!next.sleep && pet.mode === 'sit') pet.willSleep = false;
+        if ((!next.sleep || !next.sit) && pet.mode === 'sleep') setMode('wake', { startle: false });
+        else if (!next.sit && pet.mode === 'sit') cancelToIdle();
+        else if (!next.look && pet.mode === 'look') cancelToIdle();
+        else if (!next.walk && pet.mode === 'walk') { pet.speed = 0; cancelToIdle(); }
+        else if (!next.run && pet.mode === 'run') { pet.speed = 0; cancelToIdle(); }
+      }
+      if (autoExpr && pet.expr && next[pet.expr] === false) {
+        pet.expr = null;
+        pet.exprUntil = 0;
+        autoExpr = false;
+        pet.nextAt = Math.max(pet.nextAt, T + rnd(1, 2));
+      }
+    },
+    get roamBehaviors() { return { ...roamBehaviors }; },
+    setWindowPlay(on) {
+      const next = !!on;
+      if (next === windowPlay) return;
+      windowPlay = next;
+      cachedDesk = null;
+      if (!windowPlay && surface && pet.mode !== 'drag') dropFromSurface('drop', 0, 0);
+    },
+    get windowPlay() { return windowPlay; },
+    setIdleActions(cfg) {
+      const prev = idleActions;
+      const next = cfg && typeof cfg === 'object' && !Array.isArray(cfg)
+        ? normIdleActions(cfg, prev)
+        : prev;
+      idleActions = next;
+      if (next.cooldownScale < prev.cooldownScale || next.minIntervalSec < prev.minIntervalSec || (!prev.enabled && next.enabled)) {
+        idleWordCooldowns.clear();
+        nextIdleActionAt = 0;
+      }
+    },
+    get idleActions() { return { ...idleActions }; },
+    resetIdleActions() { idleWordCooldowns.clear(); nextIdleActionAt = 0; },
+    get onWindow() { return !!surface; },
     /** Outside orders keep free roaming quiet for `seconds`. */
     holdRoam(seconds) { hold = Math.max(hold, T + seconds); },
     talk() { pet.talkK = 1; },
@@ -1089,6 +1494,7 @@ export function createBody(host, opts) {
   const start = host.start ?? {};
   if (opts.skinCss && start.skin) skinStyle.textContent = opts.skinCss(start.skin);
   let dialogOpen = false, still = false;
+  let lastScheme = start.skin?.scheme ?? null;
   const ctl = createPet({ petG, shadowEl, fxG }, {
     ...opts,
     skin: start.skin ?? null, startX: start.x, startFacing: start.facing, startY: start.y, enter: start.enter,
@@ -1132,6 +1538,9 @@ export function createBody(host, opts) {
     },
     set(s) {
       if (s.roam) ctl.setRoam(s.roam);
+      if (s.roamBehaviors && typeof s.roamBehaviors === 'object' && !Array.isArray(s.roamBehaviors)) ctl.setRoamBehaviors(s.roamBehaviors);
+      if (typeof s.windowPlay === 'boolean') ctl.setWindowPlay(s.windowPlay);
+      if (s.idleActions && typeof s.idleActions === 'object') ctl.setIdleActions(s.idleActions);
       if (typeof s.hold === 'number') ctl.holdRoam(s.hold);
       if (typeof s.dialogOpen === 'boolean') dialogOpen = s.dialogOpen;
       if (typeof s.still === 'boolean') still = s.still;
@@ -1150,7 +1559,13 @@ export function createBody(host, opts) {
       else if (kind === 'bounce') ctl.pet.sqv += 1.2;
     },
     talk: ctl.talk,
-    setScheme: (id, o) => opts.figure.setScheme?.(id, o),
+    setScheme: (id, o) => {
+      if (id !== lastScheme) {
+        lastScheme = id;
+        ctl.resetIdleActions();
+      }
+      return opts.figure.setScheme?.(id, o);
+    },
     get z() { return opts.figure.colors?.z ?? null; },
     dispose() { opts.figure.dispose?.(); svg.remove(); style.remove(); skinStyle.remove(); },
   };

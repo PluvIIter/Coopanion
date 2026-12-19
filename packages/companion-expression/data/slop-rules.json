@@ -105,12 +105,12 @@
       "id": "ZH_006",
       "lang": "zh",
       "name": "involuntarily / unconsciously doing something",
-      "pattern": "(?:不自觉|不由自主|不受控制|情不自禁|下意识)地(?=.{1,8}[，。、！？\\s])",
+      "pattern": "(?<!不要|别|勿|不可|不能|没有|没|并非|不是|如果|要是|若|假如)(?:不自觉|不由自主|不受控制|情不自禁|下意识)地(?=.{1,8}[，。、！？\\s])",
       "replacements": [
         "没经过脑子就",
         "鬼使神差地",
-        "身体先一步",
-        "压根没控制住，就",
+        "本能地",
+        "没控制住地",
         "控制不住地",
         "身不由己地",
         "想都没想便",
@@ -118,7 +118,7 @@
         "稀里糊涂地",
         "不知怎么的就",
         "像被牵着似的",
-        "反应过来时已经"
+        "几乎是本能地"
       ]
     },
     {
@@ -405,20 +405,18 @@
       "id": "ZH_021",
       "lang": "zh",
       "name": "couldn't help but (忍不住做某事)",
-      "pattern": "(?:终究|始终|实在|还是)?忍不住(?=.{1,8}[，。、！？\\s])",
+      "pattern": "(?<!如果|要是|假如|若|别|不要|并非|不是|快|差点|几乎)(?:终究|始终|实在|还是)?忍不住(?!的)(?=.{1,8}[，。、！？\\s])",
       "replacements": [
-        "到底没忍住，",
-        "压根憋不住，便",
-        "还是没能克制，",
-        "心里那点冲动按不下去，就",
-        "再也撑不住，",
-        "终归没绷住，",
-        "一时没管住自己，",
-        "那念头压不下去，于是",
+        "到底没忍住",
+        "还是没憋住",
+        "还是没能克制住",
+        "一时没按住念头便",
+        "终归没绷住",
+        "一时没管住自己",
         "没成想还是",
-        "拗不过自己，",
-        "几番挣扎后，终究",
-        "一时没压住，"
+        "拗不过自己便",
+        "几番挣扎后终究",
+        "一时没压住便"
       ]
     },
     {
@@ -1258,23 +1256,59 @@
       "id": "ZH_033",
       "lang": "zh",
       "name": "summary lecture transitions",
-      "pattern": "(?:总的来说|综上所述|需要注意的是|值得注意的是|换句话说)[，,:：]",
+      "pattern": "(?:总的来说|综上所述|总而言之)[，,:：]",
       "replacements": [
         "说白了，",
         "简单讲，",
-        "对了，",
-        "顺带一提，"
+        "一句话，",
+        "合着就是，"
+      ]
+    },
+    {
+      "id": "ZH_034",
+      "lang": "zh",
+      "name": "formal caution lead-in",
+      "pattern": "(?:需要注意的是|值得注意的是)[，,:：]",
+      "replacements": [
+        "记得留心一点，",
+        "有一点得小心，",
+        "别忘了，",
+        "提醒一句，"
       ]
     },
     {
       "id": "EN_031",
       "lang": "en",
-      "name": "helpful assistant filler",
-      "pattern": "\\b(?:as an ai|i completely understand how you feel|feel free to let me know if you need anything else|let me know if you have any other questions)\\b[.!]*",
+      "name": "helpful assistant sign-off",
+      "pattern": "\\b(?:feel free to let me know if you need anything else|let me know if you have any other questions)\\b[.!]*",
+      "flags": "i",
+      "replacements": [
+        "Just ping me if you need anything.",
+        "Let me know if anything else comes up.",
+        "Holler if you need a hand."
+      ]
+    },
+    {
+      "id": "EN_032",
+      "lang": "en",
+      "name": "as an AI disclaimer opener",
+      "pattern": "\\bas an ai(?:\\s+(?:language\\s+)?model)?\\b,?\\s*",
+      "flags": "i",
+      "replacements": [
+        "Honestly, ",
+        "To be straight with you, ",
+        "From my side, "
+      ]
+    },
+    {
+      "id": "EN_033",
+      "lang": "en",
+      "name": "assistant empathy filler",
+      "pattern": "\\bi completely understand how you feel\\b[.!]*",
       "flags": "i",
       "replacements": [
         "I hear you.",
-        "Just ping me if you need anything.",
+        "That makes total sense.",
         "Got it."
       ]
     }

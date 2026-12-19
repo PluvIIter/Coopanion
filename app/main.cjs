@@ -245,7 +245,7 @@ if (located) {
 const { CoreHost } = require('./core-host.cjs');
 const { createVisionCapture } = require('./vision-capture.cjs');
 const { createTtsPlayer } = require('./tts-player.cjs');
-const { configuredLanguage, systemLanguage, textOf } = require('./i18n/index.cjs');
+const { LANGUAGES, configuredLanguage, systemLanguage, textOf } = require('./i18n/index.cjs');
 const { takeInstallerFailure } = require('./installer-events.cjs');
 const { watchRenderer } = require(require.resolve('cortico-world-desktop-pet/host/renderer-gone.cjs'));
 const RELEASES_URL = 'https://github.com/Pal-AI-Lab/Coopanion/releases/latest';
@@ -479,7 +479,8 @@ function keepOnConsole(contents) {
 
 function loadingPage(text) {
   // with lang set, Chromium takes the system's Chinese, Japanese or Korean font for the language
-  const html = `<!doctype html><html lang="${language}"><meta charset="utf-8"><style>html,body{height:100%;margin:0;display:grid;place-items:center;background:#f4f5f4;color:#5c5c60;font:15px system-ui,-apple-system,"Segoe UI",sans-serif}@media(prefers-color-scheme:dark){html,body{background:#0e1113;color:#9aa0a6}}</style><body>${text}</body></html>`;
+  const safeLang = LANGUAGES.includes(language) ? language : 'en';
+  const html = `<!doctype html><html lang="${safeLang}"><meta charset="utf-8"><style>html,body{height:100%;margin:0;display:grid;place-items:center;background:#f4f5f4;color:#5c5c60;font:15px system-ui,-apple-system,"Segoe UI",sans-serif}@media(prefers-color-scheme:dark){html,body{background:#0e1113;color:#9aa0a6}}</style><body>${text}</body></html>`;
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
@@ -553,11 +554,27 @@ function openSettings(path = '') {
 }
 
 /** Calls a panel method of a World page through the WebUI API. */
-async function panel(pageId, panelId, method, args = []) {
+async function panel(pageId, panelId, method, args = [], timeoutMs = 5000) {
   const url = consoleUrl(`api/webui/providers/${encodeURIComponent(pageId)}/panels/${panelId}/${method}`);
   if (!url) return null;
-  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ args }), signal: AbortSignal.timeout(5000) });
-  return res.ok ? res.json() : null;
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ args }), signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => {});
+    return null;
+  }
+  return res.json();
+}
+
+/** Calls a panel method and preserves `{ error }` details on non-2xx responses. */
+async function panelDetailed(pageId, panelId, method, args = [], timeoutMs = 5000) {
+  const url = consoleUrl(`api/webui/providers/${encodeURIComponent(pageId)}/panels/${panelId}/${method}`);
+  if (!url) return { ok: false, error: 'Core is not running' };
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ args }), signal: AbortSignal.timeout(timeoutMs) });
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    return { ok: false, error: (body && typeof body.error === 'string' && body.error) ? body.error : `HTTP ${res.status}` };
+  }
+  return res.json();
 }
 
 async function showPet() {
@@ -654,7 +671,7 @@ function refreshTray() {
 
 /** A language the Core reports: the tray menu is rebuilt, and the settings window reloads to show the console in it. */
 function followLanguage(next) {
-  if (typeof next !== 'string' || next === language) return;
+  if (typeof next !== 'string' || !LANGUAGES.includes(next) || next === language) return;
   language = next;
   refreshTray();
   if (settings && consoleUrl()) settings.webContents.reload();
@@ -702,6 +719,57 @@ core.on('state', (state, exit) => {
 });
 
 core.on('open', (path) => openSettings(path));
+let webdavPrompting = false;
+function formatSyncBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+core.on('webdav-update-found', (item) => {
+  if (webdavPrompting || quitting || core.state !== 'running') return;
+  webdavPrompting = true;
+  void (async () => {
+    try {
+      const t = T();
+      const when = item.lastModified ? (() => {
+        const d = new Date(item.lastModified);
+        return Number.isNaN(d.getTime()) ? String(item.lastModified) : d.toLocaleString(language);
+      })() : '—';
+      const parentWin = settings && !settings.isDestroyed() && settings.isVisible() ? settings : null;
+      const opts = {
+        type: 'question',
+        title: 'Coopanion',
+        message: t.webdavUpdateTitle,
+        detail: t.webdavUpdateDetail(item.filename, formatSyncBytes(Number(item.size) || 0), when),
+        buttons: [t.webdavUpdateRestore, t.webdavUpdateLater],
+        defaultId: 0,
+        cancelId: 1,
+        noLink: true,
+      };
+      const { response } = parentWin
+        ? await dialog.showMessageBox(parentWin, opts)
+        : await dialog.showMessageBox(opts);
+      if (quitting || core.state !== 'running') return;
+      if (response === 0) {
+        const res = await panelDetailed('world:webdav-sync', 'sync', 'restore', [item.filename], 125_000).catch((err) => ({
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+        if (quitting) return;
+        if (!res?.ok) {
+          dialog.showErrorBox('Coopanion', t.webdavUpdateFailed(res?.error || 'unknown error'));
+        }
+      } else {
+        await panel('world:webdav-sync', 'sync', 'dismissRemoteUpdate', [item.filename]).catch(() => {});
+      }
+    } catch (err) {
+      console.warn('[webdav-sync] startup prompt failed:', err instanceof Error ? err.message : String(err));
+    } finally {
+      webdavPrompting = false;
+    }
+  })();
+});
 // the introduction runs again on the desktop, where Coo is
 core.on('hide', () => settings?.close());
 core.on('quit', () => app.quit());

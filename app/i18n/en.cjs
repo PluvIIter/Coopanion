@@ -51,4 +51,11 @@ module.exports = {
   dataQuit: 'Quit',
   dataChooseTitle: 'Choose the Coopanion data folder',
   dataChooseInvalid: (dir) => `This folder has no Coopanion data:\n${dir}\n\nChoose the install folder, or the data folder inside it.`,
+
+  /** Shown on startup when another device uploaded a newer WebDAV snapshot. */
+  webdavUpdateTitle: 'Newer WebDAV backup from another device',
+  webdavUpdateDetail: (file, size, when) => `A newer snapshot was uploaded from another device:\n${file}\nSize: ${size} · Time: ${when}\n\nChoosing "Restore now" downloads and verifies it, then restarts Core. Your current local data is preserved in a rollback folder.`,
+  webdavUpdateRestore: 'Restore now',
+  webdavUpdateLater: 'Not now',
+  webdavUpdateFailed: (err) => `Failed to restore cloud backup: ${err}`,
 };

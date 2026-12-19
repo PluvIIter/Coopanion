@@ -35,6 +35,10 @@ export interface DesktopSensors {
   readForegroundSummary(): string | null;
   /** Returns structured foreground window info; strictly omits title/process when `includeTitle === false`. */
   readForegroundWindow(includeTitle: boolean): ForegroundWindowInfo;
+  /** Async variant that ensures a fresh foreground window reading on macOS/Linux (never returns stale cache). */
+  readForegroundWindowFresh?(includeTitle: boolean): Promise<ForegroundWindowInfo>;
+  /** Returns visible, non-minimized top-level windows (excluding own windows, capped) for sensitive-window privacy checks. */
+  readVisibleWindows?(includeTitle: boolean): ForegroundWindowInfo[];
   /** Returns true when a fullscreen app/game/presentation covers the foreground monitor. */
   isFullscreenActive(): boolean;
   /** Returns combined milliseconds since the last keyboard/mouse/gamepad input, or null if unavailable. */
@@ -51,9 +55,13 @@ const DESKTOP_CLASSES = new Set([
   'Windows.UI.Core.CoreWindow',
 ]);
 const OWN_WINDOW_RE = /^(?:coopanion|desktop pet|electron)$/i;
+const OWN_TITLE_PREFIX_RE = /^(?:coopanion|desktop pet)/i;
 const GAMEPAD_ACTIVE_WINDOW_MS = 90_000;
+const DISCONNECTED_GAMEPAD_BACKOFF_MS = 5_000;
 const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 const JOY_RETURNALL = 0x000000ff;
+const GW_HWNDNEXT = 2;
+const MAX_VISIBLE_WINDOWS = 20;
 
 interface Win32Api {
   GetForegroundWindow(): bigint | number;
@@ -69,6 +77,10 @@ interface Win32Api {
   OpenProcess(access: number, inherit: number, pid: number): bigint | number;
   QueryFullProcessImageNameW(handle: bigint | number, flags: number, buf: Buffer, sizeInOut: Buffer): number;
   CloseHandle(handle: bigint | number): number;
+  GetTopWindow?: (hwnd: bigint | number) => bigint | number;
+  GetWindow?: (hwnd: bigint | number, cmd: number) => bigint | number;
+  IsWindowVisible?: (hwnd: bigint | number) => number;
+  IsIconic?: (hwnd: bigint | number) => number;
   SHQueryUserNotificationState?: (stateOut: Buffer) => number;
   XInputGetState?: (userIndex: number, stateOut: Buffer) => number;
   joyGetPosEx?: (joyId: number, infoOut: Buffer) => number;
@@ -142,6 +154,10 @@ function loadWin32(): Win32Api | null {
       OpenProcess: kernel32.func('intptr_t __stdcall OpenProcess(uint32_t dwDesiredAccess, int bInheritHandle, uint32_t dwProcessId)') as Win32Api['OpenProcess'],
       QueryFullProcessImageNameW: kernel32.func('int __stdcall QueryFullProcessImageNameW(intptr_t hProcess, uint32_t dwFlags, void *lpExeName, void *lpdwSize)') as Win32Api['QueryFullProcessImageNameW'],
       CloseHandle: kernel32.func('int __stdcall CloseHandle(intptr_t hObject)') as Win32Api['CloseHandle'],
+      GetTopWindow: user32.func('intptr_t __stdcall GetTopWindow(intptr_t hwnd)') as Win32Api['GetTopWindow'],
+      GetWindow: user32.func('intptr_t __stdcall GetWindow(intptr_t hwnd, uint32_t cmd)') as Win32Api['GetWindow'],
+      IsWindowVisible: user32.func('int __stdcall IsWindowVisible(intptr_t hwnd)') as Win32Api['IsWindowVisible'],
+      IsIconic: user32.func('int __stdcall IsIconic(intptr_t hwnd)') as Win32Api['IsIconic'],
       SHQueryUserNotificationState: queryNotif,
       XInputGetState: xinputGetState,
       joyGetPosEx,
@@ -173,7 +189,7 @@ function execQuick(cmd: string, args: string[], timeout = 1200): Promise<string 
 function sanitizeTitle(raw: string | null): string | null {
   if (!raw) return null;
   const title = raw.replace(/\s+/g, ' ').trim();
-  if (!title || OWN_WINDOW_RE.test(title)) return null;
+  if (!title || OWN_WINDOW_RE.test(title) || OWN_TITLE_PREFIX_RE.test(title)) return null;
   return title.length > 80 ? `${title.slice(0, 77)}...` : title;
 }
 
@@ -199,8 +215,8 @@ function createUnixSensors(): DesktopSensors {
   let lastFgAt = 0;
   let lastFsAt = 0;
   let idlePending = false;
-  let fgPending = false;
-  let fsPending = false;
+  let fgPromise: Promise<void> | null = null;
+  let fsPromise: Promise<void> | null = null;
   const TTL_MS = 3_500;
   const activeTimestamps: number[] = [];
   let timer: ReturnType<typeof setInterval> | null = null;
@@ -228,9 +244,9 @@ function createUnixSensors(): DesktopSensors {
     }).finally(() => { idlePending = false; });
   };
 
-  const refreshFullscreen = () => {
-    if (fsPending || Date.now() - lastFsAt < TTL_MS) return;
-    fsPending = true;
+  const refreshFullscreen = (force = false): Promise<void> => {
+    if (fsPromise) return fsPromise;
+    if (!force && Date.now() - lastFsAt < TTL_MS) return Promise.resolve();
     lastFsAt = Date.now();
     const task = process.platform === 'darwin'
       ? execQuick('osascript', [
@@ -245,12 +261,13 @@ function createUnixSensors(): DesktopSensors {
           const stateOut = await execQuick('xprop', ['-id', id, '_NET_WM_STATE']);
           cachedFullscreen = Boolean(stateOut && stateOut.includes('_NET_WM_STATE_FULLSCREEN'));
         });
-    void task.finally(() => { fsPending = false; });
+    fsPromise = task.finally(() => { fsPromise = null; });
+    return fsPromise;
   };
 
-  const refreshForeground = () => {
-    if (fgPending || Date.now() - lastFgAt < TTL_MS) return;
-    fgPending = true;
+  const refreshForeground = (force = false): Promise<void> => {
+    if (fgPromise) return fgPromise;
+    if (!force && Date.now() - lastFgAt < TTL_MS) return Promise.resolve();
     lastFgAt = Date.now();
     const task = process.platform === 'darwin'
       ? execQuick('osascript', [
@@ -260,23 +277,27 @@ function createUnixSensors(): DesktopSensors {
           const lines = (out ?? '').split(/\r?\n/);
           const proc = lines[0]?.trim() || null;
           const winTitle = lines[1]?.trim() || proc;
-          cachedProc = proc && !OWN_WINDOW_RE.test(proc) ? proc : null;
-          cachedTitle = sanitizeTitle(winTitle);
+          const isOwn = Boolean((proc && OWN_WINDOW_RE.test(proc)) || (winTitle && OWN_TITLE_PREFIX_RE.test(winTitle)));
+          cachedProc = !isOwn && proc ? proc : null;
+          cachedTitle = isOwn ? null : sanitizeTitle(winTitle);
         })
       : Promise.all([
           execQuick('xdotool', ['getactivewindow', 'getwindowname']),
           execQuick('xdotool', ['getactivewindow', 'getwindowpid']),
         ]).then(async ([winName, pidOut]) => {
-          cachedTitle = sanitizeTitle(winName);
           const pid = pidOut ? Number(pidOut.trim()) : NaN;
+          let comm = '';
           if (Number.isInteger(pid) && pid > 0) {
-            const comm = await readFile(`/proc/${pid}/comm`, 'utf8').then((s) => s.trim()).catch(() => '');
-            cachedProc = comm && !OWN_WINDOW_RE.test(comm) ? comm : null;
-          } else {
-            cachedProc = null;
+            comm = await readFile(`/proc/${pid}/comm`, 'utf8').then((s) => s.trim()).catch(() => '');
           }
+          const isOwn = pid === process.pid
+            || Boolean(comm && OWN_WINDOW_RE.test(comm))
+            || Boolean(winName && OWN_TITLE_PREFIX_RE.test(winName.trim()));
+          cachedProc = !isOwn && comm ? comm : null;
+          cachedTitle = isOwn ? null : sanitizeTitle(winName);
         });
-    void task.finally(() => { fgPending = false; });
+    fgPromise = task.finally(() => { fgPromise = null; });
+    return fgPromise;
   };
 
   return {
@@ -290,12 +311,12 @@ function createUnixSensors(): DesktopSensors {
       if (timer) { clearInterval(timer); timer = null; }
     },
     readForegroundSummary(): string | null {
-      refreshForeground();
+      void refreshForeground();
       return cachedTitle;
     },
     readForegroundWindow(includeTitle: boolean): ForegroundWindowInfo {
-      refreshFullscreen();
-      if (includeTitle) refreshForeground();
+      void refreshFullscreen();
+      if (includeTitle) void refreshForeground();
       return {
         title: includeTitle ? cachedTitle : null,
         processName: includeTitle ? cachedProc : null,
@@ -304,8 +325,24 @@ function createUnixSensors(): DesktopSensors {
         fullscreenKind: cachedFullscreen ? 'borderless' : 'none',
       };
     },
+    async readForegroundWindowFresh(includeTitle: boolean): Promise<ForegroundWindowInfo> {
+      await Promise.all([
+        refreshFullscreen(true),
+        includeTitle ? refreshForeground(true) : Promise.resolve(),
+      ]);
+      return {
+        title: includeTitle ? cachedTitle : null,
+        processName: includeTitle ? cachedProc : null,
+        processPath: null,
+        fullscreen: cachedFullscreen,
+        fullscreenKind: cachedFullscreen ? 'borderless' : 'none',
+      };
+    },
+    readVisibleWindows(_includeTitle: boolean): ForegroundWindowInfo[] {
+      return [];
+    },
     isFullscreenActive(): boolean {
-      refreshFullscreen();
+      void refreshFullscreen();
       return cachedFullscreen;
     },
     getSystemIdleMs(): number | null {
@@ -317,13 +354,14 @@ function createUnixSensors(): DesktopSensors {
       const clampedSec = Math.max(10, Math.min(120, Math.round(windowSec)));
       const cutoff = Date.now() - clampedSec * 1000;
       const ticks = activeTimestamps.filter((t) => t >= cutoff).length;
+      const activeSec = Math.min(clampedSec, ticks * 4);
       return {
         idleMs: cachedIdleMs,
         keyboardMouseIdleMs: cachedIdleMs,
         gamepadIdleMs: null,
         gamepadActive: false,
-        intensity: computeIntensity(ticks * 4, clampedSec),
-        activeTicksInWindow: ticks,
+        intensity: computeIntensity(activeSec, clampedSec),
+        activeTicksInWindow: activeSec,
         windowSec: clampedSec,
       };
     },
@@ -344,9 +382,11 @@ export function createDesktopSensors(): DesktopSensors {
   const QUNS_D3D_FULLSCREEN = 3;
   const QUNS_PRESENTATION = 4;
 
-  // Gamepad tracking state (XInput packet numbers + DirectInput fallback hash)
+  // Gamepad tracking state (XInput packet numbers + DirectInput fallback hash, with 5s backoff on disconnected slots)
   const lastXInputPackets = new Map<number, number>();
   const lastJoySignatures = new Map<number, string>();
+  const xinputRetryAt = [0, 0, 0, 0];
+  const joyRetryAt = [0, 0, 0, 0];
   let lastGamepadActivityAt = 0;
 
   // 1 Hz sliding activity bucket timestamps (epoch ms, kept up to 120s)
@@ -361,7 +401,8 @@ export function createDesktopSensors(): DesktopSensors {
       if (!api.GetLastInputInfo(lii)) return null;
       const lastTick = lii.readUInt32LE(4);
       const nowTick = api.GetTickCount() >>> 0;
-      return (nowTick - lastTick) >>> 0;
+      const diff = (nowTick - lastTick) >>> 0;
+      return diff > 0x80000000 ? 0 : diff;
     } catch {
       return null;
     }
@@ -384,8 +425,10 @@ export function createDesktopSensors(): DesktopSensors {
     if (api.XInputGetState) {
       const stateBuf = Buffer.alloc(16);
       for (let i = 0; i < 4; i++) {
+        if (nowMs < xinputRetryAt[i]!) continue;
         try {
           if (api.XInputGetState(i, stateBuf) === 0) {
+            xinputRetryAt[i] = 0;
             const packet = stateBuf.readUInt32LE(0);
             const prev = lastXInputPackets.get(i);
             if (prev !== undefined && prev !== packet) {
@@ -394,22 +437,27 @@ export function createDesktopSensors(): DesktopSensors {
             lastXInputPackets.set(i, packet);
           } else {
             lastXInputPackets.delete(i);
+            xinputRetryAt[i] = nowMs + DISCONNECTED_GAMEPAD_BACKOFF_MS;
           }
-        } catch { /* ignore individual slot errors */ }
+        } catch {
+          xinputRetryAt[i] = nowMs + DISCONNECTED_GAMEPAD_BACKOFF_MS;
+        }
       }
     }
 
-    // 2. DirectInput / legacy winmm `joyGetPosEx` (always polled so signatures stay current and never spike on release)
+    // 2. DirectInput / legacy winmm `joyGetPosEx` (connected slots at 1 Hz; disconnected slots backed off to 5s)
     if (api.joyGetPosEx) {
       // Center deadzone (±4096 around 32768) + centered quantization prevents ±1 LSB resting ADC noise from resetting AFK
       const quantAxis = (raw: number): number => (Math.abs(raw - 32768) < 4096 ? 16 : ((raw + 1024) >>> 11));
       const joyBuf = Buffer.alloc(52);
       for (let i = 0; i < 4; i++) {
+        if (nowMs < joyRetryAt[i]!) continue;
         try {
           joyBuf.fill(0);
           joyBuf.writeUInt32LE(52, 0); // dwSize
           joyBuf.writeUInt32LE(JOY_RETURNALL, 4); // dwFlags
           if (api.joyGetPosEx(i, joyBuf) === 0) {
+            joyRetryAt[i] = 0;
             const x = quantAxis(joyBuf.readUInt32LE(8));
             const y = quantAxis(joyBuf.readUInt32LE(12));
             const z = quantAxis(joyBuf.readUInt32LE(16));
@@ -426,8 +474,11 @@ export function createDesktopSensors(): DesktopSensors {
             lastJoySignatures.set(i, sig);
           } else {
             lastJoySignatures.delete(i);
+            joyRetryAt[i] = nowMs + DISCONNECTED_GAMEPAD_BACKOFF_MS;
           }
-        } catch { /* ignore */ }
+        } catch {
+          joyRetryAt[i] = nowMs + DISCONNECTED_GAMEPAD_BACKOFF_MS;
+        }
       }
     }
 
@@ -450,7 +501,13 @@ export function createDesktopSensors(): DesktopSensors {
     }
   };
 
-  const detectFullscreenKind = (api: Win32Api, hwnd: bigint | number): FullscreenKind => {
+  const readWindowClassName = (api: Win32Api, hwnd: bigint | number): string => {
+    const clsBuf = Buffer.alloc(128);
+    const clsLen = api.GetClassNameW(hwnd, clsBuf, 64);
+    return readUtf16(clsBuf, clsLen);
+  };
+
+  const detectFullscreenKind = (api: Win32Api, hwnd: bigint | number, preReadClass?: string): FullscreenKind => {
     if (api.SHQueryUserNotificationState) {
       const stateBuf = Buffer.alloc(4);
       const hr = api.SHQueryUserNotificationState(stateBuf);
@@ -462,9 +519,8 @@ export function createDesktopSensors(): DesktopSensors {
       }
     }
     if (!hwnd || BigInt(hwnd) === 0n) return 'none';
-    const clsBuf = Buffer.alloc(128);
-    const clsLen = api.GetClassNameW(hwnd, clsBuf, 64);
-    if (DESKTOP_CLASSES.has(readUtf16(clsBuf, clsLen))) return 'none';
+    const clsName = preReadClass !== undefined ? preReadClass : readWindowClassName(api, hwnd);
+    if (DESKTOP_CLASSES.has(clsName)) return 'none';
 
     const style = api.GetWindowLongW(hwnd, GWL_STYLE);
     if ((style & WS_CAPTION) === WS_CAPTION) return 'none';
@@ -482,34 +538,35 @@ export function createDesktopSensors(): DesktopSensors {
     return covers ? 'borderless' : 'none';
   };
 
-  const readProcessPath = (api: Win32Api, hwnd: bigint | number): { processName: string | null; processPath: string | null } => {
+  const readProcessInfo = (api: Win32Api, hwnd: bigint | number): { processName: string | null; processPath: string | null; isOwn: boolean } => {
     try {
       const pidBuf = Buffer.alloc(4);
       api.GetWindowThreadProcessId(hwnd, pidBuf);
       const pid = pidBuf.readUInt32LE(0);
-      if (!pid) return { processName: null, processPath: null };
+      if (!pid) return { processName: null, processPath: null, isOwn: false };
+      if (pid === process.pid) return { processName: null, processPath: null, isOwn: true };
       const handle = api.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-      if (!handle || BigInt(handle) === 0n) return { processName: null, processPath: null };
+      if (!handle || BigInt(handle) === 0n) return { processName: null, processPath: null, isOwn: false };
       try {
         const pathBuf = Buffer.alloc(1024);
         const sizeBuf = Buffer.alloc(4);
         sizeBuf.writeUInt32LE(512, 0);
         if (!api.QueryFullProcessImageNameW(handle, 0, pathBuf, sizeBuf)) {
-          return { processName: null, processPath: null };
+          return { processName: null, processPath: null, isOwn: false };
         }
         const chars = sizeBuf.readUInt32LE(0);
         const fullPath = readUtf16(pathBuf, chars);
-        if (!fullPath) return { processName: null, processPath: null };
+        if (!fullPath) return { processName: null, processPath: null, isOwn: false };
         const exe = basename(fullPath);
         if (OWN_WINDOW_RE.test(exe.replace(/\.exe$/i, ''))) {
-          return { processName: null, processPath: null };
+          return { processName: null, processPath: null, isOwn: true };
         }
-        return { processName: exe || null, processPath: fullPath };
+        return { processName: exe || null, processPath: fullPath, isOwn: false };
       } finally {
         api.CloseHandle(handle);
       }
     } catch {
-      return { processName: null, processPath: null };
+      return { processName: null, processPath: null, isOwn: false };
     }
   };
 
@@ -529,7 +586,10 @@ export function createDesktopSensors(): DesktopSensors {
     }
     const nowMs = Date.now();
     const kbIdle = readKbMouseIdleMs(api);
-    pollGamepads(api, nowMs);
+    // Use 1 Hz cached gamepad state when sampler is running; poll on demand only when start() was not called
+    if (!samplerTimer) {
+      pollGamepads(api, nowMs);
+    }
     const gamepadIdleMs = lastGamepadActivityAt > 0 ? Math.max(0, nowMs - lastGamepadActivityAt) : null;
     const gamepadActive = gamepadIdleMs !== null && gamepadIdleMs <= GAMEPAD_ACTIVE_WINDOW_MS;
     const idleMs = kbIdle === null
@@ -548,6 +608,87 @@ export function createDesktopSensors(): DesktopSensors {
     };
   };
 
+  const readForegroundWindowSync = (includeTitle: boolean): ForegroundWindowInfo => {
+    const api = loadWin32();
+    if (!api) {
+      return { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    }
+    try {
+      const hwnd = api.GetForegroundWindow();
+      const hasHwnd = Boolean(hwnd && BigInt(hwnd) !== 0n);
+      const clsName = hasHwnd ? readWindowClassName(api, hwnd) : '';
+      const fsKind = detectFullscreenKind(api, hwnd, clsName);
+      const fullscreen = fsKind !== 'none';
+      if (!includeTitle || !hasHwnd) {
+        return { title: null, processName: null, processPath: null, fullscreen, fullscreenKind: fsKind };
+      }
+      if (DESKTOP_CLASSES.has(clsName)) {
+        return { title: null, processName: null, processPath: null, fullscreen, fullscreenKind: fsKind };
+      }
+      const titleBuf = Buffer.alloc(512);
+      const len = api.GetWindowTextW(hwnd, titleBuf, 256);
+      const rawTitle = readUtf16(titleBuf, len);
+      const procInfo = readProcessInfo(api, hwnd);
+      if (procInfo.isOwn || (rawTitle && OWN_TITLE_PREFIX_RE.test(rawTitle))) {
+        return { title: null, processName: null, processPath: null, fullscreen, fullscreenKind: fsKind };
+      }
+      const title = sanitizeTitle(rawTitle);
+      return { title, processName: procInfo.processName, processPath: procInfo.processPath, fullscreen, fullscreenKind: fsKind };
+    } catch {
+      return { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    }
+  };
+
+  const readVisibleWindowsSync = (includeTitle: boolean): ForegroundWindowInfo[] => {
+    if (!includeTitle) return [];
+    const api = loadWin32();
+    if (!api || !api.GetTopWindow || !api.GetWindow || !api.IsWindowVisible || !api.IsIconic) return [];
+    const results: ForegroundWindowInfo[] = [];
+    const seen = new Set<bigint>();
+    const rectBuf = Buffer.alloc(16);
+    const titleBuf = Buffer.alloc(512);
+    try {
+      let hwnd = api.GetTopWindow(0);
+      let steps = 0;
+      while (hwnd && BigInt(hwnd) !== 0n && results.length < MAX_VISIBLE_WINDOWS && steps < 200) {
+        steps += 1;
+        const key = BigInt(hwnd);
+        if (seen.has(key)) break;
+        seen.add(key);
+        const nextHwnd = api.GetWindow(hwnd, GW_HWNDNEXT);
+        try {
+          if (api.IsWindowVisible(hwnd) && !api.IsIconic(hwnd)) {
+            const gotRect = api.GetWindowRect(hwnd, rectBuf);
+            const width = gotRect ? rectBuf.readInt32LE(8) - rectBuf.readInt32LE(0) : 0;
+            const height = gotRect ? rectBuf.readInt32LE(12) - rectBuf.readInt32LE(4) : 0;
+            if (width > 0 && height > 0) {
+              const clsName = readWindowClassName(api, hwnd);
+              if (!DESKTOP_CLASSES.has(clsName)) {
+                const len = api.GetWindowTextW(hwnd, titleBuf, 256);
+                const rawTitle = readUtf16(titleBuf, len);
+                const procInfo = readProcessInfo(api, hwnd);
+                if (!procInfo.isOwn && !(rawTitle && OWN_TITLE_PREFIX_RE.test(rawTitle))) {
+                  const title = sanitizeTitle(rawTitle);
+                  if (title || procInfo.processName) {
+                    results.push({
+                      title,
+                      processName: procInfo.processName,
+                      processPath: procInfo.processPath,
+                      fullscreen: false,
+                      fullscreenKind: 'none',
+                    });
+                  }
+                }
+              }
+            }
+          }
+        } catch { /* skip single window query failure */ }
+        hwnd = nextHwnd;
+      }
+    } catch { /* return partial list collected so far */ }
+    return results;
+  };
+
   return {
     start() {
       if (samplerTimer) return;
@@ -562,33 +703,16 @@ export function createDesktopSensors(): DesktopSensors {
       }
     },
     readForegroundSummary(): string | null {
-      return this.readForegroundWindow(true).title;
+      return readForegroundWindowSync(true).title;
     },
     readForegroundWindow(includeTitle: boolean): ForegroundWindowInfo {
-      const api = loadWin32();
-      if (!api) {
-        return { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' };
-      }
-      try {
-        const hwnd = api.GetForegroundWindow();
-        const fsKind = detectFullscreenKind(api, hwnd);
-        const fullscreen = fsKind !== 'none';
-        if (!includeTitle || !hwnd || BigInt(hwnd) === 0n) {
-          return { title: null, processName: null, processPath: null, fullscreen, fullscreenKind: fsKind };
-        }
-        const clsBuf = Buffer.alloc(128);
-        const clsLen = api.GetClassNameW(hwnd, clsBuf, 64);
-        if (DESKTOP_CLASSES.has(readUtf16(clsBuf, clsLen))) {
-          return { title: null, processName: null, processPath: null, fullscreen, fullscreenKind: fsKind };
-        }
-        const titleBuf = Buffer.alloc(512);
-        const len = api.GetWindowTextW(hwnd, titleBuf, 256);
-        const title = sanitizeTitle(readUtf16(titleBuf, len));
-        const { processName, processPath } = readProcessPath(api, hwnd);
-        return { title, processName, processPath, fullscreen, fullscreenKind: fsKind };
-      } catch {
-        return { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' };
-      }
+      return readForegroundWindowSync(includeTitle);
+    },
+    readForegroundWindowFresh(includeTitle: boolean): Promise<ForegroundWindowInfo> {
+      return Promise.resolve(readForegroundWindowSync(includeTitle));
+    },
+    readVisibleWindows(includeTitle: boolean): ForegroundWindowInfo[] {
+      return readVisibleWindowsSync(includeTitle);
     },
     isFullscreenActive(): boolean {
       const api = loadWin32();

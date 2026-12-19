@@ -45,8 +45,8 @@ contextBridge.exposeInMainWorld('petHost', {
    * `clip` whether the figure is kept off that bar.
    */
   onFloor: (cb) => ipcRenderer.on('pet:floor', (_e, f) => cb({ below: Number(f?.below) || 0, rise: Number(f?.rise) || 0, clip: !!f?.clip })),
-  /** Whether the window reads the other windows on its display: on only while the body on screen's pack asks for them. */
-  watchWindows: (on) => ipcRenderer.send('pet:watchWindows', !!on),
+  /** Whether the window reads the other windows on its display (`fast` polls every 110 ms while standing on a window or airborne). */
+  watchWindows: (on, fast = false) => ipcRenderer.send('pet:watchWindows', !!on, !!fast),
   /** Those windows while they are read, each time they change: `{ ledges, windows }` in page pixels as web/figure-frame.js describes them, or null when they cannot be read. */
   onWindows: (cb) => ipcRenderer.on('pet:windows', (_e, desk) => cb(Array.isArray(desk?.ledges) && Array.isArray(desk?.windows) ? desk : null)),
   /** Where the cursor is, in page pixels, or null off the window: called every 15 ms on Windows, 10 times a second elsewhere. */

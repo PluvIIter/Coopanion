@@ -104,14 +104,30 @@ function sanitizeBaseUrl(url: unknown): string {
   if (typeof url !== 'string') return '';
   const trimmed = url.trim().replace(/\/+$/, '');
   if (!trimmed) return '';
+  if (trimmed.includes('?') || trimmed.includes('#')) return '';
   try {
     const u = new URL(trimmed);
     const proto = u.protocol.toLowerCase();
     if (proto !== 'http:' && proto !== 'https:') return '';
     if (u.username || u.password) return '';
+    if (u.search || u.hash) return '';
     return trimmed;
   } catch {
     return '';
+  }
+}
+
+function redactUrlForError(raw: string): string {
+  const trimmed = raw.trim();
+  try {
+    const u = new URL(trimmed);
+    if (u.username || u.password) {
+      u.username = 'REDACTED';
+      u.password = '';
+    }
+    return u.toString();
+  } catch {
+    return trimmed.replace(/([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@\s]+)@/g, '$1REDACTED@');
   }
 }
 
@@ -214,11 +230,32 @@ export class TierSettingsStore {
     const envKey = SECRET_ENV_KEYS[tier];
     const cleaned = sanitizeSecret(apiKey);
     this.envStore.set(envKey, cleaned || null);
+    this.notifyListeners();
+  }
+
+  private notifyListeners(): void {
+    const snap = this.getSettings();
+    for (const listener of this.listeners) {
+      try { listener(snap); } catch { /* isolate listener failure */ }
+    }
   }
 
   /** Awaits all queued asynchronous config/secret writes (non-throwing, for shutdown). */
   async flush(): Promise<void> {
     await Promise.all([this.writer.flush(), this.envStore.flush()]);
+  }
+
+  /** Returns write sequence watermarks for pairing with `flushStrictSince()`. */
+  markSeq(): { cfg: number; env: number } {
+    return { cfg: this.writer.markSeq(), env: this.envStore.markSeq() };
+  }
+
+  /** Awaits queued writes enqueued after `marks` and throws if either config or secret persistence failed. */
+  async flushStrictSince(marks: { cfg: number; env: number }): Promise<void> {
+    await Promise.all([
+      this.writer.flushStrictSince(marks.cfg),
+      this.envStore.flushStrictSince(marks.env),
+    ]);
   }
 
   /** Awaits all queued writes and throws if either config or secret persistence failed. */
@@ -258,7 +295,7 @@ export class TierSettingsStore {
     for (const key of ['memory', 'recognition', 'embedding'] as const) {
       const p = patch[key];
       if (p && typeof p.baseUrl === 'string' && p.baseUrl.trim() && !sanitizeBaseUrl(p.baseUrl)) {
-        throw new Error(`无效的接口地址：${p.baseUrl.trim()}`);
+        throw new Error(`无效的接口地址：${redactUrlForError(p.baseUrl)}`);
       }
       if (p && typeof p.apiKey === 'string') sanitizeSecret(p.apiKey);
     }
@@ -287,12 +324,9 @@ export class TierSettingsStore {
     }
 
     this.settings = next;
-    void this.writer.writeAtomic(this.configFile, `${JSON.stringify(next, null, 2)}\n`).catch(() => {});
+    void this.writer.writeAtomic(this.configFile, `${JSON.stringify(next, null, 2)}\n`);
 
-    const snap = this.getSettings();
-    for (const listener of this.listeners) {
-      try { listener(snap); } catch { /* isolate listener failure */ }
-    }
+    this.notifyListeners();
     return this.getPublicView();
   }
 

@@ -151,7 +151,7 @@ function sampledKeys() {
   return { watch, sample, get pollMs() { return pollMs; } };
 }
 
-async function setup(text: string | ((samples: number) => string), mode: MicMode = 'always', watch?: ReturnType<typeof scriptedKey>['watch'], language: Language = 'zh', openOnPress = false, loadGate?: Promise<void>, serviceEnabled = true) {
+async function setup(text: string | ((samples: number) => string), mode: MicMode = 'always', watch?: ReturnType<typeof scriptedKey>['watch'], language: Language = 'zh', openOnPress = false, loadGate?: Promise<void>, serviceEnabled = true, extra: { onTalkKeyDown?: () => void; suppressVadInterrupt?: () => boolean } = {}) {
   const asr = fakeFunAsr(text);
   if (loadGate) asr.beforeLoad = () => loadGate;
   const cfg = structuredClone(DESKTOP_PET_DEFAULTS);
@@ -165,6 +165,7 @@ async function setup(text: string | ((samples: number) => string), mode: MicMode
   const world = new DesktopPetWorld({
     cfg, timezone: 'Asia/Shanghai', persist: (patch) => merge(cfg as never, patch as never), runtimesRoot: () => join(dir, 'rt'), modelsDir: () => join(dir, 'm'),
     watchHotkey: watch, loadSherpa: () => asr.sherpa, funasrModel: modelSpec(), whisperModel: placeWhisper(join(dir, 'm')), language: () => language,
+    ...extra,
   });
   const host = new FakeHost();
   await world.start(host);
@@ -1166,5 +1167,74 @@ describe('voice input', () => {
     await new Promise((r) => setTimeout(r, 400));
     expect(asr.decodes).toHaveLength(0);
     expect((world.voiceState().counts as { utterances: number }).utterances).toBe(0);
+  });
+
+  it('does not trigger onTalkKeyDown on VAD onset in always mode while external TTS is speaking, but still triggers when TTS stops or on explicit talk-key press', async () => {
+    let interrupts = 0;
+    const { world, page } = await setup('你好', 'always', undefined, 'zh', false, undefined, true, { onTalkKeyDown: () => { interrupts++; } });
+    world.setExternalTtsSpeaking(true);
+    await page.next((m) => m.t === 'tts-speaking' && m.speaking === true);
+
+    // Acoustic VAD onset during external TTS playback in always mode must NOT self-interrupt TTS
+    for (const fr of tone(400, .3)) page.audio(fr);
+    await page.next((m) => m.t === 'listen' && m.phase === 'start');
+    expect(interrupts).toBe(0);
+
+    // Silence ends the speech segment so wasSpeaking resets
+    for (const fr of tone(900, 0)) page.audio(fr);
+    await expect.poll(() => (world.voiceState().counts as { utterances: number }).utterances).toBe(1);
+
+    // Once external TTS stops, VAD onset in always mode triggers onTalkKeyDown normally
+    world.setExternalTtsSpeaking(false);
+    await page.next((m) => m.t === 'tts-speaking' && m.speaking === false);
+    for (const fr of tone(400, .3)) page.audio(fr);
+    await page.next((m) => m.t === 'listen' && m.phase === 'start');
+    expect(interrupts).toBe(1);
+
+    // Explicit talk-key press in hold mode still interrupts even while external TTS is speaking
+    let holdInterrupts = 0;
+    const { key, watch } = scriptedKey();
+    const hold = await setup('停下', 'hold', watch, 'zh', false, undefined, true, { onTalkKeyDown: () => { holdInterrupts++; } });
+    hold.world.setExternalTtsSpeaking(true);
+    await hold.page.next((m) => m.t === 'tts-speaking' && m.speaking === true);
+    key.press(true);
+    await hold.page.next((m) => m.t === 'talk-key' && m.down === true);
+    expect(holdInterrupts).toBe(1);
+    key.press(false);
+  });
+
+  it('honors suppressVadInterrupt in always mode even when externalTtsSpeaking is false, without blocking hold-mode talk key', async () => {
+    let interrupts = 0;
+    let guardActive = true;
+    const { world, page } = await setup('你好', 'always', undefined, 'zh', false, undefined, true, {
+      onTalkKeyDown: () => { interrupts++; },
+      suppressVadInterrupt: () => guardActive,
+    });
+
+    // Guard active (e.g. synthesizing or inter-sentence gap) blocks VAD self-interruption in always mode
+    for (const fr of tone(400, .3)) page.audio(fr);
+    await page.next((m) => m.t === 'listen' && m.phase === 'start');
+    expect(interrupts).toBe(0);
+
+    for (const fr of tone(900, 0)) page.audio(fr);
+    await expect.poll(() => (world.voiceState().counts as { utterances: number }).utterances).toBe(1);
+
+    // Once guard clears, VAD onset interrupts normally
+    guardActive = false;
+    for (const fr of tone(400, .3)) page.audio(fr);
+    await page.next((m) => m.t === 'listen' && m.phase === 'start');
+    expect(interrupts).toBe(1);
+
+    // Explicit talk-key press in hold mode is never blocked by suppressVadInterrupt
+    let holdInterrupts = 0;
+    const { key, watch } = scriptedKey();
+    const hold = await setup('停下', 'hold', watch, 'zh', false, undefined, true, {
+      onTalkKeyDown: () => { holdInterrupts++; },
+      suppressVadInterrupt: () => true,
+    });
+    key.press(true);
+    await hold.page.next((m) => m.t === 'talk-key' && m.down === true);
+    expect(holdInterrupts).toBe(1);
+    key.press(false);
   });
 });

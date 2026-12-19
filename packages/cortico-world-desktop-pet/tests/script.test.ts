@@ -37,6 +37,15 @@ describe('parseScript', () => {
   it('allows a beat with actions only', () => {
     expect(parseScript('【sleep】').beats).toEqual([{ actions: ['sleep'], text: '', anchors: [] }]);
   });
+
+  it('splits bubbles on an empty 【】 marker with no actions or dropped words', () => {
+    const { beats, dropped } = parseScript('先歇一会儿。【】我在这里守着。');
+    expect(dropped).toEqual([]);
+    expect(beats).toEqual([
+      { actions: [], text: '先歇一会儿。', anchors: [] },
+      { actions: [], text: '我在这里守着。', anchors: [] },
+    ]);
+  });
 });
 
 describe('vocabulary', () => {

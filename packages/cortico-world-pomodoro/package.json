@@ -1,0 +1,39 @@
+{
+  "name": "cortico-world-pomodoro",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cortico World: Pomodoro focus timer with deep-work focus lock signaling, phase transitions, and daily/weekly focus stats",
+  "author": "Pal AI Lab",
+  "license": "AGPL-3.0-or-later",
+  "keywords": [
+    "cortico-world",
+    "cortico",
+    "pomodoro"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "main": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css"
+  },
+  "files": [
+    "src",
+    "dist",
+    "README.md"
+  ],
+  "scripts": {
+    "build": "node scripts/build-webui.mjs",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "companion-runtime": "workspace:*"
+  }
+}

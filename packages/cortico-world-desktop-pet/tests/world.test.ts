@@ -15,6 +15,8 @@ import { FakePage } from './helpers/page.ts';
 import { ScriptedModel, startBot } from './helpers/harness.ts';
 import { HOST_ENV } from '../src/window-host.ts';
 import { petText } from '../src/i18n/index.ts';
+import { estimateSeconds, parseScript } from '../src/script.ts';
+import { speechTextSteps } from '../src/speech/index.ts';
 
 const ctx = { role: 'main', log: new FakeHost().log };
 
@@ -1195,6 +1197,76 @@ describe('size on screen', () => {
     expect(await (await post('/api/looks', { looks })).json()).toEqual([
       { id: 'a', name: 'A', skin: coo, scale: 3 }, { id: 'b', name: 'B', skin: whale }, { id: 'c', name: 'C', skin: coo },
     ]);
+  });
+});
+
+describe('external TTS suppression and lip-sync timing', () => {
+  it('estimates pet_say duration without speechTextSteps when suppressTalkSound suppresses built-in speech', async () => {
+    let suppressed = true;
+    const { world, cfg } = await mounted(
+      (c) => { c.speech.enabled = true; c.window.bubbleSpeed = 1; c.window.sayBubbleHoldSec = 0; },
+      { suppressTalkSound: () => suppressed },
+    );
+    const page = await FakePage.open(origin(world));
+    cleanup.push(() => page.close());
+
+    const script = 'Hello world! This is a moderately long sentence with enough letters to separate speech and babble timing.';
+    const { beats } = parseScript(script, []);
+    const expectedSuppressed = estimateSeconds(beats, cfg.window.bubbleSpeed, undefined, cfg.window.sayBubbleHoldSec);
+    const expectedSpoken = estimateSeconds(beats, cfg.window.bubbleSpeed, speechTextSteps, cfg.window.sayBubbleHoldSec);
+    expect(Math.round(expectedSuppressed)).not.toBe(Math.round(expectedSpoken));
+
+    const outSuppressed = (await tool(world, 'pet_say').handler({ script }, ctx) as { text: string }).text;
+    expect(outSuppressed).toContain(`约 ${Math.round(expectedSuppressed)} 秒`);
+
+    suppressed = false;
+    const outSpoken = (await tool(world, 'pet_say').handler({ script }, ctx) as { text: string }).text;
+    expect(outSpoken).toContain(`约 ${Math.round(expectedSpoken)} 秒`);
+  });
+
+  it('gates external TTS lip-sync in web/pet-app.js on windowShown && at() && !at().busy', () => {
+    const src = readFileSync(fileURLToPath(new URL('../web/pet-app.js', import.meta.url)), 'utf8');
+    const stepDialogStart = src.indexOf('function stepDialog(dt)');
+    expect(stepDialogStart).toBeGreaterThan(-1);
+    const stepDialogHead = src.slice(stepDialogStart, stepDialogStart + 320);
+    expect(stepDialogHead).toContain('externalTtsSpeaking && windowShown && at() && !at().busy');
+  });
+
+  it('marks pet_say with ttsSync, fires onSayDispatched with beat texts, and forwards tts-cue frames to the pet page', async () => {
+    let syncOn = true;
+    const dispatched: Array<{ id: string; beatTexts: string[] }> = [];
+    const { world } = await mounted(undefined, {
+      syncBubbleWithSpeech: () => syncOn,
+      onSayDispatched: (info) => dispatched.push(info),
+    });
+    const page = await FakePage.open(origin(world));
+    cleanup.push(() => page.close());
+
+    await tool(world, 'pet_say').handler({ script: '【开心】第一段。【】第二段。' }, ctx);
+    const sayFrame = await page.next((m) => m.t === 'say');
+    expect(sayFrame.ttsSync).toBe(true);
+    expect(dispatched).toEqual([{ id: String(sayFrame.id), beatTexts: ['第一段。', '第二段。'] }]);
+
+    world.sendExternalTtsCue({ sayId: String(sayFrame.id), beatIndex: 1, phase: 'playing' });
+    expect(await page.next((m) => m.t === 'tts-cue')).toEqual({
+      t: 'tts-cue',
+      sayId: String(sayFrame.id),
+      beatIndex: 1,
+      phase: 'playing',
+    });
+
+    // Action-only pet_say omits ttsSync and does not fire onSayDispatched
+    dispatched.length = 0;
+    await tool(world, 'pet_say').handler({ script: '【招手】' }, ctx);
+    const actionSay = await page.next((m) => m.t === 'say');
+    expect(actionSay.ttsSync).toBeUndefined();
+    expect(dispatched).toEqual([]);
+
+    // When syncBubbleWithSpeech is off, say frames omit ttsSync
+    syncOn = false;
+    await tool(world, 'pet_say').handler({ script: '普通气泡。' }, ctx);
+    const plainSay = await page.next((m) => m.t === 'say');
+    expect(plainSay.ttsSync).toBeUndefined();
   });
 });
 

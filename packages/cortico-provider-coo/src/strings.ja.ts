@@ -1,12 +1,24 @@
 import type { en } from './strings.ts';
 
 export const cooText: Partial<typeof en> = {
-  description: (names: readonly string[]) => `1 つのモジュールで ${names.join('、')} に対応します。ベース URL からどのサービスか、どのプロトコルを使うかを判断します。思考は 4 段階で調整できます。`,
-  tiers: { off: '思考なし', low: '思考 · 速い', high: '思考 · 標準', max: '思考 · 最も深い' },
+  description: (names: readonly string[]) => `1 つのモジュールで ${names.join('、')} に対応します。ベース URL からどのサービスか、どのプロトコルを使うかを判断します。思考は 5 段階で調整できます。`,
+  tiers: { off: '思考なし', low: '思考 · 速い', medium: '思考 · バランス', high: '思考 · 標準', max: '思考 · 最も深い' },
   protocol: 'プロトコル',
   protocolHint: '未設定のとき、一覧にあるサービスはそれぞれのプロトコルを、それ以外の URL は responses を使います。responses：POST <URL>/responses、chat：POST <URL>/chat/completions、anthropic：Messages API（URL は /v1 より前の部分）、gemini：Gemini API（URL は /models より前の部分）。',
   badProtocol: (protocols: string) => `プロトコルは ${protocols} のいずれかにしてください`,
   httpRemote: "リモートのアドレスは https のみ使えます。http は暗号化されず、API Key と会話が平文で送られます。このコンピューターやローカルネットワークのアドレスは http でもかまいません。",
+  gemini: {
+    safetyMode: 'Gemini セーフティフィルター',
+    safetyModeHint: 'default は公式の既定値を使います。relaxed はしきい値を緩めて誤ブロックを減らします。',
+    mediaResolution: 'Gemini メディア解像度',
+    mediaResolutionHint: '画像と動画のネイティブ解像度段階です（low はトークン消費を抑え、high はより鮮明です）。',
+    googleSearch: 'Gemini Google 検索',
+    googleSearchHint: 'メインの会話で googleSearch を有効にします。カスタムツールとの併用が拒否された場合は自動で外して再試行します。',
+    urlContext: 'Gemini URL コンテキスト',
+    urlContextHint: '会話に含まれる Web リンクを Gemini が直接読み取れるようにします。',
+    badSafetyMode: (modes: string) => `セーフティフィルターは ${modes} のいずれかにしてください`,
+    badMediaResolution: (modes: string) => `メディア解像度は ${modes} のいずれかにしてください`,
+  },
   chatgpt: {
     panel: 'ChatGPT アカウント',
     description: 'ChatGPT アカウントでサインインし、リクエストはそのアカウントの ChatGPT プランの利用量に含まれます。',

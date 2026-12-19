@@ -353,6 +353,7 @@ api 2 首次发布之后 kit 给形象、`createBody` 的选项和身体加的�
 | `anchors.head` | `figure.anchors.head`:头顶上方的点，大小和透明度滑条在它上面打开 |
 | `travelSpeed` | `createBody` 的 `travelSpeed({ run, elapsed, remaining })`:走路和飞行的目标速度(舞台像素每秒),`elapsed` 秒、`remaining` 舞台像素 |
 | `toStage`、`travelTarget` | 身体的 `toStage(x, y)` 把 logo 坐标换成这一帧的舞台坐标;`travelTarget()` 是正在走的这一趟按身体现在的宽度能到的终点 |
+| `words.idle` | `opts.words[id].idle`:声明该词可进入自主空闲池(`true`、`{ weight?, calmWeight?, cooldown?, when? }` 或返回该对象的函数),`motion.seconds` 也可传函数按当前装扮动态返回时长;受「习惯」页的专属动作开关与频率/冷却/最短间隔配置控制 |
 
 页面每次 `set` 还交给身体动态效果档位 `motion`(`system`、`low`、`medium`、`high`)和提问气泡里此刻可选的预设答案数 `optionCount`(没有时为 0);kit 的身体不读它们，包可以在包着 kit 身体的 `set` 里读。
 桌宠窗口隐藏时页面照常推进身体(走路照常走到、词照常做完),但不画。

@@ -110,7 +110,7 @@ export function mineHabitualCandidates(turns: readonly HabitualTurn[], minSessio
       for (const g of grams) {
         const cur = stats.get(g) ?? { sessions: 0, total: 0, lastSeenAt: turn.ts };
         cur.total += 1;
-        if (turn.ts > cur.lastSeenAt) cur.lastSeenAt = turn.ts;
+        if ((Date.parse(turn.ts) || 0) > (Date.parse(cur.lastSeenAt) || 0)) cur.lastSeenAt = turn.ts;
         if (!seenInSession.has(g)) {
           seenInSession.add(g);
           cur.sessions += 1;
@@ -139,6 +139,8 @@ export class HabitualPhraseStore {
   private readonly dataFile: string;
   private readonly overrideFile: string;
   private readonly writer = new FileWriteQueue();
+  private dataLoadBlocked = false;
+  private overrideLoadBlocked = false;
   private state: StoredHabitual;
   private overrides: HabitualOverride[];
 
@@ -149,10 +151,18 @@ export class HabitualPhraseStore {
     this.overrides = this.loadOverrides();
   }
 
+  isLoadBlocked(): boolean {
+    return this.dataLoadBlocked || this.overrideLoadBlocked;
+  }
+
   private loadState(): StoredHabitual {
     try {
       const res = readFileSafe(this.dataFile);
-      if (res.readError) throw res.readError;
+      if (res.readError) {
+        this.dataLoadBlocked = true;
+        console.error('[companion-expression] startup read error for habitual_phrases.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
+        return { updatedAt: null, phrases: [], verdictCache: {} };
+      }
       if (!res.exists || res.content === null) return { updatedAt: null, phrases: [], verdictCache: {} };
       const parsed = JSON.parse(res.content) as Partial<StoredHabitual>;
       return {
@@ -169,7 +179,11 @@ export class HabitualPhraseStore {
   private loadOverrides(): HabitualOverride[] {
     try {
       const res = readFileSafe(this.overrideFile);
-      if (res.readError) throw res.readError;
+      if (res.readError) {
+        this.overrideLoadBlocked = true;
+        console.error('[companion-expression] startup read error for habitual_overrides.json; blocking overwrite:', res.readError instanceof Error ? res.readError.message : String(res.readError));
+        return [];
+      }
       if (!res.exists || res.content === null) return [];
       const parsed = JSON.parse(res.content) as unknown;
       return Array.isArray(parsed) ? (parsed as HabitualOverride[]) : [];
@@ -184,11 +198,23 @@ export class HabitualPhraseStore {
     if (keys.length > MAX_VERDICT_CACHE) {
       for (const k of keys.slice(0, keys.length - MAX_VERDICT_CACHE)) delete this.state.verdictCache[k];
     }
+    if (this.dataLoadBlocked) {
+      console.error('[companion-expression] refused to overwrite habitual_phrases.json because startup read failed');
+      return;
+    }
     void this.writer.writeAtomic(this.dataFile, `${JSON.stringify(this.state, null, 2)}\n`);
   }
 
   private saveOverrides(): void {
+    if (this.overrideLoadBlocked) {
+      console.error('[companion-expression] refused to overwrite habitual_overrides.json because startup read failed');
+      return;
+    }
     void this.writer.writeAtomic(this.overrideFile, `${JSON.stringify(this.overrides, null, 2)}\n`);
+  }
+
+  markSeq(): number {
+    return this.writer.markSeq();
   }
 
   flush(): Promise<void> {
@@ -197,6 +223,10 @@ export class HabitualPhraseStore {
 
   flushStrict(): Promise<void> {
     return this.writer.flushStrict();
+  }
+
+  flushStrictSince(sinceSeq: number): Promise<void> {
+    return this.writer.flushStrictSince(sinceSeq);
   }
 
   setOverride(phrase: string, action: 'allow' | 'ban' | 'clear'): void {
@@ -254,7 +284,7 @@ export class HabitualPhraseStore {
           },
           {
             role: 'user',
-            content: `角色设定：\n${constitutionText.slice(0, 600)}\n\n高频短语：\n${uncached.map((u) => `- ${u.phrase}（${u.sessionCount}次会话）`).join('\n')}`,
+            content: `角色设定：\n${Array.from(constitutionText).slice(0, 600).join('')}\n\n高频短语：\n${uncached.map((u) => `- ${u.phrase}（${u.sessionCount}次会话）`).join('\n')}`,
           },
         ],
         maxCompletionTokens: 800,
@@ -262,9 +292,14 @@ export class HabitualPhraseStore {
         signal,
       });
       if (!signal?.aborted && parsed?.verdicts && typeof parsed.verdicts === 'object') {
+        let applied = 0;
         for (const [k, v] of Object.entries(parsed.verdicts)) {
-          if (v === 'avoid' || v === 'keep') this.state.verdictCache[k] = v;
+          if (v === 'avoid' || v === 'keep') {
+            this.state.verdictCache[k] = v;
+            applied += 1;
+          }
         }
+        if (applied === 0) llmSucceeded = false;
       } else {
         llmSucceeded = false;
       }

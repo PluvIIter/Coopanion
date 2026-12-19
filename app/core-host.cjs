@@ -22,6 +22,7 @@
  */
 const { fork } = require('node:child_process');
 const { coreEnvironment, lookupProxy, proxySource } = require('./core-env.cjs');
+const { applyPendingHomeRestore } = require('./home-restore.cjs');
 const { EventEmitter } = require('node:events');
 const { appendFileSync, createWriteStream, existsSync, mkdirSync, renameSync, statSync } = require('node:fs');
 const { join } = require('node:path');
@@ -89,6 +90,10 @@ class CoreHost extends EventEmitter {
     const log = createWriteStream(logFile, { flags: 'a' });
     this.log = log;
     log.write(`\n===== ${new Date().toISOString()} start =====\n${proxySource(this.opts.env)}\n`);
+    const restored = applyPendingHomeRestore(this.opts.env?.CORTICO_HOME, (msg) => this.warn(msg));
+    if (restored.applied) {
+      this.warn(`webdav-sync: applied staged restore${restored.rollbackDir ? ` (previous data kept at ${restored.rollbackDir})` : ''}`);
+    }
     const child = fork(join(this.opts.appRoot, 'core', 'boot.ts'), [], {
       cwd: this.opts.appRoot,
       // --use-system-ca: TLS trusts the operating system's certificate store as well as Node's bundled one;
@@ -106,6 +111,9 @@ class CoreHost extends EventEmitter {
       if (text.includes('ERR_MODULE_NOT_FOUND')) missingModule = true;
       tail = text.slice(-32);
     });
+    child.on('error', (err) => {
+      this.warn(`core child IPC error: ${err instanceof Error ? err.message : String(err)}`);
+    });
     this.child = child;
     this.state = 'starting';
     this.restartAsked = false;
@@ -113,6 +121,7 @@ class CoreHost extends EventEmitter {
     this.shutdownPhase = null;
     this.emit('state', this.state);
     child.on('message', (msg) => {
+      if (this.child !== child) return;
       if (msg?.type === 'companion:ready') {
         this.port = msg.port;
         this.dataDir = msg.dataDir;
@@ -123,14 +132,14 @@ class CoreHost extends EventEmitter {
         this.emit('state', this.state);
       } else if (msg?.type === 'companion:proxy' && typeof msg.url === 'string') {
         void lookupProxy(msg.url, this.opts.resolveProxy).then(({ proxy, rule }) => {
-          try { child.send({ type: 'companion:proxy', id: msg.id, proxy, rule }); } catch { /* channel closing */ }
+          if (this.child === child) this.safeSend(child, { type: 'companion:proxy', id: msg.id, proxy, rule });
         });
       } else if (msg?.type === 'companion:vision-screenshot' && this.opts.vision) {
         void this.opts.vision.captureScreenshot(msg).then((res) => {
-          try { child.send({ type: 'companion:vision-screenshot', id: msg.id, ...res }); } catch { /* channel closing */ }
+          if (this.child === child) this.safeSend(child, { ...res, type: 'companion:vision-screenshot', id: msg.id });
         }).catch((err) => {
           const error = err instanceof Error ? err.message : String(err);
-          try { child.send({ type: 'companion:vision-screenshot', id: msg.id, ok: false, error }); } catch { /* channel closing */ }
+          if (this.child === child) this.safeSend(child, { type: 'companion:vision-screenshot', id: msg.id, ok: false, error });
         });
       } else if (msg?.type === 'companion:vision-recorder' && this.opts.vision) {
         void this.opts.vision.configureRecorder(msg.config).catch((err) => {
@@ -138,10 +147,10 @@ class CoreHost extends EventEmitter {
         });
       } else if (msg?.type === 'companion:vision-clip' && this.opts.vision) {
         void this.opts.vision.captureClip(msg).then((res) => {
-          try { child.send({ type: 'companion:vision-clip', id: msg.id, ...res }); } catch { /* channel closing */ }
+          if (this.child === child) this.safeSend(child, { ...res, type: 'companion:vision-clip', id: msg.id });
         }).catch((err) => {
           const error = err instanceof Error ? err.message : String(err);
-          try { child.send({ type: 'companion:vision-clip', id: msg.id, ok: false, error }); } catch { /* channel closing */ }
+          if (this.child === child) this.safeSend(child, { type: 'companion:vision-clip', id: msg.id, ok: false, error });
         });
       } else if (msg?.type === 'companion:tts-chunk' && this.opts.tts) {
         this.opts.tts.enqueueChunk(msg);
@@ -174,6 +183,8 @@ class CoreHost extends EventEmitter {
         this.emit('quit');
       } else if (msg?.type === 'companion:browse' && typeof msg.url === 'string') {
         this.emit('browse', msg.url);
+      } else if (msg?.type === 'companion:webdav-update-found' && msg.item && typeof msg.item.filename === 'string') {
+        this.emit('webdav-update-found', msg.item);
       }
     });
     const exited = (code, signal, startFailed) => {
@@ -265,9 +276,15 @@ class CoreHost extends EventEmitter {
     }
   }
 
+  /** Sends an IPC message only while the child's channel is connected, swallowing async close errors via callback. */
+  safeSend(child, msg) {
+    if (!child || !child.connected) return;
+    try { child.send(msg, () => {}); } catch { /* channel closing */ }
+  }
+
   /** Sends a message to the running child; dropped while there is none. */
   send(msg) {
-    try { this.child?.send(msg); } catch { /* channel closing */ }
+    this.safeSend(this.child, msg);
   }
 
   /**
@@ -298,7 +315,7 @@ class CoreHost extends EventEmitter {
       ]).finally(() => { clearTimeout(timer); child.off('message', phase); });
     };
     const stopping = within(graceMs, true);
-    try { child.send({ type: 'companion:shutdown' }); } catch { /* channel already closed */ }
+    this.safeSend(child, { type: 'companion:shutdown' });
     if (await stopping) return;
     // Core treats SIGTERM as another shutdown request and ignores it once shutdown is under way.
     child.kill('SIGKILL');
@@ -306,6 +323,8 @@ class CoreHost extends EventEmitter {
     if (this.child === child) {
       this.child = null;
       this.port = null;
+      void this.opts.vision?.configureRecorder({ enabled: false });
+      this.opts.tts?.reset();
       this.state = 'stopped';
       this.emit('state', this.state);
     }

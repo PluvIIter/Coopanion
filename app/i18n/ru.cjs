@@ -45,4 +45,10 @@ module.exports = {
   dataQuit: 'Выйти',
   dataChooseTitle: 'Выберите папку с данными Coopanion',
   dataChooseInvalid: (dir) => `В этой папке нет данных Coopanion:\n${dir}\n\nВыберите папку установки или папку data внутри неё.`,
+
+  webdavUpdateTitle: 'Найдена новая копия WebDAV с другого устройства',
+  webdavUpdateDetail: (file, size, when) => `С другого устройства загружен более новый снимок:\n${file}\nРазмер: ${size} · Время: ${when}\n\n«Восстановить сейчас» скачает, проверит и перезапустит Core. Текущие локальные данные сохранятся в папке отката.`,
+  webdavUpdateRestore: 'Восстановить сейчас',
+  webdavUpdateLater: 'Не сейчас',
+  webdavUpdateFailed: (err) => `Ошибка восстановления из облака: ${err}`,
 };

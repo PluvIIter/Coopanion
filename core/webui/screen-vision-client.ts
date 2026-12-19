@@ -1,13 +1,15 @@
 /**
- * Native World panel for `world:screen-vision` (屏幕视觉).
- * Mounted BOTH directly under 「世界 → 屏幕视觉」 AND embedded into 「习惯 → 屏幕视觉」
- * via `ctx.mountPanel('world:screen-vision', 'vision', box)` — single UI source of truth.
+ * Native World panel for `world:screen-vision`.
+ * Mounted directly under the World page and embedded into Settings.
  */
-import type { WebUi, WebUiClientBundle, WebUiPanel } from 'cortico/web/shared/client-panel.ts';
+import type { WebUiClientBundle, WebUiPanel } from 'cortico/web/shared/client-panel.ts';
 import type { ScreenVisionConfig } from '../screen-vision.ts';
+import { errText, makeRow, pickText } from './panel-helpers.ts';
+import { SCREEN_VISION_TEXT } from './screen-vision-strings.ts';
 
 interface VisionStatusView {
   config: ScreenVisionConfig;
+  worldRunning?: boolean;
   recorderActive: boolean;
   recorderRunning?: boolean;
   recorderError?: string | null;
@@ -16,38 +18,25 @@ interface VisionStatusView {
   privacyMode: boolean;
 }
 
-const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
-
-function makeRow(ui: WebUi) {
-  return (label: string, control: HTMLElement, hint?: string | HTMLElement): HTMLElement => {
-    const r = ui.h('div', 'companion-row');
-    r.append(ui.h('div', 'companion-label', label));
-    const ctrl = ui.h('div', 'companion-control');
-    ctrl.append(control);
-    if (typeof hint === 'string' && hint) ctrl.append(ui.h('p', 'home-note', hint));
-    else if (hint && typeof hint !== 'string') ctrl.append(hint);
-    r.append(ctrl);
-    return r;
-  };
-}
-
 const visionPanel: WebUiPanel = {
   mount(ctx) {
     const { ui, signal } = ctx;
     const doc = ctx.root.ownerDocument;
+    const t = pickText(ctx.language, SCREEN_VISION_TEXT);
     const row = makeRow(ui);
 
     const wrap = ui.h('div', 'companion-section-group companion-wide-inputs');
     const sheet = ui.sheet({
-      title: '屏幕视觉',
-      desc: '只读看屏与内存环形录屏，与「电脑操作」权限完全独立；自动避让密码管理器、网银与无痕窗口。',
+      title: t.title,
+      desc: t.desc,
     });
-    const statusPill = ui.pill('读取中', 'off');
+    const statusPill = ui.pill(t.pillLoading, 'off');
     sheet.el.querySelector(':scope > h3')?.append(statusPill);
 
     let lastStatus: VisionStatusView | null = null;
     let lastDigest = '';
     let inFlight = 0;
+    let opSeq = 0;
     let patternBusy = false;
 
     const syncErrNote = ui.h('p', 'home-note bad');
@@ -59,18 +48,19 @@ const visionPanel: WebUiPanel = {
       patch: Partial<ScreenVisionConfig>,
       lockEls: Array<{ disabled: boolean }> = [],
     ): Promise<boolean> => {
+      const seq = ++opSeq;
       inFlight += 1;
       const lock = ui.disable(...lockEls);
       try {
         const next = await ctx.invoke<VisionStatusView>('save', [patch]);
         if (signal.aborted) return false;
         syncErrNote.hidden = true;
-        applyStatus(next, true);
+        if (seq === opSeq) applyStatus(next, true);
         return true;
       } catch (err) {
         if (!signal.aborted) {
-          ui.toast(`保存失败：${errText(err)}`, 'bad');
-          if (lastStatus) applyStatus(lastStatus, true);
+          ui.toast(t.saveFailed(errText(err)), 'bad');
+          if (seq === opSeq && lastStatus) applyStatus(lastStatus, true);
         }
         return false;
       } finally {
@@ -79,28 +69,24 @@ const visionPanel: WebUiPanel = {
       }
     };
 
-    /* ---------- Core Toggles (one setting per native companion-row) ---------- */
-    const visionSw = ui.checkbox('允许按需截取当前屏幕', {
-      onChange: (on) => void callSave({ screenVisionEnabled: on }),
+    /* ---------- Core Toggles (pure capability switches; consumer attach policies live in their owning pages) ---------- */
+    const toggleInputs: Array<{ disabled: boolean }> = [];
+    const visionSw = ui.checkbox(t.swVision, {
+      onChange: (on) => void callSave({ screenVisionEnabled: on }, toggleInputs),
     });
-    const fgCtxSw = ui.checkbox('对话时附带当前前台应用与窗口标题', {
-      onChange: (on) => void callSave({ foregroundContextEnabled: on }),
-    });
-    const videoSw = ui.checkbox('开启后台内存环形录屏', {
-      onChange: (on) => void callSave({ rollingVideoEnabled: on }),
+    const videoSw = ui.checkbox(t.swRollingVideo, {
+      onChange: (on) => void callSave({ rollingVideoEnabled: on }, toggleInputs),
     });
     const videoHint = ui.h('p', 'home-note');
-    const proVisSw = ui.checkbox('主动陪伴与游戏陪玩时允许附带画面', {
-      onChange: (on) => void callSave({ proactiveAttachVisual: on }),
-    });
+    toggleInputs.push(visionSw.input, videoSw.input);
 
     /* ---------- Live Capture Tests (wired to backend `testShot` & `testClip`) ---------- */
     const testMsg = ui.msgline('');
-    const testShotBtn = ui.button('测试截屏', {
+    const testShotBtn = ui.button(t.testShotBtn, {
       size: 'sm',
       onClick: () => {
         testMsg.classList.remove('bad');
-        testMsg.textContent = '正在截取当前屏幕…';
+        testMsg.textContent = t.testShotRunning;
         inFlight += 1;
         const lock = ui.disable(testShotBtn, testClipBtn);
         void ctx.invoke<{ ok: boolean; width?: number; height?: number; bytes?: number; error?: string }>('testShot')
@@ -108,13 +94,13 @@ const visionPanel: WebUiPanel = {
             if (signal.aborted) return;
             testMsg.classList.toggle('bad', !r.ok);
             testMsg.textContent = r.ok
-              ? `截屏成功（${r.width ?? '?'}×${r.height ?? '?'}，${Math.round((r.bytes ?? 0) / 1024)} KB）`
-              : `截屏失败：${r.error ?? '未知错误'}`;
+              ? t.testShotOk(String(r.width ?? '?'), String(r.height ?? '?'), Math.round((r.bytes ?? 0) / 1024))
+              : t.testShotFailed(r.error ?? t.unknownError);
           })
           .catch((err) => {
             if (!signal.aborted) {
               testMsg.classList.add('bad');
-              testMsg.textContent = `截屏测试失败：${errText(err)}`;
+              testMsg.textContent = t.testShotErr(errText(err));
             }
           })
           .finally(() => {
@@ -125,11 +111,11 @@ const visionPanel: WebUiPanel = {
     });
     testShotBtn.classList.add('companion-btn-outline');
 
-    const testClipBtn = ui.button('测试环形录屏', {
+    const testClipBtn = ui.button(t.testClipBtn, {
       size: 'sm',
       onClick: () => {
         testMsg.classList.remove('bad');
-        testMsg.textContent = '正在读取环形录屏缓冲…';
+        testMsg.textContent = t.testClipRunning;
         inFlight += 1;
         const lock = ui.disable(testShotBtn, testClipBtn);
         void ctx.invoke<{
@@ -144,17 +130,17 @@ const visionPanel: WebUiPanel = {
             if (signal.aborted) return;
             testMsg.classList.toggle('bad', !r.ok);
             if (!r.ok) {
-              testMsg.textContent = `录屏读取失败：${r.error ?? '未知错误'}`;
+              testMsg.textContent = t.testClipFailed(r.error ?? t.unknownError);
             } else if (r.mode === 'video') {
-              testMsg.textContent = `录屏成功（原生视频 ${r.durationSec ?? '?'}s，${Math.round((r.videoBytes ?? 0) / 1024)} KB）`;
+              testMsg.textContent = t.testClipVideoOk(String(r.durationSec ?? '?'), Math.round((r.videoBytes ?? 0) / 1024));
             } else {
-              testMsg.textContent = `录屏成功（已抽取 ${r.frameCount ?? 0} 张关键帧，覆盖 ${r.durationSec ?? '?'}s）`;
+              testMsg.textContent = t.testClipFramesOk(r.frameCount ?? 0, String(r.durationSec ?? '?'));
             }
           })
           .catch((err) => {
             if (!signal.aborted) {
               testMsg.classList.add('bad');
-              testMsg.textContent = `录屏测试失败：${errText(err)}`;
+              testMsg.textContent = t.testClipErr(errText(err));
             }
           })
           .finally(() => {
@@ -168,20 +154,20 @@ const visionPanel: WebUiPanel = {
     testBar.style.marginBottom = '0';
     testBar.append(testShotBtn, testClipBtn, testMsg);
 
+    const verifyRow = row(t.rowVerify, testBar, t.rowVerifyHint);
+    verifyRow.hidden = true;
     sheet.body.append(
       syncErrNote,
       privacyNote,
-      row('按需截屏', visionSw.el, '向模型提供 look_screen 只读工具；关闭时不占用上下文。'),
-      row('前台上下文', fgCtxSw.el, '让伴侣知道你正在玩什么游戏或看什么文档；敏感窗口自动隐去。'),
-      row('环形录屏', videoSw.el, videoHint),
-      row('主动带图', proVisSw.el, '关闭时仅你主动发问才会看屏。'),
-      row('采集验证', testBar, '验证系统录屏权限与当前内存缓冲是否就绪。'),
+      row(t.rowOnDemand, visionSw.el, t.rowOnDemandHint),
+      row(t.rowRollingVideo, videoSw.el, videoHint),
+      verifyRow,
     );
 
-    /* ---------- Advanced Parameters & Sensitive Window Patterns ---------- */
+    /* ---------- Advanced Settings & Sensitive Window Patterns ---------- */
     const advSheet = ui.foldSheet('screen-vision-advanced', {
-      title: '录屏画质与敏感窗口避让',
-      desc: '数值修改后按回车或移开焦点即自动保存；所有画面仅驻留内存，关闭即销毁。',
+      title: t.advTitle,
+      desc: t.advDesc,
     });
 
     const makeIntRow = (
@@ -199,7 +185,7 @@ const visionPanel: WebUiPanel = {
         const n = Math.round(Number(inp.value));
         if (inp.value === '' || !Number.isFinite(n) || n < min || n > max) {
           inp.value = inp.dataset.saved ?? '';
-          ui.toast(`${label}须在 ${min}–${max} 之间`, 'bad');
+          ui.toast(t.rangeError(label, min, max), 'bad');
           return;
         }
         inp.value = String(n);
@@ -214,17 +200,17 @@ const visionPanel: WebUiPanel = {
       return { el: row(label, box), inp };
     };
 
-    const durRow = makeIntRow('保留时长', 'videoDurationSec', 10, 30, '秒');
-    const fpsRow = makeIntRow('采样帧率', 'videoFps', 1, 5, 'fps');
-    const widthRow = makeIntRow('最大宽度', 'maxWidth', 640, 1920, 'px');
-    const heightRow = makeIntRow('最大高度', 'maxHeight', 360, 1080, 'px');
-    const qualRow = makeIntRow('JPEG 画质', 'jpegQuality', 40, 95, '%');
+    const durRow = makeIntRow(t.labelDuration, 'videoDurationSec', 10, 30, t.unitSec);
+    const fpsRow = makeIntRow(t.labelFps, 'videoFps', 1, 15, 'fps');
+    const widthRow = makeIntRow(t.labelMaxWidth, 'maxWidth', 640, 1920, 'px');
+    const heightRow = makeIntRow(t.labelMaxHeight, 'maxHeight', 360, 1080, 'px');
+    const qualRow = makeIntRow(t.labelJpegQuality, 'jpegQuality', 40, 95, '%');
 
-    const sensIn = ui.input({ placeholder: '输入要避让的窗口关键词（如：工资表 / 机密）' });
+    const sensIn = ui.input({ placeholder: t.sensPlaceholder });
     const sensChips = ui.h('div', 'companion-chip-list');
 
     const mutatePatterns = async (next: string[], clearInput = false) => {
-      if (patternBusy) return;
+      if (patternBusy || !lastStatus) return;
       patternBusy = true;
       const allTagButtons = [...sensChips.querySelectorAll('button')];
       try {
@@ -232,21 +218,25 @@ const visionPanel: WebUiPanel = {
         if (ok && clearInput && !signal.aborted) sensIn.value = '';
       } finally {
         patternBusy = false;
+        if (!signal.aborted) sensAddBtn.disabled = !lastStatus;
       }
     };
 
-    const sensAddBtn = ui.button('添加', {
+    const sensAddBtn = ui.button(t.sensAddBtn, {
       size: 'sm',
       variant: 'primary',
       onClick: () => {
+        if (!lastStatus) return;
         const kw = sensIn.value.trim();
         if (!kw) return;
-        const prev = lastStatus?.config.sensitivePatterns ?? [];
+        const prev = lastStatus.config.sensitivePatterns ?? [];
         if (prev.includes(kw)) { sensIn.value = ''; return; }
         void mutatePatterns([...prev, kw], true);
       },
     });
-    sensIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') sensAddBtn.click(); }, { signal });
+    // Guard against saving an empty baseline before initial status arrives
+    sensAddBtn.disabled = true;
+    sensIn.addEventListener('keydown', (e) => { if (e.key === 'Enter' && !sensAddBtn.disabled) sensAddBtn.click(); }, { signal });
     const sensBar = ui.rowbar();
     sensIn.style.flex = '1 1 200px';
     sensBar.append(sensIn, sensAddBtn);
@@ -259,16 +249,17 @@ const visionPanel: WebUiPanel = {
       widthRow.el,
       heightRow.el,
       qualRow.el,
-      row('自定义避让词', sensBox, '除内置密码/支付/无痕规则外，命中这些关键词时也会自动暂停截屏与录屏。'),
+      row(t.sensRowLabel, sensBox, t.sensRowHint),
     );
 
     wrap.append(sheet.el, advSheet.el);
+    advSheet.el.hidden = true;
     ctx.root.appendChild(wrap);
 
     function renderSensitive(list: string[]): void {
       sensChips.replaceChildren();
       if (!list.length) {
-        sensChips.append(ui.h('span', 'companion-empty-inline', '暂未添加自定义避让词（内置密码、网银与无痕规则已默认生效）'));
+        sensChips.append(ui.h('span', 'companion-empty-inline', t.sensEmpty));
         return;
       }
       for (const pat of list) {
@@ -276,9 +267,10 @@ const visionPanel: WebUiPanel = {
         tag.append(ui.h('span', null, pat));
         const x = ui.h('button', 'companion-tag-x', '×');
         x.type = 'button';
-        x.title = `删除「${pat}」`;
+        x.title = t.sensDeleteTitle(pat);
         x.addEventListener('click', () => {
-          const next = (lastStatus?.config.sensitivePatterns ?? []).filter((p) => p !== pat);
+          if (!lastStatus) return;
+          const next = (lastStatus.config.sensitivePatterns ?? []).filter((p) => p !== pat);
           void mutatePatterns(next);
         }, { signal });
         tag.append(x);
@@ -291,11 +283,18 @@ const visionPanel: WebUiPanel = {
       if (!force && digest === lastDigest) return;
       lastDigest = digest;
       lastStatus = st;
+      if (!patternBusy) sensAddBtn.disabled = false;
 
       visionSw.setChecked(st.config.screenVisionEnabled);
-      fgCtxSw.setChecked(st.config.foregroundContextEnabled);
       videoSw.setChecked(st.config.rollingVideoEnabled);
-      proVisSw.setChecked(st.config.proactiveAttachVisual);
+      const anyCap = st.config.screenVisionEnabled || st.config.rollingVideoEnabled;
+      verifyRow.hidden = !anyCap;
+      testShotBtn.hidden = !st.config.screenVisionEnabled;
+      testClipBtn.hidden = !st.config.rollingVideoEnabled;
+      durRow.el.hidden = !st.config.rollingVideoEnabled;
+      fpsRow.el.hidden = !st.config.rollingVideoEnabled;
+      advSheet.el.hidden = !anyCap;
+      doc.dispatchEvent(new CustomEvent('coopanion:vision-status', { detail: st }));
 
       const active = doc.activeElement;
       const setNum = (inp: HTMLInputElement, val: number) => {
@@ -310,38 +309,38 @@ const visionPanel: WebUiPanel = {
 
       privacyNote.hidden = !st.privacyMode;
       if (st.privacyMode) {
-        privacyNote.textContent = '隐私模式已开启：截屏、环形录屏与前台窗口标题均已强制锁定静默。';
+        privacyNote.textContent = t.privacyNote;
       }
 
       if (st.privacyMode) {
-        statusPill.textContent = '隐私静默';
+        statusPill.textContent = t.pillPrivacy;
         statusPill.className = 'pill off';
       } else if (st.config.rollingVideoEnabled && st.recorderError) {
-        statusPill.textContent = '录屏异常';
+        statusPill.textContent = t.pillRecError;
         statusPill.className = 'pill off';
       } else if (st.config.rollingVideoEnabled) {
         statusPill.textContent = st.recorderRunning === true
-          ? `录屏中 ${st.config.videoDurationSec}s`
-          : st.recorderActive ? '录屏启动中' : '录屏暂挂';
+          ? t.pillRecording(st.config.videoDurationSec)
+          : st.recorderActive ? t.pillRecStarting : t.pillRecPaused;
         statusPill.className = st.recorderRunning === true ? 'pill on' : 'pill';
       } else if (st.config.screenVisionEnabled) {
-        statusPill.textContent = '按需截屏';
+        statusPill.textContent = t.pillOnDemand;
         statusPill.className = 'pill on';
       } else {
-        statusPill.textContent = '已关闭';
+        statusPill.textContent = t.pillOff;
         statusPill.className = 'pill off';
       }
 
-      const modeDesc = st.modelAcceptsVideo ? '当前主模型支持原生视频直传（video/webm）' : '当前主模型自动抽取关键帧降级（image/jpeg）';
+      const modeDesc = st.modelAcceptsVideo ? t.videoNativeMode : t.videoKeyframesMode;
       if (st.config.rollingVideoEnabled && st.recorderError) {
         videoHint.className = 'home-note bad';
-        videoHint.textContent = `环形录屏异常：${st.recorderError}`;
+        videoHint.textContent = t.videoError(st.recorderError);
       } else if (st.config.rollingVideoEnabled && st.pausedReason) {
         videoHint.className = 'home-note';
-        videoHint.textContent = `${st.pausedReason}；${modeDesc}。`;
+        videoHint.textContent = t.videoPaused(st.pausedReason, modeDesc);
       } else {
         videoHint.className = 'home-note';
-        videoHint.textContent = `只驻留内存不写盘；${modeDesc}。`;
+        videoHint.textContent = t.videoMemoryOnly(modeDesc);
       }
 
       renderSensitive(st.config.sensitivePatterns ?? []);
@@ -349,23 +348,25 @@ const visionPanel: WebUiPanel = {
 
     const refresh = async () => {
       if (inFlight > 0) return;
+      const seq = opSeq;
       try {
         const st = await ctx.invoke<VisionStatusView>('status');
-        if (!signal.aborted && inFlight === 0) {
+        if (!signal.aborted && inFlight === 0 && seq === opSeq) {
           syncErrNote.hidden = true;
           applyStatus(st);
         }
       } catch (err) {
         if (!signal.aborted) {
           lastDigest = '';
-          statusPill.textContent = '加载失败';
+          statusPill.textContent = t.pillLoadFailed;
           statusPill.className = 'pill off';
           syncErrNote.hidden = false;
-          syncErrNote.textContent = `读取屏幕视觉状态失败：${errText(err)}`;
+          syncErrNote.textContent = t.loadFailed(errText(err));
         }
       }
     };
 
+    doc.addEventListener('coopanion:privacy-change', () => { void refresh(); }, { signal });
     void refresh();
     ctx.interval(() => { if (!doc.hidden) void refresh(); }, 4_000);
   },

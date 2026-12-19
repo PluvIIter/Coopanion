@@ -15,10 +15,13 @@ import {
   connectionVendor,
   endpointName,
   isLikelyVisionModel,
+  localized,
   siteOf,
   vendorEntry,
   type GeminiMediaResolution,
   type GeminiSafetyMode,
+  type Language,
+  type Localized,
   type Protocol,
   type Region,
   type Vendor,
@@ -61,7 +64,51 @@ export interface ConnectVendorOptions {
   googleSearch?: boolean;
   /** Gemini native inline URL Context toggle. */
   urlContext?: boolean;
+  /** Language for validation error messages. */
+  language?: Language;
 }
+
+const URL_ERRORS: Record<'invalid' | 'scheme' | 'credentials', Localized> = {
+  invalid: {
+    zh: '接口地址格式不正确，请填写完整的 http:// 或 https:// 地址',
+    'zh-Hant': 'API 位址格式不正確，請填寫完整的 http:// 或 https:// 位址',
+    en: 'Invalid base URL; enter a full http:// or https:// address',
+    ja: 'ベース URL の形式が正しくありません。http:// または https:// から始まる完全なアドレスを入力してください',
+    ko: '기본 URL 형식이 올바르지 않습니다. 전체 http:// 또는 https:// 주소를 입력하세요',
+    fr: 'Format d’URL de base invalide ; saisissez une adresse http:// ou https:// complète',
+    de: 'Ungültige Basis-URL; gib eine vollständige http://- oder https://-Adresse ein',
+    'es-419': 'Formato de URL base no válido; ingresa una dirección http:// o https:// completa',
+    'pt-BR': 'Formato de URL base inválido; informe um endereço http:// ou https:// completo',
+    it: 'Formato URL di base non valido; inserisci un indirizzo http:// o https:// completo',
+    ru: 'Некорректный формат базового URL; укажите полный адрес http:// или https://',
+  },
+  scheme: {
+    zh: '接口地址必须以 http:// 或 https:// 开头',
+    'zh-Hant': 'API 位址必須以 http:// 或 https:// 開頭',
+    en: 'The base URL must start with http:// or https://',
+    ja: 'ベース URL は http:// または https:// で始める必要があります',
+    ko: '기본 URL은 http:// 또는 https://로 시작해야 합니다',
+    fr: 'L’URL de base doit commencer par http:// ou https://',
+    de: 'Die Basis-URL muss mit http:// oder https:// beginnen',
+    'es-419': 'La URL base debe comenzar con http:// o https://',
+    'pt-BR': 'A URL base deve começar com http:// ou https://',
+    it: 'L’URL di base deve iniziare con http:// o https://',
+    ru: 'Базовый URL должен начинаться с http:// или https://',
+  },
+  credentials: {
+    zh: '接口地址不能包含内嵌账号密码',
+    'zh-Hant': 'API 位址不能包含內嵌帳號密碼',
+    en: 'The base URL must not include embedded credentials',
+    ja: 'ベース URL に認証情報を含めることはできません',
+    ko: '기본 URL에는 인증 정보를 포함할 수 없습니다',
+    fr: 'L’URL de base ne doit pas contenir d’identifiants intégrés',
+    de: 'Die Basis-URL darf keine eingebetteten Zugangsdaten enthalten',
+    'es-419': 'La URL base no debe incluir credenciales integradas',
+    'pt-BR': 'A URL base não pode incluir credenciais incorporadas',
+    it: 'L’URL di base non deve contenere credenziali incorporate',
+    ru: 'Базовый URL не должен содержать встроенные учётные данные',
+  },
+};
 
 export interface VendorEndpointSnapshot {
   exists: boolean;
@@ -77,21 +124,24 @@ export interface VendorEndpointSnapshot {
   hasSecret: boolean;
 }
 
-function normalizeCustomBaseUrl(raw: string): string {
+function normalizeCustomBaseUrl(raw: string, language: Language = 'en'): string {
   const trimmed = raw.trim().replace(/\/+$/, '');
   if (!trimmed) return '';
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('接口地址格式不正确，请填写完整的 http:// 或 https:// 地址');
+    throw new Error(localized(URL_ERRORS.invalid, language));
   }
   const proto = parsed.protocol.toLowerCase();
   if (proto !== 'http:' && proto !== 'https:') {
-    throw new Error('接口地址必须以 http:// 或 https:// 开头');
+    throw new Error(localized(URL_ERRORS.scheme, language));
   }
   if (parsed.username || parsed.password) {
-    throw new Error('接口地址不能包含内嵌账号密码');
+    throw new Error(localized(URL_ERRORS.credentials, language));
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error(localized(URL_ERRORS.invalid, language));
   }
   return trimmed;
 }
@@ -195,7 +245,8 @@ export async function connectVendor(
   const name = endpointName(vendor, region);
   const site = siteOf(vendor, region);
   try {
-    const customUrl = opts?.baseUrl !== undefined ? normalizeCustomBaseUrl(opts.baseUrl) : undefined;
+    const language: Language = opts?.language ?? (region === 'cn' ? 'zh' : 'en');
+    const customUrl = opts?.baseUrl !== undefined ? normalizeCustomBaseUrl(opts.baseUrl, language) : undefined;
     const explicitProtocol: Protocol | '' | undefined = opts?.protocol !== undefined
       ? (opts.protocol === '' ? '' : (PROTOCOLS.includes(opts.protocol) ? opts.protocol : undefined))
       : undefined;
@@ -241,6 +292,8 @@ export async function connectVendor(
         } else if (explicitProtocol === '') {
           if (finalUrl !== site.baseUrl) options.protocol = site.protocol;
           else delete options.protocol;
+        } else if (customUrl === '') {
+          delete options.protocol;
         } else if (customUrl !== undefined && finalUrl !== site.baseUrl && !options.protocol) {
           options.protocol = site.protocol;
         } else if (customUrl !== undefined && finalUrl === site.baseUrl && options.protocol === site.protocol) {

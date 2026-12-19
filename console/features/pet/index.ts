@@ -33,9 +33,10 @@
  * language and says why they cannot be read.
  */
 
-import { actionProblem } from '../../base/ui/problem.ts';
+import { actionProblem, problemPopover } from '../../base/ui/problem.ts';
 import { ICONS } from 'cortico-world-desktop-pet/web/ui.js';
 import { SOUND_KINDS as PAGE_SOUND_KINDS } from 'cortico-world-desktop-pet/web/sound.js';
+import { ROAM_ACTION_KEYS, ROAM_EXPR_KEYS } from 'cortico-world-desktop-pet/web/kit/body.js';
 import { captureKey, PRESSES, splitTaps, withTaps } from 'cortico-world-desktop-pet/webui/key-capture.ts';
 import { get, invokePanel, setConfig } from '../../base/api.ts';
 import type { Page, PageContext } from '../../base/page.ts';
@@ -55,7 +56,11 @@ const GROUP = 'world:desktop-pet';
 const SOUND_GROUP = 'world:desktop-pet:sound';
 const STATS_GROUP = 'companion';
 const PROXY_URL_KEY = 'companion.proxyUrl';
+const PRIVACY_MODE_KEY = 'companion.privacyMode';
+const FOREGROUND_CONTEXT_KEY = 'companion.foregroundContext';
+const TOUCH_ATTACH_VISUAL_KEY = 'companion.touchAttachVisual';
 const VISION_PAGE = 'world:screen-vision';
+const TTS_PAGE = 'world:tts';
 /** Whether the Chat page shows its context ring (features/chat/context.ts), in the `companion` group; off by default. */
 const RING_KEY = 'companion.contextRing';
 /** The app language: a key of the `companion` group, its choices from the Core. */
@@ -71,6 +76,11 @@ const K = 'worlds.desktop-pet';
 const KEYS = {
   user: `${K}.user`,
   roam: `${K}.roam`,
+  windowPlay: `${K}.windowPlay`,
+  idleActionsEnabled: `${K}.idleActions.enabled`,
+  idleActionsFrequency: `${K}.idleActions.frequency`,
+  idleActionsCooldownScale: `${K}.idleActions.cooldownScale`,
+  idleActionsMinIntervalSec: `${K}.idleActions.minIntervalSec`,
   scale: `${K}.window.scale`,
   bubbleSize: `${K}.window.bubbleSize`,
   fontSize: `${K}.window.fontSize`,
@@ -152,6 +162,10 @@ const BUBBLE_HOLD_MAX = 60, HOLD_START = 5;
 const FRAME_RATES = [60, 120, 144, 0];
 /** The transparency range in percent and its step, as FADE_MAX and FADE_STEP in the World's config.ts. */
 const FADE_MAX = 95, FADE_STEP = 5;
+/** Pack idle action parameter ranges (IDLE_ACTION_* in the World's config.ts). */
+const IDLE_FREQ_MIN = 0.25, IDLE_FREQ_MAX = 3;
+const IDLE_COOLDOWN_MIN = 0.25, IDLE_COOLDOWN_MAX = 4;
+const IDLE_MIN_SEC_MAX = 300;
 
 /** While the size slider moves, at most one save per this many milliseconds. */
 const SCALE_SEND_MS = 80;
@@ -166,6 +180,7 @@ async function mount(ctx: PageContext): Promise<void> {
   /* ---------- habits ---------- */
   const habits = ui.sheet({ title: S.groupGeneral });
   const problem = actionProblem(ui, root.ownerDocument, signal);
+  const popover = problemPopover(root.ownerDocument, signal);
   const observeResize = (el: HTMLElement, fn: () => void) => {
     const ro = new ResizeObserver(fn);
     ro.observe(el);
@@ -182,9 +197,69 @@ async function mount(ctx: PageContext): Promise<void> {
   void invokePanel<{ defaultUser?: string }>(PET_PAGE, 'pet', 'state', [], opts).then((s) => { if (s?.defaultUser) user.placeholder = s.defaultUser; }).catch(() => {});
   const botName = ui.input();
   botName.placeholder = DEFAULT_NAME;
+  let roamMode = 'calm';
   const roam = ui.segmented([
     { value: 'free', label: S.roamFree }, { value: 'calm', label: S.roamCalm }, { value: 'off', label: S.roamOff },
-  ], { size: 'sm', onSelect: (v) => void save(KEYS.roam, v, GROUP, roam.el) });
+  ], {
+    size: 'sm',
+    onSelect: (v) => {
+      roamMode = v;
+      renderRoamBehaviors();
+      void save(KEYS.roam, v, GROUP, roam.el);
+    },
+  });
+  const roamActionBox = ui.h('div', 'companion-checks');
+  const roamActionChecks = ROAM_ACTION_KEYS.map((key) => {
+    const [label, what] = S.roamBehaviors[key] ?? [key, ''];
+    const c = ui.checkbox(label, {
+      title: what,
+      onChange: (on) => {
+        renderRoamBehaviors();
+        void save(`${K}.roamBehaviors.${key}`, on, GROUP, c.el);
+      },
+    });
+    roamActionBox.append(c.el);
+    return [key, c] as const;
+  });
+  const roamExprBox = ui.h('div', 'companion-checks');
+  const roamExprChecks = ROAM_EXPR_KEYS.map((key) => {
+    const [label, what] = S.roamBehaviors[key] ?? [key, ''];
+    const c = ui.checkbox(label, {
+      title: what,
+      onChange: (on) => {
+        void save(`${K}.roamBehaviors.${key}`, on, GROUP, c.el);
+      },
+    });
+    roamExprBox.append(c.el);
+    return [key, c] as const;
+  });
+  const windowPlay = ui.checkbox(S.windowPlay, { onChange: (on) => void save(KEYS.windowPlay, on, GROUP, windowPlay.el) });
+  const multSlider = (label: string, key: string, min: number, max: number) => {
+    const text = ui.h('span', 'companion-rangeval');
+    const box = ui.h('div', 'companion-rangebox');
+    const fmt = (v: number) => `${v.toFixed(2)}×`;
+    const show = () => { text.textContent = fmt(slider.value); };
+    const slider = scaleSlider(root.ownerDocument, {
+      className: 'companion-scale',
+      min, soft: max, max, step: 0.25, label, format: fmt,
+      room: () => box.clientWidth - text.offsetWidth - 12,
+      onInput: () => show(),
+      onChange: () => { show(); void save(key, slider.value, GROUP, slider.el); },
+    });
+    box.append(slider.el, text);
+    observeResize(box, () => slider.relayout());
+    return { box, slider, show };
+  };
+  const idleFreq = multSlider(S.idleActionsFreqLabel, KEYS.idleActionsFrequency, IDLE_FREQ_MIN, IDLE_FREQ_MAX);
+  const idleCooldown = multSlider(S.idleActionsCooldownLabel, KEYS.idleActionsCooldownScale, IDLE_COOLDOWN_MIN, IDLE_COOLDOWN_MAX);
+  const idleMinSec = ui.input({ type: 'number' });
+  idleMinSec.min = '0'; idleMinSec.max = String(IDLE_MIN_SEC_MAX); idleMinSec.step = '5';
+  idleMinSec.setAttribute('aria-label', S.idleActionsMinSecLabel);
+  const idleMinSecBox = ui.h('div', 'companion-rangebox');
+  idleMinSecBox.append(idleMinSec, ui.h('span', 'companion-rangeval', S.secondsUnit));
+  const idleActionsEnabled = ui.checkbox(S.idleActions, {
+    onChange: (on) => { renderIdleActions(); void save(KEYS.idleActionsEnabled, on, GROUP, idleActionsEnabled.el); },
+  });
   const scaleText = ui.h('span', 'companion-rangeval');
   const scaleBox = ui.h('div', 'companion-rangebox');
   const scale = scaleSlider(root.ownerDocument, {
@@ -450,32 +525,35 @@ async function mount(ctx: PageContext): Promise<void> {
   }
   const typeKey = keyRow('setTypeKey', { on: S.typeKey, hint: S.typeKeyHint, capture: S.typeKeyCapture, presses: S.typeKeyPresses });
   const throughPauseKey = keyRow('setThroughPauseKey', { on: S.throughPauseKey, hint: S.throughPauseKeyHint, capture: S.throughPauseKeyCapture, presses: S.throughPauseKeyPresses });
-  const proxyUrl = ui.input({ placeholder: '留空跟随系统代理，如 socks5h://127.0.0.1:1080' });
+  const proxyUrl = ui.input({ placeholder: S.proxyPlaceholder });
+  let proxyErrorOpen = false;
   const validateProxyInput = (val: string): string | null => {
     if (!val) return null;
     try {
       const u = new URL(val);
       const proto = u.protocol.toLowerCase();
       if (!['http:', 'https:', 'socks:', 'socks5:', 'socks5h:'].includes(proto)) {
-        return '代理协议仅支持 http://、https://、socks5:// 或 socks5h://';
+        return S.proxySchemeError;
       }
-      if (!u.hostname) return '代理地址缺少主机名';
+      if (!u.hostname) return S.proxyHostError;
       if (u.port) {
         const p = Number(u.port);
-        if (!Number.isInteger(p) || p < 1 || p > 65535) return '代理端口需为 1–65535';
+        if (!Number.isInteger(p) || p < 1 || p > 65535) return S.proxyPortError;
       }
       return null;
     } catch {
-      return '代理格式无效，例如 socks5h://127.0.0.1:1080 或 http://127.0.0.1:7890';
+      return S.proxyFormatError;
     }
   };
   const saveProxyUrl = async () => {
     const next = proxyUrl.value.trim();
     const err = validateProxyInput(next);
     if (err) {
+      proxyErrorOpen = true;
       problem(proxyUrl, err);
       return;
     }
+    proxyErrorOpen = false;
     if (next === (proxyUrl.dataset.saved ?? '')) return;
     if (await save(PROXY_URL_KEY, next, STATS_GROUP, proxyUrl)) {
       proxyUrl.dataset.saved = next;
@@ -539,6 +617,37 @@ async function mount(ctx: PageContext): Promise<void> {
   const launchAtLoginRow = row(S.launchAtLoginLabel, launchAtLogin.el);
   launchAtLoginRow.hidden = !loginItem;
 
+  let visionScreenshotAvailable = false;
+  const privacyMode = ui.checkbox(S.privacyMode, {
+    onChange: (on) => {
+      renderContextRows();
+      void save(PRIVACY_MODE_KEY, on, STATS_GROUP, privacyMode.el).then((saved) => {
+        if (saved && !signal.aborted) {
+          root.ownerDocument.dispatchEvent(new CustomEvent('coopanion:privacy-change', { detail: { privacyMode: on } }));
+        }
+      });
+    },
+  });
+  const foregroundContext = ui.checkbox(S.foregroundContext, {
+    onChange: (on) => void save(FOREGROUND_CONTEXT_KEY, on, STATS_GROUP, foregroundContext.el),
+  });
+  const touchAttachVisual = ui.checkbox(S.touchAttachVisual, {
+    onChange: (on) => void save(TOUCH_ATTACH_VISUAL_KEY, on, STATS_GROUP, touchAttachVisual.el),
+  });
+  const foregroundContextRow = row(S.foregroundContextLabel, foregroundContext.el, S.foregroundContextHint);
+  const touchAttachVisualRow = row(S.touchAttachVisualLabel, touchAttachVisual.el, S.touchAttachVisualHint);
+  touchAttachVisualRow.hidden = true;
+  const renderContextRows = () => {
+    const priv = privacyMode.checked;
+    foregroundContextRow.hidden = priv;
+    touchAttachVisualRow.hidden = priv || !visionScreenshotAvailable;
+  };
+  root.ownerDocument.addEventListener('coopanion:vision-status', (ev) => {
+    const detail = (ev as CustomEvent<{ worldRunning?: boolean; config?: { screenVisionEnabled?: boolean } }>).detail;
+    visionScreenshotAvailable = detail?.worldRunning === true && detail?.config?.screenVisionEnabled === true;
+    renderContextRows();
+  }, { signal });
+
   // sections: general, how Coo behaves and is reached, how it shows on the screen, sounds, computer use;
   // every row names its setting on the left, except one that only refines the row above it
   habits.body.append(
@@ -546,12 +655,45 @@ async function mount(ctx: PageContext): Promise<void> {
     row(S.user, user, S.userHint),
     row(S.botName, botName, S.botNameHint),
     launchAtLoginRow,
-    row('网络代理', proxyUrl, '留空自动跟随系统代理（支持 HTTP / HTTPS / SOCKS5）；手动填写立即生效，无需重启。'),
+    row(S.privacyModeLabel, privacyMode.el, S.privacyModeHint),
+    row(S.proxyLabel, proxyUrl, S.proxyHint),
   );
   const behavior = ui.sheet({ title: S.groupBehavior });
+  const roamActionsRow = row(S.roamActionsLabel, roamActionBox, S.roamActionsHint);
+  const roamExprsRow = row(S.roamExprsLabel, roamExprBox, S.roamExprsHint);
+  const renderRoamBehaviors = () => {
+    const off = roamMode === 'off';
+    const sitOn = roamActionChecks.find(([k]) => k === 'sit')![1].checked;
+    for (const [k, c] of roamActionChecks) c.input.disabled = off || (k === 'sleep' && !sitOn);
+    for (const [, c] of roamExprChecks) c.input.disabled = off;
+    roamActionsRow.classList.toggle('is-off', off);
+    roamExprsRow.classList.toggle('is-off', off);
+  };
+  const idleFreqRow = row(S.idleActionsFreqLabel, idleFreq.box, S.idleActionsFreqHint);
+  const idleCooldownRow = row(S.idleActionsCooldownLabel, idleCooldown.box, S.idleActionsCooldownHint);
+  const idleMinSecRow = row(S.idleActionsMinSecLabel, idleMinSecBox, S.idleActionsMinSecHint);
+  const renderIdleActions = () => {
+    const show = idleActionsEnabled.checked;
+    idleFreqRow.hidden = !show;
+    idleCooldownRow.hidden = !show;
+    idleMinSecRow.hidden = !show;
+    if (show) {
+      idleFreq.slider.relayout();
+      idleCooldown.slider.relayout();
+    }
+  };
   behavior.body.append(
     row(S.roam, roam.el),
+    roamActionsRow,
+    roamExprsRow,
+    row(S.windowPlayLabel, windowPlay.el, S.windowPlayHint),
+    row(S.idleActionsLabel, idleActionsEnabled.el, S.idleActionsHint),
+    idleFreqRow,
+    idleCooldownRow,
+    idleMinSecRow,
     row(S.wake, wake.el, wakeHint),
+    foregroundContextRow,
+    touchAttachVisualRow,
     row(S.self, selfMode.el, selfHint),
     row(S.hover, hoverBox, S.hoverHint(MAX_HOVER)),
     row(S.dblclickLabel, dblclick.el),
@@ -687,24 +829,40 @@ async function mount(ctx: PageContext): Promise<void> {
   };
   const pitch = stepPicker(S.speechPitchLevels, KEYS.speechPitch, KEYS.speechPitchHz, SPEECH_PITCH, 'Hz');
   const speed = stepPicker(S.speechSpeedLevels, KEYS.speechSpeed, KEYS.speechRate, SPEECH_RATE, S.speechRateUnit);
+  const ttsOverrideMsg = ui.msgline(S.ttsOverrideNotice);
+  const ttsOverrideBanner = ui.rowbar();
+  ttsOverrideBanner.append(
+    ttsOverrideMsg,
+    ui.button(S.openVoicePage, { size: 'sm', onClick: () => ctx.router.navigate(['voice']) }),
+  );
+  ttsOverrideBanner.hidden = true;
+  let ttsOverrideKind: 'none' | 'external' | 'muted' = 'none';
+  const speechRow = row(S.speechTitle, speech.el, [S.speechHint, S.worldScope]);
   const pitchRow = row(S.speechPitch, pitch.box);
   const speedRow = row(S.speechSpeed, speed.box);
   // the speech only plays while sounds and the 说话 kind are on; pitch and speed only matter while it plays
   const renderSpeech = () => {
+    const overridden = ttsOverrideKind !== 'none';
+    ttsOverrideBanner.hidden = !overridden;
+    if (overridden) {
+      ttsOverrideMsg.textContent = ttsOverrideKind === 'muted' ? S.ttsMutedNotice : S.ttsOverrideNotice;
+    }
     speech.input.disabled = !sound.checked;
+    speechRow.classList.toggle('is-off', overridden);
     const talk = kinds.find(([kind]) => kind === 'talk')![1];
     const audible = sound.checked && talk.checked && speech.checked;
     for (const [r, picker] of [[pitchRow, pitch], [speedRow, speed]] as const) {
       picker.setEnabled(audible);
-      r.classList.toggle('is-off', !audible);
+      r.classList.toggle('is-off', !audible || overridden);
     }
   };
   speechSheet.body.append(
-    row(S.speechTitle, speech.el, [S.speechHint, S.worldScope]),
+    ttsOverrideBanner,
+    speechRow,
     pitchRow,
     speedRow,
   );
-  const visionBox = ui.h('div', 'companion-embedded-panel');
+  const visionBox = ui.h('div');
   const cua = cuaSection(ctx, row);
   root.append(sounds.el, bubbles.el, speechSheet.el, visionBox, cua.el);
 
@@ -731,7 +889,7 @@ async function mount(ctx: PageContext): Promise<void> {
     { value: 'sounds', label: S.soundTitle, el: sounds.el },
     { value: 'bubbles', label: S.groupBubbles, el: bubbles.el },
     { value: 'speech', label: S.speechTitle, el: speechSheet.el },
-    { value: 'vision', label: '屏幕视觉', el: visionBox },
+    { value: 'vision', label: S.visionTitle, el: visionBox },
     { value: 'cua', label: CUA.title, el: cua.el },
     { value: 'other', label: S.groupOther, el: other.el },
   ]).el);
@@ -810,10 +968,26 @@ async function mount(ctx: PageContext): Promise<void> {
     }
   });
   snore.addEventListener('keydown', (e) => { if (e.key === 'Enter') snore.blur(); });
+  idleMinSec.addEventListener('change', () => {
+    const n = Math.round(Number(idleMinSec.value));
+    if (idleMinSec.value === '' || !Number.isFinite(n) || n < 0 || n > IDLE_MIN_SEC_MAX) {
+      idleMinSec.value = idleMinSec.dataset.saved ?? '0';
+      return;
+    }
+    idleMinSec.value = String(n);
+    if (idleMinSec.value !== idleMinSec.dataset.saved) {
+      void save(KEYS.idleActionsMinIntervalSec, n, GROUP, idleMinSec).then((saved) => {
+        if (saved && !signal.aborted) idleMinSec.dataset.saved = String(n);
+      });
+    }
+  }, { signal });
+  idleMinSec.addEventListener('keydown', (e) => { if (e.key === 'Enter') idleMinSec.blur(); }, { signal });
 
   const refreshValues = async () => {
     // with the OBS overlay page while it is exported
     const habitState = invokePanel<HabitState & { overlayUrl?: string | null }>(PET_PAGE, 'pet', 'state', [], opts).catch(() => null);
+    const visionState = invokePanel<{ worldRunning?: boolean; config?: { screenVisionEnabled?: boolean } }>(VISION_PAGE, 'vision', 'status', [], opts).catch(() => null);
+    const ttsState = invokePanel<{ worldEnabled?: boolean; config?: { mode?: string } }>(TTS_PAGE, 'tts', 'status', [], opts).catch(() => null);
     let values: Record<string, unknown> = {};
     let soundValues: Record<string, unknown> = {};
     let statsValues: Record<string, unknown> = {};
@@ -826,10 +1000,14 @@ async function mount(ctx: PageContext): Promise<void> {
       nameValues = d.groups?.find((g) => g.group.id === NAME_GROUP)?.values ?? {};
       cua.sync(d.groups?.find((g) => g.group.id === CUA_GROUP)?.values ?? {});
     } catch { return; }
-    if (typeof statsValues[PROXY_URL_KEY] === 'string' && document.activeElement !== proxyUrl) {
+    if (typeof statsValues[PROXY_URL_KEY] === 'string' && root.ownerDocument.activeElement !== proxyUrl && !(proxyErrorOpen && popover.open)) {
+      proxyErrorOpen = false;
       proxyUrl.value = statsValues[PROXY_URL_KEY] as string;
       proxyUrl.dataset.saved = proxyUrl.value;
     }
+    if (typeof statsValues[PRIVACY_MODE_KEY] === 'boolean') privacyMode.setChecked(statsValues[PRIVACY_MODE_KEY] as boolean);
+    if (typeof statsValues[FOREGROUND_CONTEXT_KEY] === 'boolean') foregroundContext.setChecked(statsValues[FOREGROUND_CONTEXT_KEY] as boolean);
+    if (typeof statsValues[TOUCH_ATTACH_VISUAL_KEY] === 'boolean') touchAttachVisual.setChecked(statsValues[TOUCH_ATTACH_VISUAL_KEY] as boolean);
     ring.setChecked(statsValues[RING_KEY] === true);
     if (typeof statsValues[LANGUAGE_KEY] === 'string' && document.activeElement !== language) {
       // before the choices arrive the select keeps the value as a lone option
@@ -845,7 +1023,30 @@ async function mount(ctx: PageContext): Promise<void> {
       botName.value = nameValues[NAME_KEY] as string;
       botName.dataset.saved = botName.value;
     }
-    if (typeof values[KEYS.roam] === 'string') roam.setValue(values[KEYS.roam] as string);
+    if (typeof values[KEYS.roam] === 'string') {
+      roamMode = values[KEYS.roam] as string;
+      roam.setValue(roamMode);
+    }
+    for (const [key, c] of [...roamActionChecks, ...roamExprChecks]) {
+      const v = values[`${K}.roamBehaviors.${key}`];
+      if (typeof v === 'boolean') c.setChecked(v);
+    }
+    renderRoamBehaviors();
+    if (typeof values[KEYS.windowPlay] === 'boolean') windowPlay.setChecked(values[KEYS.windowPlay] as boolean);
+    if (typeof values[KEYS.idleActionsEnabled] === 'boolean') idleActionsEnabled.setChecked(values[KEYS.idleActionsEnabled] as boolean);
+    if (!idleFreq.slider.active && active !== idleFreq.slider.el) {
+      idleFreq.slider.set(typeof values[KEYS.idleActionsFrequency] === 'number' ? values[KEYS.idleActionsFrequency] as number : 1);
+      idleFreq.show();
+    }
+    if (!idleCooldown.slider.active && active !== idleCooldown.slider.el) {
+      idleCooldown.slider.set(typeof values[KEYS.idleActionsCooldownScale] === 'number' ? values[KEYS.idleActionsCooldownScale] as number : 1);
+      idleCooldown.show();
+    }
+    if (typeof values[KEYS.idleActionsMinIntervalSec] === 'number' && active !== idleMinSec) {
+      idleMinSec.value = String(values[KEYS.idleActionsMinIntervalSec]);
+      idleMinSec.dataset.saved = idleMinSec.value;
+    }
+    renderIdleActions();
     if (typeof values[KEYS.scale] === 'number' && !scale.active && active !== scale.el) { scale.set(values[KEYS.scale] as number); scaleSent = scale.value; showScale(); }
     if (!glow.active && active !== glow.el) { glow.set(typeof values[KEYS.glow] === 'number' ? values[KEYS.glow] as number : GLOW_DEFAULT); showGlow(); }
     for (const [s, key] of [[fade, KEYS.fade], [fullscreenFade, KEYS.fullscreenFade]] as const) {
@@ -888,7 +1089,17 @@ async function mount(ctx: PageContext): Promise<void> {
     saidHold.sync(values[KEYS.saidBubbleHoldSec]);
     if (typeof values[KEYS.overlay] === 'boolean') overlay.setChecked(values[KEYS.overlay] as boolean);
     // a popup open over the page keeps the rows as they are until it is saved or closed
-    const state = await habitState;
+    const [state, vision, tts] = await Promise.all([habitState, visionState, ttsState]);
+    if (signal.aborted) return;
+    visionScreenshotAvailable = vision?.worldRunning === true && vision?.config?.screenVisionEnabled === true;
+    renderContextRows();
+    const ttsMode = tts?.worldEnabled === true ? tts.config?.mode : undefined;
+    ttsOverrideKind = ttsMode === 'muted'
+      ? 'muted'
+      : (ttsMode === 'edge_tts' || ttsMode === 'openai_compat')
+        ? 'external'
+        : 'none';
+    renderSpeech();
     if (!root.ownerDocument.querySelector('.companion-popup')) takeHabits(state);
     overlayUrl.value = state?.overlayUrl ?? '';
     overlayUrlBox.hidden = !overlay.checked || !overlayUrl.value;
@@ -903,11 +1114,11 @@ async function mount(ctx: PageContext): Promise<void> {
     ? ctx.mountPanel(VISION_PAGE, 'vision', visionBox).then((d) => ctx.lifecycle.own(d)).catch(() => {
       if (signal.aborted) return;
       const card = ui.sheet({
-        title: '屏幕视觉',
-        desc: '独立插件「屏幕视觉（world:screen-vision）」当前已停用；启用后可配置按需截屏与后台内存环形录屏。',
+        title: S.visionTitle,
+        desc: S.visionDisabledDesc,
       });
       const bar = ui.rowbar();
-      bar.append(ui.button('前往「世界」启用插件', {
+      bar.append(ui.button(S.openWorldsEnable, {
         size: 'sm',
         variant: 'primary',
         onClick: () => ctx.router.navigate(['world']),

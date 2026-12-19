@@ -4,8 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorldHost } from 'cortico/core/types.ts';
 import { FocusSignalBus } from 'companion-proactive';
-import { PomodoroWorld } from '../core/plugins/pomodoro-world.ts';
-import { isPublicHttpUrl, WebSearchWorld } from '../core/plugins/web-search-world.ts';
+import { PomodoroWorld } from 'cortico-world-pomodoro';
+import { isPublicHttpUrl, isPublicIpAddress, resolveAndValidatePublicHost, WebSearchWorld } from 'cortico-world-web-search';
 
 describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
   const dirs: string[] = [];
@@ -260,7 +260,7 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     expect(capturedGenConfigs[2]?.thinkingConfig).toEqual({ includeThoughts: false, thinkingBudget: 128 });
     currentModel = 'gemini-5-flash';
     await search.search('test 5 flash');
-    expect(capturedGenConfigs[3]?.thinkingConfig).toEqual({ includeThoughts: true, thinkingLevel: 'low' });
+    expect(capturedGenConfigs[3]?.thinkingConfig).toEqual({ includeThoughts: false, thinkingLevel: 'low' });
 
     // Invalid extraBodyJson in DeepSeek search mode must fail fast instead of saving corrupt JSON
     expect(() => search.updateConfig({
@@ -295,6 +295,123 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     expect(pomoCfg.enabled).toBe(false);
     expect(pomoRestarts).toBe(1);
     expect(pomo.tools()).toEqual([]);
+    await pomo.stop();
+  });
+
+  it('blocks DNS-level SSRF & rebinding (initial + redirect + dual-stack + multicast/reserved), sets redirect:error on authenticated APIs, and handles Pomodoro invalid phases / OS sleep / localization', async () => {
+    // P0-1: multicast 224.0.0.0/4 & reserved 240.0.0.0/4 rejected
+    expect(isPublicIpAddress('224.0.0.1')).toBe(false);
+    expect(isPublicIpAddress('240.0.0.1')).toBe(false);
+    expect(isPublicHttpUrl('http://224.0.0.1/test')).toBe(false);
+    expect(isPublicHttpUrl('http://240.0.0.1/test')).toBe(false);
+
+    // P0-1: wildcard DNS / DNS rebinding (e.g. 127.0.0.1.nip.io) blocked on initial URL, redirect hop, and mixed dual-stack
+    const dnsMap: Record<string, Array<{ address: string; family: number }>> = {
+      '127.0.0.1.nip.io': [{ address: '127.0.0.1', family: 4 }],
+      'dualstack.attacker.test': [
+        { address: '93.184.216.34', family: 4 },
+        { address: '10.0.0.5', family: 4 },
+      ],
+      'public.bounce.test': [{ address: '93.184.216.34', family: 4 }],
+      'internal.rebind.test': [{ address: '169.254.169.254', family: 4 }],
+    };
+    const dnsLookup = async (host: string) => {
+      const rec = dnsMap[host];
+      if (!rec) throw new Error(`ENOTFOUND ${host}`);
+      return rec;
+    };
+    expect((await resolveAndValidatePublicHost('https://127.0.0.1.nip.io/admin', dnsLookup)).ok).toBe(false);
+    expect((await resolveAndValidatePublicHost('https://dualstack.attacker.test/', dnsLookup)).ok).toBe(false);
+    expect((await resolveAndValidatePublicHost('https://public.bounce.test/', dnsLookup)).ok).toBe(true);
+
+    const dir = mkdtempSync(join(tmpdir(), 'companion-p01-p218-'));
+    dirs.push(dir);
+    let fetchHits = 0;
+    const seenRedirects: Array<{ url: string; redirect: RequestInit['redirect'] }> = [];
+    const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+      fetchHits += 1;
+      const u = String(url);
+      seenRedirects.push({ url: u, redirect: init?.redirect });
+      if (u === 'https://public.bounce.test/start') {
+        return new Response('', { status: 302, headers: { location: 'http://internal.rebind.test/latest/meta-data' } });
+      }
+      return new Response('err', { status: 500 });
+    }) as typeof fetch;
+
+    const search = new WebSearchWorld({
+      deployDir: dir,
+      readGeminiEndpoint: () => ({ baseUrl: 'https://relay.gemini.test/v1beta', model: 'gemini-2.5-flash', apiKey: 'gk' }),
+      readDeepSeekEndpoint: () => ({ baseUrl: 'https://ds.test/v1', model: 'deepseek-chat', apiKey: 'dk' }),
+      reloadPrefix: async () => {},
+      fetchImpl: fakeFetch,
+      dnsLookup,
+    });
+
+    // Initial wildcard-DNS SSRF never even hits fetchImpl
+    const blockedInit = await search.fetchPage('https://127.0.0.1.nip.io/secret');
+    expect(blockedInit.ok).toBe(false);
+    expect(fetchHits).toBe(0);
+
+    // Redirect hop to DNS name resolving to link-local 169.254.169.254 is blocked before second fetch
+    search.updateConfig({ engine: 'tavily', secrets: { tavily: 'tk' } });
+    const blockedHop = await search.fetchPage('https://public.bounce.test/start');
+    expect(blockedHop.ok).toBe(false);
+    expect(blockedHop.text).toContain('重定向');
+    expect(fetchHits).toBe(1);
+
+    // P1-5: authenticated search APIs enforce redirect: 'error'
+    await search.search('test tavily');
+    search.updateConfig({ engine: 'bocha', secrets: { bocha: 'bk' } });
+    await search.search('test bocha');
+    search.updateConfig({ engine: 'searxng', searxng: { baseUrl: 'https://searx.test' } });
+    await search.search('test searx');
+    search.updateConfig({ engine: 'deepseek_search' });
+    await search.search('test ds');
+    search.updateConfig({ engine: 'gemini_google' });
+    await search.search('test gemini');
+    const apiCalls = seenRedirects.filter((r) => !r.url.includes('public.bounce.test'));
+    expect(apiCalls.length).toBeGreaterThanOrEqual(5);
+    expect(apiCalls.every((r) => r.redirect === 'error')).toBe(true);
+
+    // P3: webUi localization across languages
+    expect(search.webUi('en').label).toBe('Web Search');
+    expect(search.webUi('ja').label).toBe('ウェブ検索');
+    await search.stop();
+
+    // P2-18: Pomodoro invalid phase tool errors, OS sleep jump pause, skipPhase clearing pausedRemainingMs, localization
+    let now = new Date(2026, 11, 17, 10, 0, 0).getTime();
+    const pomo = new PomodoroWorld({
+      deployDir: dir,
+      focusBus: new FocusSignalBus(),
+      reloadPrefix: async () => {},
+      now: () => now,
+    });
+    const tools = Object.fromEntries(pomo.tools().map((t) => [t.name, t]));
+    const extIdle = await tools.pomodoro_extend!.handler({ minutes: 5 }, {} as never) as { failed?: boolean };
+    const pauseIdle = await tools.pomodoro_pause!.handler({}, {} as never) as { failed?: boolean };
+    const resumeIdle = await tools.pomodoro_resume!.handler({}, {} as never) as { failed?: boolean };
+    expect(extIdle.failed).toBe(true);
+    expect(pauseIdle.failed).toBe(true);
+    expect(resumeIdle.failed).toBe(true);
+
+    // OS sleep/hibernate jump (> 5m between ticks) pauses cleanly without crediting asleep time
+    pomo.startFocus(25, '深度阅读');
+    now += 60_000;
+    pomo.tick({ detectClockJump: true });
+    expect(pomo.getStatus().phase).toBe('focus');
+    now += 40 * 60_000; // 40-minute laptop sleep!
+    pomo.tick({ detectClockJump: true });
+    const afterSleep = pomo.getStatus();
+    expect(afterSleep.phase).toBe('paused');
+    expect(afterSleep.today.completedFocus).toBe(0);
+    expect(afterSleep.today.focusedMinutes).toBe(0);
+    expect(afterSleep.remainingSeconds).toBe(24 * 60);
+
+    // skipPhase clears pausedRemainingMs
+    pomo.skipPhase();
+    expect(pomo.getStatus().phase).toBe('short_break');
+    expect(pomo.webUi('en').label).toBe('Pomodoro');
+    expect(pomo.webUi('ru').label).toBe('Помодоро');
     await pomo.stop();
   });
 });

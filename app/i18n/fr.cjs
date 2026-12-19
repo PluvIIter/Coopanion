@@ -39,4 +39,10 @@ module.exports = {
   dataQuit: 'Quitter',
   dataChooseTitle: 'Choisir le dossier de données de Coopanion',
   dataChooseInvalid: (dir) => `Ce dossier ne contient pas de données Coopanion :\n${dir}\n\nChoisissez le dossier d'installation, ou le dossier data qu'il contient.`,
+
+  webdavUpdateTitle: 'Nouvelle sauvegarde WebDAV d’un autre appareil',
+  webdavUpdateDetail: (file, size, when) => `Un instantané plus récent a été envoyé depuis un autre appareil :\n${file}\nTaille : ${size} · Date : ${when}\n\n« Restaurer maintenant » télécharge, vérifie puis redémarre Core. Vos données locales actuelles sont conservées en copie de secours.`,
+  webdavUpdateRestore: 'Restaurer maintenant',
+  webdavUpdateLater: 'Plus tard',
+  webdavUpdateFailed: (err) => `Échec de la restauration cloud : ${err}`,
 };

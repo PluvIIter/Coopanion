@@ -9,7 +9,9 @@ import {
   hasReDoSRisk,
   mineHabitualCandidates,
   SlopFilter,
+  UserDirectivesStore,
   validateCustomSlopRule,
+  verifyBehaviorEvidence,
 } from '../src/index.ts';
 
 describe('companion-expression anti-slop & persona protection', () => {
@@ -22,7 +24,7 @@ describe('companion-expression anti-slop & persona protection', () => {
     return d;
   }
 
-  it('rewrites repeated AI cliches deterministically starting from 2nd occurrence without mutating input', () => {
+  it('rewrites repeated AI cliches deterministically starting from 2nd occurrence without mutating input', async () => {
     const filter = new SlopFilter();
     expect(BUILTIN_SLOP_RULES.length).toBeGreaterThanOrEqual(60);
     expect(filter.activeRuleCount).toBeGreaterThanOrEqual(60);
@@ -43,6 +45,14 @@ describe('companion-expression anti-slop & persona protection', () => {
     expect(res.rewrites).toBeGreaterThanOrEqual(3);
     // Deterministic across runs
     expect(filter.rewriteSequence(original).texts).toEqual(res.texts);
+
+    // Default expression config leaves SlopFilter off as an opt-in fallback for cliché-prone models
+    const defaultGuard = new ExpressionGuard(makeDir());
+    expect(defaultGuard.getConfig().slopFilterEnabled).toBe(false);
+    expect(defaultGuard.rewriteAssistantHistory(original).rewrites).toBe(0);
+    defaultGuard.updateConfig({ slopFilterEnabled: true });
+    expect(defaultGuard.rewriteAssistantHistory(original).rewrites).toBeGreaterThanOrEqual(3);
+    await defaultGuard.flush();
   });
 
   it('mines habitual phrases across >= 3 distinct sessions and respects user overrides', async () => {
@@ -208,6 +218,95 @@ describe('companion-expression anti-slop & persona protection', () => {
     // LLM failed, so updatedAt must remain null so periodic scheduler retries after 6h instead of waiting 7d
     expect(guard.habitual.getLastUpdatedAt()).toBeNull();
     await guard.flush();
+    await tierStore.flush();
+  });
+
+  it('catches expanded ReDoS patterns, keeps EN_031/ZH_006/ZH_021/ZH_033 semantically intact, enforces word-boundary directives, guards readError, and rejects 2-char evidence fillers', async () => {
+    // 1. ReDoS catches optional inside quantified group, adjacent overlapping quantifiers, and named/lookaround backrefs
+    expect(hasReDoSRisk('(a?){30}')).toBe(true);
+    expect(hasReDoSRisk('.*.*')).toBe(true);
+    expect(hasReDoSRisk('\\w+\\w+')).toBe(true);
+    expect(hasReDoSRisk('\\d+\\w+')).toBe(true);
+    expect(hasReDoSRisk('[a-z]+[a-z]+')).toBe(true);
+    expect(hasReDoSRisk('(?<x>a)\\k<x>+')).toBe(true);
+    expect(hasReDoSRisk('(?=(a+))\\1')).toBe(true);
+    expect(hasReDoSRisk('\\d+\\D+')).toBe(false);
+    expect(hasReDoSRisk('\\s+\\S+')).toBe(false);
+    expect(hasReDoSRisk('\\w+\\W+')).toBe(false);
+    expect(hasReDoSRisk('你好\\s+世界')).toBe(false);
+    expect(hasReDoSRisk('\\bfoo\\s+\\w+\\b')).toBe(false);
+
+    // 2. Built-in slop rules never mangle "As an AI, I can't..." or negated/warning Chinese sentences
+    const filter = new SlopFilter([], true);
+    const aiRes = filter.rewriteSequence([
+      "As an AI, I can't open local files.",
+      "As an AI, I can't open local files.",
+    ]);
+    expect(aiRes.rewrites).toBe(1);
+    expect(aiRes.texts[1]).not.toContain('ping me');
+    expect(aiRes.texts[1]).not.toContain('.,');
+
+    const zhNeg = filter.rewriteSequence([
+      '千万不要下意识地答应，也别忍不住开口。',
+      '千万不要下意识地答应，也别忍不住开口。',
+    ]);
+    expect(zhNeg.rewrites).toBe(0);
+    expect(zhNeg.texts[1]).toBe(zhNeg.texts[0]);
+
+    const zhWarn = filter.rewriteSequence([
+      '需要注意的是，千万不要删除系统文件。',
+      '需要注意的是，千万不要删除系统文件。',
+    ]);
+    expect(zhWarn.rewrites).toBe(1);
+    expect(zhWarn.texts[1]).not.toMatch(/^(?:对了|说白了)/);
+
+    // 3. Directives disallow 1-char CJK keywords, enforce ASCII word boundaries, and include matched rule/keyword
+    const dir = makeDir();
+    const dirsStore = new UserDirectivesStore(dir);
+    const added = dirsStore.addManual('别提ex和加班', ['班', 'ex', '加班']);
+    expect(added.keywords).toEqual(['ex', '加班']);
+    expect(dirsStore.checkHardGate('See you next time with an example text.').blocked).toBe(false);
+    const hitEx = dirsStore.checkHardGate('Did your ex call today?');
+    expect(hitEx.blocked).toBe(true);
+    expect(hitEx.matches).toHaveLength(1);
+    expect(hitEx.matches[0]).toMatchObject({ rule: '别提ex和加班', keyword: 'ex' });
+    await dirsStore.flush();
+
+    // 4. Startup readError blocks overwriting user_directives.json / habitual_phrases.json / behavior_notes.json
+    const { mkdirSync, statSync } = await import('node:fs');
+    const blockedDir = join(dir, 'blocked');
+    mkdirSync(join(blockedDir, 'user_directives.json'), { recursive: true });
+    mkdirSync(join(blockedDir, 'habitual_phrases.json'), { recursive: true });
+    mkdirSync(join(blockedDir, 'behavior_notes.json'), { recursive: true });
+    const blockedGuard = new ExpressionGuard(blockedDir);
+    expect(blockedGuard.directives.isLoadBlocked()).toBe(true);
+    expect(blockedGuard.habitual.isLoadBlocked()).toBe(true);
+    expect(blockedGuard.behavior.isLoadBlocked()).toBe(true);
+    blockedGuard.directives.addManual('test rule', ['test']);
+    await blockedGuard.flush();
+    expect(statSync(join(blockedDir, 'user_directives.json')).isDirectory()).toBe(true);
+
+    // 5. verifyBehaviorEvidence requires >= 4-char quotes (rejects 2-char fillers like "好的")
+    expect(verifyBehaviorEvidence(['好的，知道了', '好的，没问题', '好的，马上'], ['好的'])).toBe(0);
+    expect(verifyBehaviorEvidence(['综上所述我建议...', '综上所述请检查...'], ['综上所述'])).toBe(2);
+
+    // 6. HabitualPhraseStore treats empty `{ verdicts: {} }` as failure (does not advance updatedAt)
+    const tierStore = new TierSettingsStore(dir);
+    tierStore.update({ memory: { mode: 'custom', baseUrl: 'https://empty.mock/v1', model: 'm', apiKey: 'k' } });
+    const emptyClient = new AuxiliaryModelClient({
+      store: tierStore,
+      fetchImpl: (async () => new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ verdicts: {} }) } }],
+      }), { status: 200 })) as typeof fetch,
+    });
+    const habGuard = new ExpressionGuard(join(dir, 'hab-empty'));
+    await habGuard.habitual.recompute([
+      { ts: '2026-12-10T10:00:00Z', text: '说实话我觉得不错' },
+      { ts: '2026-12-11T10:00:00Z', text: '说实话今天有点困' },
+      { ts: '2026-12-12T10:00:00Z', text: '说实话这样挺好的' },
+    ], '', emptyClient);
+    expect(habGuard.habitual.getLastUpdatedAt()).toBeNull();
+    await habGuard.flush();
     await tierStore.flush();
   });
 });

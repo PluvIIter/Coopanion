@@ -1,9 +1,24 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { createServer as createHttpServer } from 'node:http';
+import { createRequire } from 'node:module';
 import { connect, createServer as createNetServer, type Socket } from 'node:net';
 import { request } from 'undici';
-import { isLoopbackHost, isSocks5ProxyUrl, matchesNoProxy, normalizeProxyUrl, parseSocks5ProxyUrl, redactProxyUrl } from '../core/socks5.ts';
-import { askEnvProxy, installSystemProxy, SystemProxy, SystemProxyDispatcher } from '../core/system-proxy.ts';
+import {
+  createSocks5NodeAgents,
+  isLoopbackHost,
+  isSocks5ProxyUrl,
+  matchesNoProxy,
+  normalizeProxyUrl,
+  openSocks5Tunnel,
+  parseSocks5ProxyUrl,
+  redactProxyUrl,
+} from '../core/socks5.ts';
+import { askEnvProxy, installSystemProxy, lookupSystemProxy, SystemProxy, SystemProxyDispatcher } from '../core/system-proxy.ts';
+
+const require = createRequire(import.meta.url);
+const { lookupProxy } = require('../app/core-env.cjs') as {
+  lookupProxy: (url: string, resolveProxy: (url: string) => Promise<string>) => Promise<{ proxy: string | null; rule: string }>;
+};
 
 /** Minimal RFC 1928 + RFC 1929 SOCKS5 test server forwarding all CONNECT requests to `forwardPort`. */
 async function startMockSocks5(forwardPort: number, auth?: { user: string; pass: string }) {
@@ -171,5 +186,171 @@ describe('SOCKS5 proxy routing', () => {
     const res2 = await request(`http://auth.invalid:${targetPort}/secret`, { dispatcher });
     expect(await res2.body.text()).toBe('ok:/secret');
     expect(authSocks.seenTargets).toEqual([`auth.invalid:${targetPort}`]);
+  });
+
+  it('preserves coalesced initial payload bytes arriving in the same TCP packet as the SOCKS5 CONNECT reply (P0-2)', async () => {
+    const sockets = new Set<Socket>();
+    const payload = Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO');
+    const server = createNetServer((client) => {
+      sockets.add(client);
+      let stage: 'greeting' | 'connect' = 'greeting';
+      client.on('data', () => {
+        if (stage === 'greeting') {
+          stage = 'connect';
+          client.write(Buffer.from([0x05, 0x00]));
+        } else {
+          // Coalesce RFC 1928 CONNECT reply + initial server payload into ONE single write
+          const reply = Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]);
+          client.write(Buffer.concat([reply, payload]));
+          client.end();
+        }
+      });
+    });
+    await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+    cleanups.push(() => { server.close(); for (const s of sockets) s.destroy(); });
+    const port = (server.address() as { port: number }).port;
+
+    const tunnel = await openSocks5Tunnel({ host: '127.0.0.1', port }, 'example.com', 80, 5_000);
+    cleanups.push(() => tunnel.destroy());
+    const received = await new Promise<Buffer>((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      tunnel.on('data', (c: Buffer) => chunks.push(c));
+      tunnel.on('end', () => resolve(Buffer.concat(chunks)));
+      tunnel.on('error', reject);
+    });
+    expect(received.toString('utf8')).toBe(payload.toString('utf8'));
+  });
+
+  it('aborts pending SystemProxyDispatcher requests during slow IPC lookup without dispatching upstream (P1-4)', async () => {
+    let upstreamHits = 0;
+    const target = createHttpServer((_req, res) => { upstreamHits += 1; res.end('late'); });
+    await new Promise<void>((r) => target.listen(0, '127.0.0.1', r));
+    cleanups.push(() => { target.closeAllConnections(); target.close(); });
+    const targetPort = (target.address() as { port: number }).port;
+
+    let resolveLookup!: (ans: { proxy: string | null; rule: string }) => void;
+    const system = new SystemProxy(
+      () => new Promise((r) => { resolveLookup = r; }),
+      () => {},
+    );
+    const dispatcher = new SystemProxyDispatcher(system);
+    cleanups.push(() => void dispatcher.close());
+
+    const ac = new AbortController();
+    const pendingReq = request(`http://slow-lookup.invalid:${targetPort}/ping`, { dispatcher, signal: ac.signal });
+    // Abort while system.lookup() is still pending
+    ac.abort(new Error('cancelled-during-lookup'));
+    await expect(pendingReq).rejects.toThrow();
+
+    // Now resolve the stale lookup: dispatcher must NOT fire an upstream request
+    resolveLookup({ proxy: `http://127.0.0.1:${targetPort}`, rule: `PROXY 127.0.0.1:${targetPort}` });
+    await new Promise((r) => setTimeout(r, 40));
+    expect(upstreamHits).toBe(0);
+  });
+
+  it('handles IPv6 NO_PROXY/lookupProxy bracketing, .localhost loopback, generation counter, per-origin lookupSystemProxy, and SOCKS agent errors (P1-4, P2-10, P2-15, P3)', async () => {
+    // P2-10: .localhost loopback & bare IPv6 NO_PROXY entries
+    expect(isLoopbackHost('app.localhost')).toBe(true);
+    expect(isLoopbackHost('sub.app.localhost.')).toBe(true);
+    expect(matchesNoProxy('fd00::10', 'fd00::10')).toBe(true);
+    expect(matchesNoProxy('fe80::1', 'fe80::1,internal.corp:8443')).toBe(true);
+    expect(matchesNoProxy('api.internal.corp', 'fe80::1,internal.corp:8443')).toBe(true);
+    expect(matchesNoProxy('fd00::10', '[fd00::10]:8443')).toBe(true);
+
+    // P1-4: app/core-env.cjs brackets bare IPv6 proxies
+    expect((await lookupProxy('https://api.test', async () => 'PROXY ::1:7890; DIRECT')).proxy).toBe('http://[::1]:7890');
+    expect((await lookupProxy('https://api.test', async () => 'SOCKS5 fe80::1:1080')).proxy).toBe('socks5h://[fe80::1]:1080');
+    expect((await lookupProxy('https://api.test', async () => 'PROXY ::1')).proxy).toBe('http://[::1]');
+    expect((await lookupProxy('https://api.test', async () => 'PROXY [::1]:7890')).proxy).toBe('http://[::1]:7890');
+
+    // P2-15: SOCKS5 node agent errors cleanly without dummy socket and throws without callback
+    const { httpAgent } = createSocks5NodeAgents('socks5h://127.0.0.1:1', 300);
+    cleanups.push(() => httpAgent.destroy());
+    expect(() => httpAgent.createConnection({ host: 'example.com', port: 80 })).toThrow(/callback/i);
+    const cbResult = await new Promise<{ err: Error | null; stream: unknown }>((resolve) => {
+      httpAgent.createConnection({ host: 'example.com', port: 80 }, (err, stream) => {
+        resolve({ err, stream });
+      });
+    });
+    expect(cbResult.err).toBeInstanceOf(Error);
+    expect(cbResult.stream).toBeUndefined();
+
+    // P3: generation counter prevents stale in-flight IPC answer from polluting answers after setManualProxy toggle
+    let resolveSlow!: (ans: { proxy: string | null; rule: string }) => void;
+    let askCount = 0;
+    const genSystem = new SystemProxy(
+      () => {
+        askCount += 1;
+        if (askCount === 1) return new Promise((r) => { resolveSlow = r; });
+        return Promise.resolve({ proxy: 'http://fresh.test:8080', rule: 'PROXY fresh.test:8080' });
+      },
+      () => {},
+    );
+    const firstLookup = genSystem.lookup('https://pac.test');
+    genSystem.setManualProxy('http://manual.test:7890');
+    genSystem.setManualProxy(null);
+    resolveSlow({ proxy: 'http://stale.test:9999', rule: 'PROXY stale.test:9999' });
+    await firstLookup;
+    expect(await genSystem.lookup('https://pac.test')).toBe('http://fresh.test:8080');
+
+    // P2-15: lookupSystemProxy resolves per-origin PAC proxy
+    const pacSystem = new SystemProxy(async (origin) => (
+      origin.includes('speech.platform.bing.com')
+        ? { proxy: 'socks5h://127.0.0.1:1080', rule: 'SOCKS5 127.0.0.1:1080' }
+        : { proxy: null, rule: 'DIRECT' }
+    ), () => {});
+    const stopInstall = await installSystemProxy(pacSystem, 60_000);
+    cleanups.push(stopInstall);
+    expect(await lookupSystemProxy('https://speech.platform.bing.com')).toBe('socks5h://127.0.0.1:1080');
+    expect(await lookupSystemProxy('https://other.test')).toBe('');
+  });
+
+  it('invokes v7 onRequestStart once and aborts promptly during slow SOCKS5 connect after lookup resolves', async () => {
+    const target = createHttpServer((_req, res) => res.end('ok'));
+    await new Promise<void>((r) => target.listen(0, '127.0.0.1', r));
+    cleanups.push(() => { target.closeAllConnections(); target.close(); });
+    const targetPort = (target.address() as { port: number }).port;
+
+    const system = new SystemProxy(async () => ({ proxy: null, rule: 'DIRECT' }), () => {});
+    const dispatcher = new SystemProxyDispatcher(system);
+    cleanups.push(() => void dispatcher.close());
+
+    // 1. Custom undici v7 handler must see onRequestStart exactly once with a single stable controller
+    const seenControllers: unknown[] = [];
+    const chunks: Buffer[] = [];
+    await new Promise<void>((resolve, reject) => {
+      dispatcher.dispatch(
+        { origin: `http://127.0.0.1:${targetPort}`, path: '/single-start', method: 'GET' },
+        {
+          onRequestStart(ctrl) { seenControllers.push(ctrl); },
+          onResponseData(ctrl, chunk) {
+            expect(ctrl).toBe(seenControllers[0]);
+            chunks.push(chunk);
+          },
+          onResponseEnd(ctrl) {
+            expect(ctrl).toBe(seenControllers[0]);
+            resolve();
+          },
+          onResponseError(_ctrl, err) { reject(err); },
+        },
+      );
+    });
+    expect(seenControllers).toHaveLength(1);
+    expect(Buffer.concat(chunks).toString('utf8')).toBe('ok');
+
+    // 2. Abort after lookup resolves while downstream SOCKS5 handshake is stalled must reject promptly
+    const stalledSockets = new Set<Socket>();
+    const stalledSocks = createNetServer((sock) => { stalledSockets.add(sock); });
+    await new Promise<void>((r) => stalledSocks.listen(0, '127.0.0.1', r));
+    cleanups.push(() => { stalledSocks.close(); for (const s of stalledSockets) s.destroy(); });
+    const stalledPort = (stalledSocks.address() as { port: number }).port;
+
+    system.setManualProxy(`socks5h://127.0.0.1:${stalledPort}`);
+    const ac = new AbortController();
+    const start = Date.now();
+    const req = request('http://stalled.invalid:80/slow', { dispatcher, signal: ac.signal });
+    setTimeout(() => ac.abort(new Error('abort-during-connect')), 80);
+    await expect(req).rejects.toThrow();
+    expect(Date.now() - start).toBeLessThan(1500);
   });
 });

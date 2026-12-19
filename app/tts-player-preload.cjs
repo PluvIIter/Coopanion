@@ -12,7 +12,13 @@ contextBridge.exposeInMainWorld('ttsPlayer', {
     ipcRenderer.on('tts:stop', fn);
     return () => ipcRenderer.removeListener('tts:stop', fn);
   },
-  reportPlayback: (playing) => {
-    ipcRenderer.send('tts:playback-state', { playing: Boolean(playing) });
+  reportPlayback: (playing, generationId, seq) => {
+    const gen = Number(generationId);
+    const seqNum = typeof seq === 'number' && Number.isInteger(seq) && seq >= 0 ? seq : undefined;
+    ipcRenderer.send('tts:playback-state', {
+      playing: Boolean(playing),
+      ...(Number.isFinite(gen) ? { generationId: gen } : {}),
+      ...(seqNum !== undefined ? { seq: seqNum } : {}),
+    });
   },
 });

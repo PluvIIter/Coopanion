@@ -21,6 +21,8 @@ export {
 
 export {
   UserDirectivesStore,
+  type HardGateMatch,
+  type HardGateResult,
   type UserDirective,
 } from './directives.ts';
 

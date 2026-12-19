@@ -62,6 +62,8 @@ if (PORTABLE && process.platform !== 'win32') {
 const rootPkg = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as Record<string, unknown> & { version: string };
 const WORKSPACE = [
   'cortico-world-desktop-pet',
+  'cortico-world-pomodoro',
+  'cortico-world-web-search',
   'cortico-provider-coo',
   'companion-runtime',
   'companion-memory',
@@ -73,7 +75,7 @@ const WORKSPACE = [
  * steamworks.js for Steam builds (app/steam.cjs), and the workspace packages' own.
  */
 const DEPS: Record<string, string> = {
-  express: '^4.22.3', ws: '^8.21.3', undici: '7.29.1', tsx: '^4.23.15', pnpm: '11.28.6',
+  express: '^4.22.3', koffi: '3.3.1', ws: '^8.21.3', undici: '7.29.1', tsx: '^4.23.15', pnpm: '11.28.6',
   ...STEAM ? { 'steamworks.js': '0.4.0' } : {},
 };
 for (const name of WORKSPACE) {
@@ -168,7 +170,7 @@ if (STEAM) {
 const manifest = JSON.parse(readFileSync(join(OUT, 'package.json'), 'utf8')) as { dependencies: Record<string, string> };
 for (const name of WORKSPACE) {
   const from = join(ROOT, 'packages', name);
-  cpSync(from, join(OUT, 'node_modules', name), { recursive: true, filter: skip(from) });
+  cpSync(from, join(OUT, 'node_modules', name), { recursive: true, filter: (src) => !src.endsWith('.map') && skip(from)(src) });
   // listed only now: npm must not fetch them, but electron-builder ships only listed dependencies
   manifest.dependencies[name] = (JSON.parse(readFileSync(join(from, 'package.json'), 'utf8')) as { version: string }).version;
 }

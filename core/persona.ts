@@ -22,7 +22,7 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import type { EventEnvelope, IncompleteTurnContext, SessionOpeningReason, ToolDef, ToolTag, WorldLifecycleEvent } from 'cortico/core/types.ts';
+import type { BlobInput, EventEnvelope, IncompleteTurnContext, SessionOpeningReason, ToolDef, ToolTag, WorldLifecycleEvent } from 'cortico/core/types.ts';
 import { readTextFile } from 'cortico/core/util.ts';
 import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts';
 import type { CommitInfo, GitAuthor, WorkspaceGit } from '../vendor/cortico/bots/cormini/persona/workspaceGit.ts';
@@ -34,13 +34,25 @@ export interface CompanionBrainBridge {
   /** Called once per delivered event batch inside `Persona.onDelivery`, before the batch enters context. */
   handleDelivery(
     events: readonly EventEnvelope[],
-    injectInternal: (text: string, kind?: string) => void,
+    injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void,
   ): Promise<void>;
-  /** Validates `pet_say` / `pet_ask` text during a proactive batch BEFORE display; returns rejection reason or null. */
-  validateProactiveSpeech(script: string): string | null;
   /** Called ONLY after `pet_say` / `pet_ask` succeeds without `failed: true`. */
-  onAssistantSpeechDelivered(script: string, toolName?: string): void;
-  /** Called when a turn or batch ends to reset per-batch proactive state cleanly. */
+  onAssistantSpeechDelivered(script: string, toolName?: string, opts?: { engaged?: boolean }): void;
+  /** Called when a turn or batch ends to schedule due maintenance. */
+  onBatchOrTurnEnded(scheduleMaintenance?: boolean): void;
+}
+
+/** Decoupled hook contract fulfilled by `ProactiveWorld` (`world:proactive`). */
+export interface ProactiveBridge {
+  readonly id: string;
+  readonly isRunning: boolean;
+  handleDelivery(
+    events: readonly EventEnvelope[],
+    injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void,
+  ): Promise<void>;
+  isPureProactiveBatch(): boolean;
+  validateProactiveSpeech(script: string): string | null;
+  onAssistantSpeechDelivered(script: string): void;
   onBatchOrTurnEnded(): void;
 }
 
@@ -179,10 +191,19 @@ export function coopanionPersona(Base: typeof Cormini) {
     private commits: Promise<unknown> = Promise.resolve();
     private brainProvider: (() => CompanionBrainBridge | null) | null = null;
     private brainVisibleCheck: (() => boolean) | null = null;
+    private proactiveProvider: (() => ProactiveBridge | null) | null = null;
+    private proactiveVisibleCheck: (() => boolean) | null = null;
     private speechHooks: {
-      onSpoken?: (script: string) => void;
+      beginSay?: () => unknown;
+      onSpoken?: (script: string, meta?: { tool: string; sayToken?: unknown }) => void;
+      onSayUnspoken?: (sayToken?: unknown) => void;
       onUserInteracted?: () => void;
+      crossLanguageSpeech?: () => { language: string; languageName: string; style: string } | null;
     } | null = null;
+    private visionDeliveryHook: ((
+      events: readonly EventEnvelope[],
+      injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void,
+    ) => Promise<void>) | null = null;
 
     /** Attaches the companion brain bridge cleanly using native Persona hooks (zero Core monkey-patching). */
     setBrainBridge(provider: () => CompanionBrainBridge | null, isVisible?: () => boolean): void {
@@ -190,9 +211,28 @@ export function coopanionPersona(Base: typeof Cormini) {
       this.brainVisibleCheck = isVisible ?? null;
     }
 
+    /** Attaches the independent `world:proactive` bridge cleanly. */
+    setProactiveBridge(provider: () => ProactiveBridge | null, isVisible?: () => boolean): void {
+      this.proactiveProvider = provider;
+      this.proactiveVisibleCheck = isVisible ?? null;
+    }
+
     /** Attaches independent TTS speech/interruption hooks so `world:tts` works even if `world:companion-brain` is disabled. */
-    setSpeechHooks(hooks: { onSpoken?: (script: string) => void; onUserInteracted?: () => void }): void {
+    setSpeechHooks(hooks: {
+      beginSay?: () => unknown;
+      onSpoken?: (script: string, meta?: { tool: string; sayToken?: unknown }) => void;
+      onSayUnspoken?: (sayToken?: unknown) => void;
+      onUserInteracted?: () => void;
+      crossLanguageSpeech?: () => { language: string; languageName: string; style: string } | null;
+    }): void {
       this.speechHooks = hooks;
+    }
+
+    /** Attaches independent Screen Vision delivery hook so `world:screen-vision` works even if `world:companion-brain` is disabled. */
+    setVisionDeliveryHook(
+      hook: ((events: readonly EventEnvelope[], injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void) => Promise<void>) | null,
+    ): void {
+      this.visionDeliveryHook = hook;
     }
 
     private activeBrain(): CompanionBrainBridge | null {
@@ -200,6 +240,13 @@ export function coopanionPersona(Base: typeof Cormini) {
       if (!b || !b.isRunning) return null;
       if (this.brainVisibleCheck && !this.brainVisibleCheck()) return null;
       return b;
+    }
+
+    private activeProactive(): ProactiveBridge | null {
+      const p = this.proactiveProvider?.() ?? null;
+      if (!p || !p.isRunning) return null;
+      if (this.proactiveVisibleCheck && !this.proactiveVisibleCheck()) return null;
+      return p;
     }
 
     private get git(): WorkspaceGit {
@@ -393,32 +440,80 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
      * confirm proactive delivery ONLY on success.
      */
     protected override ioTools(tag?: ToolTag): ToolDef[] {
+      const cross = this.speechHooks?.crossLanguageSpeech?.() ?? null;
       return super.ioTools(tag).map((t) => {
         if (t.name !== 'pet_say' && t.name !== 'pet_ask') return t;
         const orig = t.handler;
         const field = t.name === 'pet_say' ? 'script' : 'question';
+        const baseParams = t.parameters && typeof t.parameters === 'object' ? t.parameters : { type: 'object', properties: {} };
+        const baseProps = baseParams.properties && typeof baseParams.properties === 'object'
+          ? (baseParams.properties as Record<string, unknown>)
+          : {};
+        const parameters = cross
+          ? {
+            ...baseParams,
+            properties: {
+              ...baseProps,
+              speech: {
+                type: 'string',
+                description: `Spoken TTS line in ${cross.languageName} matching your persona and tone (no markdown or emoji). The bubble displays \`${field}\` in the display language while TTS speaks \`speech\`.${cross.style ? ` Style: ${cross.style}` : ''}`,
+              },
+            },
+          }
+          : t.parameters;
         return {
           ...t,
+          parameters,
           handler: async (args, ctx) => {
             const brain = this.activeBrain();
+            const proactive = this.activeProactive();
+            const validateSpeech = (text: string): string | null =>
+              proactive?.validateProactiveSpeech(text) ?? null;
             const spoken = typeof args[field] === 'string' ? args[field] : '';
+            const rawSpeechArg = typeof args.speech === 'string' ? args.speech.trim() : '';
+            const liveCross = this.speechHooks?.crossLanguageSpeech?.() ?? null;
             const optionText = t.name === 'pet_ask' && Array.isArray(args.options)
               ? args.options.filter((o): o is string => typeof o === 'string').join(' ')
               : '';
             const toValidate = [spoken, optionText].filter(Boolean).join(' ').trim();
-            if (brain && toValidate) {
-              const blockedReason = brain.validateProactiveSpeech(toValidate);
+            if (toValidate) {
+              const blockedReason = validateSpeech(toValidate);
               if (blockedReason) {
                 return { text: blockedReason, failed: true as const };
               }
             }
-            const out = await orig(args, ctx);
-            const failed = typeof out === 'object' && out !== null && out.failed === true;
-            if (!failed && spoken.trim()) {
-              brain?.onAssistantSpeechDelivered(spoken, t.name);
-              this.speechHooks?.onSpoken?.(spoken);
+            if (liveCross && rawSpeechArg) {
+              const blockedSpeech = validateSpeech(rawSpeechArg);
+              if (blockedSpeech) {
+                return { text: blockedSpeech, failed: true as const };
+              }
             }
-            return out;
+            const forwardArgs = 'speech' in args ? (({ speech: _omit, ...rest }) => rest)(args) : args;
+            const sayToken = t.name === 'pet_say' ? this.speechHooks?.beginSay?.() : undefined;
+            let dispatchedSpoken = false;
+            try {
+              const out = await orig(forwardArgs, ctx);
+              const failed = typeof out === 'object' && out !== null && out.failed === true;
+              // Match desktop-pet `parseScript` (`INLINE_TAG_MAX = 32`, no newline) so spoken text detection stays SSOT
+              const hasDisplayText = spoken.replace(/【[^】]*】|<[^>\n]{0,32}>|＜[^＞\n]{0,32}＞/g, '').trim().length > 0;
+              if (!failed && spoken.trim()) {
+                const isPureProactive = proactive?.isPureProactiveBatch() === true;
+                proactive?.onAssistantSpeechDelivered(spoken);
+                brain?.onAssistantSpeechDelivered(spoken, t.name, { engaged: !isPureProactive });
+              }
+              if (!failed && hasDisplayText) {
+                const ttsText = liveCross && rawSpeechArg ? rawSpeechArg : spoken;
+                if (ttsText.trim()) {
+                  dispatchedSpoken = true;
+                  this.speechHooks?.onSpoken?.(ttsText, { tool: t.name, sayToken });
+                }
+              }
+              return out;
+            } finally {
+              if (t.name === 'pet_say' && !dispatchedSpoken) {
+                this.speechHooks?.onSayUnspoken?.(sayToken);
+              }
+            }
           },
         };
       });
@@ -435,20 +530,32 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
         );
         if (interacted) this.speechHooks.onUserInteracted();
       }
+      const core = this.core;
+      const inject = core
+        ? (text: string, kind?: string, blobs?: BlobInput[]) => core.injectInternal(text, kind, blobs)
+        : null;
+      if (this.visionDeliveryHook && inject) {
+        await this.visionDeliveryHook(ctx.events, inject);
+      }
+      const proactive = this.activeProactive();
+      if (proactive && inject) {
+        await proactive.handleDelivery(ctx.events, inject);
+      }
       const brain = this.activeBrain();
-      if (brain && this.core) {
-        const core = this.core;
-        await brain.handleDelivery(ctx.events, (text, kind) => core.injectInternal(text, kind));
+      if (brain && inject) {
+        await brain.handleDelivery(ctx.events, inject);
       }
     }
 
     override onBatchEnd(): void {
       super.onBatchEnd();
-      this.activeBrain()?.onBatchOrTurnEnded();
+      this.proactiveProvider?.()?.onBatchOrTurnEnded();
+      this.activeBrain()?.onBatchOrTurnEnded(true);
     }
 
     onTurnEnded(_context?: IncompleteTurnContext): void {
-      this.activeBrain()?.onBatchOrTurnEnded();
+      this.proactiveProvider?.()?.onBatchOrTurnEnded();
+      this.activeBrain()?.onBatchOrTurnEnded(false);
     }
 
     /** The tool, committing the workspace after each call that succeeded. */

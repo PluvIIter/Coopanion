@@ -29,6 +29,7 @@
  ],
  "entry": "figure.js",
  "export": "createKittenBody",
+ "needs": ["windows"],
  "model": "model.json",
  "thumb": "thumbs/original.png",
  "axes": [

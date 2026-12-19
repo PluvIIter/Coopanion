@@ -1,6 +1,10 @@
 <!doctype html>
 <html>
-<head><meta charset="utf-8"><title>Vision Rolling Recorder</title></head>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self' 'unsafe-inline'; media-src blob: mediastream:; img-src data: blob:;">
+<title>Vision Rolling Recorder</title>
+</head>
 <body>
 <script>
 (() => {
@@ -16,13 +20,29 @@
   let staggerTimer = null;
   let rotateTimer = null;
   let frameTimer = null;
-  let lastCompletedClip = null; // { bytesBase64, mime, durationSec, capturedAt }
+  let lastCompletedClip = null; // { blob, mime, durationSec, capturedAt }
   let keyframes = []; // [{ jpegBase64, capturedAt }]
   let configSeq = 0;
+  let hostSeq = 0;
   let opChain = Promise.resolve();
-  let cfg = { sourceId: '', durationSec: 15, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 0.72 };
+  let rotating = false;
+  let cfg = { sourceId: '', durationSec: 15, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 0.72, recordVideo: true };
   const MAX_VIDEO_BYTES = 8 * 1024 * 1024;
   const MAX_KEYFRAMES = 6;
+
+  function emitState(st, seqForHost) {
+    api.reportState({ ...st, hostSeq: typeof seqForHost === 'number' ? seqForHost : hostSeq });
+  }
+
+  function withTimeout(promise, ms, label) {
+    let timer = null;
+    return Promise.race([
+      promise,
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(label)), ms);
+      }),
+    ]).finally(() => { if (timer) clearTimeout(timer); });
+  }
 
   function enqueueOp(fn) {
     const run = opChain.then(fn, fn);
@@ -30,16 +50,18 @@
     return run;
   }
 
-  function pickMime() {
-    const candidates = [
-      'video/webm;codecs=vp9',
+  function candidateOptions() {
+    // Scale bitrate with fps while staying safely below MAX_VIDEO_BYTES for the configured durationSec
+    const maxBpsForDuration = Math.floor((MAX_VIDEO_BYTES * 8 * 0.75) / Math.max(10, cfg.durationSec));
+    const bps = Math.max(250_000, Math.min(2_000_000, maxBpsForDuration, cfg.fps * 220_000));
+    const mimes = [
       'video/webm;codecs=vp8',
+      'video/webm;codecs=vp9',
       'video/webm',
-    ];
-    for (const m of candidates) {
-      if (typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m)) return m;
-    }
-    return 'video/webm';
+    ].filter((m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m));
+    const out = mimes.map((m) => ({ mime: m, opts: { mimeType: m, videoBitsPerSecond: bps } }));
+    out.push({ mime: 'video/webm', opts: {} });
+    return out;
   }
 
   async function blobToBase64(blob) {
@@ -99,11 +121,15 @@
     stopSlotImmediate(0);
     stopSlotImmediate(1);
     if (stream) {
-      for (const t of stream.getTracks()) { try { t.stop(); } catch {} }
+      for (const t of stream.getTracks()) {
+        t.onended = null;
+        try { t.stop(); } catch {}
+      }
       stream = null;
     }
     if (videoEl) {
       try { videoEl.srcObject = null; } catch {}
+      try { videoEl.remove(); } catch {}
       videoEl = null;
     }
     keyframes = [];
@@ -123,7 +149,17 @@
     return new Promise((resolve) => {
       const s = slots[idx];
       slots[idx] = null;
-      if (!s || s.rec.state === 'inactive') {
+      if (!s) {
+        resolve(null);
+        return;
+      }
+      const detach = () => {
+        s.rec.onstop = null;
+        s.rec.ondataavailable = null;
+        s.rec.onerror = null;
+      };
+      if (s.rec.state === 'inactive') {
+        detach();
         resolve(null);
         return;
       }
@@ -131,55 +167,92 @@
       const done = (val) => {
         if (settled) return;
         settled = true;
+        clearTimeout(timer);
+        detach();
         resolve(val);
       };
-      const timer = setTimeout(() => done(null), 3000);
-      s.rec.onstop = async () => {
-        clearTimeout(timer);
+      const timer = setTimeout(() => { done(null); }, 3000);
+      s.rec.onerror = () => { done(null); };
+      s.rec.onstop = () => {
         try {
           if (!s.chunks.length) { done(null); return; }
-          const blob = new Blob(s.chunks, { type: s.mime });
-          const b64 = await blobToBase64(blob);
-          if (!b64) { done(null); return; }
+          const actualMime = s.rec.mimeType || s.chunks.find((c) => c.type)?.type || s.mime || 'video/webm';
+          const baseMime = actualMime.split(';')[0].trim() || 'video/webm';
+          const blob = new Blob(s.chunks, { type: actualMime });
+          if (blob.size === 0 || blob.size > MAX_VIDEO_BYTES) { done(null); return; }
           const dur = Math.max(1, Math.round((Date.now() - s.startedAt) / 1000));
-          done({ bytesBase64: b64, mime: 'video/webm', durationSec: dur, capturedAt: Date.now() });
+          // Keep raw Blob in RAM; defer Base64 encoding lazily until an on-demand `captureClip` request
+          done({ blob, mime: baseMime, durationSec: dur, capturedAt: Date.now() });
         } catch {
           done(null);
         }
       };
-      try { s.rec.stop(); } catch { clearTimeout(timer); done(null); }
+      try { s.rec.stop(); } catch { done(null); }
     });
   }
 
   function startSlot(idx, seq) {
-    if (!stream || seq !== configSeq) return false;
+    if (!stream || !cfg.recordVideo || seq !== configSeq) return false;
     stopSlotImmediate(idx);
-    const mime = pickMime();
-    const chunks = [];
-    const startedAt = Date.now();
-    try {
-      const rec = new MediaRecorder(stream, {
-        mimeType: mime,
-        videoBitsPerSecond: Math.max(250_000, Math.min(1_200_000, cfg.fps * 220_000)),
-      });
-      rec.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
-      };
-      rec.onerror = (ev) => {
-        if (seq !== configSeq) return;
-        const msg = ev?.error?.message || String(ev?.error || 'MediaRecorder error');
-        // Release stream, sibling slot & timers immediately on fatal recorder error
-        stopStreamAndTimers();
-        api.reportState({ running: false, error: msg });
-      };
-      rec.start(1000);
-      slots[idx] = { rec, chunks, startedAt, mime };
-      return true;
-    } catch (err) {
+    const hasLiveTrack = stream.getVideoTracks().some((t) => t.readyState === 'live');
+    if (!hasLiveTrack) {
       stopStreamAndTimers();
-      api.reportState({ running: false, error: String(err) });
+      emitState({ running: false, error: '屏幕采集流已结束，无法启动录屏' });
       return false;
     }
+    let lastErr = null;
+    for (const cand of candidateOptions()) {
+      const chunks = [];
+      const startedAt = Date.now();
+      let totalBytes = 0;
+      let rec = null;
+      try {
+        rec = Object.keys(cand.opts).length > 0
+          ? new MediaRecorder(stream, cand.opts)
+          : new MediaRecorder(stream);
+        const slot = { rec, chunks, startedAt, mime: cand.mime || 'video/webm', capped: false };
+        rec.ondataavailable = (ev) => {
+          if (!ev.data || ev.data.size === 0 || slot.capped) return;
+          if (totalBytes + ev.data.size > MAX_VIDEO_BYTES) {
+            slot.capped = true;
+            void enqueueOp(async () => {
+              if (seq !== configSeq || slots[idx] !== slot || !stream) return;
+              const clip = await finishSlot(idx);
+              if (seq !== configSeq || !stream) return;
+              storeClipIfBetter(clip);
+              startSlot(idx, seq);
+            });
+            return;
+          }
+          totalBytes += ev.data.size;
+          chunks.push(ev.data);
+        };
+        rec.onerror = (ev) => {
+          if (seq !== configSeq || slots[idx] !== slot) return;
+          const msg = ev?.error?.message || String(ev?.error || 'MediaRecorder error');
+          // Release stream, sibling slot & timers immediately on fatal recorder error
+          stopStreamAndTimers();
+          emitState({ running: false, error: msg });
+        };
+        rec.start(1000);
+        slot.mime = rec.mimeType || cand.mime || 'video/webm';
+        slots[idx] = slot;
+        return true;
+      } catch (err) {
+        if (rec) {
+          rec.onstop = null;
+          rec.ondataavailable = null;
+          rec.onerror = null;
+          if (rec.state !== 'inactive') {
+            try { rec.stop(); } catch {}
+          }
+        }
+        lastErr = err;
+      }
+    }
+    stopStreamAndTimers();
+    emitState({ running: false, error: String(lastErr || 'MediaRecorder start failed') });
+    return false;
   }
 
   /** Restarts a consumed slot while preserving dual-slot half-cycle stagger when the sibling slot is young. */
@@ -241,24 +314,27 @@
     }, delayMs);
   }
 
-  async function applyConfig(next, seq) {
+  async function applyConfig(next, seq, nextHostSeq) {
     if (seq !== configSeq) return;
+    hostSeq = nextHostSeq;
     stopStreamAndTimers();
     if (!next || !next.enabled || !next.sourceId) {
-      api.reportState({ running: false });
+      emitState({ running: false }, nextHostSeq);
       return;
     }
     cfg = {
       sourceId: next.sourceId,
       durationSec: Math.max(10, Math.min(30, Number(next.durationSec) || 15)),
-      fps: Math.max(1, Math.min(5, Number(next.fps) || 2)),
+      fps: Math.max(1, Math.min(15, Number(next.fps) || 2)),
       maxWidth: Math.max(640, Math.min(1920, Number(next.maxWidth) || 1280)),
       maxHeight: Math.max(360, Math.min(1080, Number(next.maxHeight) || 720)),
       jpegQuality: Math.max(0.4, Math.min(0.95, (Number(next.jpegQuality) || 75) / 100)),
+      recordVideo: next.recordVideo !== false,
     };
     let acquired = null;
+    let abandoned = false;
     try {
-      acquired = await navigator.mediaDevices.getUserMedia({
+      const gumPromise = navigator.mediaDevices.getUserMedia({
         audio: false,
         video: {
           mandatory: {
@@ -266,56 +342,82 @@
             chromeMediaSourceId: cfg.sourceId,
             maxWidth: cfg.maxWidth,
             maxHeight: cfg.maxHeight,
-            maxFrameRate: cfg.fps,
+            // Keyframe-only fallback grabs 1 frame every few seconds; no need to capture desktop at 15 fps when not encoding video
+            maxFrameRate: cfg.recordVideo ? cfg.fps : Math.min(cfg.fps, 2),
           },
         },
       });
+      // Stop tracks only if applyConfig timed out or was superseded before getUserMedia resolved.
+      void gumPromise.then((s) => {
+        if (abandoned || seq !== configSeq) {
+          for (const t of s.getTracks()) { try { t.stop(); } catch {} }
+        }
+      }, () => {});
+      acquired = await withTimeout(gumPromise, 8_000, '获取桌面采集流超时');
       if (seq !== configSeq) {
+        abandoned = true;
         for (const t of acquired.getTracks()) { try { t.stop(); } catch {} }
         return;
       }
       stream = acquired;
       for (const track of stream.getTracks()) {
         track.onended = () => {
-          if (seq !== configSeq) return;
+          if (seq !== configSeq || !stream) return;
           stopStreamAndTimers();
-          api.reportState({ running: false, error: '屏幕采集流已中断' });
+          emitState({ running: false, error: '屏幕采集流已中断' }, nextHostSeq);
         };
       }
       videoEl = document.createElement('video');
       videoEl.muted = true;
+      videoEl.playsInline = true;
+      videoEl.autoplay = true;
+      videoEl.style.cssText = 'position:fixed;width:1px;height:1px;opacity:0;pointer-events:none;';
+      document.body.appendChild(videoEl);
       videoEl.srcObject = stream;
-      await videoEl.play();
+      await withTimeout(videoEl.play(), 4_000, '桌面画面流启动超时（当前屏幕可能未输出画面）');
       if (seq !== configSeq) {
         stopStreamAndTimers();
         return;
       }
+      if (!stream || !stream.getVideoTracks().some((t) => t.readyState === 'live')) {
+        stopStreamAndTimers();
+        emitState({ running: false, error: '屏幕采集流已中断' }, nextHostSeq);
+        return;
+      }
 
-      if (!startSlot(0, seq)) return;
+      if (cfg.recordVideo) {
+        if (!startSlot(0, seq)) return;
+      }
       grabKeyframe();
       const halfMs = Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2));
       const frameStepMs = Math.max(2_000, Math.round((cfg.durationSec * 1000) / 5));
       frameTimer = setInterval(() => { if (seq === configSeq) grabKeyframe(); }, frameStepMs);
-      scheduleStaggeredSlot1(seq, halfMs);
-      rotateTimer = setInterval(() => {
-        void enqueueOp(() => rotateMatureSlots(seq));
-      }, 2_000);
-
-      api.reportState({ running: true });
-    } catch (err) {
-      if (acquired && acquired !== stream) {
-        for (const t of acquired.getTracks()) { try { t.stop(); } catch {} }
+      if (cfg.recordVideo) {
+        scheduleStaggeredSlot1(seq, halfMs);
+        rotateTimer = setInterval(() => {
+          if (rotating) return;
+          rotating = true;
+          void enqueueOp(() => rotateMatureSlots(seq)).finally(() => { rotating = false; });
+        }, 2_000);
       }
+
+      emitState({ running: true }, nextHostSeq);
+    } catch (err) {
+      abandoned = true;
+      if (acquired && acquired !== stream) {
+        for (const t of acquired.getTracks()) { t.onended = null; try { t.stop(); } catch {} }
+      }
+      stopStreamAndTimers();
       if (seq === configSeq) {
-        stopStreamAndTimers();
-        api.reportState({ running: false, error: String(err) });
+        emitState({ running: false, error: String(err) }, nextHostSeq);
       }
     }
   }
 
   api.onConfig((next) => {
     const seq = ++configSeq;
-    void enqueueOp(() => applyConfig(next, seq));
+    const nextHostSeq = typeof next?.hostSeq === 'number' ? next.hostSeq : hostSeq;
+    void enqueueOp(() => applyConfig(next, seq, nextHostSeq));
   });
 
   api.onCaptureClip((req) => {
@@ -333,7 +435,7 @@
         }));
 
         let video = null;
-        if (req.wantVideo && stream) {
+        if (req.wantVideo && cfg.recordVideo && stream) {
           let bestIdx = -1;
           let bestElapsedMs = -1;
           for (let i = 0; i < slots.length; i++) {
@@ -346,26 +448,35 @@
               }
             }
           }
+          const freshLast = lastCompletedClip && now - lastCompletedClip.capturedAt <= cfg.durationSec * 2500
+            ? lastCompletedClip
+            : null;
           if (bestIdx >= 0 && bestElapsedMs >= 2500) {
             video = await finishSlot(bestIdx);
-            storeClipIfBetter(video);
-            if (seq === configSeq && stream) scheduleSlotRestartAfterCapture(bestIdx, seq);
-          } else if (lastCompletedClip && now - lastCompletedClip.capturedAt <= cfg.durationSec * 2500) {
-            video = lastCompletedClip;
+            if (seq === configSeq && stream) {
+              storeClipIfBetter(video);
+              scheduleSlotRestartAfterCapture(bestIdx, seq);
+            }
+            if (!video && freshLast) video = freshLast;
+          } else if (freshLast) {
+            video = freshLast;
           } else if (bestIdx >= 0) {
             video = await finishSlot(bestIdx);
-            storeClipIfBetter(video);
-            if (seq === configSeq && stream) scheduleSlotRestartAfterCapture(bestIdx, seq);
+            if (seq === configSeq && stream) {
+              storeClipIfBetter(video);
+              scheduleSlotRestartAfterCapture(bestIdx, seq);
+            }
           }
         }
 
-        if (!video && frames.length === 0) {
+        const videoBase64 = video?.blob ? await blobToBase64(video.blob) : null;
+        if (!videoBase64 && frames.length === 0) {
           api.replyClip(req.id, { ok: false, error: '环形录屏缓冲尚未就绪，请等待 2–3 秒后重试' });
           return;
         }
         api.replyClip(req.id, {
           ok: true,
-          ...(video ? { videoBase64: video.bytesBase64, videoMime: video.mime, durationSec: video.durationSec } : {}),
+          ...(videoBase64 ? { videoBase64, videoMime: video.mime, durationSec: video.durationSec } : {}),
           frames,
         });
       } catch (err) {

@@ -12,8 +12,9 @@ import type { Request } from 'cortico/protocol/open-responses/index.ts';
 import { functionCall, functionResult, message } from 'cortico/protocol/open-responses/context.ts';
 import { RESERVED_FRAME_NAMES } from 'cortico/core/loop.ts';
 import { blobLine } from 'cortico/core/blobs.ts';
-import COO, { OFF_PEAK, VENDORS, VENDOR_ICONS, protocolOf, vendorEntry, vendorOf } from '../src/index.ts';
-import { PROTOCOLS, connectionVendor, endpointName, locate, locateByName, regionsOf, siteOf } from '../src/vendors.ts';
+import { LANGUAGES } from 'cortico/core/language.ts';
+import COO, { CHATGPT_PROVIDER, OFF_PEAK, VENDORS, VENDOR_ICONS, protocolOf, vendorEntry, vendorOf } from '../src/index.ts';
+import { PROTOCOLS, connectionVendor, endpointName, isLikelyVisionModel, locate, locateByName, regionsOf, siteOf } from '../src/vendors.ts';
 import { connectVendor, readVendorEndpoint, type WebUiCall } from '../src/connect.ts';
 
 const entry = (patch: Partial<LLMProviderEntry> = {}): LLMProviderEntry => ({
@@ -400,6 +401,125 @@ describe('Coo Pet Provider', () => {
     expect(protocolOf(entry({ baseUrl: url }))).toBe('responses');
     for (const v of VENDORS) for (const r of ['cn', 'intl'] as const) expect(protocolOf(entry({ baseUrl: siteOf(v, r).baseUrl }))).toBe(siteOf(v, r).protocol);
   });
+
+  it('applies vendor quirks only when baseUrl matches an official host, not on custom third-party relays', async () => {
+    const bodies: Array<Record<string, unknown>> = [];
+    const reply = { id: 'r', object: 'response', model: 'm', status: 'completed', created_at: 1, output: [], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } };
+    vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
+      bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      return new Response(JSON.stringify(reply), { status: 200, headers: { 'content-type': 'application/json' } });
+    });
+    try {
+      const relayUrl = 'https://relay.example.com/v1';
+      // OpenAI on a custom relay must not force encrypted reasoning include
+      const openaiRelay = COO.create('openai', entry({ baseUrl: relayUrl, secret: 'OPENAI_API_KEY', spec: { model: 'gpt-6-luna', thinking: true } }), host() as never);
+      await openaiRelay.client.respond({ model: 'gpt-6-luna', input: [], reasoning: { effort: 'high' } }, {});
+      expect(bodies.at(-1)!.include).toBeUndefined();
+
+      // Qwen on a custom relay must not remap effort high -> medium
+      const qwenRelay = COO.create('qwen', entry({ baseUrl: relayUrl, secret: 'QWEN_API_KEY', spec: { model: 'qwen3.8-flash', thinking: true } }), host() as never);
+      await qwenRelay.client.respond({ model: 'qwen3.8-flash', input: [], reasoning: { effort: 'high' } }, {});
+      expect(bodies.at(-1)!.reasoning).toEqual({ effort: 'high' });
+
+      // Kimi on a custom relay must neither remap effort none -> low nor strip blank assistant messages
+      const blank = message('assistant', '');
+      const ctx = [message('user', 'hi'), blank];
+      const kimiRelay = COO.create('kimi', entry({ baseUrl: relayUrl, secret: 'KIMI_API_KEY', spec: { model: 'kimi-k3', thinking: false } }), host() as never);
+      await kimiRelay.client.respond({ model: 'kimi-k3', input: [], reasoning: { effort: 'none' } }, { context: ctx });
+      expect(bodies.at(-1)!.reasoning).toEqual({ effort: 'none' });
+      expect((bodies.at(-1)!.input as Array<Record<string, unknown>>).some((i) => i.id === blank.item.id)).toBe(true);
+
+      // MiniMax on a custom relay must not force nonStreamingResponses (stream: false) when onEvent is passed
+      vi.stubGlobal('fetch', async (_url: string, init: { body: string }) => {
+        bodies.push(JSON.parse(init.body) as Record<string, unknown>);
+        const sse = [
+          { type: 'response.created', response: { ...reply, status: 'in_progress' } },
+          { type: 'response.completed', response: reply },
+        ].map((e, i) => `data: ${JSON.stringify({ ...e, sequence_number: i })}\n\n`).join('');
+        return new Response(sse, { status: 200, headers: { 'content-type': 'text/event-stream' } });
+      });
+      const minimaxRelay = COO.create('minimax', entry({ baseUrl: relayUrl, secret: 'MINIMAX_API_KEY', spec: { model: 'MiniMax-M3', thinking: true } }), host() as never);
+      await minimaxRelay.client.respond({ model: 'MiniMax-M3', input: [] }, { onEvent: () => {} });
+      expect(bodies.at(-1)!.stream).toBe(true);
+
+      // Doubao on a custom relay does not advertise official-only audioInput
+      expect(COO.accepts!(entry({ baseUrl: relayUrl, secret: 'DOUBAO_API_KEY' }), { model: 'doubao-seed-2-1-lite-260915', thinking: false }, 'audio/wav')).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps Gemini options in normalize() for custom relays with unset protocol and custom secret, and drops them only for known non-Gemini endpoints', () => {
+    const customGeminiRelay = entry({
+      baseUrl: 'https://relay.example.com/v1beta',
+      secret: 'CUSTOM_RELAY_KEY',
+      options: { safetyMode: 'relaxed', mediaResolution: 'high', googleSearch: true, urlContext: true },
+    });
+    expect(COO.normalize!(customGeminiRelay).options).toEqual({
+      safetyMode: 'relaxed', mediaResolution: 'high', googleSearch: true, urlContext: true,
+    });
+
+    // Explicit non-Gemini protocol drops Gemini options
+    const explicitChat = entry({
+      baseUrl: 'https://relay.example.com/v1',
+      secret: 'CUSTOM_RELAY_KEY',
+      options: { protocol: 'chat', safetyMode: 'relaxed', mediaResolution: 'high', googleSearch: true, urlContext: true },
+    });
+    expect(COO.normalize!(explicitChat).options).toEqual({ protocol: 'chat' });
+
+    // Official non-Gemini host drops Gemini options even when protocol is unset
+    const officialDeepseek = entry({
+      baseUrl: 'https://api.deepseek.com',
+      options: { safetyMode: 'relaxed', mediaResolution: 'high', googleSearch: true, urlContext: true },
+    });
+    expect(COO.normalize!(officialDeepseek).options).toEqual({});
+  });
+
+  it('localizes all 5 reasoning tiers, Gemini config options, and validation errors across all 11 languages', () => {
+    const gemini = VENDORS.find((v) => v.id === 'gemini')!;
+    const geminiEntry = vendorEntry(gemini);
+    const HAN = /\p{Script=Han}/u;
+    for (const lang of LANGUAGES) {
+      const loc = COO.localize!(lang);
+      expect(loc.reasoningTiers?.map((t) => t.id), lang).toEqual(['off', 'low', 'medium', 'high', 'max']);
+      for (const tier of loc.reasoningTiers ?? []) expect(tier.label.trim().length, `${lang}:${tier.id}`).toBeGreaterThan(0);
+      const chatgptLoc = CHATGPT_PROVIDER.localize!(lang);
+      expect(chatgptLoc.reasoningTiers?.map((t) => t.id), lang).toEqual(['off', 'low', 'medium', 'high', 'max']);
+      expect(chatgptLoc.reasoningTiers![2]!.label, lang).toBe(loc.reasoningTiers![2]!.label);
+      const props = COO.config!('gemini', geminiEntry, lang)[0]!.schema.properties;
+      for (const key of ['safetyMode', 'mediaResolution', 'googleSearch', 'urlContext']) {
+        const prop = props[`providers.gemini.options.${key}`]!;
+        expect(prop.title?.trim().length, `${lang}:${key}`).toBeGreaterThan(0);
+        expect(prop.description?.trim().length, `${lang}:${key}`).toBeGreaterThan(0);
+        if (lang !== 'zh' && lang !== 'zh-Hant' && lang !== 'ja') {
+          expect(prop.title, `${lang}:${key} title`).not.toMatch(HAN);
+          expect(prop.description, `${lang}:${key} desc`).not.toMatch(HAN);
+        }
+      }
+    }
+    expect(COO.localize!('ja').reasoningTiers![2]!.label).not.toBe(COO.localize!('en').reasoningTiers![2]!.label);
+    expect(() => COO.validateEntry!(entry({ options: { safetyMode: 'bad' as never } }), 'en')).toThrow(/safety filter/i);
+    expect(() => COO.validateEntry!(entry({ options: { mediaResolution: 'bad' as never } }), 'en')).toThrow(/media resolution/i);
+    expect(() => COO.validateEntry!(entry({ options: { safetyMode: 'bad' as never } }), 'zh')).toThrow(/安全过滤/);
+    expect(() => COO.validateEntry!(entry({ options: { mediaResolution: 'bad' as never } }), 'zh')).toThrow(/画面清晰度/);
+  });
+
+  it('treats listed non-vision models as text-only while defaulting unlisted models via KNOWN_TEXT_ONLY_MODEL_RE', () => {
+    const byId = (id: string) => VENDORS.find((v) => v.id === id)!;
+    // Listed in vendor.models but omitted from vendor.vision => false
+    expect(isLikelyVisionModel(byId('glm'), 'glm-5.3')).toBe(false);
+    expect(isLikelyVisionModel(byId('glm'), 'z-ai/glm-5.3')).toBe(false);
+    expect(isLikelyVisionModel(byId('qianfan'), 'glm-5.1')).toBe(false);
+    expect(isLikelyVisionModel(byId('minimax'), 'MiniMax-M2.7')).toBe(false);
+    expect(isLikelyVisionModel(byId('deepseek'), 'deepseek-v4-pro')).toBe(false);
+    // Listed in vendor.vision => true
+    expect(isLikelyVisionModel(byId('glm'), 'glm-5.3-flash')).toBe(true);
+    expect(isLikelyVisionModel(byId('minimax'), 'MiniMax-M3')).toBe(true);
+    expect(isLikelyVisionModel(byId('qianfan'), 'glm-5.3-flash')).toBe(true);
+    // Unlisted custom models => optimistic unless matching KNOWN_TEXT_ONLY_MODEL_RE
+    expect(isLikelyVisionModel(byId('glm'), 'glm-6-preview')).toBe(true);
+    expect(isLikelyVisionModel(byId('qwen'), 'relay/org/deepseek-r1')).toBe(false);
+  });
 });
 
 describe('connecting a service through the WebUI routes', () => {
@@ -513,11 +633,50 @@ describe('connecting a service through the WebUI routes', () => {
       secretValue: undefined,
     }]);
 
-    // Rejects invalid relay URLs
+    // Clearing custom baseUrl alone (with protocol omitted) deletes stale options.protocol so official Gemini URL does not keep 'chat'
+    const staleProtoCalls: Array<[string, unknown]> = [];
+    const staleProtoCall = (async (path: string, body?: unknown) => {
+      staleProtoCalls.push([path, body]);
+      if (path === '/api/providers' && body === undefined) return { providers: [{ name: 'gemini' }] };
+      if (path.endsWith('/test')) return { ok: true, elapsedMs: 12 };
+      if (body === undefined) {
+        return {
+          name: 'gemini',
+          revision: 'r5',
+          entry: {
+            kind: 'coo',
+            baseUrl: 'https://oneapi.example.com/v1',
+            spec: { model: 'gemini-2.5-pro' },
+            options: { protocol: 'chat' },
+          },
+        };
+      }
+      return {};
+    }) as WebUiCall;
+    expect(await connectVendor(staleProtoCall, gemini, '', '', 'intl', { baseUrl: '' })).toEqual({ ok: true, ms: 12, why: null });
+    expect(staleProtoCalls[3]).toEqual(['/api/providers/gemini/save', {
+      name: 'gemini',
+      entry: {
+        kind: 'coo',
+        baseUrl: siteOf(gemini, 'intl').baseUrl,
+        spec: { model: 'gemini-2.5-pro' },
+        options: {},
+      },
+      expectedRevision: 'r5',
+      secretValue: undefined,
+    }]);
+
+    // Rejects invalid relay URLs with localized messages across all 11 languages
     const bad = fakeConsole([], true);
     const badRes = await connectVendor(bad.call, gemini, 'sk-1', 'gemini-2.5-flash', 'intl', { baseUrl: 'ftp://bad.example' });
     expect(badRes.ok).toBe(false);
     expect(badRes.why).toContain('http');
+    const badInvalidEn = await connectVendor(bad.call, gemini, 'sk-1', 'gemini-2.5-flash', 'intl', { baseUrl: 'not-a-url', language: 'en' });
+    expect(badInvalidEn.why).toMatch(/Invalid base URL/i);
+    const badCredsJa = await connectVendor(bad.call, gemini, 'sk-1', 'gemini-2.5-flash', 'intl', { baseUrl: 'https://user:pass@relay.example.com/v1', language: 'ja' });
+    expect(badCredsJa.why).toContain('認証情報');
+    const badSchemeZh = await connectVendor(bad.call, gemini, 'sk-1', 'gemini-2.5-flash', 'cn', { baseUrl: 'ftp://bad.example', language: 'zh' });
+    expect(badSchemeZh.why).toContain('接口地址必须以');
 
     // locateByName & connectionVendor recognize custom relay endpoints by standard endpoint name
     expect(locateByName('qwen-intl')).toMatchObject({ vendor: { id: 'qwen' }, region: 'intl' });
@@ -635,5 +794,14 @@ describe('audio on a Doubao endpoint', () => {
     expect(input[at].output.map((p: any) => p.type).filter((t: string) => t !== 'input_text')).toEqual(['input_audio', 'input_image']);
     expect(input[at].output).toContainEqual(audio('log:tool.mp3', 'audio/mpeg'));
     expect(input.slice(at + 1)).toEqual([]);
+  });
+
+  it('rejects query strings and fragments in custom relay baseUrl', async () => {
+    const v = VENDORS[0]!;
+    const call: WebUiCall = async () => ({} as never);
+    const r1 = await connectVendor(call, v, 'sk-test', '', 'cn', { baseUrl: 'https://relay.example.com/v1?foo=bar' });
+    const r2 = await connectVendor(call, v, 'sk-test', '', 'cn', { baseUrl: 'https://relay.example.com/v1#frag' });
+    expect(r1.ok).toBe(false);
+    expect(r2.ok).toBe(false);
   });
 });

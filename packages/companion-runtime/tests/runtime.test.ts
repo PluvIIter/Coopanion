@@ -9,11 +9,13 @@ import {
   dotProduct,
   estimateTokens,
   extractJson,
+  FileWriteQueue,
   l2Normalize,
   stripThinkingBlocks,
   TierSettingsStore,
   truncateHeadTailTokens,
   truncateToTokens,
+  type AuxiliaryUsageEntry,
 } from '../src/index.ts';
 
 describe('companion-runtime budget & json helpers', () => {
@@ -89,7 +91,7 @@ describe('TierSettingsStore & AuxiliaryModelClient', () => {
     expect(store.resolveEmbedding()).toMatchObject({ baseUrl: 'https://emb.test/v1', model: 'text-emb-3', apiKey: 'sk-secret-emb', dimensions: 512 });
   });
 
-  it('never sends temperature, falls back to max_tokens on 400, and trips circuit breaker after consecutive failures', async () => {
+  it('never sends temperature, strips thinking blocks in chatJson, and trips circuit breaker after consecutive failures', async () => {
     const dir = makeDir();
     const store = makeStore(dir);
     store.update({ memory: { mode: 'custom', baseUrl: 'https://llm.test/v1', model: 'test-m', apiKey: 'k' } });
@@ -101,9 +103,6 @@ describe('TierSettingsStore & AuxiliaryModelClient', () => {
       const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
       bodies.push(body);
       if (call === 1) {
-        return new Response(JSON.stringify({ error: { message: 'unknown field max_completion_tokens' } }), { status: 400 });
-      }
-      if (call === 2) {
         return new Response(JSON.stringify({
           model: 'test-m',
           choices: [{ message: { content: '<think>hmm</think>{"hello":"world"}' } }],
@@ -122,9 +121,9 @@ describe('TierSettingsStore & AuxiliaryModelClient', () => {
       timeoutMs: 5000,
     });
     expect(parsed).toEqual({ hello: 'world' });
+    expect(bodies).toHaveLength(1);
     expect(bodies[0]).not.toHaveProperty('temperature');
     expect(bodies[0]).toHaveProperty('max_completion_tokens', 128);
-    expect(bodies[1]).toHaveProperty('max_tokens', 128);
 
     // 2 consecutive failures trip breaker
     await expect(client.chat({ tier: 'memory', messages: [{ role: 'user', content: 'x' }], maxCompletionTokens: 32, timeoutMs: 5000 })).rejects.toThrow(/503/);
@@ -225,6 +224,227 @@ describe('BackgroundQueue', () => {
       expect(raw).toContain('COMPANION_TTS_API_KEY=sk-tts-1');
       expect(raw).toContain('COMPANION_SEARCH_TAVILY_API_KEY=tvly-1');
       expect(raw).toContain('COMPANION_MEMORY_API_KEY=sk-mem-1');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('catches already-completed write failures in FileWriteQueue.flushStrict without poisoning subsequent saves', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-fwq-'));
+    try {
+      const writer = new FileWriteQueue();
+      // Wait for the failed write to fully settle BEFORE calling flushStrict()
+      await writer.writeAtomic(dir, '{}'); // directory path -> fails
+      await expect(writer.flushStrict()).rejects.toThrow();
+
+      // Subsequent unrelated valid write succeeds and flushStrict resolves
+      const okFile = join(dir, 'ok.json');
+      void writer.writeAtomic(okFile, '{"ok":true}');
+      await expect(writer.flushStrict()).resolves.toBeUndefined();
+      expect(readFileSync(okFile, 'utf8')).toBe('{"ok":true}');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('guards NaN maxTokens, rejects query/hash URLs, redacts credentials, and notifies listeners on setSecret', async () => {
+    expect(truncateToTokens('hello world', Number.NaN)).toBe('');
+    expect(truncateToTokens('hello world', Number.POSITIVE_INFINITY)).toBe('');
+    expect(truncateHeadTailTokens('hello world', Number.NaN)).toBe('');
+
+    const dir = mkdtempSync(join(tmpdir(), 'companion-tier-sec-'));
+    try {
+      const store = new TierSettingsStore(dir);
+      expect(() => store.update({ memory: { mode: 'custom', baseUrl: 'https://api.test/v1?foo=1', model: 'm' } })).toThrow(/无效的接口地址/);
+      expect(() => store.update({ memory: { mode: 'custom', baseUrl: 'https://api.test/v1#frag', model: 'm' } })).toThrow(/无效的接口地址/);
+      let thrownMsg = '';
+      try {
+        store.update({ memory: { mode: 'custom', baseUrl: 'https://alice:top-secret-pw@api.test/v1', model: 'm' } });
+      } catch (err) {
+        thrownMsg = err instanceof Error ? err.message : String(err);
+      }
+      expect(thrownMsg).toContain('无效的接口地址');
+      expect(thrownMsg).not.toContain('alice');
+      expect(thrownMsg).not.toContain('top-secret-pw');
+
+      let changes = 0;
+      store.onChange(() => { changes += 1; });
+      store.setSecret('memory', 'sk-new-key-123');
+      expect(changes).toBe(1);
+      await store.flush();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('isolates stale in-flight failures across breakerEpoch, hashes API keys, surfaces 400/422 directly without silent downgrade, and emits onUsage', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-client-reg-'));
+    try {
+      let primaryKey = 'sk-bad-1111';
+      const store = new TierSettingsStore(dir, () => ({
+        baseUrl: 'https://primary.test/v1',
+        model: 'm1',
+        apiKey: primaryKey,
+      }));
+      store.update({
+        memory: { mode: 'custom', baseUrl: 'https://gw.test/v1', model: 'legacy-m', apiKey: 'sk-old-1111', thinking: true },
+        embedding: { enabled: true, baseUrl: 'https://emb.test/v1', model: 'emb-m', apiKey: 'sk-emb-1111' },
+      });
+
+      const usages: AuxiliaryUsageEntry[] = [];
+      const seenBodies: Array<Record<string, unknown>> = [];
+      let rejectPending!: (err: Error) => void;
+      let mode: 'hang-then-fail' | '422-reject' | '400-reject' | 'ok' = 'hang-then-fail';
+      const now = 10_000;
+
+      const fakeFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+        const u = String(url);
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+        seenBodies.push(body);
+        if (u.endsWith('/embeddings')) {
+          return new Response(JSON.stringify({
+            data: [{ index: 0, embedding: [1, 0] }],
+            usage: { prompt_tokens: 7, total_tokens: 7 },
+          }), { status: 200 });
+        }
+        if (mode === 'hang-then-fail') {
+          return new Promise<Response>((_res, rej) => { rejectPending = rej; });
+        }
+        if (mode === '422-reject') {
+          return new Response(JSON.stringify({ error: { message: 'unsupported reasoning_effort' } }), { status: 422 });
+        }
+        if (mode === '400-reject') {
+          return new Response('unsupported response_format', { status: 400 });
+        }
+        return new Response(JSON.stringify({
+          model: 'legacy-m',
+          choices: [{ message: { content: '{"ok":true}' } }],
+          usage: { prompt_tokens: 12, completion_tokens: 4 },
+        }), { status: 200 });
+      }) as typeof fetch;
+
+      const client = new AuxiliaryModelClient({
+        store,
+        fetchImpl: fakeFetch,
+        now: () => now,
+        failureThreshold: 1,
+        cooldownMs: 60_000,
+        onUsage: (e) => usages.push(e),
+      });
+
+      // 1. Stale in-flight failure from before config/secret change MUST NOT trip breaker on new endpoint
+      const staleCall = client.chat({
+        tier: 'memory',
+        messages: [{ role: 'user', content: 'hi' }],
+        maxCompletionTokens: 64,
+        timeoutMs: 5000,
+      });
+      store.setSecret('memory', 'sk-new-2222'); // bumps breakerEpoch via onChange
+      rejectPending(new Error('old endpoint timeout'));
+      await expect(staleCall).rejects.toThrow(/old endpoint timeout/);
+      expect(client.isCircuitOpen('memory')).toBe(false);
+
+      // 2. HTTP 422 rejects directly in 1 call without stripping reasoning_effort / max_completion_tokens
+      mode = '422-reject';
+      seenBodies.length = 0;
+      await expect(client.chat({
+        tier: 'memory',
+        messages: [{ role: 'user', content: 'first' }],
+        maxCompletionTokens: 64,
+        timeoutMs: Number.NaN, // NaN guarded safely
+        jsonMode: true,
+      })).rejects.toThrow(/HTTP 422.*reasoning_effort/);
+      expect(seenBodies).toHaveLength(1);
+      expect(seenBodies[0]).toMatchObject({
+        max_completion_tokens: 64,
+        reasoning_effort: 'medium',
+        response_format: { type: 'json_object' },
+      });
+      expect(client.isCircuitOpen('memory')).toBe(true);
+
+      // 3. HTTP 400 rejects directly in 1 call without stripping response_format
+      client.resetBreaker('memory');
+      mode = '400-reject';
+      seenBodies.length = 0;
+      await expect(client.chat({
+        tier: 'memory',
+        messages: [{ role: 'user', content: 'x' }],
+        maxCompletionTokens: 64,
+        timeoutMs: 5000,
+        jsonMode: true,
+      })).rejects.toThrow(/HTTP 400.*response_format/);
+      expect(seenBodies).toHaveLength(1);
+      expect(client.isCircuitOpen('memory')).toBe(true);
+
+      // 4. Successful call emits usage
+      client.resetBreaker('memory');
+      mode = 'ok';
+      const okRes = await client.chat({
+        tier: 'memory',
+        messages: [{ role: 'user', content: 'ok' }],
+        maxCompletionTokens: 64,
+        timeoutMs: 5000,
+      });
+      expect(okRes?.text).toBe('{"ok":true}');
+
+      // 5. Same-length API key change on inherited tier resets breaker via SHA-256 hash
+      store.update({ recognition: { mode: 'inherit' } });
+      mode = '400-reject';
+      await expect(client.chat({
+        tier: 'recognition',
+        messages: [{ role: 'user', content: 'x' }],
+        maxCompletionTokens: 64,
+        timeoutMs: 5000,
+      })).rejects.toThrow(/HTTP 400/);
+      expect(client.isCircuitOpen('recognition')).toBe(true);
+      primaryKey = 'sk-ok!-2222'; // exact same length as 'sk-bad-1111'
+      mode = 'ok';
+      const r3 = await client.chat({
+        tier: 'recognition',
+        messages: [{ role: 'user', content: 'ok' }],
+        maxCompletionTokens: 64,
+        timeoutMs: 5000,
+      });
+      expect(r3?.text).toBe('{"ok":true}');
+
+      // 6. Embedding emits onUsage too
+      const vecs = await client.embed({ texts: ['hello'], timeoutMs: 5000 });
+      expect(vecs).toHaveLength(1);
+      expect(usages.some((u) => u.tier === 'memory' && u.promptTokens === 12 && u.completionTokens === 4)).toBe(true);
+      expect(usages.some((u) => u.tier === 'embedding' && u.promptTokens === 7 && u.completionTokens === 0)).toBe(true);
+
+      await store.flush();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('isolates concurrent callers on a shared FileWriteQueue via markSeq and flushStrictSince', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-fwq-iso-'));
+    try {
+      const okFile = join(dir, 'ok.txt');
+      const badDir = join(dir, 'bad.txt');
+      const { mkdirSync } = await import('node:fs');
+      mkdirSync(badDir);
+      const q = new FileWriteQueue();
+
+      const markA = q.markSeq();
+      void q.writeAtomic(okFile, 'ok-value');
+
+      const markB = q.markSeq();
+      void q.writeAtomic(badDir, 'will-fail');
+
+      // Caller A sees only its own write window? No, markA..current includes B if A calls flushStrictSince(markA) after B enqueues.
+      // Caller B MUST still observe its own failure even AFTER Caller A has already observed it.
+      const resA = q.flushStrictSince(markA);
+      const resB = q.flushStrictSince(markB);
+      await expect(resA).rejects.toThrow();
+      await expect(resB).rejects.toThrow();
+
+      // A subsequent unrelated write after markC succeeds cleanly.
+      const markC = q.markSeq();
+      void q.writeAtomic(okFile, 'ok-value-2');
+      await expect(q.flushStrictSince(markC)).resolves.toBeUndefined();
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

@@ -6,8 +6,8 @@
  * Anthropic's Messages API, or the Gemini API. `options.protocol` overrides it; an endpoint on any
  * other URL uses Responses without it. An endpoint is plain Cortico config and nothing else is stored.
  *
- * Thinking is a four-step choice: off sends `reasoning.effort = none`, the others low / high /
- * max, each rewritten to the value a service documents where it takes other ones (`effortOf`); the
+ * Thinking is a five-step choice: off sends `reasoning.effort = none`, the others low / medium /
+ * high / max, each rewritten to the value a service documents where it takes other ones (`effortOf`); the
  * Messages and Gemini APIs get the levels in their own form. Images are sent only when the endpoint
  * is marked multimodal, and on the Gemini API so are audio, video and documents, on Responses services marked `audioInput` audio,
  * which stays in the message or tool result that carries it; tool results may carry images too, which move to a user message after the
@@ -56,10 +56,10 @@ const SAME_LANGUAGES: [Language, VendorLanguage] extends [VendorLanguage, Langua
 type CooText = ReturnType<typeof cooText>;
 
 /** The five thinking levels, labelled from `t`. */
-const tiers = (t: CooText['tiers'], language: Language = 'en'): ReasoningTier[] => [
+const tiers = (t: CooText['tiers']): ReasoningTier[] => [
   { id: 'off', label: t.off, thinking: false },
   { id: 'low', label: t.low, thinking: true, effort: 'low' },
-  { id: 'medium', label: language === 'zh' ? '思考 · 均衡' : language === 'zh-Hant' ? '思考 · 均衡' : 'Thinking · medium', thinking: true, effort: 'medium' },
+  { id: 'medium', label: t.medium, thinking: true, effort: 'medium' },
   { id: 'high', label: t.high, thinking: true, effort: 'high' },
   { id: 'max', label: t.max, thinking: true, effort: 'max' },
 ];
@@ -117,16 +117,16 @@ function optionsGroup(name: string, isGemini: boolean, t: CooText): ConfigGroup 
   };
   if (isGemini) {
     properties[`providers.${name}.options.safetyMode`] = {
-      type: 'string', enum: [...GEMINI_SAFETY_MODES], title: 'Gemini 安全过滤', description: 'default 使用官方默认审查；relaxed 放宽安全过滤以减少情感聊天/游戏吐槽误截断。',
+      type: 'string', enum: [...GEMINI_SAFETY_MODES], title: t.gemini.safetyMode, description: t.gemini.safetyModeHint,
     };
     properties[`providers.${name}.options.mediaResolution`] = {
-      type: 'string', enum: [...GEMINI_MEDIA_RESOLUTIONS], title: 'Gemini 画面清晰度', description: '控制图片/视频的原生分辨率档位（low 省 Token，high 更清晰）。',
+      type: 'string', enum: [...GEMINI_MEDIA_RESOLUTIONS], title: t.gemini.mediaResolution, description: t.gemini.mediaResolutionHint,
     };
     properties[`providers.${name}.options.googleSearch`] = {
-      type: 'boolean', title: 'Gemini 直挂 Google 搜索', description: '在主对话直接附加 googleSearch（部分中转站不支持与自定义工具混用）。',
+      type: 'boolean', title: t.gemini.googleSearch, description: t.gemini.googleSearchHint,
     };
     properties[`providers.${name}.options.urlContext`] = {
-      type: 'boolean', title: 'Gemini 直挂 URL 网页直读', description: '允许 Gemini 直接读取对话中附带的网页链接。',
+      type: 'boolean', title: t.gemini.urlContext, description: t.gemini.urlContextHint,
     };
   }
   return {
@@ -142,8 +142,13 @@ function optionsGroup(name: string, isGemini: boolean, t: CooText): ConfigGroup 
 function normalize(entry: LLMProviderEntry): LLMProviderEntry {
   const options: Record<string, unknown> = { ...entry.options };
   if (options.protocol === '') delete options.protocol;
-  const proto = protocolOf({ ...entry, options });
-  if (proto !== 'gemini') {
+  const explicitProtocol = typeof options.protocol === 'string' ? options.protocol : undefined;
+  const officialSite = locate(entry.baseUrl)?.site;
+  // Drop Gemini-only options only when the endpoint is explicitly non-Gemini or targets an official non-Gemini host;
+  // `normalize` does not receive the endpoint name, so custom Gemini relays with unset `options.protocol` keep them.
+  const nonGemini = (explicitProtocol !== undefined && explicitProtocol !== 'gemini')
+    || (explicitProtocol === undefined && officialSite !== undefined && officialSite.protocol !== 'gemini');
+  if (nonGemini) {
     delete options.safetyMode;
     delete options.mediaResolution;
     delete options.googleSearch;
@@ -159,13 +164,13 @@ function normalize(entry: LLMProviderEntry): LLMProviderEntry {
 
 /**
  * Attachment types an endpoint takes: images when it is marked multimodal, on the Gemini API also audio, video and documents,
- * and on a Responses service with `audioInput` also audio.
+ * and on an official Responses service with `audioInput` also audio.
  */
 function takes(entry: LLMProviderEntry, mime: string, name?: string): boolean {
   const proto = protocolOf(entry, name);
   return entry.multimodal === true && (mime.startsWith('image/')
     || (proto === 'gemini' && geminiInlineMime(mime) !== null)
-    || (proto === 'responses' && locateEntry(entry, name)?.vendor.audioInput === true && responsesAudioMime(mime) !== null));
+    || (proto === 'responses' && locate(entry.baseUrl)?.vendor.audioInput === true && responsesAudioMime(mime) !== null));
 }
 
 export const COO = {
@@ -175,23 +180,24 @@ export const COO = {
   describe: { protocols: ['openai-responses', 'openai-chat', 'anthropic-messages', 'gemini'], auth: ['api-key'], local: false, input: ['text', 'image', 'audio', 'video'] },
   localize: (language) => {
     const t = cooText(language);
-    return { description: t.description(VENDORS.map((v) => vendorName(v, language))), reasoningTiers: tiers(t.tiers, language) };
+    return { description: t.description(VENDORS.map((v) => vendorName(v, language))), reasoningTiers: tiers(t.tiers) };
   },
   defaultBaseUrl: siteOf(VENDORS[0]!, 'cn').baseUrl,
   baseUrlSuggestions: VENDORS.flatMap((v) => Object.values(v.sites).map((s) => s.baseUrl)),
-  reasoningTiers: tiers(cooText('en').tiers, 'en'),
+  reasoningTiers: tiers(cooText('en').tiers),
   serviceTiers: [],
   normalize,
   config: (name, entry, language) => [optionsGroup(name, protocolOf(entry, name) === 'gemini', cooText(language))],
   validateEntry: (entry, language) => {
+    const t = cooText(language);
     const { protocol, safetyMode, mediaResolution } = cooOptions(entry);
     if (protocol !== undefined && !PROTOCOLS.includes(protocol))
-      throw new Error(cooText(language).badProtocol(PROTOCOLS.join(' / ')));
+      throw new Error(t.badProtocol(PROTOCOLS.join(' / ')));
     if (safetyMode !== undefined && !GEMINI_SAFETY_MODES.includes(safetyMode))
-      throw new Error(`无效的安全过滤模式：${String(safetyMode)}`);
+      throw new Error(t.gemini.badSafetyMode(GEMINI_SAFETY_MODES.join(' / ')));
     if (mediaResolution !== undefined && !GEMINI_MEDIA_RESOLUTIONS.includes(mediaResolution))
-      throw new Error(`无效的画面清晰度档位：${String(mediaResolution)}`);
-    if (plainRemote(entry.baseUrl)) throw new Error(cooText(language).httpRemote);
+      throw new Error(t.gemini.badMediaResolution(GEMINI_MEDIA_RESOLUTIONS.join(' / ')));
+    if (plainRemote(entry.baseUrl)) throw new Error(t.httpRemote);
   },
   accepts: (entry, _spec, mime) => takes(entry, mime),
   prices: (entry, _request, at) => vendorPrices(locateEntry(entry)?.vendor.id, at.startedAt),
@@ -205,8 +211,9 @@ export const COO = {
     }
     const apiKey = entry.secret ? host.secret(entry.secret) : undefined;
     const current = () => host.currentEntry?.() ?? entry;
-    const located = locateEntry(entry, name);
-    const vendor = located?.vendor ?? null;
+    const official = locate(entry.baseUrl);
+    const officialVendor = official?.vendor ?? null;
+    const vendor = locateEntry(entry, name)?.vendor ?? null;
     const protocol = protocolOf(entry, name);
     const media = { enabled: () => current().multimodal === true, read: host.readBlob };
     /** `client` behind the attachment fallback, declared so that `ProviderRegistry.bind` adds no second one. */
@@ -264,7 +271,7 @@ export const COO = {
         },
       };
     }
-    const effort = (model: string) => (located ? effortOf(located.vendor, located.site, model) : undefined);
+    const effort = (model: string) => (official ? effortOf(official.vendor, official.site, model) : undefined);
     const headers: Record<string, string> = apiKey ? { Authorization: `Bearer ${apiKey}` } : {};
     const catalog = new ModelCatalog(() => ({ baseUrl: entry.baseUrl, headers }));
     return {
@@ -272,18 +279,18 @@ export const COO = {
       contextWindow: (model) => stated(model) ?? catalog.contextWindow(model),
       compatibilityKey,
       ...withFallback(protocol === 'chat'
-        ? new VendorChat({ baseUrl: entry.baseUrl, apiKey, media, keepThinking: host.keepThinking, log: host.log, effort, syntheticReasoning: vendor?.syntheticReasoning })
+        ? new VendorChat({ baseUrl: entry.baseUrl, apiKey, media, keepThinking: host.keepThinking, log: host.log, effort, syntheticReasoning: officialVendor?.syntheticReasoning })
         : new VendorResponses({
           baseUrl: entry.baseUrl,
           apiKey,
           log: host.log,
           media,
           keepThinking: host.keepThinking,
-          reasoningReplay: vendor?.encryptedReasoning ? 'encrypted' : 'plaintext',
-          sendSyntheticReasoning: vendor?.syntheticReasoning,
-        }, { effort, lenientReasoning: vendor?.lenientReasoning, nonStreamingResponses: vendor?.nonStreamingResponses, toolOutputText: vendor?.toolOutputText,
-          assistantTextRequired: vendor?.assistantTextRequired,
-          ...(vendor?.audioInput ? { audio: media } : {}) })),
+          reasoningReplay: officialVendor?.encryptedReasoning ? 'encrypted' : 'plaintext',
+          sendSyntheticReasoning: officialVendor?.syntheticReasoning,
+        }, { effort, lenientReasoning: officialVendor?.lenientReasoning, nonStreamingResponses: officialVendor?.nonStreamingResponses, toolOutputText: officialVendor?.toolOutputText,
+          assistantTextRequired: officialVendor?.assistantTextRequired,
+          ...(officialVendor?.audioInput ? { audio: media } : {}) })),
     };
   },
 } satisfies ProviderModule;

@@ -6,12 +6,25 @@
  * every `suppress` / `rewrite` / `merge` action strictly against the rendered map (rejecting
  * readonly, unknown, duplicate, cross-kind, cross-entity, and stale targets).
  */
-import { truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
-import { evaluateEvidence, hasUserBacking } from './evidence.ts';
-import { PINNED_BUDGET_TOKENS, PERSONA_BUDGET_TOKENS, REFLECTION_BUDGET_TOKENS } from './renderer.ts';
+import { estimateTokens, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
+import {
+  applyDisputation,
+  applyReinforcement,
+  CONFIRM_SCORE_THRESHOLD,
+  DENY_SCORE_THRESHOLD,
+  evaluateEvidence,
+  evaluateReflectionLifecycle,
+  hasUserBacking,
+} from './evidence.ts';
+import {
+  CATEGORY_LABELS,
+  PINNED_BUDGET_TOKENS,
+  PERSONA_BUDGET_TOKENS,
+  REFLECTION_BUDGET_TOKENS,
+  recentlyMentionedPenalty,
+} from './renderer.ts';
 import type { MemoryStore } from './store.ts';
 import type { IntrospectionIssueCode, MemoryEntity, SuppressionMeta } from './types.ts';
-import { estimateTokens } from 'companion-runtime';
 
 export const MEMORY_INTROSPECTION_MAX_ROUNDS = 3;
 export const MEMORY_INTROSPECTION_INTERVAL_MS = 7 * 24 * 3600_000;
@@ -65,29 +78,31 @@ export function renderAnnotatedMemoryBlock(
     return `[${number}${ro}${day}] `;
   };
 
-  // 1. Live Pinned (read-only context for contradiction comparison)
+  // 1. Live Pinned (read-only context for contradiction comparison; matches renderMemoryPrefix budget accounting)
   const livePinned = store.getLivePinned(nowMs).sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt));
   if (livePinned.length > 0) {
     const out: string[] = [];
     let used = 0;
     for (const p of livePinned) {
+      const prefixLine = `- [${p.id} | ${CATEGORY_LABELS[p.category] ?? p.category}] ${truncateToTokens(p.text, 120)}（记于 ${p.createdAt.slice(0, 10)}，有效至 ${p.expiresAt.slice(0, 10)}）`;
+      const cost = estimateTokens(prefixLine) + 2;
+      if (used + cost > PINNED_BUDGET_TOKENS) continue;
       const body = `[${p.category}] ${truncateToTokens(p.text, 120)}（有效至 ${p.expiresAt.slice(0, 10)}）`;
-      const estCost = estimateTokens(`- [${seq + 1} RO] ${body}`) + 2;
-      if (used + estCost > PINNED_BUDGET_TOKENS) continue;
       const prefix = tag('pinned', p.id, null, p.text, true);
-      const line = `- ${prefix}${body}`;
-      used += estimateTokens(line) + 2;
-      out.push(line);
+      used += cost;
+      out.push(`- ${prefix}${body}`);
     }
     if (out.length) sections.push(`### 常驻重要事项（只读参照）\n${out.join('\n')}`);
   }
 
-  // 2. Active Persona (matches `renderMemoryPrefix`: non-negative netScore + global priority across entities)
+  // 2. Active Persona (matches `renderMemoryPrefix`: non-negative netScore + recentlyMentionedPenalty + prefix token accounting)
   const activePersona = store.getPersona()
     .filter((p) => !p.archived && !p.permanentlySuppressed && (p.protected || evaluateEvidence(p, nowMs).netScore >= 0))
     .sort((a, b) => {
       if (!!a.protected !== !!b.protected) return a.protected ? -1 : 1;
-      return evaluateEvidence(b, nowMs).netScore - evaluateEvidence(a, nowMs).netScore;
+      const scoreA = evaluateEvidence(a, nowMs).netScore - (a.protected ? 0 : recentlyMentionedPenalty(a.lastMentionedAt, nowMs));
+      const scoreB = evaluateEvidence(b, nowMs).netScore - (b.protected ? 0 : recentlyMentionedPenalty(b.lastMentionedAt, nowMs));
+      return scoreB - scoreA;
     });
   if (activePersona.length > 0) {
     const selectedByEntity: Record<'partner' | 'relationship' | 'self', typeof activePersona> = {
@@ -97,11 +112,11 @@ export function renderAnnotatedMemoryBlock(
     };
     let used = 0;
     for (const p of activePersona) {
-      const body = truncateToTokens(p.text, 120);
-      const estCost = estimateTokens(`- [${seq + 1}${p.protected ? ' RO' : ''} · 00-00] ${body}`) + 2;
-      if (used + estCost > PERSONA_BUDGET_TOKENS) continue;
+      const prefixLine = `- [${p.id}] ${truncateToTokens(p.text, 120)}`;
+      const cost = estimateTokens(prefixLine) + 2;
+      if (used + cost > PERSONA_BUDGET_TOKENS) continue;
       selectedByEntity[p.entity].push(p);
-      used += estCost;
+      used += cost;
     }
     const out: string[] = [];
     for (const entity of ['partner', 'relationship', 'self'] as const) {
@@ -118,26 +133,28 @@ export function renderAnnotatedMemoryBlock(
     if (out.length) sections.push(`### 长期沉淀记忆（Persona）\n${out.join('\n')}`);
   }
 
-  // 3. Active Reflections (matches `renderMemoryPrefix`: non-negative netScore)
+  // 3. Active Reflections (matches `renderMemoryPrefix`: non-negative netScore + recentlyMentionedPenalty + prefix token accounting)
   const reflections = store.getReflections()
     .filter((r) => !r.permanentlySuppressed
       && (r.status === 'confirmed' || (r.status === 'pending' && hasUserBacking(r)))
       && evaluateEvidence(r, nowMs).netScore >= 0)
     .sort((a, b) => {
       if (a.status !== b.status) return a.status === 'confirmed' ? -1 : 1;
-      return evaluateEvidence(b, nowMs).netScore - evaluateEvidence(a, nowMs).netScore;
+      const scoreA = evaluateEvidence(a, nowMs).netScore - recentlyMentionedPenalty(a.lastSurfacedAt, nowMs);
+      const scoreB = evaluateEvidence(b, nowMs).netScore - recentlyMentionedPenalty(b.lastSurfacedAt, nowMs);
+      return scoreB - scoreA;
     });
   if (reflections.length > 0) {
     const out: string[] = [];
     let used = 0;
     for (const r of reflections) {
+      const prefixLine = `- [${r.id}${r.status === 'pending' ? ' | 待确认印象' : ''}] ${truncateToTokens(r.text, 120)}`;
+      const cost = estimateTokens(prefixLine) + 2;
+      if (used + cost > REFLECTION_BUDGET_TOKENS) continue;
       const body = `[${r.entity}] ${truncateToTokens(r.text, 120)}`;
-      const estCost = estimateTokens(`- [${seq + 1} · 00-00] ${body}`) + 2;
-      if (used + estCost > REFLECTION_BUDGET_TOKENS) continue;
       const prefix = tag('reflection', r.id, r.entity, r.text, false, r.updatedAt);
-      const line = `- ${prefix}${body}`;
-      used += estimateTokens(line) + 2;
-      out.push(line);
+      used += cost;
+      out.push(`- ${prefix}${body}`);
     }
     if (out.length) sections.push(`### 近期相处观察（Reflections）\n${out.join('\n')}`);
   }
@@ -213,7 +230,7 @@ export async function runWeeklyMemoryIntrospection(
           content: `当前日期：${nowIso.slice(0, 10)}\n\n核心人设摘要：\n${truncateToTokens(constitutionText, 350)}\n\n当前注入记忆块：\n${view.text}`,
         },
       ],
-      maxCompletionTokens: 700,
+      maxCompletionTokens: 2048,
       timeoutMs: 30_000,
       maxMessageInputTokens: 3200,
       signal,
@@ -322,17 +339,39 @@ export async function runWeeklyMemoryIntrospection(
           dst.updatedAt = nowIso;
           personaChanged = true;
         } else if (line.kind === 'reflection') {
-          const src = store.getReflections().find((r) => r.id === line.entryId && !r.permanentlySuppressed);
-          const dst = store.getReflections().find((r) => r.id === intoLine.entryId && !r.permanentlySuppressed);
+          const src = store.getReflections().find((r) => r.id === line.entryId && !r.permanentlySuppressed && r.status !== 'archived');
+          const dst = store.getReflections().find((r) => r.id === intoLine.entryId && !r.permanentlySuppressed && r.status !== 'archived');
           if (!src || !dst || src.text !== line.text || dst.text !== intoLine.text) { result.rejected += 1; continue; }
-          src.permanentlySuppressed = true;
+          const wasConfirmed = src.status === 'confirmed' || dst.status === 'confirmed';
+          const srcEv = evaluateEvidence(src, nowMs);
+          const dstEv = evaluateEvidence(dst, nowMs);
+          // Archive `src` cleanly (without `permanentlySuppressed`) so `dst.supersedes` stays readable in recall
+          // and `retirementBlocksRestatement` does not block future refinements of `dst`'s own topic.
+          src.status = 'archived';
           src.supersededBy = dst.id;
-          src.suppressionMeta = { at: nowIso, reason, issue: issue ?? 'redundant', mergedInto: dst.id };
           src.updatedAt = nowIso;
           dst.supersedes = [...new Set([...(dst.supersedes ?? []), src.id])];
+          dst.sourceFactIds = [...new Set([...dst.sourceFactIds, ...src.sourceFactIds])];
+          dst.userFactCount = Math.max(dst.userFactCount, src.userFactCount);
+          dst.userBackedSignals += src.userBackedSignals;
+          const reinforceDelta = Math.max(
+            Math.min(0.6, srcEv.effectiveReinforcement * 0.4),
+            srcEv.effectiveReinforcement - dstEv.effectiveReinforcement,
+          );
+          if (reinforceDelta > 0) applyReinforcement(dst, reinforceDelta, nowIso);
+          if (srcEv.effectiveDisputation > 0.05) applyDisputation(dst, srcEv.effectiveDisputation, nowIso);
           dst.text = nextText;
           delete dst.embedding;
           dst.updatedAt = nowIso;
+          evaluateReflectionLifecycle(dst, nowMs);
+          if (wasConfirmed && dst.status === 'pending' && hasUserBacking(dst)) {
+            const mergedEv = evaluateEvidence(dst, nowMs);
+            if (mergedEv.netScore > DENY_SCORE_THRESHOLD) {
+              const needed = Math.max(0, CONFIRM_SCORE_THRESHOLD - mergedEv.netScore);
+              if (needed > 0) applyReinforcement(dst, needed + 0.01, nowIso);
+              evaluateReflectionLifecycle(dst, nowMs);
+            }
+          }
           reflectionsChanged = true;
         } else {
           result.rejected += 1;

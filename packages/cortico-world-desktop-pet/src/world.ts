@@ -31,10 +31,10 @@ import { nowIso, shortTime } from 'cortico/core/util.ts';
 import type { Language } from 'cortico/core/language.ts';
 import type { DeepPartial } from 'cortico/world.ts';
 import {
-  DESKTOP_PET_ID, MAX_HOVER_BUTTONS, MAX_LOOK_NAME, MAX_SAVED_LOOKS, PET_ACTIONS, RECORDING_MINUTES_MAX, RECORDING_MINUTES_MIN, SELF_KEYS, THRESHOLD_DB_MAX,
+  DESKTOP_PET_ID, MAX_HOVER_BUTTONS, MAX_LOOK_NAME, MAX_SAVED_LOOKS, PET_ACTIONS, RECORDING_MINUTES_MAX, RECORDING_MINUTES_MIN, ROAM_BEHAVIOR_KEYS, SELF_KEYS, THRESHOLD_DB_MAX,
   THRESHOLD_DB_MIN, TOUCH_KINDS, USER_MAX, asrEngineFor,
-  desktopPetConfigGroups, directSettings, fadeOf, hoverButtonList, scaleOf, selfAdjustMode, speechFor, touchWakes,
-  type AsrEngine, type DesktopPetConfigSection, type MicMode, type PetSkin, type PetTheme, type SavedLook, type RoamMode, type SelfKey,
+  desktopPetConfigGroups, directSettings, fadeOf, hoverButtonList, idleActionsFor, roamBehaviorsFor, scaleOf, selfAdjustMode, speechFor, touchWakes,
+  type AsrEngine, type DesktopPetConfigSection, type MicMode, type PetSkin, type PetTheme, type RoamBehaviorKey, type SavedLook, type RoamMode, type SelfKey,
 } from './config.ts';
 import { capFor, cutChars, petText, type PetText } from './i18n/index.ts';
 import { SpeechText, speechTextSteps } from './speech/index.ts';
@@ -275,8 +275,12 @@ export interface DesktopPetWorldOptions {
   onCuaAnswer?: (answer: Answer) => void;
   /** When true, suppresses built-in babble/syllable talk audio (e.g. while external TTS or mute mode is active). */
   suppressTalkSound?: () => boolean;
-  /** When true, forces `hideFromCapture` so screen-vision captures never include the pet overlay. */
-  forceHideFromCapture?: () => boolean;
+  /** When true, suppresses VAD-triggered interruption in `always` mic mode while external TTS is protected. */
+  suppressVadInterrupt?: () => boolean;
+  /** When true, marks `pet_say` bubbles to pace beat transitions from external speech cues. */
+  syncBubbleWithSpeech?: () => boolean;
+  /** Called right after a spoken `pet_say` is sent to the pet page, with its id and beat texts. */
+  onSayDispatched?: (info: { id: string; beatTexts: string[] }) => void;
   /** Called when the user clicks/skips an active speech bubble early (interrupts external TTS). */
   onBubbleSkipped?: () => void;
   /** Called when the user presses the voice talk key (immediately interrupts external TTS). */
@@ -669,6 +673,11 @@ export class DesktopPetWorld implements World {
     this.server.sendPet({ t: 'tts-speaking', speaking });
   }
 
+  /** Pushes a beat-level external speech cue to the pet page so bubbles advance in sync with voice playback. */
+  sendExternalTtsCue(cue: { sayId: string; beatIndex: number; phase: 'playing' | 'done' | 'fallback' }): void {
+    this.server.sendPet({ t: 'tts-cue', sayId: cue.sayId, beatIndex: cue.beatIndex, phase: cue.phase });
+  }
+
   /**
    * How the words the bot may use and the places it may go changed since it was last told, or ''. From here the
    * bot counts as told those of now.
@@ -1025,6 +1034,9 @@ export class DesktopPetWorld implements World {
     return {
       skin: this.cfg.skin,
       roam: this.quiet?.roam ?? this.cfg.roam,
+      roamBehaviors: roamBehaviorsFor(this.cfg.roamBehaviors),
+      windowPlay: this.cfg.windowPlay,
+      idleActions: idleActionsFor(this.cfg.idleActions),
       sound: this.quiet?.sound ?? this.cfg.sound,
       sounds: suppressTalk ? { ...this.cfg.sounds, talk: false } : this.cfg.sounds,
       speech: suppressTalk ? { ...baseSpeech, enabled: false } : baseSpeech,
@@ -1051,7 +1063,7 @@ export class DesktopPetWorld implements World {
       hideWhenFullscreen: this.cfg.window.hideWhenFullscreen,
       passWhenFullscreen: this.cfg.window.passWhenFullscreen,
       overTaskbar: this.cfg.window.overTaskbar,
-      hideFromCapture: this.cfg.window.hideFromCapture || this.opts.forceHideFromCapture?.() === true,
+      hideFromCapture: this.cfg.window.hideFromCapture,
       externalTtsSpeaking: this.externalTtsSpeaking,
       clickThrough: this.clickThrough,
       language: this.appLanguage,
@@ -1249,6 +1261,24 @@ export class DesktopPetWorld implements World {
   private savePrefs(prefs: Record<string, unknown>): void {
     const patch: DeepPartial<DesktopPetConfigSection> = {};
     if (prefs.roam === 'free' || prefs.roam === 'calm' || prefs.roam === 'off') patch.roam = prefs.roam as RoamMode;
+    if (prefs.roamBehaviors && typeof prefs.roamBehaviors === 'object' && !Array.isArray(prefs.roamBehaviors)) {
+      const rb = prefs.roamBehaviors as Record<string, unknown>;
+      const next: Partial<Record<RoamBehaviorKey, boolean>> = {};
+      for (const k of ROAM_BEHAVIOR_KEYS) {
+        if (typeof rb[k] === 'boolean') next[k] = rb[k];
+      }
+      if (Object.keys(next).length) patch.roamBehaviors = roamBehaviorsFor({ ...this.cfg.roamBehaviors, ...next });
+    }
+    if (typeof prefs.windowPlay === 'boolean') patch.windowPlay = prefs.windowPlay;
+    if (prefs.idleActions && typeof prefs.idleActions === 'object' && !Array.isArray(prefs.idleActions)) {
+      const ia = prefs.idleActions as Record<string, unknown>;
+      const next: Partial<DesktopPetConfigSection['idleActions']> = {};
+      if (typeof ia.enabled === 'boolean') next.enabled = ia.enabled;
+      if (typeof ia.frequency === 'number' && Number.isFinite(ia.frequency)) next.frequency = ia.frequency;
+      if (typeof ia.cooldownScale === 'number' && Number.isFinite(ia.cooldownScale)) next.cooldownScale = ia.cooldownScale;
+      if (typeof ia.minIntervalSec === 'number' && Number.isFinite(ia.minIntervalSec)) next.minIntervalSec = ia.minIntervalSec;
+      if (Object.keys(next).length) patch.idleActions = idleActionsFor({ ...this.cfg.idleActions, ...next });
+    }
     if (typeof prefs.sound === 'boolean') patch.sound = prefs.sound;
     // the menu's sound or roam button during a quiet: the person's choice, kept, and the quiet is over
     if (this.quiet && (patch.roam !== undefined || patch.sound !== undefined)) this.endQuiet();
@@ -1997,8 +2027,11 @@ export class DesktopPetWorld implements World {
     this.level = open ? this.segmenter.level : rmsDb(frame);
     const speaking = open && this.segmenter.active;
     if (speaking && !this.wasSpeaking) {
-      // Interrupt external TTS immediately on VAD speech onset (including `always`-listening mode)
-      this.opts.onTalkKeyDown?.();
+      // Skip VAD-triggered interruption while external TTS is protected in `always` mode to prevent acoustic self-interruption.
+      const vadProtected = this.externalTtsSpeaking || this.opts.suppressVadInterrupt?.() === true;
+      if (!(this.cfg.asr.mic.mode === 'always' && vadProtected)) {
+        this.opts.onTalkKeyDown?.();
+      }
       this.audioDisplay = null;
       this.server.sendPet({ t: 'listen', phase: 'start' });
     }
@@ -2332,12 +2365,16 @@ export class DesktopPetWorld implements World {
     const spoken = beats.some((b) => b.text || b.actions.length || b.anchors.length);
     if (!spoken && shown.blobs.length === 0) return { text: this.t.sayEmpty, failed: true };
     const id = nextId('s');
-    if (spoken && !this.server.sendPet({ t: 'say', id, beats })) return this.notConnected('pet_say');
+    const hasSpokenText = beats.some((b) => b.text.trim().length > 0);
+    const ttsSync = hasSpokenText && this.opts.syncBubbleWithSpeech?.() === true;
+    if (spoken && !this.server.sendPet({ t: 'say', id, beats, ...(ttsSync ? { ttsSync: true } : {}) })) return this.notConnected('pet_say');
+    if (hasSpokenText) this.opts.onSayDispatched?.({ id, beatTexts: beats.map((b) => b.text) });
     void this.closeActivity();
     void this.record({ kind: 'say', beats: beats.map((b) => ({ text: b.text, ...moodOf(b.actions, this.vocab()) })) }, beats.map((b) => b.text).join(''), shown.blobs);
     if (!spoken) return { text: this.t.imagesShown(shown.blobs.length, this.chat.size > 0) };
     const now = Date.now();
-    const selfSec = estimateSeconds(beats, this.cfg.window.bubbleSpeed, this.cfg.speech.enabled ? speechTextSteps : undefined, this.cfg.window.sayBubbleHoldSec);
+    const suppressTalk = Boolean(this.opts.suppressTalkSound?.());
+    const selfSec = estimateSeconds(beats, this.cfg.window.bubbleSpeed, !suppressTalk && this.cfg.speech.enabled ? speechTextSteps : undefined, this.cfg.window.sayBubbleHoldSec);
     this.sayEnds = this.sayEnds.filter((l) => l.at > now);
     const free = this.sayEnds.at(-1)?.at ?? now;
     const waitSec = (free - now) / 1000;

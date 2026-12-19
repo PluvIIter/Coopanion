@@ -10,11 +10,13 @@
  * All LLM calls go through `AuxiliaryModelClient` (mandatory maxCompletionTokens + timeoutMs, zero temperature).
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { dotProduct, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
+import { dotProduct, estimateTokens, truncateToTokens, type AuxiliaryModelClient } from 'companion-runtime';
 import { scoreBm25 } from './bm25.ts';
 import {
   applyDisputation,
   applyReinforcement,
+  CONFIRM_SCORE_THRESHOLD,
+  DENY_SCORE_THRESHOLD,
   evaluateEvidence,
   evaluateReflectionLifecycle,
   hasUserBacking,
@@ -45,23 +47,23 @@ function addDaysIso(nowIso: string, days: number): string {
   return new Date(ms).toISOString();
 }
 
-/** Extracts atomic facts and optional pinned facts from a window containing at least one user turn. */
+/** Extracts atomic facts and optional pinned facts from the oldest unextracted window containing at least one user turn. */
 export async function runStage1Extraction(
   store: MemoryStore,
   client: AuxiliaryModelClient,
   constitutionText: string,
   signal?: AbortSignal,
   nowIso = new Date().toISOString(),
-): Promise<{ addedFacts: FactRecord[]; pinnedChanged: boolean }> {
+): Promise<{ addedFacts: FactRecord[]; pinnedChanged: boolean; stage2EvaluatedUserSeqs: number[] }> {
   const cfg = store.getConfig();
-  if (!cfg.enabled || signal?.aborted) return { addedFacts: [], pinnedChanged: false };
+  if (!cfg.enabled || signal?.aborted) return { addedFacts: [], pinnedChanged: false, stage2EvaluatedUserSeqs: [] };
 
   const cursors = store.getCursors();
   const journal = store.getJournal();
   // Monotonic `seq` slicing: completely immune to 2000-row ring-buffer trims & concurrent appends
   const rawSlice = journal.filter((r) => r.seq > cursors.lastExtractedSeq);
-  if (rawSlice.length === 0) return { addedFacts: [], pinnedChanged: false };
-  const lastSnapSeq = rawSlice[rawSlice.length - 1]!.seq;
+  if (rawSlice.length === 0) return { addedFacts: [], pinnedChanged: false, stage2EvaluatedUserSeqs: [] };
+  const lastRawSeq = rawSlice[rawSlice.length - 1]!.seq;
 
   // Participation gate: require at least one engaged user turn in the window; once confirmed,
   // keep ALL engaged rows (both leading assistant replies from the prior turn and trailing replies)
@@ -71,14 +73,26 @@ export async function runStage1Extraction(
     // Only advance past unengaged rows; preserve engaged assistant replies waiting for the next user turn
     if (rawSlice.every((r) => !r.engaged)) {
       const fresh = store.getCursors();
-      store.saveCursors({ ...fresh, lastExtractedSeq: Math.max(fresh.lastExtractedSeq, lastSnapSeq) });
+      store.saveCursors({ ...fresh, lastExtractedSeq: Math.max(fresh.lastExtractedSeq, lastRawSeq) });
     }
-    return { addedFacts: [], pinnedChanged: false };
+    return { addedFacts: [], pinnedChanged: false, stage2EvaluatedUserSeqs: [] };
   }
-  const slice = rawSlice.filter((r) => r.engaged);
-  const processedUserTurns = slice.filter((r) => r.role === 'user').length;
+  const engagedRows = rawSlice.filter((r) => r.engaged);
+  let batch = buildTranscriptBatch(engagedRows);
+  if (!batch.includedRows.some((r) => r.role === 'user')) {
+    const firstEngagedUser = engagedRows.findIndex((r) => r.role === 'user');
+    batch = buildTranscriptBatch(engagedRows.slice(Math.max(0, firstEngagedUser)));
+  }
+  const includedRows = batch.includedRows;
+  if (includedRows.length === 0) return { addedFacts: [], pinnedChanged: false, stage2EvaluatedUserSeqs: [] };
 
-  const transcript = formatTranscriptWindow(slice);
+  const lastIncludedSeq = includedRows[includedRows.length - 1]!.seq;
+  const allEngagedIncluded = lastIncludedSeq === engagedRows[engagedRows.length - 1]!.seq;
+  const advanceSeq = allEngagedIncluded ? lastRawSeq : lastIncludedSeq;
+  const includedUserRows = includedRows.filter((r) => r.role === 'user');
+  const processedUserTurns = includedUserRows.length;
+
+  const transcript = batch.transcript;
   const systemPrompt = [
     '你是一个冷静克制的长期记忆提取器。请从下面这段对话中提取值得长期记住的原子事实（facts），严格返回 JSON：',
     '{"facts":[{"text":"简明具体的单条事实","source":"user|ai_disclosure","importance":1-5,"eventTime":"YYYY-MM-DD或null","pin":null或{"category":"explicit|plan|health_safety|identity|promise","lifetimeDays":3|14|90|365}}]}',
@@ -110,7 +124,7 @@ export async function runStage1Extraction(
   });
 
   if (signal?.aborted || !parsed || !Array.isArray(parsed.facts)) {
-    return { addedFacts: [], pinnedChanged: false };
+    return { addedFacts: [], pinnedChanged: false, stage2EvaluatedUserSeqs: [] };
   }
 
   const existingFacts = store.getFacts();
@@ -124,7 +138,7 @@ export async function runStage1Extraction(
   const vecs = rawTexts.length > 0 && client.hasEmbedding()
     ? await client.embed({ texts: rawTexts, timeoutMs: 8_000, signal })
     : null;
-  if (signal?.aborted) return { addedFacts: [], pinnedChanged: false };
+  if (signal?.aborted) return { addedFacts: [], pinnedChanged: false, stage2EvaluatedUserSeqs: [] };
   let vecIdx = 0;
 
   const stagedFacts: FactRecord[] = [];
@@ -180,35 +194,47 @@ export async function runStage1Extraction(
     }
   }
 
-  if (signal?.aborted) return { addedFacts: [], pinnedChanged };
+  if (signal?.aborted) return { addedFacts: [], pinnedChanged, stage2EvaluatedUserSeqs: [] };
   if (stagedFacts.length > 0) {
     existingFacts.push(...stagedFacts);
     addedFacts.push(...stagedFacts);
     store.saveFacts(`Extract ${addedFacts.length} memory facts`);
   }
-  // Advance cursor strictly by monotonic `seq` and preserve any concurrent user turns!
+  // Advance cursor strictly to the last row actually included in this batch so backlogs drain incrementally without skipping rows
   const freshCursors = store.getCursors();
   store.saveCursors({
     ...freshCursors,
-    lastExtractedSeq: Math.max(freshCursors.lastExtractedSeq, lastSnapSeq),
+    lastExtractedSeq: Math.max(freshCursors.lastExtractedSeq, advanceSeq),
     pendingUserTurns: Math.max(0, freshCursors.pendingUserTurns - processedUserTurns),
   });
 
   // Stage 2: map both newly added AND reconfirmed user facts to evidence signals on existing reflections/persona
   const stage2UserFacts = [...addedFacts.filter((f) => f.source === 'user'), ...reconfirmedUserFacts];
+  let stage2EvaluatedUserSeqs: number[] = [];
   if (!signal?.aborted && cfg.powerfulMemory && stage2UserFacts.length > 0) {
     await runStage2EvidenceSignals(store, client, stage2UserFacts, nowIso, signal);
+    stage2EvaluatedUserSeqs = includedUserRows.map((r) => r.seq);
   }
 
-  return { addedFacts, pinnedChanged };
+  return { addedFacts, pinnedChanged, stage2EvaluatedUserSeqs };
 }
 
-function formatTranscriptWindow(rows: readonly JournalRow[]): string {
-  const lines = rows.slice(-40).map((r) => {
+function buildTranscriptBatch(rows: readonly JournalRow[]): { transcript: string; includedRows: JournalRow[] } {
+  const cap = Math.min(rows.length, 40);
+  const lines: string[] = [];
+  const includedRows: JournalRow[] = [];
+  let usedTokens = 0;
+  for (let i = 0; i < cap; i++) {
+    const r = rows[i]!;
     const who = r.role === 'user' ? '对方' : '我';
-    return `[${r.ts.slice(0, 16)}] ${who}: ${truncateToTokens(r.text, 160)}`;
-  });
-  return truncateToTokens(lines.join('\n'), 2600);
+    const line = `[${r.ts.slice(0, 16)}] ${who}: ${truncateToTokens(r.text, 160)}`;
+    const cost = estimateTokens(line) + 1;
+    if (includedRows.length > 0 && usedTokens + cost > 2600) break;
+    lines.push(line);
+    includedRows.push(r);
+    usedTokens += cost;
+  }
+  return { transcript: truncateToTokens(lines.join('\n'), 2600), includedRows };
 }
 
 /** Arbitrates adding/replacing/renewing/rejecting a pinned fact against existing pins & CONSTITUTION. */
@@ -222,8 +248,9 @@ async function arbitratePinnedFact(
   nowIso: string,
   signal?: AbortSignal,
 ): Promise<boolean> {
+  const nowMs = Date.parse(nowIso) || Date.now();
   const pinned = store.getPinned();
-  const live = store.getLivePinned(Date.parse(nowIso));
+  const live = store.getLivePinned(nowMs);
 
   if (live.length === 0 && !constitutionText.trim()) {
     pinned.push({
@@ -236,7 +263,7 @@ async function arbitratePinnedFact(
       rev: 1,
       history: [],
     });
-    store.savePinned(`Pin memory fact (${category})`);
+    store.savePinned(`Pin memory fact (${category})`, nowMs);
     return true;
   }
 
@@ -294,7 +321,7 @@ async function arbitratePinnedFact(
       target.expiresAt = addDaysIso(nowIso, lifetimeDays);
       target.rev += 1;
     }
-    store.savePinned(`Arbitrate pinned fact (${action})`);
+    store.savePinned(`Arbitrate pinned fact (${action})`, nowMs);
     return true;
   }
 
@@ -302,7 +329,7 @@ async function arbitratePinnedFact(
   if (action !== 'add') return false;
 
   // Re-read fresh live pinned list after async LLM call before enforcing the 20-item cap
-  const freshLive = store.getLivePinned(Date.parse(nowIso));
+  const freshLive = store.getLivePinned(nowMs);
   if (freshLive.length >= 20) {
     const oldest = [...freshLive].sort((a, b) => Date.parse(a.expiresAt) - Date.parse(b.expiresAt))[0];
     if (oldest) { oldest.expiresAt = nowIso; oldest.rev += 1; }
@@ -317,7 +344,7 @@ async function arbitratePinnedFact(
     rev: 1,
     history: [],
   });
-  store.savePinned(`Pin memory fact (${category})`);
+  store.savePinned(`Pin memory fact (${category})`, nowMs);
   return true;
 }
 
@@ -397,6 +424,7 @@ async function runStage2EvidenceSignals(
   let refChanged = false;
   let personaChanged = false;
 
+  const nowMs = Date.parse(nowIso) || Date.now();
   const seenIds = new Set<string>();
   for (const sig of parsed.signals) {
     if (!sig?.id || (sig.relation !== 'reinforce' && sig.relation !== 'dispute')) continue;
@@ -411,7 +439,7 @@ async function runStage2EvidenceSignals(
         applyDisputation(ref, 1.0, nowIso);
       }
       ref.updatedAt = nowIso;
-      evaluateReflectionLifecycle(ref, Date.parse(nowIso));
+      evaluateReflectionLifecycle(ref, nowMs);
       refChanged = true;
       continue;
     }
@@ -420,7 +448,7 @@ async function runStage2EvidenceSignals(
       if (sig.relation === 'reinforce') applyReinforcement(per, 0.5, nowIso);
       else applyDisputation(per, 1.0, nowIso);
       per.updatedAt = nowIso;
-      if (shouldArchivePersona(per, Date.parse(nowIso))) per.archived = true;
+      if (shouldArchivePersona(per, nowMs)) per.archived = true;
       personaChanged = true;
     }
   }
@@ -485,7 +513,7 @@ export async function runReflectionSynthesis(
 
   const byId = new Map(batch.map((f) => [f.id, f]));
   const created: ReflectionRecord[] = [];
-  const reflections = store.getReflections();
+  const nowMs = Date.parse(nowIso) || Date.now();
 
   const candidateTexts = parsed.reflections
     .slice(0, 3)
@@ -495,6 +523,7 @@ export async function runReflectionSynthesis(
     ? await client.embed({ texts: candidateTexts, timeoutMs: 8_000, signal })
     : null;
   if (signal?.aborted) return [];
+  const reflections = store.getReflections();
   let vIdx = 0;
 
   for (const item of parsed.reflections.slice(0, 3)) {
@@ -548,7 +577,7 @@ export async function runReflectionSynthesis(
       } : {}),
       ...(vec ? { embedding: Array.from(vec) } : {}),
     };
-    evaluateReflectionLifecycle(rec, Date.parse(nowIso));
+    evaluateReflectionLifecycle(rec, nowMs);
     reflections.push(rec);
     if (!restatedBlocker) created.push(rec);
   }
@@ -574,8 +603,9 @@ export async function runReflectionSynthesis(
   if (toArchive.length > 0) archive.push(...toArchive);
   facts.splice(0, facts.length, ...kept);
 
-  store.saveFacts(undefined, { archiveChanged: toArchive.length > 0 });
+  // Persist reflections BEFORE facts so crash-recovery idempotency (batchId check) holds across partial crashes
   store.saveReflections(`Synthesize ${created.length} memory reflections`);
+  store.saveFacts(undefined, { archiveChanged: toArchive.length > 0 });
   store.saveCursors({ ...store.getCursors(), lastSynthesisAt: nowIso });
   return created;
 }
@@ -590,7 +620,7 @@ export async function runPersonaPromotion(
   const cfg = store.getConfig();
   if (!cfg.enabled || signal?.aborted) return 0;
 
-  const nowMs = Date.parse(nowIso);
+  const nowMs = Date.parse(nowIso) || Date.now();
   // When `powerfulMemory` (Stage 2) is off, allow age-based fallback promotion so confirmed user-backed reflections don't deadlock!
   const allowAgeFallback = !cfg.powerfulMemory;
   const eligible = store.getReflections().filter((r) => {
@@ -763,6 +793,7 @@ export async function runPeriodicRebuttalScan(
   client: AuxiliaryModelClient,
   signal?: AbortSignal,
   nowIso = new Date().toISOString(),
+  opts?: { excludeSeqs?: ReadonlySet<number> },
 ): Promise<number> {
   const cfg = store.getConfig();
   if (!cfg.enabled || !cfg.powerfulMemory || signal?.aborted) return 0;
@@ -770,9 +801,11 @@ export async function runPeriodicRebuttalScan(
   const nowMs = Date.parse(nowIso) || Date.now();
   const lastScanMs = store.getCursors().lastRebuttalScanAt ? (Date.parse(store.getCursors().lastRebuttalScanAt!) || 0) : 0;
   const sinceMs = Math.max(lastScanMs, nowMs - 48 * 3600_000);
+  const excludeSeqs = opts?.excludeSeqs;
 
   const cueTurns = store.getJournal().filter((r) => {
     if (r.role !== 'user' || !r.engaged) return false;
+    if (excludeSeqs?.has(r.seq)) return false;
     const t = Date.parse(r.ts) || 0;
     return t > sinceMs && NEGATIVE_REBUTTAL_CUE_RE.test(r.text);
   }).slice(-12);
@@ -930,25 +963,41 @@ export async function runReflectionRefine(
     const refinedText = typeof parsed.refinedText === 'string' ? truncateToTokens(parsed.refinedText.trim(), 120) : '';
     if (refinedText.length < 4) continue;
 
-    // Preserve older as superseded lineage (`supersedes` / `supersededBy`) AND carry forward disputation!
+    // Preserve older as superseded lineage (`supersedes` / `supersededBy`), carry over confirmation & disputation
+    const wasConfirmed = older.status === 'confirmed' || newer.status === 'confirmed';
     older.status = 'archived';
     older.supersededBy = newer.id;
     older.updatedAt = nowIso;
 
     const nowMs = Date.parse(nowIso) || Date.now();
     const olderEv = evaluateEvidence(older, nowMs);
+    const newerEv = evaluateEvidence(newer, nowMs);
     newer.text = refinedText;
     newer.supersedes = [...new Set([...(newer.supersedes ?? []), older.id])];
     newer.sourceFactIds = [...new Set([...newer.sourceFactIds, ...older.sourceFactIds])];
     newer.userFactCount = Math.max(newer.userFactCount, older.userFactCount);
     newer.userBackedSignals += older.userBackedSignals;
-    applyReinforcement(newer, Math.min(0.6, olderEv.effectiveReinforcement * 0.4), nowIso);
+    const reinforceDelta = Math.max(
+      Math.min(0.6, olderEv.effectiveReinforcement * 0.4),
+      olderEv.effectiveReinforcement - newerEv.effectiveReinforcement,
+    );
+    if (reinforceDelta > 0) {
+      applyReinforcement(newer, reinforceDelta, nowIso);
+    }
     if (olderEv.effectiveDisputation > 0.05) {
       applyDisputation(newer, olderEv.effectiveDisputation, nowIso);
     }
     delete newer.embedding;
     newer.updatedAt = nowIso;
     evaluateReflectionLifecycle(newer, nowMs);
+    if (wasConfirmed && newer.status === 'pending' && hasUserBacking(newer)) {
+      const mergedEv = evaluateEvidence(newer, nowMs);
+      if (mergedEv.netScore > DENY_SCORE_THRESHOLD) {
+        const needed = Math.max(0, CONFIRM_SCORE_THRESHOLD - mergedEv.netScore);
+        if (needed > 0) applyReinforcement(newer, needed + 0.01, nowIso);
+        evaluateReflectionLifecycle(newer, nowMs);
+      }
+    }
     mergedCount += 1;
   }
 

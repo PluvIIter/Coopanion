@@ -27,6 +27,8 @@ export {
   dotProduct,
   l2Normalize,
   type AuxiliaryClientDeps,
+  type AuxiliaryModelClientOptions,
+  type AuxiliaryUsageEntry,
   type ChatCompletionOptions,
   type ChatCompletionResult,
   type ChatMessage,

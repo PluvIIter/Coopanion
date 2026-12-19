@@ -23,7 +23,7 @@ export function estimateTokens(text: string): number {
 
 /** Truncates `text` to stay strictly within `maxTokens`, appending `ellipsis` if trimmed. */
 export function truncateToTokens(text: string, maxTokens: number, ellipsis = '…'): string {
-  if (!text || maxTokens <= 0) return '';
+  if (!text || !Number.isFinite(maxTokens) || maxTokens <= 0) return '';
   if (estimateTokens(text) <= maxTokens) return text;
 
   const suffixUnits = ellipsis ? estimateTokens(ellipsis) : 0;
@@ -56,13 +56,14 @@ export function truncateHeadTailTokens(
   headRatio = 0.65,
   separator = '\n…[已截断]…\n',
 ): string {
-  if (!text || maxTokens <= 0) return '';
+  if (!text || !Number.isFinite(maxTokens) || maxTokens <= 0) return '';
   if (estimateTokens(text) <= maxTokens) return text;
 
   const sepTokens = estimateTokens(separator);
   if (maxTokens <= sepTokens + 2) return truncateToTokens(text, maxTokens);
   const usable = maxTokens - sepTokens;
-  const headBudget = Math.max(1, Math.floor(usable * Math.min(0.85, Math.max(0.15, headRatio))));
+  const safeRatio = Number.isFinite(headRatio) ? headRatio : 0.65;
+  const headBudget = Math.max(1, Math.floor(usable * Math.min(0.85, Math.max(0.15, safeRatio))));
   const tailBudget = Math.max(1, usable - headBudget);
 
   const head = truncateToTokens(text, headBudget, '');

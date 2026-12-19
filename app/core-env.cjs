@@ -1,3 +1,5 @@
+const net = require('node:net');
+
 /** Local IPC stays direct even when a proxy is configured for downloads and model requests. */
 function coreEnvironment(env) {
   const bypass = [...new Set([
@@ -16,6 +18,22 @@ const PROXY_LOOKUP_MS = 5000;
 /** Where the Core's proxy comes from, as the line for core.log: proxy variables in `env` win over the system's. */
 function proxySource(env) {
   return PROXY_VARS.some(k => env[k]) ? 'proxy: environment variables' : 'proxy: system, looked up per host as requests go out';
+}
+
+/** Wraps bare IPv6 proxy host/host:port entries in brackets (e.g. `::1:7890` -> `[::1]:7890`). */
+function formatProxyHost(host) {
+  if (!host || host.startsWith('[')) return host;
+  if ((host.match(/:/g) || []).length <= 1) return host;
+  const lastColon = host.lastIndexOf(':');
+  const maybeAddr = host.slice(0, lastColon);
+  const maybePort = host.slice(lastColon + 1);
+  if (/^\d{1,5}$/.test(maybePort)) {
+    const port = Number(maybePort);
+    if (port >= 1 && port <= 65535 && net.isIPv6(maybeAddr)) {
+      return `[${maybeAddr}]:${port}`;
+    }
+  }
+  return net.isIPv6(host) ? `[${host}]` : host;
 }
 
 /**
@@ -39,7 +57,8 @@ async function lookupProxy(url, resolveProxy) {
     return { proxy: null, rule: `DIRECT (system proxy lookup failed: ${e instanceof Error ? e.message : e})` };
   } finally { clearTimeout(timer); }
   const first = String(answer).split(';')[0].trim();
-  const [scheme, host] = first.split(/\s+/);
+  const [scheme, rawHost] = first.split(/\s+/);
+  const host = rawHost ? formatProxyHost(rawHost) : '';
   if ((scheme === 'PROXY' || scheme === 'HTTPS') && host) return { proxy: `${scheme === 'HTTPS' ? 'https' : 'http'}://${host}`, rule: first };
   if ((scheme === 'SOCKS5' || scheme === 'SOCKS') && host) return { proxy: `socks5h://${host}`, rule: first };
   if (scheme?.startsWith('SOCKS')) return { proxy: null, rule: `DIRECT (unsupported SOCKS scheme ${first})` };

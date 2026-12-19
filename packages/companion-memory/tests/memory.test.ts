@@ -10,13 +10,20 @@ import {
   EVIDENCE_REINFORCEMENT_CAP,
   evaluateEvidence,
   evaluateReflectionLifecycle,
+  extractRareTermCandidates,
+  matchRareTerms,
   MemoryEngine,
   MemoryStore,
   MEMORY_SNAPSHOT_FILE,
   parseTimeWindow,
+  PassiveRecallTracker,
   renderMemoryPrefix,
   runPeriodicRebuttalScan,
+  runReflectionRefine,
+  runStage1Extraction,
   runWeeklyMemoryIntrospection,
+  scoreBm25,
+  tokenize,
   type ReflectionRecord,
 } from '../src/index.ts';
 
@@ -557,5 +564,274 @@ describe('MemoryEngine end-to-end 4-layer pipeline, recall & Markdown projection
     await sBudget.flush();
     await s2.flush();
     await tiers.flush();
+  });
+
+  it('guards startup readError from wiping persisted data, skips onProjectionChanged on write failure, trims reflections in place, and drains >40-row Stage 1 backlogs incrementally', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-mem-p0p1-'));
+    dirs.push(dir);
+    const { mkdirSync, statSync, writeFileSync } = await import('node:fs');
+
+    // 1. P0-4: Startup readError on facts.json (directory at path) blocks overwriting
+    const blockedEngineDir = join(dir, 'blocked-engine');
+    mkdirSync(join(blockedEngineDir, 'facts.json'), { recursive: true });
+    const blockedStore = new MemoryStore({ engineDir: blockedEngineDir });
+    expect(blockedStore.isFileLoadBlocked('facts.json')).toBe(true);
+    blockedStore.getFacts().push({
+      id: 'f_blocked',
+      text: 'should not overwrite',
+      source: 'user',
+      importance: 3,
+      createdAt: '2026-12-17T00:00:00Z',
+    });
+    blockedStore.saveFacts();
+    await blockedStore.flush();
+    expect(statSync(join(blockedEngineDir, 'facts.json')).isDirectory()).toBe(true);
+
+    // 2. P0-1: Failed MEMORY_SNAPSHOT.md write MUST NOT fire onProjectionChanged (no broken Git commit)
+    const badWs = join(dir, 'bad-ws');
+    mkdirSync(join(badWs, MEMORY_SNAPSHOT_FILE), { recursive: true });
+    let projCalls = 0;
+    const projStore = new MemoryStore({
+      engineDir: join(dir, 'proj-engine'),
+      workspaceDir: badWs,
+      onProjectionChanged: () => { projCalls += 1; },
+    });
+    projStore.savePersona('trigger projection');
+    await projStore.flush();
+    await new Promise((r) => setTimeout(r, 30));
+    expect(projCalls).toBe(0);
+
+    // 3. P0-2: saveReflections trims IN PLACE without breaking held references
+    const refArr = projStore.getReflections();
+    for (let i = 0; i < 205; i++) {
+      refArr.push({
+        id: `r_arch_${i}`,
+        text: `归档反思 ${i}`,
+        entity: 'partner',
+        status: 'archived',
+        batchId: 'b',
+        sourceFactIds: [],
+        userFactCount: 1,
+        aiFactCount: 0,
+        userBackedSignals: 0,
+        reinforcement: 1,
+        disputation: 0,
+        lastReinforcedAt: '2026-12-01T00:00:00Z',
+        lastDisputedAt: '2026-12-01T00:00:00Z',
+        createdAt: '2026-12-01T00:00:00Z',
+        updatedAt: '2026-12-01T00:00:00Z',
+        surfacedCount: 0,
+      });
+    }
+    projStore.saveReflections(undefined, { project: false });
+    expect(projStore.getReflections()).toBe(refArr);
+    expect(refArr).toHaveLength(200);
+
+    // 4. P2-1 & P2-9: clampInt rejects null/empty/bool; invalid cursors.json numbers fallback cleanly
+    const cfgBefore = projStore.getConfig();
+    const badPatch: Record<string, unknown> = {
+      extractEveryUserTurns: null,
+      synthesisMinFacts: '',
+      passiveCooldownTurns: false,
+    };
+    projStore.setConfig(badPatch);
+    expect(projStore.getConfig().extractEveryUserTurns).toBe(cfgBefore.extractEveryUserTurns);
+    expect(projStore.getConfig().synthesisMinFacts).toBe(cfgBefore.synthesisMinFacts);
+    expect(projStore.getConfig().passiveCooldownTurns).toBe(cfgBefore.passiveCooldownTurns);
+
+    const nanDir = join(dir, 'nan-cursors');
+    mkdirSync(nanDir, { recursive: true });
+    writeFileSync(join(nanDir, 'cursors.json'), JSON.stringify({
+      lastExtractedSeq: null,
+      nextJournalSeq: -5,
+      pendingUserTurns: 'bad',
+    }), 'utf8');
+    const nanStore = new MemoryStore({ engineDir: nanDir });
+    expect(nanStore.getCursors().lastExtractedSeq).toBe(0);
+    expect(nanStore.getCursors().nextJournalSeq).toBe(1);
+    expect(nanStore.getCursors().pendingUserTurns).toBe(0);
+
+    // 5. P1-1: Stage 1 drains >40-row backlog oldest-first incrementally without skipping rows
+    const tiers = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const seenBatchTranscripts: string[] = [];
+    const batchFetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: string }> };
+      seenBatchTranscripts.push(body.messages?.[1]?.content ?? '');
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ facts: [] }) } }],
+      }), { status: 200 });
+    }) as typeof fetch;
+    const batchClient = new AuxiliaryModelClient({ store: tiers, fetchImpl: batchFetch });
+    const backlogStore = new MemoryStore({ engineDir: join(dir, 'backlog') });
+    for (let i = 1; i <= 55; i++) {
+      backlogStore.appendJournal({
+        id: `j_${i}`,
+        ts: '2026-12-17T00:00:00Z',
+        role: 'user',
+        text: `第${i}条消息`,
+        source: 'desktop-pet.message',
+        engaged: true,
+      });
+    }
+    backlogStore.saveCursors({ ...backlogStore.getCursors(), pendingUserTurns: 55 });
+
+    await runStage1Extraction(backlogStore, batchClient, '', undefined, '2026-12-17T01:00:00Z');
+    expect(seenBatchTranscripts[0]).toContain('第1条消息');
+    expect(seenBatchTranscripts[0]).toContain('第40条消息');
+    expect(seenBatchTranscripts[0]).not.toContain('第41条消息');
+    expect(backlogStore.getCursors().lastExtractedSeq).toBe(40);
+    expect(backlogStore.getCursors().pendingUserTurns).toBe(15);
+
+    await runStage1Extraction(backlogStore, batchClient, '', undefined, '2026-12-17T01:01:00Z');
+    expect(seenBatchTranscripts[1]).toContain('第41条消息');
+    expect(seenBatchTranscripts[1]).toContain('第55条消息');
+    expect(backlogStore.getCursors().lastExtractedSeq).toBe(55);
+    expect(backlogStore.getCursors().pendingUserTurns).toBe(0);
+
+    await Promise.all([blockedStore.flush(), projStore.flush(), nanStore.flush(), backlogStore.flush(), tiers.flush()]);
+  });
+
+  it('matches 1-char CJK and Kana/Hangul in BM25, avoids rare-term inflation, backs off slow passive embeddings, and preserves confirmed reflection evidence on merge', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-mem-bm25-'));
+    dirs.push(dir);
+
+    // 1. P1-6: 1-char CJK query, Kana/Hangul tokenization, non-inflated rare term count
+    const catHits = scoreBm25('猫', [{ id: 'd1', text: '我家养了一只猫叫团子' }, { id: 'd2', text: '我喜欢喝咖啡' }]);
+    expect(catHits).toHaveLength(1);
+    expect(catHits[0]!.id).toBe('d1');
+    expect(tokenize('おはようございます').length).toBeGreaterThan(0);
+    expect(tokenize('안녕하세요').length).toBeGreaterThan(0);
+    expect(extractRareTermCandidates('明天早上')).toEqual(['明天早上']);
+    expect(matchRareTerms('明天早上', [{ id: 'd1', text: '明天早上九点开会' }]).get('d1')).toBe(1);
+
+    // 2. P2-8: PassiveRecallTracker adaptive timeout backoff skips embedding after 2 consecutive timeouts
+    let embedCalls = 0;
+    const slowFetch = (async (_url: unknown, init?: RequestInit) => {
+      embedCalls += 1;
+      return new Promise<Response>((_res, rej) => {
+        init?.signal?.addEventListener('abort', () => rej(new DOMException('aborted', 'AbortError')), { once: true });
+      });
+    }) as typeof fetch;
+    const tiers = new TierSettingsStore(dir);
+    tiers.update({ embedding: { enabled: true, baseUrl: 'https://slow-emb.test/v1', model: 'emb', apiKey: 'k' } });
+    const slowClient = new AuxiliaryModelClient({ store: tiers, fetchImpl: slowFetch });
+    const store = new MemoryStore({ engineDir: join(dir, 'backoff') });
+    store.getFacts().push({
+      id: 'f1',
+      text: '对方在东京买了一台胶片相机',
+      source: 'user',
+      importance: 4,
+      createdAt: '2026-12-10T00:00:00Z',
+      embedding: [1, 0, 0],
+    });
+    const tracker = new PassiveRecallTracker(8);
+    const t0 = 1_700_000_000_000;
+    await tracker.selectForTurn('聊点完全无关的日常话题吧', store, new Set(), slowClient, t0, 30);
+    await tracker.selectForTurn('再聊点完全无关的日常话题吧', store, new Set(), slowClient, t0 + 1000, 30);
+    expect(embedCalls).toBe(2);
+    // 3rd call within 5-minute cooldown MUST skip remote embedding completely
+    await tracker.selectForTurn('第三次聊无关的日常话题吧', store, new Set(), slowClient, t0 + 2000, 30);
+    expect(embedCalls).toBe(2);
+
+    // 3. P2-4 & P2-5: Reflection refine preserves confirmed status & introspection merge keeps src readable (not permanentlySuppressed)
+    const mergeTiers = new TierSettingsStore(dir, () => ({ baseUrl: 'https://mock.local/v1', model: 'm', apiKey: 'k' }));
+    const mergeFetch = (async (_url: unknown, init?: { body?: string }) => {
+      const body = JSON.parse(String(init?.body ?? '{}')) as { messages?: Array<{ content?: string }> };
+      const sys = body.messages?.[0]?.content ?? '';
+      if (sys.includes('精炼合并')) {
+        return new Response(JSON.stringify({
+          choices: [{ message: { content: JSON.stringify({ shouldMerge: true, refinedText: '对方很喜欢喝手冲浅烘咖啡豆' }) } }],
+        }), { status: 200 });
+      }
+      if (sys.includes('每周长期记忆自省审查员')) {
+        return new Response(JSON.stringify({
+          choices: [{
+            message: {
+              content: JSON.stringify({
+                actions: [{ action: 'merge', target: 1, mergeInto: 2, newText: '对方喜欢深夜听爵士乐和安静纯音乐', issue: 'redundant', reason: '同主题合并' }],
+              }),
+            },
+          }],
+        }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ choices: [{ message: { content: '{}' } }] }), { status: 200 });
+    }) as typeof fetch;
+    const mergeClient = new AuxiliaryModelClient({ store: mergeTiers, fetchImpl: mergeFetch });
+    const refineStore = new MemoryStore({ engineDir: join(dir, 'refine') });
+    const makeRef = (id: string, text: string, status: 'confirmed' | 'pending', createdAt: string, reinforcement: number): ReflectionRecord => ({
+      id,
+      text,
+      entity: 'partner',
+      status,
+      batchId: `b_${id}`,
+      sourceFactIds: [`f_${id}`],
+      userFactCount: 2,
+      aiFactCount: 0,
+      userBackedSignals: status === 'confirmed' ? 1 : 0,
+      reinforcement,
+      disputation: 0,
+      lastReinforcedAt: createdAt,
+      lastDisputedAt: createdAt,
+      createdAt,
+      updatedAt: createdAt,
+      surfacedCount: 0,
+    });
+    refineStore.getReflections().push(
+      makeRef('r_old_conf', '对方非常喜欢喝手冲浅烘咖啡', 'confirmed', '2026-12-10T00:00:00Z', 1.6),
+      makeRef('r_new_pend', '对方最近迷上了手冲浅烘咖啡豆', 'pending', '2026-12-15T00:00:00Z', 0.45),
+      makeRef('r_other1', '对方周末喜欢去图书馆看书', 'confirmed', '2026-12-11T00:00:00Z', 1.4),
+      makeRef('r_other2', '对方平时骑车上下班', 'confirmed', '2026-12-12T00:00:00Z', 1.4),
+    );
+    const merged = await runReflectionRefine(refineStore, mergeClient, undefined, '2026-12-16T00:00:00Z');
+    expect(merged).toBe(1);
+    expect(refineStore.getReflections().find((r) => r.id === 'r_new_pend')?.status).toBe('confirmed');
+
+    // Introspection merge of reflections transfers evidence and archives src cleanly without permanentlySuppressed
+    const introStore = new MemoryStore({ engineDir: join(dir, 'intro-merge') });
+    introStore.getReflections().push(
+      makeRef('r_src', '对方喜欢深夜听爵士乐', 'confirmed', '2026-12-10T00:00:00Z', 1.8),
+      makeRef('r_dst', '对方工作时喜欢听安静纯音乐', 'pending', '2026-12-15T00:00:00Z', 0.5),
+    );
+    const introRes = await runWeeklyMemoryIntrospection(introStore, mergeClient, '', undefined, '2026-12-16T00:00:00Z');
+    expect(introRes.merged).toBe(1);
+    const srcRef = introStore.getReflections().find((r) => r.id === 'r_src')!;
+    const dstRef = introStore.getReflections().find((r) => r.id === 'r_dst')!;
+    expect(srcRef.status).toBe('archived');
+    expect(srcRef.permanentlySuppressed).toBeFalsy();
+    expect(dstRef.status).toBe('confirmed');
+    expect(dstRef.supersedes).toContain('r_src');
+    expect(dstRef.sourceFactIds).toContain('f_r_src');
+
+    // 4. resolveContradiction unarchives archived persona when adopting candidate
+    const engine = new MemoryEngine({ engineDir: join(dir, 'contra'), client: mergeClient });
+    engine.store.getPersona().push({
+      id: 'p_arch',
+      entity: 'partner',
+      text: '以前爱喝可乐',
+      archived: true,
+      reinforcement: 0.2,
+      disputation: 2.0,
+      lastReinforcedAt: '2026-12-01T00:00:00Z',
+      lastDisputedAt: '2026-12-10T00:00:00Z',
+      createdAt: '2026-12-01T00:00:00Z',
+      updatedAt: '2026-12-10T00:00:00Z',
+      versionHistory: [],
+      mentionCount: 0,
+    });
+    engine.store.getContradictions().push({
+      id: 'c_1',
+      candidateText: '现在只喝气泡水',
+      existingEntryId: 'p_arch',
+      existingText: '以前爱喝可乐',
+      entity: 'partner',
+      reason: '口味变化',
+      createdAt: '2026-12-16T00:00:00Z',
+    });
+    await engine.applyWorkshopAction({ type: 'resolveContradiction', id: 'c_1', keep: 'candidate' });
+    const updatedPersona = engine.store.getPersona().find((p) => p.id === 'p_arch')!;
+    expect(updatedPersona.archived).toBe(false);
+    expect(updatedPersona.text).toBe('现在只喝气泡水');
+
+    await Promise.all([engine.stop(), store.flush(), refineStore.flush(), introStore.flush(), tiers.flush(), mergeTiers.flush()]);
   });
 });

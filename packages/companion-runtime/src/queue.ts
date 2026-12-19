@@ -90,6 +90,11 @@ export class BackgroundQueue {
     return new Promise<void>((resolve) => { this.drainWaiters.push(resolve); });
   }
 
+  /** Re-enables job acceptance after a prior `stop()` so a World can restart cleanly. */
+  resume(): void {
+    this.stopped = false;
+  }
+
   /** Stops accepting new jobs, cancels the active job, and waits for cleanup. */
   async stop(): Promise<void> {
     this.stopped = true;
