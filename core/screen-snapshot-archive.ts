@@ -226,6 +226,7 @@ export class ScreenSnapshotArchive {
       for (const oldFile of evicted) {
         if (isSafeSnapFilename(oldFile)) safeUnlink(join(this.dir, oldFile));
       }
+      if (evicted.includes(entry.file)) return null;
       return { ...entry };
     });
   }

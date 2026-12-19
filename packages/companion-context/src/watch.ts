@@ -508,6 +508,7 @@ export class WatchManager {
 
       if (!summary || onCooldown) continue;
       if (fgSensitive) continue;
+      if (watch.origin === 'self_initiated' && !policy.allowSelfInitiatedWatches) continue;
       const delaySec = clampInt(watch.delaySeconds, 0, MAX_DELAY_SECONDS, 0);
       if (delaySec > 0) {
         if (watch.kind === 'window_dwell') this.dwellStartMs.delete(watch.id);
@@ -531,10 +532,8 @@ export class WatchManager {
         watch: { ...watch, match: { ...watch.match } },
         at: nowMs,
         summary,
-        attachScreenshot: Boolean(watch.attachScreenshot && policy.watchAttachScreenshot && !fgSensitive),
-        windowInfo: fgSensitive
-          ? { title: null, processName: null, processPath: null, fullscreen: windowInfo.fullscreen, fullscreenKind: windowInfo.fullscreenKind }
-          : { ...windowInfo },
+        attachScreenshot: Boolean(watch.attachScreenshot && policy.watchAttachScreenshot),
+        windowInfo: { ...windowInfo },
         ...(eventWindowInfo ? { eventWindowInfo } : {}),
         scene,
       });

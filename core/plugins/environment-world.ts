@@ -449,10 +449,12 @@ export class EnvironmentWorld implements World {
       if (!this.running || this.snapshotClearEpoch !== startEpoch || this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
       if (!res.ok || !res.bytes) return false;
 
+      const freshPreCfg = this.a.engine.policy.getConfig();
+      if (findSensitiveWindow(winInfo, freshPreCfg.sensitivePatterns, visibleWindows) !== null) return false;
+      const { winInfo: afterWin, visibleWindows: afterVisible } = await this.readCaptureWindows(false);
+      if (!this.running || this.snapshotClearEpoch !== startEpoch || this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
       const freshCfg = this.a.engine.policy.getConfig();
       if (findSensitiveWindow(winInfo, freshCfg.sensitivePatterns, visibleWindows) !== null) return false;
-      const afterWin = this.a.sensors.readForegroundWindow(true);
-      const afterVisible = this.a.sensors.readVisibleWindows?.(true);
       if (findSensitiveWindow(afterWin, freshCfg.sensitivePatterns, afterVisible) !== null) return false;
       const browser = parseBrowserTitle(winInfo.processName, winInfo.title);
       const safeTitle = browser.isBrowser && !freshCfg.trackBrowserTitles ? null : (winInfo.title ?? null);
