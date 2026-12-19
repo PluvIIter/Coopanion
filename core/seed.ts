@@ -69,6 +69,7 @@ export function seed(home: string, language: Language): void {
     keepCuaAsking(config);
     moveTerminalToConsole(deploy, config);
     renameKitten(config);
+    migrateAtomicWorldsAndGuardrails(deploy, config);
   }
 }
 
@@ -110,6 +111,104 @@ function renameKitten(file: string): void {
   for (const s of skins) if ((s as Section | undefined)?.figure === 'little-gemini') { (s as Section).figure = 'kitten'; changed = true; }
   const scales = pet.figureScales as Section | undefined;
   if (scales && typeof scales === 'object' && 'little-gemini' in scales) { scales.kitten ??= scales['little-gemini']; delete scales['little-gemini']; changed = true; }
+  if (changed) writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
+}
+
+function readOptionalJsonObject(file: string): Section | null {
+  if (!existsSync(file)) return null;
+  try {
+    const parsed: unknown = JSON.parse(readTextFile(file));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Section) : null;
+  } catch {
+    return null;
+  }
+}
+
+function isValidHour(v: unknown): v is number {
+  return typeof v === 'number' && Number.isInteger(v) && v >= 0 && v <= 23;
+}
+
+/**
+ * One-time migration from legacy bundled World IDs (`desktop-context`, `screen-vision`, `companion-brain`)
+ * to the atomic topology (`environment`, `memory`, `expression`) and promotes global privacy / quiet-hours
+ * guardrails into `config.json`'s `companion` section.
+ */
+function migrateAtomicWorldsAndGuardrails(deploy: string, file: string): void {
+  const config = JSON.parse(readTextFile(file)) as WorldSections & { companion?: Section };
+  let changed = false;
+
+  if (config.worlds && typeof config.worlds === 'object') {
+    const oldCtx = config.worlds['desktop-context'];
+    const oldVis = config.worlds['screen-vision'];
+    if (oldCtx !== undefined || oldVis !== undefined) {
+      if (config.worlds.environment === undefined) {
+        const states: boolean[] = [];
+        if (oldCtx && typeof oldCtx === 'object' && typeof oldCtx.enabled === 'boolean') states.push(oldCtx.enabled);
+        if (oldVis && typeof oldVis === 'object' && typeof oldVis.enabled === 'boolean') states.push(oldVis.enabled);
+        if (states.length > 0) {
+          config.worlds.environment = { enabled: states.some(Boolean) };
+        }
+      }
+      delete config.worlds['desktop-context'];
+      delete config.worlds['screen-vision'];
+      changed = true;
+    }
+
+    const oldBrain = config.worlds['companion-brain'];
+    if (oldBrain !== undefined) {
+      const enabled = oldBrain && typeof oldBrain === 'object' && typeof oldBrain.enabled === 'boolean'
+        ? oldBrain.enabled
+        : undefined;
+      if (config.worlds.memory === undefined && enabled !== undefined) {
+        config.worlds.memory = { enabled };
+      }
+      if (config.worlds.expression === undefined && enabled !== undefined) {
+        config.worlds.expression = { enabled };
+      }
+      delete config.worlds['companion-brain'];
+      changed = true;
+    }
+  }
+
+  const ctxFile = readOptionalJsonObject(join(deploy, 'context', 'context_config.json'));
+  const proFile = readOptionalJsonObject(join(deploy, 'proactive', 'proactive_config.json'));
+  const existingComp = config.companion && typeof config.companion === 'object' ? { ...config.companion } : {};
+  let compChanged = false;
+
+  if ('foregroundContext' in existingComp) {
+    delete existingComp.foregroundContext;
+    compChanged = true;
+  }
+  if ('touchAttachVisual' in existingComp) {
+    delete existingComp.touchAttachVisual;
+    compChanged = true;
+  }
+
+  if (typeof existingComp.privacyMode !== 'boolean') {
+    const migratedPrivacy = typeof ctxFile?.privacyMode === 'boolean'
+      ? ctxFile.privacyMode
+      : typeof proFile?.privacyMode === 'boolean'
+        ? proFile.privacyMode
+        : undefined;
+    if (migratedPrivacy !== undefined) {
+      existingComp.privacyMode = migratedPrivacy;
+      compChanged = true;
+    }
+  }
+  if (!isValidHour(existingComp.quietStartHour) && isValidHour(proFile?.quietStartHour)) {
+    existingComp.quietStartHour = proFile.quietStartHour;
+    compChanged = true;
+  }
+  if (!isValidHour(existingComp.quietEndHour) && isValidHour(proFile?.quietEndHour)) {
+    existingComp.quietEndHour = proFile.quietEndHour;
+    compChanged = true;
+  }
+
+  if (compChanged) {
+    config.companion = existingComp;
+    changed = true;
+  }
+
   if (changed) writeFileSync(file, JSON.stringify(config, null, 2) + '\n');
 }
 

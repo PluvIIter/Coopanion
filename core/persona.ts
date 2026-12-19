@@ -27,6 +27,9 @@ import { readTextFile } from 'cortico/core/util.ts';
 import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts';
 import type { CommitInfo, GitAuthor, WorkspaceGit } from '../vendor/cortico/bots/cormini/persona/workspaceGit.ts';
 
+/** Origin classification for the current delivery batch (`user` iff any real user interaction event arrived). */
+export type PersonaTurnOrigin = 'user' | 'autonomous';
+
 /** Per-call context passed through `PersonaLifecycleHook` speech hooks (`pet_say` / `pet_ask`). */
 export interface PersonaSpeechContext {
   tool: 'pet_say' | 'pet_ask';
@@ -35,6 +38,7 @@ export interface PersonaSpeechContext {
   speechText: string;
   hasDisplayText: boolean;
   crossLanguageActive: boolean;
+  turnOrigin: PersonaTurnOrigin;
   tokens: Map<string, unknown>;
 }
 
@@ -49,12 +53,21 @@ export interface PersonaLifecycleHook {
   onDelivery?: (
     events: readonly EventEnvelope[],
     injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void,
+    meta: { turnOrigin: PersonaTurnOrigin },
   ) => Promise<void> | void;
   validateSpeech?: (text: string, ctx: PersonaSpeechContext) => string | null;
   onBeforeSpeak?: (ctx: PersonaSpeechContext) => unknown;
   onAfterSpeak?: (ctx: PersonaSpeechContext) => void;
   onSpeakFinally?: (ctx: PersonaSpeechContext, dispatchedSpoken: boolean) => void;
   onBatchOrTurnEnd?: (complete: boolean) => void;
+}
+
+/** Returns true if an event represents direct user interaction (message, voice speech, touch, or non-dismissed answer). */
+export function isUserInteractionEvent(ev: EventEnvelope): boolean {
+  if (ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || ev.type === 'desktop-pet.touch') {
+    return true;
+  }
+  return ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true;
 }
 
 /** The workspace file that goes into the prefix as Coo's notes on the person. */
@@ -191,6 +204,12 @@ export function coopanionPersona(Base: typeof Cormini) {
     /** Commits wait for the one before: Git's index takes one writer, and a turn often writes several files. */
     private commits: Promise<unknown> = Promise.resolve();
     private readonly hooks: PersonaLifecycleHook[] = [];
+    private batchTurnOrigin: PersonaTurnOrigin | null = null;
+
+    /** Current delivery batch origin (`autonomous` until a real user interaction event arrives in the batch). */
+    currentTurnOrigin(): PersonaTurnOrigin {
+      return this.batchTurnOrigin ?? 'autonomous';
+    }
 
     /** Registers (or replaces by `id`) a lifecycle hook kept ordered by ascending `priority`. */
     registerHook(hook: PersonaLifecycleHook): () => void {
@@ -449,6 +468,7 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
               speechText: ttsText,
               hasDisplayText,
               crossLanguageActive: Boolean(liveCross),
+              turnOrigin: this.currentTurnOrigin(),
               tokens: new Map<string, unknown>(),
             };
             const toValidate = [spoken, optionText].filter(Boolean).join(' ').trim();
@@ -499,13 +519,19 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
 
     override async onDelivery(ctx: { events: EventEnvelope[] }): Promise<void> {
       super.onDelivery(ctx);
+      if (ctx.events.some(isUserInteractionEvent)) {
+        this.batchTurnOrigin = 'user';
+      } else if (this.batchTurnOrigin === null) {
+        this.batchTurnOrigin = 'autonomous';
+      }
+      const turnOrigin = this.currentTurnOrigin();
       const core = this.core;
       const inject = core
         ? (text: string, kind?: string, blobs?: BlobInput[]) => core.injectInternal(text, kind, blobs)
         : () => {};
       for (const hook of this.activeHooks()) {
         if (hook.onDelivery) {
-          await hook.onDelivery(ctx.events, inject);
+          await hook.onDelivery(ctx.events, inject, { turnOrigin });
         }
       }
     }
@@ -515,12 +541,14 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
       for (const hook of this.hooks) {
         hook.onBatchOrTurnEnd?.(true);
       }
+      this.batchTurnOrigin = null;
     }
 
     onTurnEnded(_context?: IncompleteTurnContext): void {
       for (const hook of this.hooks) {
         hook.onBatchOrTurnEnd?.(false);
       }
+      this.batchTurnOrigin = null;
     }
 
     /** The tool, committing the workspace after each call that succeeded. */

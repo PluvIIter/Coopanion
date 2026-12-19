@@ -231,3 +231,41 @@ describe('handoffs after the first', () => {
     expect(asked).toBe(1);
   });
 });
+
+describe('turnOrigin lifecycle classification', () => {
+  it('classifies user vs autonomous batches, stays sticky user within mixed batches, and resets on end', async () => {
+    const { p } = persona();
+    const seen: string[] = [];
+    p.registerHook({
+      id: 'origin-probe',
+      onDelivery: (_events, _inject, meta) => { seen.push(meta.turnOrigin); },
+    });
+
+    await p.onDelivery({ events: [{ type: 'proactive.outreach', text: 'hi', ts: '2026-12-19T10:00:00Z', origin: 'internal' }] as never });
+    expect(p.currentTurnOrigin()).toBe('autonomous');
+
+    // Dismissed pet_ask answer remains autonomous.
+    await p.onDelivery({ events: [{ type: 'desktop-pet.answer', text: 'dismissed', ts: '2026-12-19T10:00:01Z', origin: 'external', meta: { dismissed: true } }] as never });
+    expect(p.currentTurnOrigin()).toBe('autonomous');
+
+    // Real user message upgrades batch to user, and subsequent autonomous delivery in the same batch stays user.
+    await p.onDelivery({ events: [{ type: 'desktop-pet.message', text: 'hello', ts: '2026-12-19T10:00:02Z', origin: 'external' }] as never });
+    expect(p.currentTurnOrigin()).toBe('user');
+    await p.onDelivery({ events: [{ type: 'desktop-context.watch', text: 'watch', ts: '2026-12-19T10:00:03Z', origin: 'internal' }] as never });
+    expect(p.currentTurnOrigin()).toBe('user');
+
+    // Batch end resets cleanly for the next autonomous wake.
+    p.onBatchEnd();
+    expect(p.currentTurnOrigin()).toBe('autonomous');
+    await p.onDelivery({ events: [{ type: 'desktop-context.watch', text: 'watch2', ts: '2026-12-19T10:01:00Z', origin: 'internal' }] as never });
+    expect(p.currentTurnOrigin()).toBe('autonomous');
+
+    // Incomplete turn end also resets.
+    await p.onDelivery({ events: [{ type: 'desktop-pet.touch', text: 'poke', ts: '2026-12-19T10:01:01Z', origin: 'external' }] as never });
+    expect(p.currentTurnOrigin()).toBe('user');
+    p.onTurnEnded();
+    expect(p.currentTurnOrigin()).toBe('autonomous');
+
+    expect(seen).toEqual(['autonomous', 'autonomous', 'user', 'user', 'autonomous', 'user']);
+  });
+});

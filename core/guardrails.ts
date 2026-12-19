@@ -1,0 +1,149 @@
+/**
+ * Layer-0 global companion guardrails (`companion.privacyMode`, `companion.quietStartHour`,
+ * `companion.quietEndHour`) backed directly by Cortico's live `config.json` `companion` group.
+ *
+ * Every World (`environment`, `proactive`, future extensions) reads this single source of truth
+ * via `CompanionGuardrailsReader` so disabling any individual extension never removes privacy
+ * or quiet-hours protection.
+ */
+import {
+  isWithinQuietHours,
+  type CompanionGuardrailsReader,
+  type CompanionGuardrailsSnapshot,
+} from 'companion-runtime';
+
+export const DEFAULT_PRIVACY_MODE = false;
+export const DEFAULT_QUIET_START_HOUR = 23;
+export const DEFAULT_QUIET_END_HOUR = 8;
+
+export const PRIVACY_MODE_KEY = 'companion.privacyMode';
+export const QUIET_START_HOUR_KEY = 'companion.quietStartHour';
+export const QUIET_END_HOUR_KEY = 'companion.quietEndHour';
+
+export interface CompanionGuardrailsConfigSlice {
+  privacyMode?: unknown;
+  quietStartHour?: unknown;
+  quietEndHour?: unknown;
+}
+
+/** Accepts strictly boolean `true`; any other value evaluates to `false`. */
+export function parseStrictPrivacyMode(raw: unknown): boolean {
+  return raw === true;
+}
+
+/** Accepts strictly finite integers in `[0, 23]`; rejects `null`, `NaN`, strings, and floats. */
+export function parseStrictHour(raw: unknown, fallback: number): number {
+  if (typeof raw === 'number' && Number.isInteger(raw) && raw >= 0 && raw <= 23) {
+    return raw;
+  }
+  return fallback;
+}
+
+export class CompanionGuardrails implements CompanionGuardrailsReader {
+  private privacyMode: boolean;
+  private quietStartHour: number;
+  private quietEndHour: number;
+  private readonly listeners = new Set<(snap: CompanionGuardrailsSnapshot) => void>();
+
+  constructor(initial?: CompanionGuardrailsConfigSlice) {
+    this.privacyMode = parseStrictPrivacyMode(initial?.privacyMode);
+    this.quietStartHour = parseStrictHour(initial?.quietStartHour, DEFAULT_QUIET_START_HOUR);
+    this.quietEndHour = parseStrictHour(initial?.quietEndHour, DEFAULT_QUIET_END_HOUR);
+  }
+
+  isPrivacyMode(): boolean {
+    return this.privacyMode;
+  }
+
+  isQuietHours(hour = new Date().getHours()): boolean {
+    return isWithinQuietHours(hour, this.quietStartHour, this.quietEndHour);
+  }
+
+  getSnapshot(): CompanionGuardrailsSnapshot {
+    return {
+      privacyMode: this.privacyMode,
+      quietStartHour: this.quietStartHour,
+      quietEndHour: this.quietEndHour,
+    };
+  }
+
+  onChange(listener: (snap: CompanionGuardrailsSnapshot) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitIfChanged(prev: CompanionGuardrailsSnapshot): void {
+    if (
+      prev.privacyMode === this.privacyMode
+      && prev.quietStartHour === this.quietStartHour
+      && prev.quietEndHour === this.quietEndHour
+    ) {
+      return;
+    }
+    const next = this.getSnapshot();
+    for (const listener of this.listeners) {
+      try {
+        listener(next);
+      } catch (err) {
+        console.warn('[guardrails] onChange listener failed:', err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  /**
+   * Binds reactive property accessors onto the live `config.companion` object so hot updates
+   * from `/api/config` take effect immediately and notify subscribers without restarting Core.
+   */
+  attachConfig(companion: CompanionGuardrailsConfigSlice): void {
+    this.privacyMode = parseStrictPrivacyMode(companion.privacyMode);
+    this.quietStartHour = parseStrictHour(companion.quietStartHour, DEFAULT_QUIET_START_HOUR);
+    this.quietEndHour = parseStrictHour(companion.quietEndHour, DEFAULT_QUIET_END_HOUR);
+
+    Object.defineProperty(companion, 'privacyMode', {
+      enumerable: true,
+      configurable: true,
+      get: () => this.privacyMode,
+      set: (next: unknown) => {
+        const prev = this.getSnapshot();
+        if (next !== undefined && typeof next !== 'boolean') {
+          console.warn(`[guardrails] 忽略非布尔 privacyMode 值：${String(next)}`);
+          return;
+        }
+        this.privacyMode = parseStrictPrivacyMode(next);
+        this.emitIfChanged(prev);
+      },
+    });
+
+    Object.defineProperty(companion, 'quietStartHour', {
+      enumerable: true,
+      configurable: true,
+      get: () => this.quietStartHour,
+      set: (next: unknown) => {
+        const prev = this.getSnapshot();
+        if (typeof next !== 'number' || !Number.isInteger(next) || next < 0 || next > 23) {
+          console.warn(`[guardrails] 忽略无效 quietStartHour 值：${String(next)}（需为 0-23 整数）`);
+          return;
+        }
+        this.quietStartHour = next;
+        this.emitIfChanged(prev);
+      },
+    });
+
+    Object.defineProperty(companion, 'quietEndHour', {
+      enumerable: true,
+      configurable: true,
+      get: () => this.quietEndHour,
+      set: (next: unknown) => {
+        const prev = this.getSnapshot();
+        if (typeof next !== 'number' || !Number.isInteger(next) || next < 0 || next > 23) {
+          console.warn(`[guardrails] 忽略无效 quietEndHour 值：${String(next)}（需为 0-23 整数）`);
+          return;
+        }
+        this.quietEndHour = next;
+        this.emitIfChanged(prev);
+      },
+    });
+  }
+}

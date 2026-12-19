@@ -56,3 +56,18 @@ export {
 export { CompanionEnvStore } from './env-store.ts';
 
 export { FlushRegistry } from './flush-registry.ts';
+
+export {
+  SerializedJsonStore,
+  type JsonParseResult,
+  type JsonStoreTransaction,
+  type SerializedJsonStoreOptions,
+} from './json-store.ts';
+
+export {
+  isWithinQuietHours,
+  type CompanionGuardrailsReader,
+  type CompanionGuardrailsSnapshot,
+  type DailyHabitDigest,
+  type HabitDigestSource,
+} from './contracts.ts';

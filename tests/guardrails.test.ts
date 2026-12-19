@@ -1,0 +1,71 @@
+import { describe, expect, it, vi } from 'vitest';
+import {
+  CompanionGuardrails,
+  DEFAULT_PRIVACY_MODE,
+  DEFAULT_QUIET_END_HOUR,
+  DEFAULT_QUIET_START_HOUR,
+  parseStrictHour,
+  parseStrictPrivacyMode,
+} from '../core/guardrails.ts';
+import { isWithinQuietHours } from 'companion-runtime';
+
+describe('CompanionGuardrails', () => {
+  it('enforces strict boolean privacyMode and integer 0..23 hours', () => {
+    expect(parseStrictPrivacyMode(true)).toBe(true);
+    expect(parseStrictPrivacyMode(false)).toBe(false);
+    expect(parseStrictPrivacyMode('true')).toBe(false);
+    expect(parseStrictPrivacyMode(1)).toBe(false);
+    expect(parseStrictPrivacyMode(null)).toBe(false);
+
+    expect(parseStrictHour(0, 23)).toBe(0);
+    expect(parseStrictHour(23, 8)).toBe(23);
+    expect(parseStrictHour(null, 23)).toBe(23);
+    expect(parseStrictHour(NaN, 23)).toBe(23);
+    expect(parseStrictHour(12.5, 23)).toBe(23);
+    expect(parseStrictHour(-1, 23)).toBe(23);
+    expect(parseStrictHour(24, 23)).toBe(23);
+    expect(parseStrictHour('8', 23)).toBe(23);
+  });
+
+  it('handles quiet hours including midnight wrap-around and disabled equal hours', () => {
+    expect(isWithinQuietHours(23, 23, 8)).toBe(true);
+    expect(isWithinQuietHours(2, 23, 8)).toBe(true);
+    expect(isWithinQuietHours(8, 23, 8)).toBe(false);
+    expect(isWithinQuietHours(15, 23, 8)).toBe(false);
+    expect(isWithinQuietHours(10, 9, 17)).toBe(true);
+    expect(isWithinQuietHours(17, 9, 17)).toBe(false);
+    expect(isWithinQuietHours(12, 5, 5)).toBe(false);
+  });
+
+  it('attaches reactive accessors and rejects invalid runtime mutations', () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const raw: Record<string, unknown> = { privacyMode: false, quietStartHour: 22, quietEndHour: 7 };
+    const guardrails = new CompanionGuardrails();
+    guardrails.attachConfig(raw);
+
+    const events: Array<{ privacyMode: boolean; quietStartHour: number; quietEndHour: number }> = [];
+    guardrails.onChange((snap) => events.push(snap));
+
+    raw.privacyMode = true;
+    expect(guardrails.isPrivacyMode()).toBe(true);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toEqual({ privacyMode: true, quietStartHour: 22, quietEndHour: 7 });
+
+    // Invalid types are ignored without corrupting state or notifying listeners.
+    raw.privacyMode = 'yes';
+    raw.quietStartHour = null;
+    raw.quietEndHour = 25;
+    expect(guardrails.getSnapshot()).toEqual({ privacyMode: true, quietStartHour: 22, quietEndHour: 7 });
+    expect(events).toHaveLength(1);
+
+    // Defaults when initial values absent.
+    const empty = new CompanionGuardrails();
+    expect(empty.getSnapshot()).toEqual({
+      privacyMode: DEFAULT_PRIVACY_MODE,
+      quietStartHour: DEFAULT_QUIET_START_HOUR,
+      quietEndHour: DEFAULT_QUIET_END_HOUR,
+    });
+    expect(warnSpy).toHaveBeenCalled();
+    warnSpy.mockRestore();
+  });
+});

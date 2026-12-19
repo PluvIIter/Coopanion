@@ -145,4 +145,56 @@ describe('first-run seed', () => {
     seed(home, 'zh');
     expect(read(cfg)).toEqual({ worlds: { 'desktop-pet': { ...pet, skin: { figure: 'coo' }, looks: [{ id: 'b', name: '旧', skin: { figure: 'kitten', scheme: 'original' } }], figureScales: { kitten: 1.1 } } } });
   });
+
+  it('migrates legacy World IDs to atomic Worlds and promotes global guardrails into config.companion', () => {
+    const home = mkdtempSync(join(tmpdir(), 'cc-seed-'));
+    seed(home, 'zh');
+    const deploy = join(home, DEPLOYMENT);
+    const cfg = join(deploy, 'config.json');
+    const pet = { cua: { permission: 'ask-once' } };
+    mkdirSync(join(deploy, 'context'), { recursive: true });
+    mkdirSync(join(deploy, 'proactive'), { recursive: true });
+    writeFileSync(join(deploy, 'context', 'context_config.json'), JSON.stringify({ privacyMode: true }));
+    writeFileSync(join(deploy, 'proactive', 'proactive_config.json'), JSON.stringify({ privacyMode: false, quietStartHour: 22, quietEndHour: 7 }));
+    writeFileSync(cfg, JSON.stringify({
+      companion: { proxyUrl: '', foregroundContext: false, touchAttachVisual: true },
+      worlds: {
+        'desktop-pet': pet,
+        'desktop-context': { enabled: false },
+        'screen-vision': { enabled: true },
+        'companion-brain': { enabled: false },
+      },
+    }));
+    seed(home, 'zh');
+    expect(read(cfg)).toEqual({
+      companion: { proxyUrl: '', privacyMode: true, quietStartHour: 22, quietEndHour: 7 },
+      worlds: {
+        'desktop-pet': pet,
+        environment: { enabled: true },
+        memory: { enabled: false },
+        expression: { enabled: false },
+      },
+    });
+  });
+
+  it('keeps environment disabled when both legacy perception Worlds were explicitly disabled', () => {
+    const home = mkdtempSync(join(tmpdir(), 'cc-seed-'));
+    seed(home, 'zh');
+    const cfg = join(home, DEPLOYMENT, 'config.json');
+    const pet = { cua: { permission: 'ask-once' } };
+    writeFileSync(cfg, JSON.stringify({
+      worlds: {
+        'desktop-pet': pet,
+        'desktop-context': { enabled: false },
+        'screen-vision': { enabled: false },
+      },
+    }));
+    seed(home, 'zh');
+    expect(read(cfg)).toEqual({
+      worlds: {
+        'desktop-pet': pet,
+        environment: { enabled: false },
+      },
+    });
+  });
 });
