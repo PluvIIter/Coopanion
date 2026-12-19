@@ -694,7 +694,7 @@ export class EnvironmentWorld implements World {
           ? '  - Set `attachScreenshot: true` only when seeing the screen at trigger time genuinely helps.'
           : '  - Automatic screenshots on watch triggers are currently disabled in Settings.',
       );
-      watches = watchLines.join('\n');
+      watches = `\n${watchLines.join('\n')}`;
     }
 
     return {

@@ -1287,17 +1287,20 @@ describe('EnvironmentWorld integration', () => {
       captureClip: async () => ({ ok: false }),
       dispose: () => {},
     }, { getSensitivePatterns: () => engine.policy.getConfig().sensitivePatterns });
+    let prefixReloads = 0;
+    const pushedWatchEvents: Array<{ render: () => string | null }> = [];
     const world = new EnvironmentWorld({
+      deployDir: dir,
       engine,
       vision,
       snapshots: archive,
       sensors,
       guardrails,
       canDeliverWatch: () => true,
-      reloadPrefix: async () => {},
+      reloadPrefix: async () => { prefixReloads += 1; },
     });
     const host = {
-      pushDeferred: () => {},
+      pushDeferred: (ev: { render: () => string | null }) => { pushedWatchEvents.push(ev); },
       modelFacts: { accepts: () => true },
     } as unknown as WorldHost;
 
@@ -1311,27 +1314,80 @@ describe('EnvironmentWorld integration', () => {
       expect(envVars['environment.watches']).toContain('delaySeconds');
       expect(envVars['environment.vision']).toBe('');
 
-      // Per-toggle omission checks
-      await vision.saveConfig({ screenVisionEnabled: true, rollingVideoEnabled: false });
+      // Per-toggle omission & reloadPrefix checks via webUi RPC
+      const invoke = world.webUi().invoke!;
+      const reloadsBefore = prefixReloads;
+      await invoke('environment', 'saveVision', [{ screenVisionEnabled: true, rollingVideoEnabled: false }]);
+      expect(prefixReloads).toBe(reloadsBefore + 1);
       const shotOnly = world.envPromptVars()!;
       expect(shotOnly['environment.vision']).toContain('look_screen');
       expect(shotOnly['environment.vision']).not.toContain('look_recent_video');
 
-      await vision.saveConfig({ screenVisionEnabled: false, rollingVideoEnabled: true });
+      await invoke('environment', 'saveVision', [{ screenVisionEnabled: false, rollingVideoEnabled: true }]);
+      expect(prefixReloads).toBe(reloadsBefore + 2);
       const videoOnly = world.envPromptVars()!;
       expect(videoOnly['environment.vision']).toContain('look_recent_video');
       expect(videoOnly['environment.vision']).not.toContain('look_screen');
-      await vision.saveConfig({ screenVisionEnabled: false, rollingVideoEnabled: false });
+      await invoke('environment', 'saveVision', [{ screenVisionEnabled: false, rollingVideoEnabled: false }]);
 
-      await engine.policy.save({ trackWindows: false, allowSelfInitiatedWatches: false });
+      await invoke('environment', 'savePolicy', [{
+        foregroundInjection: false,
+        trackWindows: false,
+        touchAttachVisual: true,
+        allowSelfInitiatedWatches: false,
+        maxPermanentWatches: 0,
+        watchAttachScreenshot: true,
+      }]);
       const restricted = world.envPromptVars()!;
+      expect(restricted['environment.context']).not.toContain('[当前前台]');
       expect(restricted['environment.context']).not.toContain('[近期桌面轨迹]');
+      expect(restricted['environment.context']).not.toContain('screen snapshot');
       expect(restricted['environment.watches']).not.toContain('Observe more, speak sparingly');
-      await engine.policy.save({ trackWindows: true, allowSelfInitiatedWatches: true });
+      expect(restricted['environment.watches']).not.toContain('permanent: true');
+      expect(restricted['environment.watches']).toContain('Automatic screenshots on watch triggers are currently disabled');
 
+      await invoke('environment', 'savePolicy', [{ watchesEnabled: false }]);
+      expect(world.envPromptVars()!['environment.watches']).toBe('');
+
+      // Deployment override for watch-user.md & empty-file omission
+      const watchPromptDir = join(dir, 'worlds', 'environment');
+      mkdirSync(watchPromptDir, { recursive: true });
+      writeFileSync(join(watchPromptDir, 'watch-user.md'), 'CUSTOM_WATCH_USER_GUIDANCE', 'utf8');
+      await invoke('environment', 'savePolicy', [{
+        foregroundInjection: true,
+        trackWindows: true,
+        watchesEnabled: true,
+        allowSelfInitiatedWatches: true,
+        maxPermanentWatches: 3,
+      }]);
+      expect(world.envPromptVars()!['environment.watches']).toContain('permanent: true');
+
+      const added = await world.tools().find((t) => t.name === 'desktop_watch_add')!.handler(
+        { kind: 'app_opened', processPattern: 'code.exe', origin: 'user_requested', reason: 'test override' },
+        {} as never,
+      );
+      expect(String(added)).toContain('Watch created:');
+      sensorState.fg = { title: 'a.ts - VS Code', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+      now += 3_000;
+      for (let i = 0; i < 5; i++) engine.tick();
+      expect(pushedWatchEvents.length).toBeGreaterThan(0);
+      expect(pushedWatchEvents.at(-1)!.render()).toContain('CUSTOM_WATCH_USER_GUIDANCE');
+
+      writeFileSync(join(watchPromptDir, 'watch-user.md'), '   ', 'utf8');
+      expect(pushedWatchEvents.at(-1)!.render()).not.toContain('CUSTOM_WATCH_USER_GUIDANCE');
+      expect(pushedWatchEvents.at(-1)!.render()?.endsWith('\n')).toBe(false);
+
+      // Privacy toggle triggers reloadPrefix and returns null
+      const reloadsBeforePriv = prefixReloads;
       gCfg.privacyMode = true;
+      world.onGuardrailsChanged();
+      expect(prefixReloads).toBe(reloadsBeforePriv + 1);
       expect(world.envPromptVars()).toBeNull();
       gCfg.privacyMode = false;
+      world.onGuardrailsChanged();
+      expect(prefixReloads).toBe(reloadsBeforePriv + 2);
+      pushedWatchEvents.length = 0;
+      sensorState.fg = { title: 'Boss Arena - Game', processName: 'game.exe', processPath: null, fullscreen: true, fullscreenKind: 'borderless' };
 
       // Capture 1st snapshot
       expect(await world.maybeCaptureArchiveSnapshot(now)).toBe(true);

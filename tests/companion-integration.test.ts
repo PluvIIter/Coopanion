@@ -568,22 +568,21 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     expect(pushed[0]!.render()).toBeNull();
     expect(proWorld.proactive.hasPendingDelivery()).toBe(false);
     guardCfg.privacyMode = false;
-    // Override startup-greeting.md via deployment directory and verify scenario tag + override text
+    // Override game-companion.md via deployment directory and assert unconditionally (non-vacuous)
     const overrideDir = join(dir, 'worlds', 'proactive');
     mkdirSync(overrideDir, { recursive: true });
-    writeFileSync(join(overrideDir, 'startup-greeting.md'), 'CUSTOM_STARTUP_GUIDANCE', 'utf8');
+    writeFileSync(join(overrideDir, 'game-companion.md'), 'CUSTOM_GAME_GUIDANCE', 'utf8');
 
     // Immediately re-triggering works without 5-min in_flight stall
     const trig2 = await proWorld.proactive.maybeTrigger({ force: true });
     expect(trig2.ok).toBe(true);
     expect(pushed).toHaveLength(2);
     const rendered2 = pushed[1]!.render();
-    expect(rendered2).toMatch(/^\[(启动问候|久坐提醒|游戏陪玩|状态转折|日常陪伴)\]/);
-    if (rendered2?.startsWith('[启动问候]')) {
-      expect(rendered2).toContain('CUSTOM_STARTUP_GUIDANCE');
-    }
+    expect(rendered2).toMatch(/^\[游戏陪玩\]/);
+    expect(rendered2).toContain('CUSTOM_GAME_GUIDANCE');
 
-    // Forced trigger bypasses enabled: false and quiet hours (P1-B)
+    // Clearing scenario prompt file omits guidance cleanly without trailing newline
+    writeFileSync(join(overrideDir, 'game-companion.md'), '   \n', 'utf8');
     proWorld.proactive.abortPendingDelivery(0);
     proWorld.proactive.updateConfig({ enabled: false });
     guardCfg.quietStartHour = 0;
@@ -591,7 +590,10 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     const trigForced = await proWorld.proactive.maybeTrigger({ force: true });
     expect(trigForced.ok).toBe(true);
     expect(pushed).toHaveLength(3);
-    expect(pushed[2]!.render()).toMatch(/^\[(启动问候|久坐提醒|游戏陪玩|状态转折|日常陪伴)\]/);
+    const rendered3 = pushed[2]!.render();
+    expect(rendered3).toMatch(/^\[游戏陪玩\]/);
+    expect(rendered3).not.toContain('CUSTOM_GAME_GUIDANCE');
+    expect(rendered3?.endsWith('\n')).toBe(false);
     proWorld.proactive.abortPendingDelivery(0);
     proWorld.proactive.updateConfig({ enabled: true });
     guardCfg.quietStartHour = 0;
