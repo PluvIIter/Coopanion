@@ -349,7 +349,7 @@ export class ProactiveEngine {
   private lastWatchWindowKey = '';
   private lastWatchIntensity: InputActivitySnapshot['intensity'] | null = null;
   private staticPollsSinceDecision = 0;
-  private visualWatchInFlight = false;
+  private visualWatchInFlightCount = 0;
 
   constructor(private readonly deps: ProactiveEngineDeps) {
     mkdirSync(deps.dir, { recursive: true });
@@ -890,7 +890,7 @@ export class ProactiveEngine {
       if (this.deps.isVoiceActive?.()) {
         return record({ at, triggered: false, reason: 'voice_active', visualDelta: 0 });
       }
-      if (this.inFlight || this.hasPendingDelivery() || this.visualWatchInFlight) {
+      if (this.inFlight || this.hasPendingDelivery() || this.visualWatchInFlightCount > 0) {
         return record({ at, triggered: false, reason: 'in_flight', visualDelta: 0 });
       }
       if (nowMs < this.nextAttemptAt) {
@@ -905,6 +905,9 @@ export class ProactiveEngine {
       }
     }
 
+    if (!dryRun && this.isPrivacyActive()) {
+      return record({ at, triggered: false, reason: 'privacy', visualDelta: 0 });
+    }
     if (!this.deps.client.hasSlot('proactive.watch')) {
       return record({ at, triggered: false, reason: 'no_decision_model', visualDelta: 0, dryRun });
     }
@@ -935,7 +938,7 @@ export class ProactiveEngine {
       return record({ at, triggered: false, reason: 'user_away', visualDelta: 0 });
     }
 
-    if (!dryRun) this.visualWatchInFlight = true;
+    if (!dryRun) this.visualWatchInFlightCount += 1;
     const expectedSeq = this.engagementSeq;
     try {
       const sampled = await this.deps.sampleVisualPulse(nowMs, { dryRun });
@@ -1100,7 +1103,7 @@ export class ProactiveEngine {
       }
       return snap;
     } finally {
-      if (!dryRun) this.visualWatchInFlight = false;
+      if (!dryRun) this.visualWatchInFlightCount = Math.max(0, this.visualWatchInFlightCount - 1);
     }
   }
 

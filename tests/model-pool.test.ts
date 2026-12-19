@@ -270,6 +270,29 @@ describe('ModelPoolStore & AuxiliaryModelClient Decisions', () => {
     });
     expect(clamped?.answers.speak_now).toEqual({ type: 'noul', probability: 1, confidence: 1 });
     expect(clamped?.answers.moment_value).toEqual({ type: 'score', score: 5, probabilities: { '5': 1, '1': 0 }, confidence: 0 });
+
+    // Auto-generated profile IDs (UI flow without id) are fixed points of sanitizeProfileId
+    const { profile: autoProf } = store.upsertProfile({
+      capability: 'chat',
+      baseUrl: 'https://auto.test/v1',
+      model: 'auto-m',
+      apiKey: 'auto-secret',
+    });
+    expect(autoProf.id).toMatch(/^p-[a-f0-9]{8}$/);
+    store.upsertProfile({ id: autoProf.id, capability: 'chat', enabled: false });
+    expect(store.getProfile(autoProf.id)?.enabled).toBe(false);
+    store.upsertProfile({ id: autoProf.id, capability: 'chat', enabled: true, model: 'auto-m2' });
+    expect(store.getSettings().profiles.filter((p) => p.model.startsWith('auto-m'))).toHaveLength(1);
+    const resolvedAuto = store.resolveProfileForTest({ id: autoProf.id, capability: 'chat', baseUrl: 'https://auto.test/v1', model: 'auto-m2' });
+    expect('error' in resolvedAuto).toBe(false);
+    if (!('error' in resolvedAuto) && resolvedAuto.capability === 'chat') {
+      expect(resolvedAuto.endpoint.apiKey).toBe('auto-secret');
+    }
+    store.bindSlot('memory.synthesis', autoProf.id);
+    await store.flush();
+    const reloaded = new ModelPoolStore(dir);
+    expect(reloaded.getProfile(autoProf.id)?.model).toBe('auto-m2');
+    expect(reloaded.getBoundProfileId('memory.synthesis')).toBe(autoProf.id);
     await store.flush();
   });
 });

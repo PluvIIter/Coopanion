@@ -241,8 +241,8 @@ function sanitizeSecret(raw: string): string {
 
 function sanitizeProfileId(raw: unknown): string {
   const s = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
-  if (!s) return `p_${randomUUID().slice(0, 8)}`;
-  const cleaned = s.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48);
+  if (!s) return `p-${randomUUID().slice(0, 8)}`;
+  const cleaned = s.replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48).replace(/^-+|-+$/g, '');
   if (!cleaned || cleaned === PRIMARY_CHAT_PROFILE_ID) {
     throw new Error('无效或保留的模型档案 ID');
   }
@@ -319,7 +319,14 @@ function sanitizeBindings(
       continue;
     }
     if (typeof val === 'string') {
-      const p = profileMap.get(val);
+      let p = profileMap.get(val);
+      if (!p) {
+        try {
+          p = profileMap.get(sanitizeProfileId(val));
+        } catch {
+          p = undefined;
+        }
+      }
       if (p && p.enabled && p.capability === decl.capability) {
         out[decl.id] = p.id;
       } else {

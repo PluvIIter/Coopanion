@@ -498,12 +498,7 @@ export class EnvironmentWorld implements World {
     this.a.engine.onPrivacyChanged();
     this.syncRecorder();
     if (!this.running) return;
-    const nextKey = prefixPolicyKey(
-      this.a.engine.policy.getConfig(),
-      this.a.vision.getConfig(),
-      this.a.guardrails.isPrivacyMode(),
-      this.isSmartVisualSlotActive(),
-    );
+    const nextKey = this.currentPrefixPolicyKey();
     if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
       this.lastPrefixPolicyKey = nextKey;
       void this.a.reloadPrefix().catch((err) => {
@@ -707,17 +702,26 @@ export class EnvironmentWorld implements World {
     return Boolean(this.a.client?.hasSlot('environment.visualAttach'));
   }
 
-  /** Recomputes `prefixPolicyKey` and triggers `reloadPrefix` when a bound model slot changes externally. */
-  syncPrefixPolicy(): void {
-    if (!this.running) return;
-    const nextKey = prefixPolicyKey(
-      this.a.engine.policy.getConfig(),
-      this.a.vision.getConfig(),
-      this.a.guardrails.isPrivacyMode(),
-      this.isSmartVisualSlotActive(),
+  private currentPrefixPolicyKey(
+    cfg = this.a.engine.policy.getConfig(),
+    visCfg = this.a.vision.getConfig(),
+    privacy = this.a.guardrails.isPrivacyMode(),
+    smartActive = this.isSmartVisualSlotActive(),
+  ): string {
+    return prefixPolicyKey(
+      cfg,
+      visCfg,
+      privacy,
+      smartActive,
       this.host?.modelFacts?.accepts?.('image/jpeg') !== false,
       this.host?.modelFacts?.accepts?.('video/webm') === true,
     );
+  }
+
+  /** Recomputes `prefixPolicyKey` and triggers `reloadPrefix` when a bound model slot changes externally. */
+  syncPrefixPolicy(): void {
+    if (!this.running) return;
+    const nextKey = this.currentPrefixPolicyKey();
     if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
       this.lastPrefixPolicyKey = nextKey;
       void this.a.reloadPrefix().catch((err) => {
@@ -826,7 +830,7 @@ export class EnvironmentWorld implements World {
     const smartActive = this.isSmartVisualSlotActive();
     const mainAcceptsImage = this.host?.modelFacts?.accepts?.('image/jpeg') !== false;
     const mainAcceptsVideo = this.host?.modelFacts?.accepts?.('video/webm') === true;
-    this.lastPrefixPolicyKey = prefixPolicyKey(cfg, visCfg, privacy, smartActive, mainAcceptsImage, mainAcceptsVideo);
+    this.lastPrefixPolicyKey = this.currentPrefixPolicyKey(cfg, visCfg, privacy, smartActive);
     if (!cfg.enabled || privacy) {
       return null;
     }
@@ -857,7 +861,7 @@ export class EnvironmentWorld implements World {
     const canSmartVisual = (visCfg.screenVisionEnabled && mainAcceptsImage)
       || (visCfg.rollingVideoEnabled && (mainAcceptsVideo || mainAcceptsImage));
     if (cfg.smartVisualAttachEnabled && smartActive && canSmartVisual) {
-      const toolHint = visCfg.screenVisionEnabled ? '`look_screen`' : '`look_recent_video`';
+      const toolHint = visCfg.screenVisionEnabled && mainAcceptsImage ? '`look_screen`' : '`look_recent_video`';
       vision += `\n- User messages referencing the screen may already include a \`[当前屏幕画面]\` or \`[近期屏幕回放]\` attachment; use it directly instead of calling ${toolHint} again unless you need a fresh view.`;
     }
 
@@ -1548,12 +1552,7 @@ export class EnvironmentWorld implements World {
             this.a.engine.onPrivacyChanged();
           }
           this.syncRecorder();
-          const nextKey = prefixPolicyKey(
-            next,
-            this.a.vision.getConfig(),
-            this.a.guardrails.isPrivacyMode(),
-            this.isSmartVisualSlotActive(),
-          );
+          const nextKey = this.currentPrefixPolicyKey(next);
           if (this.running) {
             if (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
               this.lastPrefixPolicyKey = nextKey;
@@ -1579,12 +1578,7 @@ export class EnvironmentWorld implements World {
             this.a.vision.clearVisualPulse();
           }
           this.syncRecorder();
-          const nextKey = prefixPolicyKey(
-            this.a.engine.policy.getConfig(),
-            nextVis,
-            this.a.guardrails.isPrivacyMode(),
-            this.isSmartVisualSlotActive(),
-          );
+          const nextKey = this.currentPrefixPolicyKey(undefined, nextVis);
           if (this.running && (toolsChanged || (this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey))) {
             this.lastPrefixPolicyKey = nextKey;
             void this.a.reloadPrefix().catch((err) => {
@@ -1659,12 +1653,7 @@ export class EnvironmentWorld implements World {
           if (!this.a.modelSlots) throw new Error('模型槽位未就绪');
           const arg = (args[0] ?? {}) as { slot?: string; profileId?: string | null };
           const res = await this.a.modelSlots.bind(String(arg.slot ?? '') as ModelSlotId, typeof arg.profileId === 'string' ? arg.profileId : null);
-          const nextKey = prefixPolicyKey(
-            this.a.engine.policy.getConfig(),
-            this.a.vision.getConfig(),
-            this.a.guardrails.isPrivacyMode(),
-            this.isSmartVisualSlotActive(),
-          );
+          const nextKey = this.currentPrefixPolicyKey();
           if (this.running && this.lastPrefixPolicyKey !== null && nextKey !== this.lastPrefixPolicyKey) {
             this.lastPrefixPolicyKey = nextKey;
             void this.a.reloadPrefix().catch(() => {});
@@ -1685,12 +1674,7 @@ export class EnvironmentWorld implements World {
     this.host = host;
     this.running = true;
     this.a.vision.setWorldEnabled(true);
-    this.lastPrefixPolicyKey = prefixPolicyKey(
-      this.a.engine.policy.getConfig(),
-      this.a.vision.getConfig(),
-      this.a.guardrails.isPrivacyMode(),
-      this.isSmartVisualSlotActive(),
-    );
+    this.lastPrefixPolicyKey = this.currentPrefixPolicyKey();
     // Subscribe listener and delivery gate BEFORE engine.start() because start() executes tick 1 synchronously.
     this.unsubWatch?.();
     this.unsubWatch = this.a.engine.onWatchTriggered((trigger) => this.handleWatchTrigger(trigger));
