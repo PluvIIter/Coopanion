@@ -1040,12 +1040,61 @@ describe('memory and expression panels', () => {
     await vi.waitFor(() => expect(statusLine.classList.contains('bad')).toBe(true));
     expect(statusLine.textContent).toContain('newer failure');
 
+    const runMaintBtn = findBtn(t.memRunMaintBtn);
     resolveMaint(snap);
-    await Promise.resolve();
-    await Promise.resolve();
+    await vi.waitFor(() => expect(runMaintBtn.disabled).toBe(false));
+    await vi.advanceTimersByTimeAsync(0);
     expect(statusLine.classList.contains('bad')).toBe(true);
     expect(statusLine.textContent).toContain('newer failure');
     expect(statusLine.textContent).not.toBe(t.memDoneMaint);
+  });
+
+  it('memory panel clears stale running text when maintenance is superseded by a newer successful action', async () => {
+    let snap = makeMemorySnapshot(true);
+    let resolveMaint!: (v: MemoryWorkshopSnapshot & { worldRunning: boolean }) => void;
+    const maintPromise = new Promise<MemoryWorkshopSnapshot & { worldRunning: boolean }>((r) => { resolveMaint = r; });
+
+    const { ctx, root, lifecycle } = createPanelContext('memory', async (method, args = []) => {
+      if (method === 'snapshot') return snap;
+      if (method === 'action') {
+        const action = (args[0] ?? {}) as { type?: string; patch?: Record<string, unknown> };
+        if (action.type === 'runMaintenanceNow') return maintPromise;
+        if (action.type === 'setConfig' && action.patch) {
+          snap = { ...snap, config: { ...snap.config, ...action.patch } };
+        }
+        return snap;
+      }
+      return {};
+    }, 'zh');
+    activeLifecycles.push(lifecycle);
+
+    const t = companionText('zh');
+    memoryBundle.panels.memory!.mount(ctx);
+    await vi.waitFor(() => expect(root.querySelector('.pill')?.textContent).toBe(t.statusRunning));
+
+    const findBtn = (label: string) =>
+      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
+    const findRow = (label: string) =>
+      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
+        (r) => r.querySelector('.companion-label')?.textContent === label,
+      )!;
+
+    findBtn(t.memTabSettings).click();
+    const runMaintBtn = findBtn(t.memRunMaintBtn);
+    runMaintBtn.click();
+    const statusLine = [...root.querySelectorAll<HTMLElement>('.msgline')][1]!;
+    expect(statusLine.textContent).toBe(t.memRunningMaint);
+
+    const enabledCheck = findRow(t.memEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
+    enabledCheck.checked = false;
+    enabledCheck.dispatchEvent(new Event('change'));
+    await vi.waitFor(() => expect(findRow(t.memPowerfulLabel).hidden).toBe(true));
+
+    resolveMaint(snap);
+    await vi.waitFor(() => expect(runMaintBtn.disabled).toBe(false));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(statusLine.classList.contains('bad')).toBe(false);
+    expect(statusLine.textContent).toBe('');
   });
 
   it('memory panel displays contradiction alert card above tabs and re-hides after resolution', async () => {

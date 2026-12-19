@@ -1551,6 +1551,10 @@ describe('environment-client tabs, rules, and watches', () => {
     const base = {
       ...sampleEnvironmentStatus(),
       policy: { ...sampleEnvironmentStatus().policy, sensitivePatterns: ['alpha', 'beta'] },
+      vision: {
+        ...sampleEnvironmentStatus().vision,
+        config: { ...sampleEnvironmentStatus().vision.config, rollingVideoEnabled: true },
+      },
     };
     const pendingSens = deferred<typeof base>();
     const pendingVision = deferred<typeof base>();
@@ -1613,11 +1617,16 @@ describe('environment-client tabs, rules, and watches', () => {
     expect(sensAddBtn.disabled).toBe(true);
 
     findTab(t.tabVision).click();
+    const testClipBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testClipBtn)!;
+    expect(testClipBtn.hidden).toBe(false);
     const videoCheck = findRow(t.rollingVideoLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
     videoCheck.checked = false;
     videoCheck.dispatchEvent(new Event('change'));
     pendingVision.resolve(current);
-    await vi.waitFor(() => expect(videoCheck.checked).toBe(false));
+    await vi.waitFor(() => {
+      expect(testClipBtn.hidden).toBe(true);
+      expect(firstRm.isConnected).toBe(false);
+    });
 
     findTab(t.tabRules).click();
     expect(sensInp.disabled).toBe(true);

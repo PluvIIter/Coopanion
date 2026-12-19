@@ -91,6 +91,7 @@ export const memoryPanel: WebUiPanel = {
     let lastSnapDigest = '';
     let inFlightActions = 0;
     let opSeq = 0;
+    let maintSeq = 0;
     let activeTab: MemTab = 'browse';
     let activeLayer: BrowseLayer = 'persona';
 
@@ -362,19 +363,24 @@ export const memoryPanel: WebUiPanel = {
     });
 
     const timesNote = ui.h('p', 'home-note');
-    const runMaintBtn = outlineButton(ui, t.memRunMaintBtn, () => {
+    const runMaintAction = (action: Record<string, unknown>, runningText: string, doneText: string) => {
+      const myMaint = ++maintSeq;
       statusLine.classList.remove('bad');
-      statusLine.textContent = t.memRunningMaint;
-      void callAction({ type: 'runMaintenanceNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
-        if (ok && !signal.aborted) statusLine.textContent = t.memDoneMaint;
+      statusLine.textContent = runningText;
+      void callAction(action, [runMaintBtn, runIntroBtn]).then((ok) => {
+        if (signal.aborted || myMaint !== maintSeq || statusLine.classList.contains('bad')) return;
+        if (ok) {
+          statusLine.textContent = doneText;
+        } else if (statusLine.textContent === runningText) {
+          statusLine.textContent = '';
+        }
       });
+    };
+    const runMaintBtn = outlineButton(ui, t.memRunMaintBtn, () => {
+      runMaintAction({ type: 'runMaintenanceNow' }, t.memRunningMaint, t.memDoneMaint);
     });
     const runIntroBtn = outlineButton(ui, t.memRunIntroBtn, () => {
-      statusLine.classList.remove('bad');
-      statusLine.textContent = t.memRunningIntro;
-      void callAction({ type: 'runIntrospectionNow' }, [runMaintBtn, runIntroBtn]).then((ok) => {
-        if (ok && !signal.aborted) statusLine.textContent = t.memDoneIntro;
-      });
+      runMaintAction({ type: 'runIntrospectionNow' }, t.memRunningIntro, t.memDoneIntro);
     });
     const maintBar = ui.rowbar();
     maintBar.style.marginBottom = '0';
