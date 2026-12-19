@@ -215,7 +215,7 @@ export interface ProactiveEngineDeps {
   getSystemIdleMs?: () => number | null;
   /** Optional check returning true when the user is actively speaking into the mic (blocks even in game companion mode). */
   isVoiceActive?: () => boolean;
-  /** Optional check returning true when the user is currently typing or speaking into the mic (suppresses outreach in casual mode). */
+  /** Optional check returning true when the user is currently typing or speaking into the mic (used when scene-aware mode is off or game companion is disabled). */
   isUserBusy?: () => boolean;
   /** Optional external plugin FocusSignal bus (defaults to a fresh internal bus). */
   focusBus?: FocusSignalBus;

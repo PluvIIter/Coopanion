@@ -211,4 +211,20 @@ describe('first-run seed', () => {
     seed(home, 'zh');
     expect((read(cfg) as { companion: { privacyMode?: boolean } }).companion.privacyMode).toBe(true);
   });
+
+  it('migrates legacy equal quietStartHour/quietEndHour to quietHoursEnabled: false while leaving unequal hours unset', () => {
+    const homeEq = mkdtempSync(join(tmpdir(), 'cc-seed-'));
+    seed(homeEq, 'zh');
+    const cfgEq = join(homeEq, DEPLOYMENT, 'config.json');
+    writeFileSync(cfgEq, JSON.stringify({ companion: { quietStartHour: 5, quietEndHour: 5 }, worlds: {} }));
+    seed(homeEq, 'zh');
+    expect((read(cfgEq) as { companion: { quietHoursEnabled?: boolean } }).companion.quietHoursEnabled).toBe(false);
+
+    const homeNe = mkdtempSync(join(tmpdir(), 'cc-seed-'));
+    seed(homeNe, 'zh');
+    const cfgNe = join(homeNe, DEPLOYMENT, 'config.json');
+    writeFileSync(cfgNe, JSON.stringify({ companion: { quietStartHour: 23, quietEndHour: 8 }, worlds: {} }));
+    seed(homeNe, 'zh');
+    expect((read(cfgNe) as { companion: { quietHoursEnabled?: boolean } }).companion.quietHoursEnabled).toBeUndefined();
+  });
 });

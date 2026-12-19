@@ -238,28 +238,30 @@ const XHIGH = /(?:^|\/)gemini-(?:4-(?:hydrogen|neon|helium)|helium)/i;
  * - Other models (Gemini 1.x / 2.0, Gemma, experimental, unknown custom models): returns `undefined`.
  */
 export function thinkingConfig(spec: ModelSpec): Record<string, unknown> | undefined {
+  const raw = typeof spec.reasoningEffort === 'string' ? spec.reasoningEffort.trim() : '';
+  const lower = raw.toLowerCase();
+  const disabled = !spec.thinking || lower === 'none' || lower === 'off';
   if (GEMINI_25.test(spec.model)) {
     const offBudget = GEMINI_25_PRO.test(spec.model) ? 128 : 0;
-    const budget = !spec.thinking || spec.reasoningEffort === 'none' || spec.reasoningEffort === 'off'
+    const budget = disabled
       ? offBudget
-      : spec.reasoningEffort === 'max'
+      : lower === 'max'
         ? 24576
-        : spec.reasoningEffort === 'high'
+        : lower === 'high'
           ? 16384
-          : spec.reasoningEffort === 'medium'
+          : lower === 'medium'
             ? 8192
-            : spec.reasoningEffort === 'low'
+            : lower === 'low'
               ? 1024
               : -1;
-    return { includeThoughts: budget !== 0 && spec.thinking !== false && spec.reasoningEffort !== 'none' && spec.reasoningEffort !== 'off', thinkingBudget: budget };
+    return { includeThoughts: budget !== 0 && !disabled, thinkingBudget: budget };
   }
   if (!GEMINI_3_PLUS.test(spec.model)) return undefined;
   const floor = MINIMAL.test(spec.model) ? 'minimal' : 'low';
-  const raw = typeof spec.reasoningEffort === 'string' ? spec.reasoningEffort.trim() : '';
-  if (!spec.thinking || raw === 'none' || raw === 'off') {
+  if (disabled) {
     return { includeThoughts: false, thinkingLevel: floor };
   }
-  const level = raw === 'max'
+  const level = lower === 'max'
     ? (XHIGH.test(spec.model) ? 'xhigh' : 'high')
     : (raw || 'low');
   return { includeThoughts: true, thinkingLevel: level };

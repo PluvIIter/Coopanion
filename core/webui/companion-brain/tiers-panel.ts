@@ -1,5 +1,5 @@
 /**
- * `tiers` panel of `world:coopanion`: Auxiliary Models
+ * `tiers` panel of `world:aux-models`: Auxiliary Models
  * (Memory maintenance, Lightweight check, and optional Remote Embeddings).
  */
 import type {

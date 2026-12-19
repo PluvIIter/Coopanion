@@ -405,7 +405,7 @@ export function createDesktopSensors(): DesktopSensors {
 
   // 250 ms sliding activity slot timestamps (epoch ms, kept up to 120s / 480 slots)
   const activeSlots: number[] = [];
-  let lastSampledSlot = 0;
+  let lastSampledMs = 0;
   let samplerTimer: ReturnType<typeof setInterval> | null = null;
 
   const readKbMouseIdleMs = (api: Win32Api): number | null => {
@@ -423,9 +423,8 @@ export function createDesktopSensors(): DesktopSensors {
   };
 
   const recordActiveSlot = (nowMs: number) => {
-    const slot = Math.floor(nowMs / SAMPLE_INTERVAL_MS);
-    if (slot === lastSampledSlot) return;
-    lastSampledSlot = slot;
+    if (lastSampledMs > 0 && nowMs - lastSampledMs < 200) return;
+    lastSampledMs = nowMs;
     activeSlots.push(nowMs);
     const maxSlots = 120 * SLOTS_PER_SECOND;
     while (activeSlots.length > 0 && (nowMs - activeSlots[0]! > 120_000 || activeSlots.length > maxSlots)) {
@@ -460,7 +459,7 @@ export function createDesktopSensors(): DesktopSensors {
       }
     }
 
-    // 2. DirectInput / legacy winmm `joyGetPosEx` (connected slots at 1 Hz; disconnected slots backed off to 5s)
+    // 2. DirectInput / legacy winmm `joyGetPosEx` (connected slots at 4 Hz; disconnected slots backed off to 5s)
     if (api.joyGetPosEx) {
       // Center deadzone (±4096 around 32768) + centered quantization prevents ±1 LSB resting ADC noise from resetting AFK
       const quantAxis = (raw: number): number => (Math.abs(raw - 32768) < 4096 ? 16 : ((raw + 1024) >>> 11));

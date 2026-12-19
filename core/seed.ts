@@ -204,6 +204,16 @@ function migrateAtomicWorldsAndGuardrails(deploy: string, file: string): void {
     existingComp.quietEndHour = proFile.quietEndHour;
     compChanged = true;
   }
+  // Preserve legacy equal-hour quiet-hours-off state before Cortico deepMerge applies default `true`.
+  if (
+    typeof existingComp.quietHoursEnabled !== 'boolean'
+    && isValidHour(existingComp.quietStartHour)
+    && isValidHour(existingComp.quietEndHour)
+    && existingComp.quietStartHour === existingComp.quietEndHour
+  ) {
+    existingComp.quietHoursEnabled = false;
+    compChanged = true;
+  }
 
   if (compChanged) {
     config.companion = existingComp;

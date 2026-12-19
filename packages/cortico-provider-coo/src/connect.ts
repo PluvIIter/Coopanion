@@ -47,7 +47,7 @@ interface Detail { name: string; entry: Record<string, unknown>; revision: strin
 interface TestReply { ok?: boolean; elapsedMs?: number; error?: string; status?: number; hint?: string }
 
 export type ReasoningLevel = string;
-export const REASONING_PRESETS: readonly string[] = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+export const REASONING_PRESETS: readonly string[] = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
 export interface ConnectVendorOptions {
   /** Custom base URL (e.g. relay / OneAPI / NewAPI). Empty string resets to the vendor's official URL. */
@@ -272,7 +272,8 @@ export async function connectVendor(
         }
         if (opts?.reasoningEffort !== undefined) {
           const eff = opts.reasoningEffort.trim();
-          if (eff === 'off' || eff === 'none') {
+          const lower = eff.toLowerCase();
+          if (lower === 'off' || lower === 'none') {
             nextSpec.thinking = false;
             delete nextSpec.reasoningEffort;
           } else if (eff) {

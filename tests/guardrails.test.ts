@@ -75,10 +75,16 @@ describe('CompanionGuardrails', () => {
       quietEndHour: DEFAULT_QUIET_END_HOUR,
     });
 
-    // Backward-compatibility default: equal start/end implies disabled when quietHoursEnabled is omitted.
+    // Backward-compatibility default: equal start/end implies disabled when quietHoursEnabled is omitted or reset to undefined.
     const equalHours = new CompanionGuardrails({ quietStartHour: 5, quietEndHour: 5 });
     expect(equalHours.getSnapshot().quietHoursEnabled).toBe(false);
     expect(equalHours.isQuietHours(5)).toBe(false);
+    const equalRaw: Record<string, unknown> = { privacyMode: false, quietStartHour: 5, quietEndHour: 5 };
+    equalHours.attachConfig(equalRaw);
+    equalRaw.quietHoursEnabled = true;
+    expect(equalHours.getSnapshot().quietHoursEnabled).toBe(true);
+    equalRaw.quietHoursEnabled = undefined;
+    expect(equalHours.getSnapshot().quietHoursEnabled).toBe(false);
 
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();

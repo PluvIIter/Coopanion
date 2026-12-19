@@ -1,6 +1,6 @@
 /**
- * Layer-0 global companion guardrails (`companion.privacyMode`, `companion.quietStartHour`,
- * `companion.quietEndHour`) backed directly by Cortico's live `config.json` `companion` group.
+ * Layer-0 global companion guardrails (`companion.privacyMode`, `companion.quietHoursEnabled`,
+ * `companion.quietStartHour`, `companion.quietEndHour`) backed directly by Cortico's live `config.json` `companion` group.
  *
  * Every World (`environment`, `proactive`, future extensions) reads this single source of truth
  * via `CompanionGuardrailsReader` so disabling any individual extension never removes privacy
@@ -139,7 +139,7 @@ export class CompanionGuardrails implements CompanionGuardrailsReader {
           console.warn(`[guardrails] 忽略非布尔 quietHoursEnabled 值：${String(next)}`);
           return;
         }
-        this.quietHoursEnabled = typeof next === 'boolean' ? next : DEFAULT_QUIET_HOURS_ENABLED;
+        this.quietHoursEnabled = typeof next === 'boolean' ? next : this.quietStartHour !== this.quietEndHour;
         this.emitIfChanged(prev);
       },
     });

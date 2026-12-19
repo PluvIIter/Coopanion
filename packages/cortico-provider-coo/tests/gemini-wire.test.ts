@@ -370,4 +370,23 @@ describe('GeminiProvider', () => {
     expect(reasoning?.encrypted_content).toBeUndefined();
     expect(res.output.some((item) => item.type === 'function_call')).toBe(false);
   });
+
+  it('treats uppercase/padded OFF and NONE as thinking disabled across Gemini 2.5 and Gemini 3+/Helium', () => {
+    expect(thinkingConfig({ model: 'gemini-2.5-flash', thinking: true, reasoningEffort: ' OFF ' })).toEqual({
+      includeThoughts: false,
+      thinkingBudget: 0,
+    });
+    expect(thinkingConfig({ model: 'gemini-2.5-pro', thinking: true, reasoningEffort: 'NONE' })).toEqual({
+      includeThoughts: false,
+      thinkingBudget: 128,
+    });
+    expect(thinkingConfig({ model: 'gemini-4-helium', thinking: true, reasoningEffort: ' OFF ' })).toEqual({
+      includeThoughts: false,
+      thinkingLevel: 'minimal',
+    });
+    expect(thinkingConfig({ model: 'gemini-4-helium', thinking: true, reasoningEffort: 'MAX' })).toEqual({
+      includeThoughts: true,
+      thinkingLevel: 'xhigh',
+    });
+  });
 });

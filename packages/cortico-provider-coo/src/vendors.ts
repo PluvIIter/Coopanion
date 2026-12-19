@@ -445,7 +445,8 @@ export function vendorEntry(
   }
 
   const rawEffort = typeof overrides?.reasoningEffort === 'string' ? overrides.reasoningEffort.trim() : '';
-  const disableThinking = rawEffort === 'off' || rawEffort === 'none';
+  const lowerEffort = rawEffort.toLowerCase();
+  const disableThinking = lowerEffort === 'off' || lowerEffort === 'none';
   const thinking = !disableThinking;
   const reasoningEffort = disableThinking
     ? undefined

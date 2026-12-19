@@ -155,10 +155,10 @@ async function mount(ctx: PageContext): Promise<void> {
   });
   const reasoningList = ui.h('datalist');
   reasoningList.id = 'home-reasoning-presets';
-  reasoningList.replaceChildren(...['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((val) => Object.assign(ui.h('option'), { value: val })));
+  reasoningList.replaceChildren(...['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].map((val) => Object.assign(ui.h('option'), { value: val })));
   const reasoningSelect = ui.input({
     value: 'high',
-    placeholder: 'off / minimal / low / medium / high / xhigh',
+    placeholder: 'none / minimal / low / medium / high / xhigh / max',
     onInput: () => { reasoningDirty = true; },
   });
   reasoningSelect.autocomplete = 'off';

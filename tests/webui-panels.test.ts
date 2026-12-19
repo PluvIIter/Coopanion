@@ -1200,7 +1200,7 @@ describe('environment-client tabs, rules, and watches', () => {
       // Privacy mode disables testShotBtn
       const { root: privRoot } = mountPanel(environmentBundle.panels.environment, {
         language: 'zh',
-        invoke: async () => sampleEnvironmentStatus({ guardrails: { privacyMode: true, quietStartHour: 23, quietEndHour: 8 } }),
+        invoke: async () => sampleEnvironmentStatus({ guardrails: { privacyMode: true, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 } }),
       });
       const privShotBtn = [...privRoot.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.testShotBtn)!;
       await vi.advanceTimersByTimeAsync(0);
