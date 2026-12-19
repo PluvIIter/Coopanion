@@ -102,12 +102,31 @@ function createVisionCapture(opts = {}) {
       }
       const size = picked.thumbnail.getSize();
       const jpeg = picked.thumbnail.toJPEG(quality);
-      return {
+      const out = {
         ok: true,
         jpegBase64: jpeg.toString('base64'),
         width: size.width,
         height: size.height,
       };
+      if (reqOpts.includeLumaGrid) {
+        try {
+          const small = picked.thumbnail.resize({ width: 16, height: 9, quality: 'good' });
+          const bmp = small.toBitmap();
+          const pxCount = 16 * 9;
+          if (bmp && bmp.length >= pxCount * 4) {
+            const grid = Buffer.allocUnsafe(pxCount);
+            for (let i = 0; i < pxCount; i += 1) {
+              const off = i * 4;
+              const b = bmp[off];
+              const g = bmp[off + 1];
+              const r = bmp[off + 2];
+              grid[i] = Math.round(0.299 * r + 0.587 * g + 0.114 * b);
+            }
+            out.lumaGridBase64 = grid.toString('base64');
+          }
+        } catch { /* luma grid is best-effort */ }
+      }
+      return out;
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
