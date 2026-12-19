@@ -208,6 +208,7 @@ export class WinOsHelperClient {
 
       child.stdout.setEncoding('utf8');
       child.stdout.on('data', (chunk: string) => {
+        if (this.child !== child) return;
         this.stdoutBuf += chunk;
         let idx: number;
         while ((idx = this.stdoutBuf.indexOf('\n')) >= 0) {
@@ -514,16 +515,19 @@ export class ClipboardWatcher {
       }
       return null;
     }
-    if (!api) return this.seqDirty ? null : this.getLatest();
     if (opts.sensitiveForeground) {
-      // Advance lastSequence while sensitive so secrets copied there are never read after leaving the window.
+      // Advance lastSequence while sensitive (keeping seqDirty if api is unavailable or getSequence fails)
+      // so secrets copied there are never read after leaving the window.
       this.seqDirty = true;
-      try {
-        this.lastSequence = api.getSequence();
-        this.seqDirty = false;
-      } catch { /* keep seqDirty true */ }
-      return this.getLatest();
+      if (api) {
+        try {
+          this.lastSequence = api.getSequence();
+          this.seqDirty = false;
+        } catch { /* keep seqDirty true */ }
+      }
+      return this.seqDirty ? null : this.getLatest();
     }
+    if (!api) return this.seqDirty ? null : this.getLatest();
     try {
       const seq = api.getSequence();
       if (this.seqDirty) {

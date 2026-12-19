@@ -406,15 +406,18 @@ export class ScreenVisionWorld implements World {
     this.snapshotInFlight = true;
     const epochBefore = this.snapshotClearEpoch;
     try {
-      const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+      const { winInfo, visibleWindows } = await this.readCaptureWindows(this.isPrivacy());
       if (this.captureBlockedReason() || !this.a.vision.getConfig().snapshotArchiveEnabled) return false;
-      if (findSensitiveWindow(winInfo, this.readSensitivePatterns(), visibleWindows)) return false;
+      if (findSensitiveWindow(winInfo, this.readSensitivePatterns(), visibleWindows)) {
+        this.lastSnapshotAt = nowMs;
+        return false;
+      }
       const res = await this.a.vision.captureScreen(winInfo, this.isPrivacy(), visibleWindows, { allowWhenOnDemandOff: true });
       if (epochBefore !== this.snapshotClearEpoch || this.captureBlockedReason() || !res.ok || !res.bytes) {
         this.lastSnapshotAt = nowMs;
         return false;
       }
-      const after = await this.readCaptureWindows(false);
+      const after = await this.readCaptureWindows(this.isPrivacy());
       if (
         epochBefore !== this.snapshotClearEpoch
         || this.captureBlockedReason()
@@ -857,14 +860,14 @@ export class ScreenVisionWorld implements World {
         }
         if (method === 'testShot') {
           if (!this.running) return { ok: false, error: '屏幕视觉扩展已停用' };
-          const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+          const { winInfo, visibleWindows } = await this.readCaptureWindows(this.isPrivacy());
           const res = await this.a.vision.captureScreen(winInfo, this.isPrivacy(), visibleWindows, { allowWhenOnDemandOff: true });
           if (!res.ok) return { ok: false, error: res.error };
           return { ok: true, width: res.width, height: res.height, bytes: res.bytes?.length ?? 0 };
         }
         if (method === 'testClip') {
           if (!this.running) return { ok: false, error: '屏幕视觉扩展已停用' };
-          const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+          const { winInfo, visibleWindows } = await this.readCaptureWindows(this.isPrivacy());
           const clip = await this.a.vision.captureRecentReplay({
             windowInfo: winInfo,
             visibleWindows,

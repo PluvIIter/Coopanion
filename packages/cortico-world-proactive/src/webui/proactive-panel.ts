@@ -171,29 +171,47 @@ export const proactivePanel: WebUiPanel = {
     const countdownDetailNote = ui.h('p', 'home-note');
     countdownDetailNote.hidden = true;
 
-    const callSave = async (
-      patch: Partial<ProactiveConfig>,
+    let saveChain: Promise<void> = Promise.resolve();
+
+    const callSave = (
+      patchOrBuild: Partial<ProactiveConfig> | ((base: ProactiveConfig) => Partial<ProactiveConfig> | null),
       anchor: HTMLElement,
       lockEls: Array<{ disabled: boolean }> = [],
     ): Promise<boolean> => {
       inFlight += 1;
       const seq = ++opSeq;
-      try {
-        const next = await runLocked(ui, lockEls, () =>
-          ctx.invoke<ProactiveStatusView>('save', [patch]),
-        );
-        if (signal.aborted || seq !== opSeq) return false;
-        applyStatus(next, true);
-        return true;
-      } catch (err) {
-        if (!signal.aborted && seq === opSeq) {
-          problem(anchor, t.saveFailed(errText(err)));
-          if (lastStatus) applyStatus(lastStatus, true, false);
+      let ok = false;
+      const run = async () => {
+        try {
+          const base = lastStatus?.config ?? null;
+          const patch = typeof patchOrBuild === 'function'
+            ? (base ? patchOrBuild(base) : null)
+            : patchOrBuild;
+          if (!patch) return;
+          const next = await runLocked(ui, lockEls, () =>
+            ctx.invoke<ProactiveStatusView>('save', [patch]),
+          );
+          if (signal.aborted) return;
+          // Always advance lastStatus/lastRecipes from committed responses so rollback never reverts an earlier save.
+          lastStatus = next;
+          if (next.config.recipes) lastRecipes = next.config.recipes;
+          if (Array.isArray(next.availableBlocks)) lastBlocks = next.availableBlocks;
+          if (seq === opSeq) {
+            applyStatus(next, true);
+          }
+          ok = true;
+        } catch (err) {
+          if (!signal.aborted && seq === opSeq) {
+            problem(anchor, t.saveFailed(errText(err)));
+            if (lastStatus) applyStatus(lastStatus, true, false);
+          }
+        } finally {
+          inFlight = Math.max(0, inFlight - 1);
         }
-        return false;
-      } finally {
-        inFlight = Math.max(0, inFlight - 1);
-      }
+      };
+      const queued = saveChain.then(run, run);
+      saveChain = queued;
+      return queued.then(() => ok);
     };
 
     /* ---------- Core Toggles (one setting per native companion-row) ---------- */
@@ -556,11 +574,22 @@ export const proactivePanel: WebUiPanel = {
       value: 'off',
       options: ALLOWED_PROACTIVE_VIS.map((m) => ({ value: m, label: VISUAL_LABELS[m] })),
       onChange: (val) => {
-        if (!lastRecipes) return;
-        const cur = lastRecipes[selectedScenario];
-        const nextRecipe: TriggerRecipe = { ...cur, visualMode: val as VisualAttachMode };
-        lastRecipes = { ...lastRecipes, [selectedScenario]: nextRecipe };
-        void callSave({ recipes: lastRecipes }, recipeVisSel, [recipeVisSel]);
+        const scenario = selectedScenario;
+        const mode = val as VisualAttachMode;
+        void callSave((base) => {
+          const baseRecipes = base.recipes ?? lastRecipes;
+          if (!baseRecipes?.[scenario]) return null;
+          return {
+            recipes: {
+              ...baseRecipes,
+              [scenario]: { ...baseRecipes[scenario], visualMode: mode },
+            },
+          };
+        }, recipeVisSel, [recipeVisSel]).finally(() => {
+          if (!signal.aborted && hydrated) {
+            recipeVisSel.disabled = selectedScenario === 'visual_watch';
+          }
+        });
       },
     });
     const recipeBlocksBox = ui.h('div', 'companion-card-list');
@@ -585,14 +614,22 @@ export const proactivePanel: WebUiPanel = {
         const cb = ui.checkbox(blk.available ? blk.label : `${blk.label}（未启用）`, {
           checked,
           onChange: (on) => {
-            if (!lastRecipes) return;
-            const latestCur = lastRecipes[selectedScenario];
-            const set = new Set(latestCur.contextBlocks);
-            if (on) set.add(blk.id);
-            else set.delete(blk.id);
-            const nextRecipe: TriggerRecipe = { ...latestCur, contextBlocks: [...set] };
-            lastRecipes = { ...lastRecipes, [selectedScenario]: nextRecipe };
-            void callSave({ recipes: lastRecipes }, cb.el, [cb.input]);
+            const scenario = selectedScenario;
+            const blkId = blk.id;
+            void callSave((base) => {
+              const baseRecipes = base.recipes ?? lastRecipes;
+              const latestCur = baseRecipes?.[scenario];
+              if (!baseRecipes || !latestCur) return null;
+              const set = new Set(latestCur.contextBlocks);
+              if (on) set.add(blkId);
+              else set.delete(blkId);
+              return {
+                recipes: {
+                  ...baseRecipes,
+                  [scenario]: { ...latestCur, contextBlocks: [...set] },
+                },
+              };
+            }, cb.el, [cb.input]);
           },
         });
         recipeBlocksBox.append(cb.el);

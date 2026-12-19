@@ -292,22 +292,24 @@ export class ContextAttachWorld implements World {
         acceptsVideo,
         userText: userLines.join('\n'),
       });
-      if (!this.running || this.bus.guardrails?.isPrivacyMode()) return;
+      if (!this.running || !this.store.get().enabled || this.bus.guardrails?.isPrivacyMode()) return;
       if (collected.text) {
         injectInternal(collected.text, 'context_blocks');
       }
     }
 
     // 2. Execute visual attachment mode
-    if (recipe.visualMode === 'off' || !visual || !visual.isAnyVisualAvailable()) return;
+    const liveCfg = this.store.get();
+    const liveRecipe = triggerId === 'user_message' ? liveCfg.userMessage : liveCfg.petTouch;
+    if (!liveCfg.enabled || !liveRecipe.enabled || liveRecipe.visualMode === 'off' || !visual || !visual.isAnyVisualAvailable()) return;
     if (!acceptsImage && !acceptsVideo) return;
 
     let targetMode: 'screenshot' | 'recent_video' | null = null;
-    if (recipe.visualMode === 'screenshot') {
+    if (liveRecipe.visualMode === 'screenshot') {
       targetMode = 'screenshot';
-    } else if (recipe.visualMode === 'recent_video') {
+    } else if (liveRecipe.visualMode === 'recent_video') {
       targetMode = 'recent_video';
-    } else if (recipe.visualMode === 'decision_auto') {
+    } else if (liveRecipe.visualMode === 'decision_auto') {
       const client = this.bus.auxClient;
       if (!client?.hasSlot(CONTEXT_ATTACH_VISUAL_SLOT)) return;
       const canShot = visual.isScreenshotAvailable() && acceptsImage;
@@ -341,7 +343,9 @@ export class ContextAttachWorld implements World {
         },
         timeoutMs: 3_000,
       });
-      if (!this.running || this.bus.guardrails?.isPrivacyMode() || !this.store.get().enabled) return;
+      const postDecCfg = this.store.get();
+      const postDecRecipe = triggerId === 'user_message' ? postDecCfg.userMessage : postDecCfg.petTouch;
+      if (!this.running || this.bus.guardrails?.isPrivacyMode() || !postDecCfg.enabled || !postDecRecipe.enabled || postDecRecipe.visualMode !== 'decision_auto') return;
       const ans = decided?.answers.visual_need;
       if (ans?.type === 'choice' && ans.confidence >= 0.55) {
         if (ans.choice === 'recent_video') targetMode = 'recent_video';

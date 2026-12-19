@@ -399,6 +399,7 @@ export class OsSensorsWorld implements World {
   }
 
   async start(_host: WorldHost): Promise<void> {
+    if (this.running) return;
     this.running = true;
     this.helper.resetForStart();
     this.disposers = [
@@ -458,7 +459,9 @@ export class OsSensorsWorld implements World {
     this.syncHelperAndCaches();
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = setInterval(() => {
-      void this.pollOnce();
+      void this.pollOnce().catch((err) => {
+        console.warn('[os-sensors] poll failed:', err);
+      });
     }, 2_000);
     this.pollTimer.unref?.();
     this.bus.notifyServicesChanged();

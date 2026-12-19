@@ -294,7 +294,8 @@ export class DesktopContextWorld implements World {
     const wantShot = events.some((ev) => ev.type === DESKTOP_WATCH_EVENT_TYPE && ev.meta?.attachScreenshot === true);
     if (!wantShot || !cfg.watchAttachScreenshot || !this.bus.visualPulse?.isScreenshotAvailable()) return;
     const shot = await this.bus.visualPulse.captureScreenshot('[订阅触发画面] 事件触发时截取');
-    if (this.running && !this.isPrivacy() && shot && shot.blobs.length > 0) {
+    const freshCfg = this.a.engine.policy.getConfig();
+    if (this.running && freshCfg.enabled && freshCfg.watchAttachScreenshot && !this.isPrivacy() && shot && shot.blobs.length > 0) {
       injectInternal(shot.text, 'watch_visual', shot.blobs);
     }
   }

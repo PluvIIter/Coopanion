@@ -24,9 +24,25 @@ export const contextAttachPanel: WebUiPanel = {
 
     let latest: ContextAttachStatusView | null = null;
     let lastConfirmed: ContextAttachStatusView | null = null;
+    let hydrated = false;
     let syncSeq = 0;
     let saveInFlight = 0;
     let saveChain: Promise<void> = Promise.resolve();
+
+    const cloneStatus = (st: ContextAttachStatusView): ContextAttachStatusView => ({
+      ...st,
+      config: {
+        enabled: st.config.enabled,
+        userMessage: { ...st.config.userMessage, contextBlocks: [...st.config.userMessage.contextBlocks] },
+        petTouch: { ...st.config.petTouch, contextBlocks: [...st.config.petTouch.contextBlocks] },
+      },
+    });
+
+    const computeNeedsDecision = (cfg: ContextAttachConfig): boolean =>
+      cfg.enabled && (
+        (cfg.userMessage.enabled && cfg.userMessage.visualMode === 'decision_auto')
+        || (cfg.petTouch.enabled && cfg.petTouch.visualMode === 'decision_auto')
+      );
 
     const topSheet = ui.sheet({ title: t.title, desc: t.desc });
     const privacyNote = ui.h('p', 'home-note', t.privacyNote);
@@ -35,6 +51,7 @@ export const contextAttachPanel: WebUiPanel = {
     const enabledSw = ui.checkbox(t.enabledCheck, {
       onChange: (on) => void savePatch({ enabled: on }),
     });
+    enabledSw.input.disabled = true;
     const enabledRow = ui.h('div', 'field-row');
     enabledRow.append(ui.h('label', null, t.enabledLabel), enabledSw.el);
 
@@ -45,12 +62,20 @@ export const contextAttachPanel: WebUiPanel = {
         const profileId = val === '__none__' ? null : val;
         slotSel.disabled = true;
         void ctx.invoke<PluginModelSlotsView>('bindModelSlot', [{ slot: SLOT_ID, profileId }])
-          .then(() => { if (!signal.aborted) sync(); })
+          .then((nextSlots) => {
+            if (signal.aborted) return;
+            if (latest) latest = { ...latest, modelSlots: nextSlots };
+            if (lastConfirmed) lastConfirmed = { ...lastConfirmed, modelSlots: nextSlots };
+            msgLine.classList.remove('bad');
+            msgLine.textContent = '';
+            if (latest) renderSlots(nextSlots, computeNeedsDecision(latest.config));
+            sync();
+          })
           .catch((e) => {
             if (signal.aborted) return;
             msgLine.classList.add('bad');
             msgLine.textContent = e instanceof Error ? e.message : String(e);
-            if (latest) renderSlots(latest.modelSlots, true);
+            if (latest) renderSlots(latest.modelSlots, computeNeedsDecision(latest.config));
           })
           .finally(() => { if (!signal.aborted) slotSel.disabled = false; });
       },
@@ -69,10 +94,7 @@ export const contextAttachPanel: WebUiPanel = {
       const sheet = ui.sheet({ title });
       const sw = ui.checkbox(enLabel, {
         onChange: (on) => {
-          if (!latest) return;
-          const nextRecipe = { ...latest.config[key], enabled: on };
-          latest = { ...latest, config: { ...latest.config, [key]: nextRecipe } };
-          void savePatch({ [key]: nextRecipe });
+          void savePatch((base) => ({ [key]: { ...base[key], enabled: on } }));
         },
       });
       const blocksHost = ui.h('div');
@@ -86,10 +108,7 @@ export const contextAttachPanel: WebUiPanel = {
         value: 'off',
         options: MODES.map((m) => ({ value: m, label: t.modes[m as keyof typeof t.modes] })),
         onChange: (val) => {
-          if (!latest) return;
-          const nextRecipe = { ...latest.config[key], visualMode: val as VisualAttachMode };
-          latest = { ...latest, config: { ...latest.config, [key]: nextRecipe } };
-          void savePatch({ [key]: nextRecipe });
+          void savePatch((base) => ({ [key]: { ...base[key], visualMode: val as VisualAttachMode } }));
         },
       });
       const visRow = ui.h('div', 'field-row');
@@ -117,13 +136,14 @@ export const contextAttachPanel: WebUiPanel = {
           inp.type = 'checkbox';
           inp.checked = recipe.contextBlocks.includes(blk.id);
           inp.addEventListener('change', () => {
-            if (!latest) return;
-            const nextSet = new Set(latest.config[key].contextBlocks);
-            if (inp.checked) nextSet.add(blk.id);
-            else nextSet.delete(blk.id);
-            const nextRecipe = { ...latest.config[key], contextBlocks: [...nextSet] };
-            latest = { ...latest, config: { ...latest.config, [key]: nextRecipe } };
-            void savePatch({ [key]: nextRecipe });
+            const checked = inp.checked;
+            const blkId = blk.id;
+            void savePatch((base) => {
+              const nextSet = new Set(base[key].contextBlocks);
+              if (checked) nextSet.add(blkId);
+              else nextSet.delete(blkId);
+              return { [key]: { ...base[key], contextBlocks: [...nextSet] } };
+            });
           });
           const sp = doc.createElement('span');
           sp.textContent = blk.available ? blk.label : `${blk.label} (${language === 'zh' ? '未就绪' : 'off'})`;
@@ -158,55 +178,52 @@ export const contextAttachPanel: WebUiPanel = {
     };
 
     const apply = (st: ContextAttachStatusView) => {
-      latest = st;
-      lastConfirmed = {
-        ...st,
-        config: {
-          enabled: st.config.enabled,
-          userMessage: { ...st.config.userMessage, contextBlocks: [...st.config.userMessage.contextBlocks] },
-          petTouch: { ...st.config.petTouch, contextBlocks: [...st.config.petTouch.contextBlocks] },
-        },
-      };
+      latest = cloneStatus(st);
+      lastConfirmed = cloneStatus(st);
+      if (!hydrated) {
+        hydrated = true;
+        enabledSw.input.disabled = false;
+      }
       privacyNote.hidden = !st.privacyMode;
       enabledSw.setChecked(st.config.enabled);
       userCard.el.hidden = !st.config.enabled;
       touchCard.el.hidden = !st.config.enabled;
       userCard.render(st.config.userMessage, st.blocks);
       touchCard.render(st.config.petTouch, st.blocks);
-      const needsDecision = st.config.enabled && (
-        (st.config.userMessage.enabled && st.config.userMessage.visualMode === 'decision_auto')
-        || (st.config.petTouch.enabled && st.config.petTouch.visualMode === 'decision_auto')
-      );
-      renderSlots(st.modelSlots, needsDecision);
+      renderSlots(st.modelSlots, computeNeedsDecision(st.config));
     };
 
-    const savePatch = (patch: Partial<ContextAttachConfig>): Promise<void> => {
+    const savePatch = (
+      patchOrBuild: Partial<ContextAttachConfig> | ((base: ContextAttachConfig) => Partial<ContextAttachConfig>),
+    ): Promise<void> => {
       saveInFlight += 1;
       const mySeq = ++syncSeq;
       msgLine.classList.remove('bad');
       msgLine.textContent = t.saving;
       const run = async () => {
         try {
+          const base = lastConfirmed?.config ?? latest?.config;
+          const patch = typeof patchOrBuild === 'function'
+            ? (base ? patchOrBuild(base) : null)
+            : patchOrBuild;
+          if (!patch) {
+            if (!signal.aborted && mySeq === syncSeq) msgLine.textContent = '';
+            return;
+          }
           const next = await ctx.invoke<ContextAttachStatusView>('save', [patch]);
           if (signal.aborted) return;
           // Always advance lastConfirmed from committed server responses so rollback never reverts an earlier save.
-          lastConfirmed = {
-            ...next,
-            config: {
-              enabled: next.config.enabled,
-              userMessage: { ...next.config.userMessage, contextBlocks: [...next.config.userMessage.contextBlocks] },
-              petTouch: { ...next.config.petTouch, contextBlocks: [...next.config.petTouch.contextBlocks] },
-            },
-          };
+          lastConfirmed = cloneStatus(next);
           if (mySeq === syncSeq) {
+            msgLine.classList.remove('bad');
             msgLine.textContent = t.saved;
             apply(next);
           }
         } catch (e) {
-          if (!signal.aborted) {
+          if (!signal.aborted && mySeq === syncSeq) {
             msgLine.classList.add('bad');
             msgLine.textContent = e instanceof Error ? e.message : String(e);
-            if (mySeq === syncSeq && lastConfirmed) apply(lastConfirmed);
+            if (lastConfirmed) apply(lastConfirmed);
           }
         } finally {
           saveInFlight = Math.max(0, saveInFlight - 1);
