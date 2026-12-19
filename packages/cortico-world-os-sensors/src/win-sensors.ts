@@ -477,6 +477,7 @@ function loadNativeClipboardApi(): NativeClipboardApi | null {
 /** RAM-only clipboard watcher checking sequence numbers before opening the clipboard. */
 export class ClipboardWatcher {
   private lastSequence = -1;
+  private seqDirty = false;
   private latest: ClipboardSnapshot | null = null;
   private readonly api: () => NativeClipboardApi | null;
 
@@ -491,6 +492,7 @@ export class ClipboardWatcher {
   clear(): void {
     this.latest = null;
     this.lastSequence = -1;
+    this.seqDirty = false;
   }
 
   poll(opts: { enabled: boolean; privacyMode: boolean; sensitiveForeground: boolean; nowMs?: number }): ClipboardSnapshot | null {
@@ -500,23 +502,35 @@ export class ClipboardWatcher {
     }
     const api = this.api();
     if (opts.privacyMode) {
-      // Wipe cached snippet and advance lastSequence so text copied during privacy mode is never read on exit.
+      // Wipe cached snippet and advance lastSequence (keeping seqDirty if getSequence fails)
+      // so text copied during privacy mode is never read on exit.
       this.latest = null;
+      this.seqDirty = true;
       if (api) {
-        try { this.lastSequence = api.getSequence(); } catch { /* ignore */ }
+        try {
+          this.lastSequence = api.getSequence();
+          this.seqDirty = false;
+        } catch { /* keep seqDirty true */ }
       }
       return null;
     }
-    if (!api) return null;
+    if (!api) return this.seqDirty ? null : this.getLatest();
     if (opts.sensitiveForeground) {
       // Advance lastSequence while sensitive so secrets copied there are never read after leaving the window.
+      this.seqDirty = true;
       try {
         this.lastSequence = api.getSequence();
-      } catch { /* ignore */ }
+        this.seqDirty = false;
+      } catch { /* keep seqDirty true */ }
       return this.getLatest();
     }
     try {
       const seq = api.getSequence();
+      if (this.seqDirty) {
+        this.lastSequence = seq;
+        this.seqDirty = false;
+        return this.getLatest();
+      }
       if (seq === this.lastSequence) return this.getLatest();
       const raw = api.readText();
       // Transient OpenClipboard/GlobalLock failure: leave lastSequence and latest untouched so next poll retries.

@@ -26,6 +26,7 @@ export const contextAttachPanel: WebUiPanel = {
     let lastConfirmed: ContextAttachStatusView | null = null;
     let syncSeq = 0;
     let saveInFlight = 0;
+    let saveChain: Promise<void> = Promise.resolve();
 
     const topSheet = ui.sheet({ title: t.title, desc: t.desc });
     const privacyNote = ui.h('p', 'home-note', t.privacyNote);
@@ -179,25 +180,41 @@ export const contextAttachPanel: WebUiPanel = {
       renderSlots(st.modelSlots, needsDecision);
     };
 
-    const savePatch = async (patch: Partial<ContextAttachConfig>) => {
+    const savePatch = (patch: Partial<ContextAttachConfig>): Promise<void> => {
       saveInFlight += 1;
       const mySeq = ++syncSeq;
       msgLine.classList.remove('bad');
       msgLine.textContent = t.saving;
-      try {
-        const next = await ctx.invoke<ContextAttachStatusView>('save', [patch]);
-        if (signal.aborted || mySeq !== syncSeq) return;
-        msgLine.textContent = t.saved;
-        apply(next);
-      } catch (e) {
-        if (!signal.aborted && mySeq === syncSeq) {
-          msgLine.classList.add('bad');
-          msgLine.textContent = e instanceof Error ? e.message : String(e);
-          if (lastConfirmed) apply(lastConfirmed);
+      const run = async () => {
+        try {
+          const next = await ctx.invoke<ContextAttachStatusView>('save', [patch]);
+          if (signal.aborted) return;
+          // Always advance lastConfirmed from committed server responses so rollback never reverts an earlier save.
+          lastConfirmed = {
+            ...next,
+            config: {
+              enabled: next.config.enabled,
+              userMessage: { ...next.config.userMessage, contextBlocks: [...next.config.userMessage.contextBlocks] },
+              petTouch: { ...next.config.petTouch, contextBlocks: [...next.config.petTouch.contextBlocks] },
+            },
+          };
+          if (mySeq === syncSeq) {
+            msgLine.textContent = t.saved;
+            apply(next);
+          }
+        } catch (e) {
+          if (!signal.aborted) {
+            msgLine.classList.add('bad');
+            msgLine.textContent = e instanceof Error ? e.message : String(e);
+            if (mySeq === syncSeq && lastConfirmed) apply(lastConfirmed);
+          }
+        } finally {
+          saveInFlight = Math.max(0, saveInFlight - 1);
         }
-      } finally {
-        saveInFlight = Math.max(0, saveInFlight - 1);
-      }
+      };
+      const queued = saveChain.then(run, run);
+      saveChain = queued;
+      return queued;
     };
 
     const sync = () => {

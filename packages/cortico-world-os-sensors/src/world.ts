@@ -259,7 +259,7 @@ export class OsSensorsWorld implements World {
     if (!this.running) return;
     const cfg = this.store.get();
     const privacy = this.isPrivacy();
-    if (!cfg.enabled || privacy) {
+    if (!cfg.enabled || privacy || this.wasPrivacy) {
       this.syncHelperAndCaches();
       return;
     }
@@ -306,6 +306,10 @@ export class OsSensorsWorld implements World {
   private collectClipboard(): string | null {
     const cfg = this.store.get();
     if (!this.running || !cfg.enabled || !cfg.clipboardEnabled || this.isPrivacy()) return null;
+    if (this.wasPrivacy) {
+      this.syncHelperAndCaches();
+      return null;
+    }
     if (this.bus.desktopContext?.isSensitiveForeground?.()) {
       this.clipboard.poll({ enabled: true, privacyMode: false, sensitiveForeground: true });
       return null;
