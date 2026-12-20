@@ -16,10 +16,8 @@ export {
 } from './policy.ts';
 
 export {
-  aiSceneCacheKey,
   BROWSER_EXES,
   classifyScene,
-  classifyUnknownAppWithAi,
   FocusSignalBus,
   sanitizeSceneRules,
   type ClassifySceneParams,

@@ -1,19 +1,20 @@
 /**
- * Unified Decision Model Pool & Slot Binding store (`companion-tiers.json` v3).
+ * Unified Single Decision Model Pool store (`companion-tiers.json` v4).
  *
- * Manages Gemini Decisions API connection profiles (`capability: 'decision'`) and
- * explicit slot bindings (`MODEL_SLOTS`). Expression analysis always delegates to
- * Cortico's active primary model (controlled by `primaryThinking`).
+ * Manages named Gemini Decisions API connection profiles (`capability: 'decision'`) and a
+ * single global `activeDecisionProfileId` (zero multi-slot indirection). Expression analysis
+ * always delegates to Cortico's active primary model (controlled by `primaryThinking`).
  *
- * Legacy v1/v2 files migrate cleanly on load: existing `decision` profiles and
- * bindings (including `environment.visualAttach` -> `context-attach.visual`) are
- * preserved while retired `memory.*`, `chat`, and `embedding` entries are dropped.
- * API keys live solely in `.env.companion`.
+ * Backed by `SerializedJsonStore` for `loadBlocked` protection against corrupted files,
+ * serialized FIFO writes, atomic replacement with Windows lock retry, and targeted rollback.
+ *
+ * One-way disk migration from v1/v2/v3 -> v4 runs only at load time; API keys live solely
+ * in `.env.companion`.
  */
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { CompanionEnvStore } from './env-store.ts';
-import { FileWriteQueue, readFileSafe } from './fs-utils.ts';
+import { SerializedJsonStore } from './json-store.ts';
 
 export type ModelCapability = 'decision';
 export type DecisionImageResolution = 'low' | 'medium';
@@ -21,37 +22,6 @@ export type DecisionImageResolution = 'low' | 'medium';
 export const PRIMARY_CHAT_PROFILE_ID = 'primary';
 export const DEFAULT_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const DEFAULT_DECISION_MODEL = 'gemini-decision-2';
-
-export type DecisionSlotId =
-  | 'proactive.watch'
-  | 'proactive.scene'
-  | 'context-attach.visual';
-export type ModelSlotId = DecisionSlotId;
-
-export interface ModelSlotDecl {
-  id: ModelSlotId;
-  capability: ModelCapability;
-  owner: 'proactive' | 'context-attach';
-  defaultProfileId: null;
-}
-
-export const MODEL_SLOTS: readonly ModelSlotDecl[] = [
-  { id: 'proactive.watch', capability: 'decision', owner: 'proactive', defaultProfileId: null },
-  { id: 'proactive.scene', capability: 'decision', owner: 'proactive', defaultProfileId: null },
-  { id: 'context-attach.visual', capability: 'decision', owner: 'context-attach', defaultProfileId: null },
-];
-
-const SLOT_MAP = new Map<ModelSlotId, ModelSlotDecl>(MODEL_SLOTS.map((s) => [s.id, s]));
-
-export function getModelSlotDecl(slot: ModelSlotId): ModelSlotDecl {
-  const decl = SLOT_MAP.get(slot);
-  if (!decl) throw new Error(`未知的模型槽位: ${String(slot)}`);
-  return decl;
-}
-
-export function isModelSlotId(value: unknown): value is ModelSlotId {
-  return typeof value === 'string' && SLOT_MAP.has(value as ModelSlotId);
-}
 
 export interface ModelProfile {
   id: string;
@@ -75,13 +45,15 @@ export interface ModelProfileUpsertInput {
   reusePrimaryGeminiKey?: boolean;
   apiKey?: string;
   clearApiKey?: boolean;
+  /** When true, activates this profile as the single global decision model (requires `enabled: true`). */
+  activate?: boolean;
 }
 
 export interface ModelPoolSettings {
-  version: 3;
+  version: 4;
   primaryThinking: boolean;
+  activeDecisionProfileId: string | null;
   profiles: ModelProfile[];
-  bindings: Record<ModelSlotId, string | null>;
 }
 
 export interface PrimaryChatProviderSnapshot {
@@ -111,6 +83,7 @@ export interface ResolvedChatEndpoint {
 
 export interface ResolvedDecisionEndpoint {
   profileId: string;
+  name: string;
   baseUrl: string;
   model: string;
   apiKey: string;
@@ -119,7 +92,7 @@ export interface ResolvedDecisionEndpoint {
 
 export interface ModelProfilePublicView extends ModelProfile {
   hasApiKey: boolean;
-  usedBy: ModelSlotId[];
+  active: boolean;
 }
 
 export interface ModelPoolPublicView {
@@ -131,23 +104,10 @@ export interface ModelPoolPublicView {
     hasGeminiKey: boolean;
   };
   primaryThinking: boolean;
+  activeDecisionProfileId: string | null;
+  activeDecisionReady: boolean;
   profiles: ModelProfilePublicView[];
-  bindings: Record<ModelSlotId, string | null>;
-  slots: readonly ModelSlotDecl[];
-}
-
-export interface PluginModelSlotsView {
-  primary: ModelPoolPublicView['primary'];
-  primaryThinking: boolean;
-  bindings: Partial<Record<ModelSlotId, string | null>>;
-  profiles: Array<{
-    id: string;
-    name: string;
-    capability: ModelCapability;
-    model: string;
-    enabled: boolean;
-    hasApiKey: boolean;
-  }>;
+  loadBlocked: boolean;
 }
 
 export function profileSecretEnvKey(profileId: string): string {
@@ -156,20 +116,12 @@ export function profileSecretEnvKey(profileId: string): string {
   return `COMPANION_PROFILE_KEY_${token}`;
 }
 
-export function defaultBindings(): Record<ModelSlotId, string | null> {
-  return {
-    'proactive.watch': null,
-    'proactive.scene': null,
-    'context-attach.visual': null,
-  };
-}
-
 export function defaultModelPoolSettings(): ModelPoolSettings {
   return {
-    version: 3,
+    version: 4,
     primaryThinking: false,
+    activeDecisionProfileId: null,
     profiles: [],
-    bindings: defaultBindings(),
   };
 }
 
@@ -249,48 +201,104 @@ function sanitizeProfile(raw: unknown): ModelProfile | null {
   };
 }
 
-function lookupProfile(profileMap: Map<string, ModelProfile>, rawId: unknown): ModelProfile | undefined {
-  if (typeof rawId !== 'string' || !rawId.trim()) return undefined;
-  const direct = profileMap.get(rawId);
+function lookupEnabledProfile(profiles: readonly ModelProfile[], rawId: unknown): ModelProfile | null {
+  if (typeof rawId !== 'string' || !rawId.trim()) return null;
+  const direct = profiles.find((p) => p.id === rawId && p.enabled);
   if (direct) return direct;
   try {
-    return profileMap.get(sanitizeProfileId(rawId));
+    const clean = sanitizeProfileId(rawId);
+    return profiles.find((p) => p.id === clean && p.enabled) ?? null;
   } catch {
-    return undefined;
+    return null;
   }
 }
 
-function sanitizeBindings(
-  raw: unknown,
-  profiles: readonly ModelProfile[],
-): Record<ModelSlotId, string | null> {
-  const out = defaultBindings();
-  const rec = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
-  const profileMap = new Map(profiles.map((p) => [p.id, p]));
-  for (const decl of MODEL_SLOTS) {
-    let val = rec[decl.id];
-    // Preserve v2 `environment.visualAttach` binding seamlessly under `context-attach.visual`.
-    if (val === undefined && decl.id === 'context-attach.visual') {
-      val = rec['environment.visualAttach'];
-    }
-    if (val === undefined || val === null || val === '') continue;
-    const p = lookupProfile(profileMap, val);
-    if (p && p.enabled) {
-      out[decl.id] = p.id;
-    }
+function pickMigratedActiveId(rawBindings: unknown, profiles: readonly ModelProfile[]): string | null {
+  if (!rawBindings || typeof rawBindings !== 'object') return null;
+  const rec = rawBindings as Record<string, unknown>;
+  const priority = ['proactive.watch', 'context-attach.visual', 'environment.visualAttach', 'proactive.scene'];
+  for (const key of priority) {
+    const found = lookupEnabledProfile(profiles, rec[key]);
+    if (found) return found.id;
   }
-  return out;
+  return null;
+}
+
+function parseSettings(raw: unknown): { settings: ModelPoolSettings; migrated: boolean } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Top-level model pool config must be an object');
+  }
+  const parsed = raw as Record<string, unknown>;
+  if (parsed.version === 4) {
+    if (parsed.profiles !== undefined && !Array.isArray(parsed.profiles)) {
+      throw new Error('companion-tiers.json v4 profiles must be an array');
+    }
+    const seen = new Set<string>();
+    const profiles: ModelProfile[] = [];
+    if (Array.isArray(parsed.profiles)) {
+      for (const item of parsed.profiles) {
+        const p = sanitizeProfile(item);
+        if (!p || seen.has(p.id)) continue;
+        seen.add(p.id);
+        profiles.push(p);
+      }
+    }
+    const active = lookupEnabledProfile(profiles, parsed.activeDecisionProfileId)?.id ?? null;
+    return {
+      settings: {
+        version: 4,
+        primaryThinking: Boolean(parsed.primaryThinking),
+        activeDecisionProfileId: active,
+        profiles,
+      },
+      migrated: false,
+    };
+  }
+  if (parsed.version === 3 || parsed.version === 2) {
+    const seen = new Set<string>();
+    const profiles: ModelProfile[] = [];
+    if (Array.isArray(parsed.profiles)) {
+      for (const item of parsed.profiles) {
+        const p = sanitizeProfile(item);
+        if (!p || seen.has(p.id)) continue;
+        seen.add(p.id);
+        profiles.push(p);
+      }
+    }
+    return {
+      settings: {
+        version: 4,
+        primaryThinking: Boolean(parsed.primaryThinking),
+        activeDecisionProfileId: pickMigratedActiveId(parsed.bindings, profiles),
+        profiles,
+      },
+      migrated: true,
+    };
+  }
+  if (parsed.version === 1 || (parsed.version === undefined && 'memory' in parsed)) {
+    // v1 had no decision profiles; preserve primaryThinking if present.
+    const mem = parsed.memory && typeof parsed.memory === 'object' ? parsed.memory as Record<string, unknown> : {};
+    return {
+      settings: {
+        version: 4,
+        primaryThinking: Boolean(mem.thinking),
+        activeDecisionProfileId: null,
+        profiles: [],
+      },
+      migrated: true,
+    };
+  }
+  throw new Error(`Unsupported or corrupted companion-tiers.json shape (version=${String(parsed.version)})`);
 }
 
 /**
- * Manages Gemini Decisions API profiles and slot bindings inside `<deployDir>/companion-tiers.json`.
+ * Manages Gemini Decisions API profiles and the single global active decision model
+ * inside `<deployDir>/companion-tiers.json` (v4).
  */
 export class ModelPoolStore {
-  private readonly configFile: string;
+  private readonly store: SerializedJsonStore<ModelPoolSettings>;
   private readonly envStore: CompanionEnvStore;
-  private readonly writer = new FileWriteQueue();
   private readonly listeners = new Set<(next: ModelPoolSettings) => void>();
-  private settings: ModelPoolSettings;
   private readPrimary?: () => PrimaryChatProviderSnapshot | null;
   private readPrimaryGeminiCreds?: () => PrimaryGeminiCredsSnapshot | null;
 
@@ -300,58 +308,27 @@ export class ModelPoolStore {
     envStore?: CompanionEnvStore,
     readPrimaryGeminiCreds?: () => PrimaryGeminiCredsSnapshot | null,
   ) {
-    this.configFile = join(dir, 'companion-tiers.json');
     this.readPrimary = readPrimary;
     this.readPrimaryGeminiCreds = readPrimaryGeminiCreds;
     this.envStore = envStore ?? new CompanionEnvStore(dir);
-    this.settings = this.load();
-  }
-
-  private load(): ModelPoolSettings {
-    const def = defaultModelPoolSettings();
-    const res = readFileSafe(this.configFile);
-    if (!res.exists) return def;
-    if (res.readError || res.content === null) {
-      console.warn(`[companion-runtime] failed to read ${this.configFile}:`, res.readError);
-      return def;
-    }
-    try {
-      const parsed = JSON.parse(res.content) as Record<string, unknown>;
-      if (parsed.version === 3 || parsed.version === 2) {
-        const seen = new Set<string>();
-        const profiles: ModelProfile[] = [];
-        if (Array.isArray(parsed.profiles)) {
-          for (const raw of parsed.profiles) {
-            const p = sanitizeProfile(raw);
-            if (!p || seen.has(p.id)) continue;
-            seen.add(p.id);
-            profiles.push(p);
-          }
+    let migratedOnLoad = false;
+    this.store = new SerializedJsonStore<ModelPoolSettings>({
+      file: join(dir, 'companion-tiers.json'),
+      label: 'companion-models',
+      createDefault: () => defaultModelPoolSettings(),
+      parse: (raw) => {
+        try {
+          const parsed = parseSettings(raw);
+          migratedOnLoad = parsed.migrated;
+          return { ok: true, value: parsed.settings };
+        } catch (err) {
+          return { ok: false, error: err instanceof Error ? err.message : String(err) };
         }
-        const loaded: ModelPoolSettings = {
-          version: 3,
-          primaryThinking: Boolean(parsed.primaryThinking),
-          profiles,
-          bindings: sanitizeBindings(parsed.bindings, profiles),
-        };
-        if (parsed.version === 2) {
-          void this.writer.writeAtomic(this.configFile, `${JSON.stringify(loaded, null, 2)}\n`);
-        }
-        return loaded;
-      }
-      // v1 had no decision profiles; keep primaryThinking if set.
-      const mem = parsed.memory && typeof parsed.memory === 'object' ? parsed.memory as Record<string, unknown> : {};
-      const migrated: ModelPoolSettings = {
-        version: 3,
-        primaryThinking: Boolean(mem.thinking),
-        profiles: [],
-        bindings: defaultBindings(),
-      };
-      void this.writer.writeAtomic(this.configFile, `${JSON.stringify(migrated, null, 2)}\n`);
-      return migrated;
-    } catch (err) {
-      console.warn(`[companion-runtime] invalid JSON in ${this.configFile}, using defaults:`, err);
-      return def;
+      },
+      serialize: (s) => `${JSON.stringify(s, null, 2)}\n`,
+    });
+    if (migratedOnLoad && !this.store.isLoadBlocked()) {
+      void this.store.enqueueSave();
     }
   }
 
@@ -362,10 +339,24 @@ export class ModelPoolStore {
     }
   }
 
-  private persistSettings(next: ModelPoolSettings): void {
-    this.settings = next;
-    void this.writer.writeAtomic(this.configFile, `${JSON.stringify(next, null, 2)}\n`);
-    this.notifyListeners();
+  private cloneSettings(s: ModelPoolSettings): ModelPoolSettings {
+    return {
+      version: 4,
+      primaryThinking: s.primaryThinking,
+      activeDecisionProfileId: s.activeDecisionProfileId,
+      profiles: s.profiles.map((p) => ({ ...p })),
+    };
+  }
+
+  private assertWritable(): void {
+    if (!this.store.isLoadBlocked()) return;
+    const err = this.store.getLoadError();
+    const detail = err instanceof Error ? err.message : String(err ?? 'unknown error');
+    throw new Error(`[companion-models] 无法写入 ${this.store.file}：启动读取失败（${detail}），请先修复或移除损坏文件`);
+  }
+
+  isLoadBlocked(): boolean {
+    return this.store.isLoadBlocked();
   }
 
   getProfileSecret(profileId: string): string {
@@ -380,22 +371,11 @@ export class ModelPoolStore {
   }
 
   async flush(): Promise<void> {
-    await Promise.all([this.writer.flush(), this.envStore.flush()]);
-  }
-
-  markSeq(): { cfg: number; env: number } {
-    return { cfg: this.writer.markSeq(), env: this.envStore.markSeq() };
-  }
-
-  async flushStrictSince(marks: { cfg: number; env: number }): Promise<void> {
-    await Promise.all([
-      this.writer.flushStrictSince(marks.cfg),
-      this.envStore.flushStrictSince(marks.env),
-    ]);
+    await Promise.all([this.store.flush(), this.envStore.flush()]);
   }
 
   async flushStrict(): Promise<void> {
-    await Promise.all([this.writer.flushStrict(), this.envStore.flushStrict()]);
+    await Promise.all([this.store.flushStrict(), this.envStore.flushStrict()]);
   }
 
   setPrimaryReader(fn: () => PrimaryChatProviderSnapshot | null): void {
@@ -412,25 +392,20 @@ export class ModelPoolStore {
   }
 
   getSettings(): ModelPoolSettings {
-    return {
-      version: 3,
-      primaryThinking: this.settings.primaryThinking,
-      profiles: this.settings.profiles.map((p) => ({ ...p })),
-      bindings: { ...this.settings.bindings },
-    };
+    return this.cloneSettings(this.store.get());
   }
 
   getPrimaryThinking(): boolean {
-    return this.settings.primaryThinking;
+    return this.store.get().primaryThinking;
+  }
+
+  getActiveDecisionProfileId(): string | null {
+    return this.store.get().activeDecisionProfileId;
   }
 
   getProfile(id: string): ModelProfile | null {
-    const p = this.settings.profiles.find((item) => item.id === id);
+    const p = this.store.get().profiles.find((item) => item.id === id);
     return p ? { ...p } : null;
-  }
-
-  getBoundProfileId(slot: ModelSlotId): string | null {
-    return this.settings.bindings[slot] ?? null;
   }
 
   private buildPrimaryPublic(): ModelPoolPublicView['primary'] {
@@ -446,59 +421,43 @@ export class ModelPoolStore {
   }
 
   getPublicView(): ModelPoolPublicView {
-    const usedMap = new Map<string, ModelSlotId[]>();
-    for (const decl of MODEL_SLOTS) {
-      const pid = this.settings.bindings[decl.id];
-      if (!pid) continue;
-      const list = usedMap.get(pid) ?? [];
-      list.push(decl.id);
-      usedMap.set(pid, list);
-    }
+    const s = this.store.get();
+    const activeId = s.activeDecisionProfileId;
     return {
       primary: this.buildPrimaryPublic(),
-      primaryThinking: this.settings.primaryThinking,
-      profiles: this.settings.profiles.map((p) => ({
+      primaryThinking: s.primaryThinking,
+      activeDecisionProfileId: activeId,
+      activeDecisionReady: this.resolveActiveDecision() !== null,
+      profiles: s.profiles.map((p) => ({
         ...p,
         hasApiKey: this.hasProfileSecret(p),
-        usedBy: usedMap.get(p.id) ?? [],
+        active: activeId === p.id && p.enabled,
       })),
-      bindings: { ...this.settings.bindings },
-      slots: MODEL_SLOTS,
+      loadBlocked: this.store.isLoadBlocked(),
     };
   }
 
-  getSlotsView(slotIds: readonly ModelSlotId[]): PluginModelSlotsView {
-    const bindings: Partial<Record<ModelSlotId, string | null>> = {};
-    for (const id of slotIds) bindings[id] = this.settings.bindings[id] ?? null;
-    return {
-      primary: this.buildPrimaryPublic(),
-      primaryThinking: this.settings.primaryThinking,
-      bindings,
-      profiles: this.settings.profiles.map((p) => ({
-        id: p.id,
-        name: p.name,
-        capability: p.capability,
-        model: p.model,
-        enabled: p.enabled,
-        hasApiKey: this.hasProfileSecret(p),
-      })),
-    };
-  }
-
-  setPrimaryThinking(thinking: boolean): ModelPoolPublicView {
-    this.persistSettings({
-      ...this.settings,
-      primaryThinking: Boolean(thinking),
+  async setPrimaryThinking(thinking: boolean): Promise<ModelPoolPublicView> {
+    const nextThinking = Boolean(thinking);
+    await this.store.transact((cur) => {
+      const prev = cur.primaryThinking;
+      cur.primaryThinking = nextThinking;
+      return {
+        result: undefined,
+        rollback: (live) => { live.primaryThinking = prev; },
+      };
     });
+    this.notifyListeners();
     return this.getPublicView();
   }
 
-  upsertProfile(input: ModelProfileUpsertInput): { view: ModelPoolPublicView; profile: ModelProfilePublicView } {
+  async upsertProfile(input: ModelProfileUpsertInput): Promise<{ view: ModelPoolPublicView; profile: ModelProfilePublicView }> {
+    this.assertWritable();
     if (input.capability !== undefined && input.capability !== 'decision') {
       throw new Error('模型档案池仅支持 decision 能力类型');
     }
     const id = sanitizeProfileId(input.id);
-    const existing = this.settings.profiles.find((p) => p.id === id) ?? null;
+    const existing = this.store.get().profiles.find((p) => p.id === id) ?? null;
 
     const rawUrl = input.baseUrl !== undefined
       ? input.baseUrl
@@ -530,66 +489,135 @@ export class ModelPoolStore {
         : Boolean(existing?.reusePrimaryGeminiKey),
     };
 
+    const envKey = profileSecretEnvKey(id);
+    let prevSecret: string | null = null;
+    let touchedSecret = false;
     if (input.clearApiKey === true) {
-      this.envStore.set(profileSecretEnvKey(id), null);
+      prevSecret = this.envStore.getStored(envKey) || null;
+      touchedSecret = true;
     } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
-      this.envStore.set(profileSecretEnvKey(id), sanitizeSecret(input.apiKey));
+      sanitizeSecret(input.apiKey);
+      prevSecret = this.envStore.getStored(envKey) || null;
+      touchedSecret = true;
     }
 
-    const nextProfiles = existing
-      ? this.settings.profiles.map((p) => (p.id === id ? nextProfile : p))
-      : [...this.settings.profiles, nextProfile];
-    const nextBindings = { ...this.settings.bindings };
-    if (!enabled) {
-      for (const decl of MODEL_SLOTS) {
-        if (nextBindings[decl.id] === id) nextBindings[decl.id] = null;
+    const wantActivate = input.activate === true;
+    if (wantActivate && !enabled) {
+      throw new Error('停用的模型档案不能设为当前决策模型');
+    }
+
+    if (touchedSecret) {
+      const envMarks = this.envStore.markSeq();
+      if (input.clearApiKey === true) {
+        this.envStore.set(envKey, null);
+      } else if (typeof input.apiKey === 'string' && input.apiKey.trim()) {
+        this.envStore.set(envKey, sanitizeSecret(input.apiKey));
+      }
+      try {
+        await this.envStore.flushStrictSince(envMarks);
+      } catch (err) {
+        this.envStore.set(envKey, prevSecret);
+        throw err;
       }
     }
 
-    this.persistSettings({
-      ...this.settings,
-      profiles: nextProfiles,
-      bindings: nextBindings,
-    });
+    try {
+      await this.store.transact((cur) => {
+        const hadIdx = cur.profiles.findIndex((p) => p.id === id);
+        const prevProfile = hadIdx >= 0 ? { ...cur.profiles[hadIdx]! } : null;
+        const prevActive = cur.activeDecisionProfileId;
+        if (hadIdx >= 0) {
+          cur.profiles[hadIdx] = nextProfile;
+        } else {
+          cur.profiles.push(nextProfile);
+        }
+        if (!enabled && cur.activeDecisionProfileId === id) {
+          cur.activeDecisionProfileId = null;
+        } else if (wantActivate) {
+          cur.activeDecisionProfileId = id;
+        }
+        return {
+          result: undefined,
+          rollback: (live) => {
+            if (prevProfile) {
+              const idx = live.profiles.findIndex((p) => p.id === id);
+              if (idx >= 0) live.profiles[idx] = prevProfile;
+              else live.profiles.push(prevProfile);
+            } else {
+              live.profiles = live.profiles.filter((p) => p.id !== id);
+            }
+            live.activeDecisionProfileId = prevActive;
+          },
+        };
+      });
+    } catch (err) {
+      if (touchedSecret) {
+        this.envStore.set(envKey, prevSecret);
+        await this.envStore.flush();
+      }
+      throw err;
+    }
+
+    this.notifyListeners();
     const view = this.getPublicView();
     const pub = view.profiles.find((p) => p.id === id)!;
     return { view, profile: pub };
   }
 
-  deleteProfile(id: string): ModelPoolPublicView {
+  async deleteProfile(id: string): Promise<ModelPoolPublicView> {
+    this.assertWritable();
     const cleanId = id.trim();
-    const exists = this.settings.profiles.some((p) => p.id === cleanId);
+    const exists = this.store.get().profiles.some((p) => p.id === cleanId);
     if (!exists) return this.getPublicView();
-    this.envStore.set(profileSecretEnvKey(cleanId), null);
-    const nextProfiles = this.settings.profiles.filter((p) => p.id !== cleanId);
-    const nextBindings = { ...this.settings.bindings };
-    for (const decl of MODEL_SLOTS) {
-      if (nextBindings[decl.id] === cleanId) nextBindings[decl.id] = null;
-    }
-    this.persistSettings({
-      ...this.settings,
-      profiles: nextProfiles,
-      bindings: nextBindings,
+
+    const envKey = profileSecretEnvKey(cleanId);
+    const prevSecret = this.envStore.getStored(envKey) || null;
+    await this.store.transact((cur) => {
+      const prevIdx = cur.profiles.findIndex((p) => p.id === cleanId);
+      const prevProfile = prevIdx >= 0 ? { ...cur.profiles[prevIdx]! } : null;
+      const prevActive = cur.activeDecisionProfileId;
+      cur.profiles = cur.profiles.filter((p) => p.id !== cleanId);
+      if (cur.activeDecisionProfileId === cleanId) {
+        cur.activeDecisionProfileId = null;
+      }
+      return {
+        result: undefined,
+        rollback: (live) => {
+          if (prevProfile && !live.profiles.some((p) => p.id === cleanId)) {
+            live.profiles.splice(Math.min(prevIdx, live.profiles.length), 0, prevProfile);
+          }
+          live.activeDecisionProfileId = prevActive;
+        },
+      };
     });
+
+    if (prevSecret !== null) {
+      this.envStore.set(envKey, null);
+      await this.envStore.flush();
+    }
+    this.notifyListeners();
     return this.getPublicView();
   }
 
-  bindSlot(slot: ModelSlotId, profileId: string | null): ModelPoolPublicView {
-    getModelSlotDecl(slot);
-    let nextBound: string | null = null;
+  async setActiveDecisionProfile(profileId: string | null): Promise<ModelPoolPublicView> {
+    this.assertWritable();
+    let nextActive: string | null = null;
     if (profileId !== null && profileId !== '') {
-      const target = this.settings.profiles.find((p) => p.id === profileId);
-      if (!target) throw new Error(`模型档案不存在: ${profileId}`);
+      const clean = profileId.trim();
+      const target = this.store.get().profiles.find((p) => p.id === clean);
+      if (!target) throw new Error(`模型档案不存在: ${clean}`);
       if (!target.enabled) throw new Error(`模型档案已停用: ${target.name}`);
-      nextBound = target.id;
+      nextActive = target.id;
     }
-    this.persistSettings({
-      ...this.settings,
-      bindings: {
-        ...this.settings.bindings,
-        [slot]: nextBound,
-      },
+    await this.store.transact((cur) => {
+      const prev = cur.activeDecisionProfileId;
+      cur.activeDecisionProfileId = nextActive;
+      return {
+        result: undefined,
+        rollback: (live) => { live.activeDecisionProfileId = prev; },
+      };
     });
+    this.notifyListeners();
     return this.getPublicView();
   }
 
@@ -601,7 +629,7 @@ export class ModelPoolStore {
       if (draft.clearApiKey === true) return '';
       if (typeof draft.apiKey === 'string' && draft.apiKey.trim()) return sanitizeSecret(draft.apiKey);
     }
-    if (profile.id && this.settings.profiles.some((p) => p.id === profile.id)) {
+    if (profile.id && this.store.get().profiles.some((p) => p.id === profile.id)) {
       return this.getProfileSecret(profile.id);
     }
     return '';
@@ -616,7 +644,7 @@ export class ModelPoolStore {
       profileId: PRIMARY_CHAT_PROFILE_ID,
       source: 'inherit',
       model: primary.model.trim(),
-      thinking: this.settings.primaryThinking,
+      thinking: this.store.get().primaryThinking,
       ...(cleanUrl ? { baseUrl: cleanUrl } : {}),
       ...(primary.apiKey !== undefined ? { apiKey: primary.apiKey } : {}),
       ...(primary.kind ? { providerKind: primary.kind } : {}),
@@ -624,15 +652,18 @@ export class ModelPoolStore {
     };
   }
 
-  resolveDecision(slot: DecisionSlotId): ResolvedDecisionEndpoint | null {
-    const bound = this.getBoundProfileId(slot);
-    if (!bound) return null;
-    const p = this.settings.profiles.find((item) => item.id === bound);
+  /** Resolves the single active global decision model endpoint, or `null` if unset/disabled/missing reused key. */
+  resolveActiveDecision(): ResolvedDecisionEndpoint | null {
+    const s = this.store.get();
+    const activeId = s.activeDecisionProfileId;
+    if (!activeId) return null;
+    const p = s.profiles.find((item) => item.id === activeId);
     if (!p || !p.enabled || !p.baseUrl || !p.model) return null;
     const apiKey = this.resolveSecretForProfile(p);
     if (!apiKey && p.reusePrimaryGeminiKey) return null;
     return {
       profileId: p.id,
+      name: p.name,
       baseUrl: p.baseUrl,
       model: p.model,
       apiKey,
@@ -714,6 +745,7 @@ export class ModelPoolStore {
       capability: 'decision',
       endpoint: {
         profileId: profile.id,
+        name: profile.name,
         baseUrl: profile.baseUrl,
         model: profile.model,
         apiKey,

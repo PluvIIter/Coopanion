@@ -1,21 +1,22 @@
 /**
- * Resilient Decisions & Primary-Delegated Chat client backed by `ModelPoolStore`.
+ * Resilient single-model Decisions & Primary-Delegated Chat client backed by `ModelPoolStore`
+ * and white-box `DecisionLogStore`.
  *
  * - `chat()` / `chatJson()` delegate directly to Cortico's active primary provider
  *   (`primaryInvoker`), honoring `primaryThinking`.
- * - `decide()` calls Gemini Decisions API (`POST <baseUrl>/decisions`) with zero output tokens.
+ * - `decide()` calls Gemini Decisions API (`POST <baseUrl>/decisions`) with zero output tokens,
+ *   using the single active global decision model, full-stream timeout/cancellation, and
+ *   unconditional white-box logging (never silently swallowing failures).
  * - Circuit breakers are keyed per `profileId` (and per `primary` for primary chat calls).
- * - High-level calls degrade gracefully to `null` when unbound, disabled, failing, or open.
  */
 import { createHash } from 'node:crypto';
 import { extractJson, stripThinkingBlocks, truncateToTokens } from './budget.ts';
+import { DecisionLogStore, type DecisionCallSource } from './decision-log.ts';
 import {
   PRIMARY_CHAT_PROFILE_ID,
   type DecisionImageResolution,
-  type DecisionSlotId,
   type ModelPoolStore,
   type ModelProfileUpsertInput,
-  type ModelSlotId,
   type ResolvedChatEndpoint,
   type ResolvedDecisionEndpoint,
 } from './model-pool.ts';
@@ -78,7 +79,11 @@ export type DecisionAnswer =
   | { type: 'score'; score: number; probabilities: Record<string, number>; confidence: number };
 
 export interface DecisionOptions {
-  slot: DecisionSlotId;
+  source: DecisionCallSource;
+  triggerReason: string;
+  inputSummary?: string;
+  longFrameCount?: number;
+  shortFrameCount?: number;
   input: readonly DecisionInputBlock[];
   questions: Record<string, DecisionQuestionSpec>;
   timeoutMs: number;
@@ -86,10 +91,12 @@ export interface DecisionOptions {
 }
 
 export interface DecisionResult {
+  logId: string;
   model: string;
   profileId: string;
   answers: Record<string, DecisionAnswer>;
   inputTokens: number;
+  latencyMs: number;
 }
 
 export interface ConnectivityResult {
@@ -110,7 +117,7 @@ const DEFAULT_COOLDOWN_MS = 60_000;
 const MAX_COOLDOWN_MS = 10 * 60_000;
 
 export interface AuxiliaryUsageEntry {
-  slot: ModelSlotId | 'probe' | string;
+  source: DecisionCallSource | string;
   profileId: string;
   capability: 'primary' | 'decision';
   model: string;
@@ -121,6 +128,7 @@ export interface AuxiliaryUsageEntry {
 
 export interface AuxiliaryClientDeps {
   store: ModelPoolStore;
+  decisionLog?: DecisionLogStore;
   primaryInvoker?: PrimaryLlmInvoker;
   fetchImpl?: typeof fetch;
   now?: () => number;
@@ -207,13 +215,24 @@ function parseDecisionAnswers(
         confidence,
       };
     } else {
-      const score = finiteNumber(ans.score) ?? finiteNumber(ans.value);
-      if (score === null) continue;
+      const rawScore = finiteNumber(ans.score) ?? finiteNumber(ans.value);
+      if (rawScore === null) continue;
       const maxScore = Math.max(1, spec.criteria.length);
+      const probabilities = parseProbMap(ans.probabilities);
+      const isZeroIndexed = '0' in probabilities && !(String(maxScore) in probabilities);
+      const normalized = isZeroIndexed ? rawScore + 1 : rawScore;
+      const normalizedProbs = isZeroIndexed
+        ? Object.fromEntries(
+          Object.entries(probabilities).map(([k, v]) => {
+            const idx = Number(k);
+            return Number.isInteger(idx) && idx >= 0 ? [String(idx + 1), v] : [k, v];
+          }),
+        )
+        : probabilities;
       out[key] = {
         type: 'score',
-        score: Math.max(1, Math.min(maxScore, score)),
-        probabilities: parseProbMap(ans.probabilities),
+        score: Math.max(1, Math.min(maxScore, normalized)),
+        probabilities: normalizedProbs,
         confidence,
       };
     }
@@ -221,7 +240,32 @@ function parseDecisionAnswers(
   return out;
 }
 
+async function readTextWithAbort(res: Response, signal: AbortSignal): Promise<string> {
+  if (signal.aborted) {
+    void res.body?.cancel?.().catch(() => {});
+    throw signal.reason instanceof Error ? signal.reason : new Error('Request aborted while reading response');
+  }
+  return new Promise<string>((resolve, reject) => {
+    const onAbort = () => {
+      void res.body?.cancel?.().catch(() => {});
+      reject(signal.reason instanceof Error ? signal.reason : new Error('Response body read timed out'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+    res.text().then(
+      (txt) => {
+        signal.removeEventListener('abort', onAbort);
+        resolve(txt);
+      },
+      (err) => {
+        signal.removeEventListener('abort', onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 export class AuxiliaryModelClient {
+  readonly decisionLog: DecisionLogStore;
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
   private readonly failureThreshold: number;
@@ -236,6 +280,7 @@ export class AuxiliaryModelClient {
     this.now = deps.now ?? Date.now;
     this.failureThreshold = deps.failureThreshold ?? DEFAULT_FAILURE_THRESHOLD;
     this.cooldownMs = deps.cooldownMs ?? DEFAULT_COOLDOWN_MS;
+    this.decisionLog = deps.decisionLog ?? new DecisionLogStore({ now: this.now });
     deps.store.onChange((next) => {
       const byId = new Map(next.profiles.map((p) => [p.id, p]));
       const tracked = new Set([...this.breakers.keys(), ...this.lastEndpointKey.keys()]);
@@ -337,9 +382,9 @@ export class AuxiliaryModelClient {
     return external ? AbortSignal.any([timeout, external]) : timeout;
   }
 
-  /** Returns true when a Decision slot resolves to an enabled, configured, non-circuit-broken profile. */
-  hasSlot(slot: DecisionSlotId): boolean {
-    const ep = this.deps.store.resolveDecision(slot);
+  /** Returns true when the single global Decision Model is configured, enabled, and not circuit-broken. */
+  hasDecisionModel(): boolean {
+    const ep = this.deps.store.resolveActiveDecision();
     if (!ep) return false;
     this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
     return !this.isCircuitOpen(ep.profileId);
@@ -363,7 +408,8 @@ export class AuxiliaryModelClient {
       const res = await this.chat({ ...opts, jsonMode: opts.jsonMode ?? true });
       if (!res) return null;
       return extractJson<T>(res.text);
-    } catch {
+    } catch (err) {
+      console.warn('[companion-runtime] chatJson failed:', err instanceof Error ? err.message : String(err));
       return null;
     }
   }
@@ -412,14 +458,48 @@ export class AuxiliaryModelClient {
 
   /** Evaluates closed-set multimodal questions via Gemini Decisions API (zero output tokens). */
   async decide(opts: DecisionOptions): Promise<DecisionResult | null> {
-    if (opts.input.length === 0 || Object.keys(opts.questions).length === 0) return null;
-    const ep = this.deps.store.resolveDecision(opts.slot);
-    if (!ep) return null;
+    if (opts.input.length === 0 || Object.keys(opts.questions).length === 0) {
+      this.decisionLog.record({
+        source: opts.source,
+        triggerReason: opts.triggerReason,
+        stage: 'local_gate',
+        outcome: 'blocked',
+        reason: 'empty_input_or_questions',
+      });
+      return null;
+    }
+    const ep = this.deps.store.resolveActiveDecision();
+    if (!ep) {
+      this.decisionLog.record({
+        source: opts.source,
+        triggerReason: opts.triggerReason,
+        stage: 'local_gate',
+        outcome: 'blocked',
+        reason: 'no_decision_model',
+        inputSummary: opts.inputSummary,
+      });
+      return null;
+    }
     this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
-    if (!this.tryAcquire(ep.profileId)) return null;
+    if (!this.tryAcquire(ep.profileId)) {
+      this.decisionLog.record({
+        source: opts.source,
+        triggerReason: opts.triggerReason,
+        stage: 'local_gate',
+        outcome: 'blocked',
+        reason: 'circuit_open',
+        model: ep.model,
+        profileId: ep.profileId,
+        inputSummary: opts.inputSummary,
+      });
+      return null;
+    }
     try {
-      return await this.decideWithEndpoint(ep, opts, { slotLabel: opts.slot });
+      return await this.decideWithEndpoint(ep, opts, {
+        diagnostic: opts.source === 'diagnostic',
+      });
     } catch {
+      // Failure is already recorded verbatim inside `decideWithEndpoint` (never silently dropped).
       return null;
     }
   }
@@ -427,11 +507,14 @@ export class AuxiliaryModelClient {
   private async decideWithEndpoint(
     ep: ResolvedDecisionEndpoint,
     opts: DecisionOptions,
-    controls: { updateBreaker?: boolean; diagnostic?: boolean; slotLabel?: ModelSlotId | 'probe' } = {},
+    controls: { updateBreaker?: boolean; diagnostic?: boolean } = {},
   ): Promise<DecisionResult> {
     const updateBreaker = controls.updateBreaker !== false;
     const epoch = this.currentEpoch(ep.profileId);
     const safeTimeoutMs = sanitizeTimeoutMs(opts.timeoutMs, 8_000);
+    const imageCount = opts.input.reduce((acc, blk) => acc + (blk.type === 'image' ? 1 : 0), 0);
+    const textPreview = opts.inputSummary
+      ?? opts.input.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map((b) => b.text).join('\n');
     const input = opts.input.map((blk) => (
       blk.type === 'text'
         ? { type: 'text', text: blk.text }
@@ -443,6 +526,8 @@ export class AuxiliaryModelClient {
         }
     ));
     const url = resolveDecisionsUrl(ep.baseUrl);
+    const signal = this.combineSignals(safeTimeoutMs, opts.signal);
+    const t0 = this.now();
     try {
       const res = await this.fetchImpl(url, {
         method: 'POST',
@@ -452,18 +537,23 @@ export class AuxiliaryModelClient {
           input,
           questions: opts.questions,
         }),
-        signal: this.combineSignals(safeTimeoutMs, opts.signal),
+        signal,
       });
+      const rawText = await readTextWithAbort(res, signal);
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        throw new Error(`Decisions HTTP ${res.status}: ${errBody.slice(0, 200)}`);
+        throw new Error(`Decisions HTTP ${res.status}: ${rawText.slice(0, 200)}`);
       }
-      const data = await res.json() as {
+      let data: {
         model?: string;
         answers?: unknown;
         usage?: { input_tokens?: number; inputTokens?: number; prompt_tokens?: number };
         error?: { message?: string } | string;
       };
+      try {
+        data = JSON.parse(rawText) as typeof data;
+      } catch {
+        throw new Error(`Decisions API returned invalid JSON: ${rawText.slice(0, 120)}`);
+      }
       if (data.error && !data.answers) {
         const msg = typeof data.error === 'string' ? data.error : data.error.message ?? JSON.stringify(data.error);
         throw new Error(`Decisions error: ${msg.slice(0, 200)}`);
@@ -473,13 +563,14 @@ export class AuxiliaryModelClient {
         throw new Error('Decisions API returned empty answers');
       }
       if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordSuccess(ep.profileId);
+      const latencyMs = Math.max(0, this.now() - t0);
       const inputTokens = finiteNumber(data.usage?.input_tokens)
         ?? finiteNumber(data.usage?.inputTokens)
         ?? finiteNumber(data.usage?.prompt_tokens)
         ?? 0;
       const model = data.model ?? ep.model;
       this.emitUsage({
-        slot: controls.slotLabel ?? opts.slot,
+        source: opts.source,
         profileId: ep.profileId,
         capability: 'decision',
         model,
@@ -487,17 +578,67 @@ export class AuxiliaryModelClient {
         completionTokens: 0,
         ...(controls.diagnostic ? { diagnostic: true } : {}),
       });
+      const logged = this.decisionLog.record({
+        source: opts.source,
+        triggerReason: opts.triggerReason,
+        stage: 'decision_api',
+        outcome: 'routed',
+        reason: 'ok',
+        model,
+        profileId: ep.profileId,
+        latencyMs,
+        inputTokens,
+        imageCount,
+        ...(opts.longFrameCount !== undefined ? { longFrameCount: opts.longFrameCount } : {}),
+        ...(opts.shortFrameCount !== undefined ? { shortFrameCount: opts.shortFrameCount } : {}),
+        inputSummary: textPreview,
+        answers,
+      });
       return {
+        logId: logged.id,
         model,
         profileId: ep.profileId,
         answers,
         inputTokens,
+        latencyMs,
       };
     } catch (err) {
+      const latencyMs = Math.max(0, this.now() - t0);
+      const errMsg = err instanceof Error ? err.message : String(err);
       if (opts.signal?.aborted) {
         if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.releaseProbeOnAbort(ep.profileId);
-      } else if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) {
-        this.recordFailure(ep.profileId);
+        this.decisionLog.record({
+          source: opts.source,
+          triggerReason: opts.triggerReason,
+          stage: 'decision_api',
+          outcome: 'blocked',
+          reason: 'aborted',
+          model: ep.model,
+          profileId: ep.profileId,
+          latencyMs,
+          imageCount,
+          ...(opts.longFrameCount !== undefined ? { longFrameCount: opts.longFrameCount } : {}),
+          ...(opts.shortFrameCount !== undefined ? { shortFrameCount: opts.shortFrameCount } : {}),
+          inputSummary: textPreview,
+          error: errMsg,
+        });
+      } else {
+        if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordFailure(ep.profileId);
+        this.decisionLog.record({
+          source: opts.source,
+          triggerReason: opts.triggerReason,
+          stage: 'decision_api',
+          outcome: 'error',
+          reason: errMsg.slice(0, 120),
+          model: ep.model,
+          profileId: ep.profileId,
+          latencyMs,
+          imageCount,
+          ...(opts.longFrameCount !== undefined ? { longFrameCount: opts.longFrameCount } : {}),
+          ...(opts.shortFrameCount !== undefined ? { shortFrameCount: opts.shortFrameCount } : {}),
+          inputSummary: textPreview,
+          error: errMsg,
+        });
       }
       throw err;
     }
@@ -531,7 +672,9 @@ export class AuxiliaryModelClient {
       const res = await this.decideWithEndpoint(
         resolved.endpoint,
         {
-          slot: 'proactive.watch',
+          source: 'probe',
+          triggerReason: 'connectivity_test',
+          inputSummary: 'Connectivity ping test',
           input: [{ type: 'text', text: 'Ping test. The user is sitting calmly at an empty desktop.' }],
           questions: {
             ping: {
@@ -541,7 +684,7 @@ export class AuxiliaryModelClient {
           },
           timeoutMs: 12_000,
         },
-        { updateBreaker: false, diagnostic: true, slotLabel: 'probe' },
+        { updateBreaker: false, diagnostic: true },
       );
       return {
         ok: true,

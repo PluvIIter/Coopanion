@@ -1,987 +1,341 @@
 // @vitest-environment jsdom
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { Language } from 'cortico/core/language.ts';
-import type { WebUiPanelContext, WebUiStreamHandle } from 'cortico/web/shared/client-panel.ts';
-import type { ExpressionSnapshot } from 'companion-expression';
-import { defaultBindings, MODEL_SLOTS, type ModelPoolPublicView } from 'companion-runtime';
-import { Lifecycle } from '../console/base/lifecycle.ts';
-import { unknownTemplateVars } from '../console/advanced/features/prompts/variables.ts';
-import { createConsoleUi } from '../console/base/ui/index.ts';
-import expressionBundle from '../packages/cortico-world-expression/src/webui/client.ts';
-import proactiveBundle from '../packages/cortico-world-companion/src/webui/proactive/client.ts';
-import coopanionBundle from '../core/webui/client.ts';
-import auxModelsBundle from '../packages/cortico-world-companion/src/webui/models/client.ts';
-import type { ProactiveStatusView } from '../packages/cortico-world-companion/src/webui/proactive/proactive-panel.ts';
-import { COMPANION_STRINGS, companionText } from '../packages/cortico-world-expression/src/webui/strings.ts';
-import { TIERS_STRINGS, tiersText } from '../packages/cortico-world-companion/src/webui/models/tiers-strings.ts';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { LANGUAGES, type Language } from 'cortico/core/language.ts';
+import type { DecisionLogEntry, ModelPoolPublicView } from 'companion-runtime';
+import { defaultProactiveConfig } from 'companion-proactive';
+import { panelText } from '../core/webui/strings.ts';
+import { companionText } from '../packages/cortico-world-companion/src/webui/companion/strings.ts';
+import { perceptionText } from '../packages/cortico-world-companion/src/webui/perception/strings.ts';
+import { brainText } from '../packages/cortico-world-companion/src/webui/brain/strings.ts';
+import { COMPANION_STRINGS } from '../packages/cortico-world-expression/src/webui/strings.ts';
 
-const ALL_LANGUAGES: readonly Language[] = [
-  'zh', 'en', 'zh-Hant', 'ja', 'ko', 'fr', 'de', 'es-419', 'pt-BR', 'it', 'ru',
-];
-
-function makeProactiveStatus(overrides: Partial<ProactiveStatusView> = {}): ProactiveStatusView {
-  return {
-    config: {
-      enabled: true,
-      intervalMinutes: 30,
-      naturalRhythm: true,
-      naturalRhythmMinMultiplier: 0.75,
-      naturalRhythmMaxMultiplier: 1.3,
-      recoveryBufferEnabled: true,
-      recoveryBufferMinSeconds: 30,
-      recoveryBufferMaxSeconds: 150,
-      startupGreeting: true,
-      breakReminder: true,
-      breakMinutes: 90,
-      breakResetAwayMinutes: 15,
-      sceneAwareEnabled: true,
-      gameCompanionEnabled: true,
-      attachVisual: true,
-      workQuietEnabled: true,
-      aiSceneClassifierEnabled: false,
-      transitionTriggersEnabled: true,
-      intensityWindowSeconds: 30,
-      intenseThresholdPct: 75,
-      gameCooldownMultiplier: 0.5,
-      gameMinIntervalMinutes: 8,
-      decisionWatchEnabled: false,
-      decisionMinSilenceSeconds: 30,
-      decisionPollSeconds: 10,
-      decisionHourlyBudget: 240,
-      decisionSensitivity: 'balanced',
-      decisionVisualDeltaThreshold: 0.06,
-      decisionConfirmDelaySeconds: 2.5,
-      recipes: {
-        startup_greeting: { enabled: true, contextBlocks: ['os.hardware'], visualMode: 'off' },
-        break_reminder: { enabled: true, contextBlocks: ['desktop.foreground', 'desktop.timeline'], visualMode: 'off' },
-        game_companion: { enabled: true, contextBlocks: ['desktop.foreground'], visualMode: 'recent_video' },
-        desktop_transition: { enabled: true, contextBlocks: ['desktop.foreground', 'desktop.timeline'], visualMode: 'off' },
-        visual_watch: { enabled: true, contextBlocks: ['desktop.foreground', 'os.media'], visualMode: 'pulse_frames' },
-        gentle_checkin: { enabled: true, contextBlocks: ['desktop.foreground', 'os.media'], visualMode: 'off' },
-      },
-    },
-    unansweredStreak: 0,
-    effectiveCooldownMinutes: 30,
-    recentOutreach: [],
-    worldRunning: true,
-    guardrails: { privacyMode: false, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 },
-    environmentAvailable: true,
-    visionAvailable: true,
-    effectiveAfk: { afkDeferEnabled: true, afkMinutes: 10 },
-    effectiveSceneRuleCount: 1,
-    ...overrides,
-  };
+interface PanelLike {
+  mount(ctx: Record<string, unknown>): void | Promise<void>;
 }
 
-function makeExpressionSnapshot(worldRunning = true): ExpressionSnapshot & { worldRunning: boolean } {
-  return {
-    config: {
-      slopFilterEnabled: true,
-      habitualRadarEnabled: true,
-      behaviorNotesEnabled: true,
-      directivesEnabled: true,
-      disabledSlopRuleIds: [],
-      customSlopRules: [],
-    },
-    directives: [],
-    avoidPhrases: [],
-    habitualRecords: [],
-    habitualOverrides: [],
-    behaviorNotes: [],
-    lastBehaviorReviewAt: null,
-    slopRules: [],
-    slopStats: { builtinTotal: 64, customTotal: 0, activeTotal: 64 },
-    worldRunning,
-  };
+interface BundleLike {
+  panels: Record<string, PanelLike>;
 }
 
-function makeTierView(overrides: Partial<ModelPoolPublicView> = {}): ModelPoolPublicView {
-  return {
-    primary: { available: true, providerName: 'main', kind: 'chat', model: 'main-model', hasGeminiKey: true },
-    primaryThinking: false,
-    profiles: [
-      {
-        id: 'old-dec',
-        name: 'Old Dec',
-        capability: 'decision',
-        enabled: true,
-        baseUrl: 'https://old.example.com/v1beta',
-        model: 'old-dec-model',
-        imageResolution: 'low',
-        reusePrimaryGeminiKey: false,
-        hasApiKey: false,
-        usedBy: ['proactive.watch'],
-      },
-    ],
-    bindings: { ...defaultBindings(), 'proactive.watch': 'old-dec' },
-    slots: MODEL_SLOTS,
-    ...overrides,
-  };
+async function loadBrowserModule<T>(relPath: string): Promise<T> {
+  const url = new URL(relPath, import.meta.url).href;
+  return await import(/* @vite-ignore */ url) as T;
 }
 
-interface PanelTestHarness {
-  ctx: WebUiPanelContext;
-  root: HTMLElement;
-  lifecycle: Lifecycle;
-  guards: Set<() => string | null>;
-}
+let createConsoleUi!: (deps: {
+  doc: Document;
+  overlayHost: HTMLElement;
+  signal: AbortSignal;
+  memo: { get<T>(k: string, fallback: T): T; set(k: string, v: unknown): void };
+}) => unknown;
+let companionBundle!: BundleLike;
+let expressionBundle!: BundleLike;
+let coopanionBundle!: BundleLike;
 
-function createPanelContext(
-  panelId: string,
-  invokeImpl: (method: string, args: unknown[]) => Promise<unknown>,
-  language: Language = 'zh',
-): PanelTestHarness {
-  const lifecycle = new Lifecycle();
+beforeAll(async () => {
+  const uiMod = await loadBrowserModule<{ createConsoleUi: typeof createConsoleUi }>('../console/base/ui/index.ts');
+  createConsoleUi = uiMod.createConsoleUi;
+  companionBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/client.ts')).default;
+  expressionBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-expression/src/webui/client.ts')).default;
+  coopanionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/client.ts')).default;
+});
+
+const cleanups: Array<() => void> = [];
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()?.();
+  document.body.replaceChildren();
+  window.location.hash = '';
+  vi.unstubAllGlobals();
+});
+
+function mountPanel(
+  panel: PanelLike,
+  opts: { language?: Language; invoke: (method: string, args?: unknown[]) => Promise<unknown> },
+) {
+  const ac = new AbortController();
   const root = document.createElement('div');
-  document.body.append(root);
-  const memoStore = new Map<string, unknown>();
-  const memo = {
-    get<T>(key: string, fallback: T): T {
-      return memoStore.has(key) ? (memoStore.get(key) as T) : fallback;
-    },
-    set(key: string, value: unknown): void {
-      memoStore.set(key, value);
-    },
-  };
+  const overlayHost = document.createElement('div');
+  document.body.append(root, overlayHost);
+  const leaveGuards: Array<() => string | null> = [];
+  const timers: Array<ReturnType<typeof setInterval>> = [];
+  const memoMap = new Map<string, unknown>();
   const ui = createConsoleUi({
     doc: document,
-    overlayHost: document.body,
-    signal: lifecycle.signal,
-    memo,
-  });
-  const guards = new Set<() => string | null>();
-  const ctx: WebUiPanelContext = {
-    pageId: `world:${panelId}`,
-    panelId,
-    language,
-    root,
-    signal: lifecycle.signal,
-    invoke: <T = unknown>(method: string, args: unknown[] = []): Promise<T> =>
-      invokeImpl(method, args) as Promise<T>,
-    invokeBinary: async () => new Blob(),
-    pickPath: async () => null,
-    setConfig: async () => 'ok',
-    stream: (): WebUiStreamHandle => ({ send() {}, dispose() {}, open: false }),
-    interval: (fn, ms) => lifecycle.interval(fn, ms),
-    timeout: (fn, ms) => lifecycle.timeout(fn, ms),
-    frame: () => ({ dispose() {} }),
-    own: (d) => lifecycle.own(d),
-    memo,
-    guardLeave: (fn) => {
-      guards.add(fn);
-      return lifecycle.add(() => guards.delete(fn));
+    overlayHost,
+    signal: ac.signal,
+    memo: {
+      get: <T>(k: string, fallback: T) => (memoMap.has(k) ? (memoMap.get(k) as T) : fallback),
+      set: (k: string, v: unknown) => { memoMap.set(k, v); },
     },
-    scope: {},
-    mountSlot: async () => ({ dispose() {} }),
+  });
+  void panel.mount({
+    root,
     ui,
-    refresh: async () => {},
+    signal: ac.signal,
+    language: opts.language ?? 'zh',
+    pageId: 'world:companion',
+    panelId: 'companion',
+    invoke: opts.invoke,
+    interval: (fn: () => void, ms: number) => {
+      const t = setInterval(fn, ms);
+      timers.push(t);
+      return t;
+    },
+    guardLeave: (fn: () => string | null) => { leaveGuards.push(fn); },
+    refreshHost: () => {},
+  });
+  const unmount = () => {
+    ac.abort();
+    timers.forEach(clearInterval);
+    root.remove();
+    overlayHost.remove();
   };
-  return { ctx, root, lifecycle, guards };
+  cleanups.push(unmount);
+  return { root, leaveGuards, unmount };
 }
 
-let activeLifecycles: Lifecycle[] = [];
+function sampleCompanionStatus(decisionModelReady = false) {
+  const cfg = defaultProactiveConfig();
+  return {
+    worldRunning: true,
+    guardrails: { privacyMode: false, quietHoursEnabled: false, quietStartHour: 23, quietEndHour: 8 },
+    temporaryDnd: { active: false },
+    decisionModelReady,
+    activeDecisionProfileName: decisionModelReady ? 'Gemini Decision' : null,
+    visionAvailable: true,
+    screenshotAvailable: true,
+    rollingVideoEnabled: false,
+    proactive: {
+      config: cfg,
+      activeDriver: decisionModelReady ? 'decision' : 'rule',
+      unansweredStreak: 0,
+      effectiveCooldownMinutes: 45,
+      budget: { usedLastHour: 3, limit: 180, modelReady: decisionModelReady, visualAvailable: true, activeDriver: decisionModelReady ? 'decision' : 'rule' },
+      recentOutreach: [],
+      recentReactions: [],
+      lastDecisionEval: null,
+    },
+    routerConfig: {
+      version: 2,
+      enabled: true,
+      chatVisualPolicy: 'decision_auto',
+      touchVisualPolicy: 'decision_auto',
+      watchVisualPolicy: 'decision_auto',
+      contextOverride: 'decision_auto',
+      manualBlocks: ['desktop.foreground', 'os.media'],
+      contextBlockThreshold: 0.55,
+    },
+    sceneRules: [],
+  };
+}
 
-beforeEach(() => {
-  vi.useFakeTimers();
-  activeLifecycles = [];
-  window.location.hash = '';
-  if (typeof globalThis.ResizeObserver === 'undefined') {
-    vi.stubGlobal('ResizeObserver', class {
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    });
-  }
-});
+function samplePoolView(active = false): ModelPoolPublicView {
+  return {
+    primary: { available: true, model: 'primary-m', kind: 'coo', providerName: 'main', hasGeminiKey: true },
+    primaryThinking: false,
+    activeDecisionProfileId: active ? 'p-1' : null,
+    activeDecisionReady: active,
+    loadBlocked: false,
+    profiles: [
+      {
+        id: 'p-1',
+        name: 'Main Decision',
+        capability: 'decision',
+        enabled: true,
+        baseUrl: 'https://example.com/v1beta',
+        model: 'decision-2',
+        imageResolution: 'low',
+        reusePrimaryGeminiKey: true,
+        hasApiKey: true,
+        active,
+      },
+    ],
+  };
+}
 
-afterEach(() => {
-  for (const l of activeLifecycles) l.dispose();
-  activeLifecycles = [];
-  document.body.replaceChildren();
-  vi.unstubAllGlobals();
-  vi.useRealTimers();
-});
-
-describe('expression, proactive, coopanion, and aux-models panel bundles', () => {
-  it('keeps each atomic World panel bundle separate', () => {
-    expect(Object.keys(expressionBundle.panels).sort()).toEqual(['expression']);
-    expect(Object.keys(proactiveBundle.panels).sort()).toEqual(['proactive']);
-    expect(Object.keys(coopanionBundle.panels).sort()).toEqual(['alarms']);
-    expect(Object.keys(auxModelsBundle.panels).sort()).toEqual(['tiers']);
-  });
-});
-
-describe('proactive panel', () => {
-  it('shows unified AFK/scene policy summary, toggles transitionTriggersEnabled, and links to environment', async () => {
-    const savePatches: Array<Record<string, unknown>> = [];
-    let state = makeProactiveStatus({
-      effectiveAfk: { afkDeferEnabled: true, afkMinutes: 12 },
-      effectiveSceneRuleCount: 2,
-    });
-
-    const { ctx, root, lifecycle } = createPanelContext('proactive', async (method, args) => {
-      if (method === 'status') return structuredClone(state);
-      if (method === 'save') {
-        const patch = (args?.[0] ?? {}) as Record<string, unknown>;
-        savePatches.push(patch);
-        state = { ...state, config: { ...state.config, ...patch } };
-        return structuredClone(state);
-      }
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText('zh');
-    proactiveBundle.panels.proactive!.mount(ctx);
-
-    await vi.waitFor(() => {
-      expect(root.textContent).toContain(t.proUnifiedPolicySummary(true, 12, 2));
-    });
-    const jumpBtn = [...root.querySelectorAll<HTMLButtonElement>('button')]
-      .find((b) => b.textContent === t.openDesktopContextBtn)!;
-    jumpBtn.click();
-    expect(window.location.hash).toBe('#/provider/world%3Acompanion');
-
-    const transRow = [...root.querySelectorAll<HTMLElement>('.companion-row')]
-      .find((r) => r.textContent?.includes(t.proTransitionLabel))!;
-    const transInput = transRow.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    expect(transInput.checked).toBe(true);
-    transInput.click();
-    await vi.waitFor(() => expect(savePatches).toContainEqual({ transitionTriggersEnabled: false }));
+describe('cortico-world-companion 3-panel WebUI bundle', () => {
+  it('exports exactly companion, perception, and brain panels', () => {
+    expect(Object.keys(companionBundle.panels)).toEqual(['companion', 'perception', 'brain']);
+    expect(Object.keys(expressionBundle.panels)).toEqual(['expression']);
+    expect(Object.keys(coopanionBundle.panels)).toEqual(['alarms']);
   });
 
-  it('shows deactivated notice and off pill instead of running pill when worldRunning is false', async () => {
-    const { ctx, root, lifecycle } = createPanelContext('proactive', async (method) => {
-      if (method === 'status') return makeProactiveStatus({ worldRunning: false });
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText('zh');
-    proactiveBundle.panels.proactive!.mount(ctx);
-
-    await vi.waitFor(() => {
-      const pill = root.querySelector('h3 .pill');
-      expect(pill?.textContent).toBe(t.worldDeactivated);
-    });
-
-    const pill = root.querySelector('h3 .pill')!;
-    expect(pill.className).toContain('off');
-    expect(pill.className).not.toContain('on');
-
-    const notice = root.querySelector<HTMLElement>('[data-companion-deactivated="true"]')!;
-    expect(notice.hidden).toBe(false);
-    expect(notice.textContent).toContain(t.proWorldDeactivatedDesc);
-    const goBtn = [...notice.querySelectorAll('button')].find((b) => b.textContent === t.goToWorlds)!;
-    goBtn.click();
-    expect(window.location.hash).toBe('#/world');
-  });
-
-  it('hides attachVisual when visionAvailable is false or global privacyMode is active', async () => {
-    const { ctx, root, lifecycle } = createPanelContext('proactive', async (method) => {
-      if (method === 'status') return makeProactiveStatus({ visionAvailable: true, guardrails: { privacyMode: true, quietHoursEnabled: true, quietStartHour: 23, quietEndHour: 8 } });
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText('zh');
-    proactiveBundle.panels.proactive!.mount(ctx);
-
-    await vi.waitFor(() => {
-      expect(root.textContent).toContain(t.proPrivacyActiveNote);
-    });
-    const attachRow = [...root.querySelectorAll<HTMLElement>('.companion-row')]
-      .find((r) => r.textContent?.includes(t.proAttachVisualLabel))!;
-    expect(attachRow.hidden).toBe(true);
-    const privacyBanner = [...root.querySelectorAll<HTMLElement>('.home-note')]
-      .find((el) => el.textContent === t.proPrivacyActiveNote)!;
-    expect(privacyBanner.hidden).toBe(false);
-  });
-
-  it('hydrates and validates rhythm/recovery-buffer controls, toggles visibility, reconciles focused sibling on blur, and ignores stale save races', async () => {
-    let state = makeProactiveStatus();
-    const savePatches: Array<Record<string, unknown>> = [];
-    let holdFirstRhythmSave = false;
-    let resolveHeldSave!: (v: ProactiveStatusView) => void;
-
-    const { ctx, root, lifecycle } = createPanelContext('proactive', async (method, args) => {
-      if (method === 'status') return structuredClone(state);
-      if (method === 'save') {
-        const patch = (args?.[0] ?? {}) as Record<string, unknown>;
-        savePatches.push(patch);
-        const nextCfg = { ...state.config, ...patch };
-        if (typeof patch.naturalRhythmMinMultiplier === 'number' && nextCfg.naturalRhythmMinMultiplier > nextCfg.naturalRhythmMaxMultiplier) {
-          nextCfg.naturalRhythmMaxMultiplier = nextCfg.naturalRhythmMinMultiplier;
-        }
-        if (typeof patch.naturalRhythmMaxMultiplier === 'number' && nextCfg.naturalRhythmMaxMultiplier < nextCfg.naturalRhythmMinMultiplier) {
-          nextCfg.naturalRhythmMinMultiplier = nextCfg.naturalRhythmMaxMultiplier;
-        }
-        const nextView = { ...state, config: nextCfg };
-        if (holdFirstRhythmSave) {
-          holdFirstRhythmSave = false;
-          return new Promise<ProactiveStatusView>((resolve) => { resolveHeldSave = resolve; });
-        }
-        state = nextView;
-        return structuredClone(state);
-      }
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText('zh');
-    proactiveBundle.panels.proactive!.mount(ctx);
-
-    const findRow = (label: string) =>
-      [...root.querySelectorAll<HTMLElement>('.companion-row')].find((r) => r.textContent?.includes(label))!;
-
-    await vi.waitFor(() => {
-      const rhythmRow = findRow(t.proNaturalRhythmRangeLabel);
-      const [minIn] = [...rhythmRow.querySelectorAll<HTMLInputElement>('input[type="number"]')];
-      expect(minIn?.value).toBe('0.75');
-    });
-
-    const rhythmToggleRow = findRow(t.proNaturalRhythmLabel);
-    const recoveryToggleRow = findRow(t.proRecoveryBufferLabel);
-    const rhythmRangeRow = findRow(t.proNaturalRhythmRangeLabel);
-    const recoveryRangeRow = findRow(t.proRecoveryBufferRangeLabel);
-
-    const [rhythmMinIn, rhythmMaxIn] = [...rhythmRangeRow.querySelectorAll<HTMLInputElement>('input[type="number"]')];
-    const [recMinIn, recMaxIn] = [...recoveryRangeRow.querySelectorAll<HTMLInputElement>('input[type="number"]')];
-
-    expect([rhythmMinIn!.min, rhythmMinIn!.max, rhythmMinIn!.step]).toEqual(['0.3', '2.5', '0.05']);
-    expect([rhythmMaxIn!.min, rhythmMaxIn!.max, rhythmMaxIn!.step]).toEqual(['0.3', '2.5', '0.05']);
-    expect([recMinIn!.min, recMinIn!.max, recMinIn!.step]).toEqual(['0', '600', '1']);
-    expect([recMaxIn!.min, recMaxIn!.max, recMaxIn!.step]).toEqual(['0', '600', '1']);
-    expect(rhythmRangeRow.hidden).toBe(false);
-    expect(recoveryRangeRow.hidden).toBe(false);
-
-    // Out-of-range input rolls back without calling save
-    const savesBefore = savePatches.length;
-    rhythmMinIn!.value = '5';
-    rhythmMinIn!.dispatchEvent(new Event('change'));
-    expect(rhythmMinIn!.value).toBe('0.75');
-    expect(savePatches.length).toBe(savesBefore);
-
-    // Toggle recovery buffer off -> saves patch and hides recoveryRangeRow
-    const recCheck = recoveryToggleRow.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    recCheck.checked = false;
-    recCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(recoveryRangeRow.hidden).toBe(true));
-    expect(savePatches.at(-1)).toEqual({ recoveryBufferEnabled: false });
-
-    // Toggle natural rhythm off -> saves patch and hides rhythmRangeRow, then back on
-    const rhythmCheck = rhythmToggleRow.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    rhythmCheck.checked = false;
-    rhythmCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(rhythmRangeRow.hidden).toBe(true));
-    rhythmCheck.checked = true;
-    rhythmCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(rhythmRangeRow.hidden).toBe(false));
-
-    // Tab-focused sibling input reconciles to backend-adjusted max on blur
-    rhythmMaxIn!.focus();
-    rhythmMinIn!.value = '1.5';
-    rhythmMinIn!.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(rhythmMaxIn!.dataset.saved).toBe('1.5'));
-    expect(rhythmMaxIn!.value).toBe('1.3'); // untouched while focused
-    rhythmMaxIn!.blur();
-    expect(rhythmMaxIn!.value).toBe('1.5'); // reconciled on blur
-
-    // Serialized FIFO saveChain: save #2 (max=1.0) waits behind save #1 (min=2.0), then commits and wins cleanly
-    const beforeHeld = savePatches.length;
-    holdFirstRhythmSave = true;
-    rhythmMinIn!.value = '2';
-    rhythmMinIn!.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(savePatches.length).toBe(beforeHeld + 1));
-
-    rhythmMaxIn!.value = '1';
-    rhythmMaxIn!.dispatchEvent(new Event('change'));
-    await Promise.resolve();
-    await Promise.resolve();
-    expect(savePatches.length).toBe(beforeHeld + 1); // save #2 waits behind save #1
-
-    // Resolve save #1 (which returned min=2, max=2); save #2 then executes and wins with min=1, max=1
-    resolveHeldSave({
-      ...state,
-      config: { ...state.config, naturalRhythmMinMultiplier: 2, naturalRhythmMaxMultiplier: 2 },
-    });
-    await vi.waitFor(() => expect(savePatches.length).toBe(beforeHeld + 2));
-    await vi.waitFor(() => expect(rhythmMinIn!.dataset.saved).toBe('1'));
-    expect(rhythmMinIn!.value).toBe('1');
-
-    // Entering '2' again must NOT be ignored as already saved
-    const beforeReenter = savePatches.length;
-    rhythmMinIn!.value = '2';
-    rhythmMinIn!.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(savePatches.length).toBe(beforeReenter + 1));
-    expect(savePatches.at(-1)).toEqual({ naturalRhythmMinMultiplier: 2 });
-  });
-
-  it('ticks live countdown every second, shows diagnostic breakdown, transitions smoothly at zero, and throttles edge re-sync', async () => {
-    const hiddenSpy = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
-    try {
-      let statusCalls = 0;
-      let failStatus = false;
-      let failSave = false;
-      let holdNextStatus = false;
-      let resolveHeldStatus: ((v: ProactiveStatusView) => void) | null = null;
-      let currentView = makeProactiveStatus({
-        countdown: {
-          kind: 'cooldown',
-          remainingMs: 3_665_000, // 1:01:05
-          cooldownRemainingMs: 3_665_000,
-          effectiveCooldownMinutes: 62,
-          recoveryRemainingMs: 0,
-          backoffRemainingMs: 0,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: 42_000,
-        lastTick: { at: '2026-12-19T08:00:00.000Z', ok: false, reasonCode: 'cooldown_active' },
-      });
-
-      const { ctx, root, lifecycle } = createPanelContext('proactive', async (method) => {
-        if (method === 'status') {
-          statusCalls += 1;
-          if (holdNextStatus) {
-            holdNextStatus = false;
-            return new Promise<ProactiveStatusView>((resolve) => { resolveHeldStatus = resolve; });
+  it('shows red no-model banner when auto-routing is enabled without a Decision Model and toggles Advanced mode', async () => {
+    let status = sampleCompanionStatus(false);
+    const { root } = mountPanel(companionBundle.panels.companion, {
+      language: 'zh',
+      invoke: async (method, args) => {
+        if (method === 'status') return status;
+        if (method === 'saveProactive') {
+          const patch = args?.[0] as { uiAdvancedMode?: boolean };
+          if (typeof patch?.uiAdvancedMode === 'boolean') {
+            status = { ...status, proactive: { ...status.proactive, config: { ...status.proactive.config, uiAdvancedMode: patch.uiAdvancedMode } } };
           }
-          if (failStatus) throw new Error('offline');
-          return structuredClone(currentView);
+          return status;
         }
-        if (method === 'save') {
-          if (failSave) throw new Error('disk full');
-          return structuredClone(currentView);
-        }
-        if (method === 'triggerNow') {
-          return { ok: true, reasonCode: 'queued', text: '测试搭话' };
-        }
-        return {};
-      }, 'zh');
-      activeLifecycles.push(lifecycle);
-
-      const t = companionText('zh');
-      proactiveBundle.panels.proactive!.mount(ctx);
-
-      const getCountdownCard = () =>
-        [...root.querySelectorAll<HTMLElement>('.stat')].find((s) => s.textContent?.includes(t.proStatCountdown))!;
-      const getCountdownVal = () => getCountdownCard().querySelector('.v')!.textContent ?? '';
-      const getDetailNote = () =>
-        [...root.querySelectorAll<HTMLElement>('p.home-note')].find((p) => p.textContent?.includes(t.proCycleTarget(currentView.countdown!.effectiveCooldownMinutes))) ?? null;
-
-      await vi.advanceTimersByTimeAsync(0);
-      expect(getCountdownVal()).toBe('1:01:05');
-      expect(getDetailNote()?.hidden).toBe(false);
-      expect(getDetailNote()?.textContent).toContain(t.proCountdownState.cooldown);
-      expect(getDetailNote()?.textContent).toContain(t.proNextPollIn('00:42'));
-      expect(getDetailNote()?.textContent).toContain(t.proReasons.cooldown_active);
-      expect(getDetailNote()?.textContent).not.toContain(t.proMainCooldownReady);
-
-      // 1-second local tick updates both headline countdown and next-poll clock without extra IPC
-      const callsAfterInit = statusCalls;
-      vi.advanceTimersByTime(1_000);
-      expect(getCountdownVal()).toBe('1:01:04');
-      expect(getDetailNote()?.textContent).toContain(t.proNextPollIn('00:41'));
-      expect(statusCalls).toBe(callsAfterInit);
-
-      // Failed callSave rollback MUST NOT rewind snapshotReceivedAtMs / live countdown
-      failSave = true;
-      vi.advanceTimersByTime(3_000); // now 4s elapsed -> 1:01:01
-      expect(getCountdownVal()).toBe('1:01:01');
-      const enabledCheck = root.querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-      enabledCheck.checked = false;
-      enabledCheck.dispatchEvent(new Event('change'));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(getCountdownVal()).toBe('1:01:01');
-      failSave = false;
-
-      // Away state shows deferred label + live main cooldown countdown -> ready
-      currentView = makeProactiveStatus({
-        countdown: {
-          kind: 'away',
-          remainingMs: 0,
-          cooldownRemainingMs: 2_000,
-          effectiveCooldownMinutes: 30,
-          recoveryRemainingMs: 0,
-          backoffRemainingMs: 0,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: 30_000,
-        lastTick: { at: '2026-12-19T08:01:00.000Z', ok: false, reasonCode: 'user_away' },
-      });
-      await vi.advanceTimersByTimeAsync(6_000); // hits the 10s poll
-      expect(getCountdownVal()).toBe(t.proCountdownShort.away);
-      expect(getDetailNote()?.textContent).toContain(t.proMainCooldownLeft('00:02'));
-      vi.advanceTimersByTime(2_000);
-      expect(getDetailNote()?.textContent).toContain(t.proMainCooldownReady);
-
-      // Recovery buffer expiring while backoff > cooldown transitions to backoff (NOT cooldown/ready)
-      currentView = makeProactiveStatus({
-        countdown: {
-          kind: 'recovery_buffer',
-          remainingMs: 2_000,
-          cooldownRemainingMs: 20_000,
-          effectiveCooldownMinutes: 30,
-          recoveryRemainingMs: 2_000,
-          backoffRemainingMs: 120_000,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: 45_000,
-        lastTick: null,
-      });
-      await vi.advanceTimersByTimeAsync(8_000); // next 10s poll
-      expect(getCountdownVal()).toBe('00:02');
-      const callsBeforeEdge = statusCalls;
-      vi.advanceTimersByTime(2_000);
-      expect(getCountdownVal()).toBe('01:58');
-      expect(getDetailNote()?.textContent).toContain(t.proCountdownState.backoff);
-      expect(statusCalls).toBe(callsBeforeEdge + 1);
-      // Advancing 1 more second within the 3s throttle does NOT spam another edge sync
-      vi.advanceTimersByTime(1_000);
-      expect(statusCalls).toBe(callsBeforeEdge + 1);
-
-      // Startup backoff expiring while main cooldown > 0 transitions to ready (NOT main cooldown)
-      currentView = makeProactiveStatus({
-        countdown: {
-          kind: 'backoff',
-          remainingMs: 2_000,
-          cooldownRemainingMs: 1_800_000,
-          effectiveCooldownMinutes: 30,
-          recoveryRemainingMs: 0,
-          backoffRemainingMs: 2_000,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: 15_000,
-        lastTick: null,
-      });
-      await vi.advanceTimersByTimeAsync(7_000);
-      expect(getCountdownVal()).toBe('00:02');
-      vi.advanceTimersByTime(2_000);
-      expect(getCountdownVal()).toBe(t.proCountdownReadyTick('00:13'));
-      expect(getDetailNote()?.textContent).toContain(t.proCountdownState.ready);
-
-      // Ready with nextTickInMs === 0 displays short 'ready' label; non-finite numbers never render NaN
-      currentView = makeProactiveStatus({
-        countdown: {
-          kind: 'ready',
-          remainingMs: Number.NaN,
-          cooldownRemainingMs: Number.POSITIVE_INFINITY,
-          effectiveCooldownMinutes: 30,
-          recoveryRemainingMs: 0,
-          backoffRemainingMs: 0,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: 0,
-        lastTick: null,
-      });
-      await vi.advanceTimersByTimeAsync(8_000);
-      expect(getCountdownVal()).toBe(t.proCountdownShort.ready);
-      expect(getDetailNote()?.textContent).not.toContain('NaN');
-      expect(getDetailNote()?.textContent).not.toContain('Infinity');
-
-      // visibilitychange triggers exactly ONE sync (no duplicate edge-sync + visibilitychange double-RPC)
-      currentView = makeProactiveStatus({
-        countdown: {
-          kind: 'cooldown',
-          remainingMs: 2_000,
-          cooldownRemainingMs: 2_000,
-          effectiveCooldownMinutes: 30,
-          recoveryRemainingMs: 0,
-          backoffRemainingMs: 0,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: 2_000,
-        lastTick: null,
-      });
-      await vi.advanceTimersByTimeAsync(10_000);
-      hiddenSpy.mockReturnValue(true);
-      vi.advanceTimersByTime(4_000); // timer hits zero while tab is hidden
-      hiddenSpy.mockReturnValue(false);
-      const callsBeforeVis = statusCalls;
-      document.dispatchEvent(new Event('visibilitychange'));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(statusCalls).toBe(callsBeforeVis + 1);
-
-      // sync() failure clears live countdown, does NOT cause a 3s retry storm, and a failed save rollback preserves error state
-      failStatus = true;
-      await vi.advanceTimersByTimeAsync(6_000); // hits 10s poll -> fails
-      expect(getCountdownVal()).toBe('—');
-      expect(getDetailNote()).toBeNull();
-      expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed);
-      const ledgerPill = [...root.querySelectorAll<HTMLElement>('.sheet')]
-        .find((s) => s.querySelector('h3')?.textContent?.startsWith(t.proLedgerLabel))!
-        .querySelector<HTMLElement>('h3 .pill')!;
-      expect(ledgerPill.textContent).toBe('—');
-      const errLine = root.querySelector<HTMLElement>('.msgline.bad')!;
-      expect(errLine.hidden).toBe(false);
-      expect(errLine.textContent).toBe(t.proLoadFailed('offline'));
-      failSave = true;
-      enabledCheck.checked = false;
-      enabledCheck.dispatchEvent(new Event('change'));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(enabledCheck.checked).toBe(true); // control rolled back
-      expect(root.querySelector('h3 .pill')?.textContent).toBe(t.statusReadFailed); // error pill preserved
-      expect(ledgerPill.textContent).toBe('—'); // ledger pill stays cleared during sync error
-      expect(errLine.hidden).toBe(false);
-      expect(errLine.textContent).toBe(t.proLoadFailed('offline')); // load error preserved
-      expect(getCountdownVal()).toBe('—'); // countdown stays cleared
-      failSave = false;
-      const callsAtErr = statusCalls;
-      vi.advanceTimersByTime(8_000); // 8s < 10s poll -> zero extra retries despite expired countdown!
-      expect(statusCalls).toBe(callsAtErr);
-      failStatus = false;
-
-      // testBtn (triggerNow -> sync(true)) supersedes a slow in-flight status sync and ignores its stale resolution
-      const staleSnapshot = makeProactiveStatus({
-        countdown: {
-          kind: 'cooldown',
-          remainingMs: 900_000, // 15:00 (stale)
-          cooldownRemainingMs: 900_000,
-          effectiveCooldownMinutes: 30,
-          recoveryRemainingMs: 0,
-          backoffRemainingMs: 0,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: 50_000,
-        lastTick: null,
-      });
-      currentView = makeProactiveStatus({
-        countdown: {
-          kind: 'in_flight',
-          remainingMs: 0,
-          cooldownRemainingMs: 0,
-          effectiveCooldownMinutes: 30,
-          recoveryRemainingMs: 0,
-          backoffRemainingMs: 0,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: 40_000,
-        lastTick: null,
-      });
-      holdNextStatus = true;
-      await vi.advanceTimersByTimeAsync(2_000); // triggers 10s poll which stays in flight
-      expect(resolveHeldStatus).not.toBeNull();
-      const testBtn = [...root.querySelectorAll('button')].find((b) => b.textContent === t.proTestBtn)!;
-      testBtn.click();
-      await vi.advanceTimersByTimeAsync(0);
-      expect(getCountdownVal()).toBe(t.proCountdownShort.in_flight);
-      // Now resolve the older slow background sync -> MUST be ignored!
-      resolveHeldStatus!(staleSnapshot);
-      resolveHeldStatus = null;
-      await vi.advanceTimersByTimeAsync(0);
-      expect(getCountdownVal()).toBe(t.proCountdownShort.in_flight);
-
-      // worldRunning: false with countdown present displays worldDeactivated and hides detail note
-      currentView = makeProactiveStatus({
-        worldRunning: false,
-        countdown: {
-          kind: 'cooldown',
-          remainingMs: 60_000,
-          cooldownRemainingMs: 60_000,
-          effectiveCooldownMinutes: 30,
-          recoveryRemainingMs: 0,
-          backoffRemainingMs: 0,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: null,
-        lastTick: null,
-      });
-      await vi.advanceTimersByTimeAsync(10_000); // hits next 10s poll
-      expect(getCountdownVal()).toBe(t.worldDeactivated);
-      expect(getDetailNote()).toBeNull();
-
-      // Disabled state hides diagnostic detail cleanly
-      currentView = makeProactiveStatus({
-        worldRunning: true,
-        config: { ...makeProactiveStatus().config, enabled: false },
-        countdown: {
-          kind: 'disabled',
-          remainingMs: 0,
-          cooldownRemainingMs: 0,
-          effectiveCooldownMinutes: 30,
-          recoveryRemainingMs: 0,
-          backoffRemainingMs: 0,
-          computedAtMs: Date.now(),
-        },
-        nextTickInMs: 40_000,
-        lastTick: null,
-      });
-      await vi.advanceTimersByTimeAsync(10_000);
-      expect(getCountdownVal()).toBe(t.proStatusOff);
-      expect(getDetailNote()).toBeNull();
-    } finally {
-      hiddenSpy.mockRestore();
-    }
-  });
-  it('uses primary page tabs above guardrails bar, locks pre-hydration, hides pacing sheets when disabled, surfaces syncErrLine across tabs, and runs gate test on tab 3', async () => {
-    let state = makeProactiveStatus({
-      recentOutreach: [{
-        deliveredAt: '2026-12-19T10:00:00.000Z',
-        topicKey: 'game',
-        text: '测试播报',
-      }],
+        return status;
+      },
     });
-    let failStatus = false;
-    let resolveInitial!: (v: ProactiveStatusView) => void;
-    const initial = new Promise<ProactiveStatusView>((r) => { resolveInitial = r; });
-    let firstStatus = true;
-
-    const { ctx, root, lifecycle } = createPanelContext('proactive', async (method, args) => {
-      if (method === 'status') {
-        if (firstStatus) {
-          firstStatus = false;
-          return initial;
-        }
-        if (failStatus) throw new Error('net down');
-        return structuredClone(state);
-      }
-      if (method === 'save') {
-        const patch = (args?.[0] ?? {}) as Record<string, unknown>;
-        state = { ...state, config: { ...state.config, ...patch } };
-        return structuredClone(state);
-      }
-      if (method === 'triggerNow') {
-        return { ok: false, reasonCode: 'disabled' };
-      }
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
     const t = companionText('zh');
-    proactiveBundle.panels.proactive!.mount(ctx);
+    await vi.waitFor(() => expect(root.textContent).toContain(t.driverRule));
+    const warn = root.querySelector('.companion-banner-note.bad') as HTMLElement;
+    expect(warn.hidden).toBe(false);
+    expect(warn.textContent).toContain(t.noModelWarn);
 
-    const findSheet = (title: string) =>
-      [...root.querySelectorAll<HTMLElement>('.sheet')].find((s) => s.querySelector('h3')?.textContent?.startsWith(title))!;
-    const findRow = (label: string) =>
-      [...root.querySelectorAll<HTMLElement>('.companion-row')].find(
-        (r) => r.querySelector('.companion-label')?.textContent === label,
-      )!;
-    const findBtn = (label: string) =>
-      [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === label)!;
+    // Jump button routes to brain panel
+    const goBtn = warn.querySelector('button')!;
+    goBtn.click();
+    expect(window.location.hash).toBe('#/provider/world%3Acompanion/brain');
 
-    // Primary tab bar uses companion-page-tabs and sits above guardrailsBar
-    const tabBar = root.querySelector<HTMLElement>('.segwrap.companion-page-tabs')!;
-    const guardrailsBar = root.querySelector<HTMLElement>('.companion-guardrails-bar')!;
-    expect(tabBar).not.toBeNull();
-    expect(guardrailsBar).not.toBeNull();
-    expect(tabBar.compareDocumentPosition(guardrailsBar) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-
-    // Pre-hydration: controls (including numeric inputs) disabled and dependent rows/sheets hidden
-    const enabledCheck = findRow(t.proEnabledLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    const intervalInput = findRow(t.proIntervalLabel).querySelector<HTMLInputElement>('input[type="number"]')!;
-    const testBtn = findBtn(t.proTestBtn);
-    expect(enabledCheck.disabled).toBe(true);
-    expect(intervalInput.disabled).toBe(true);
-    expect(testBtn.disabled).toBe(true);
-    expect(findSheet(t.proPacingTitle).hidden).toBe(true);
-    expect(findSheet(t.proThresholdsTitle).hidden).toBe(true);
-    expect(findRow(t.proSceneAwareLabel).hidden).toBe(true);
-    expect(findSheet(t.proLedgerLabel).querySelector('h3 .pill')?.textContent).toBe('—');
-
-    resolveInitial(structuredClone(state));
-    await vi.waitFor(() => expect(enabledCheck.disabled).toBe(false));
-    expect(intervalInput.disabled).toBe(false);
-    expect(testBtn.disabled).toBe(false);
-
-    const overviewPane = findSheet(t.proTitle).parentElement!;
-    const pacingPane = findSheet(t.proPacingTitle).parentElement!;
-    const diagPane = findSheet(t.proTestLabel).parentElement!;
-    expect(overviewPane.hidden).toBe(false);
-    expect(pacingPane.hidden).toBe(true);
-    expect(diagPane.hidden).toBe(true);
-
-    // Switch to Pacing tab
-    findBtn(t.proTabPacing).click();
-    expect(overviewPane.hidden).toBe(true);
-    expect(pacingPane.hidden).toBe(false);
-    expect(findSheet(t.proPacingTitle).hidden).toBe(false);
-    expect(findSheet(t.proThresholdsTitle).hidden).toBe(false);
-    const disabledNote = [...root.querySelectorAll<HTMLElement>('p.home-note.bad')].find((p) => p.textContent === t.proDisabledNote)!;
-    expect(disabledNote.hidden).toBe(true);
-
-    // sync() failure shows once in syncErrLine above all tabs and clears on recovery
-    const syncErrLine = root.querySelector<HTMLElement>('.msgline.bad')!;
-    failStatus = true;
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(syncErrLine.hidden).toBe(false);
-    expect(syncErrLine.textContent).toBe(t.proLoadFailed('net down'));
-    findBtn(t.proTabOverview).click();
-    expect(root.textContent?.match(new RegExp(t.proLoadFailed('net down').replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'g'))).toHaveLength(1);
-    findBtn(t.proTabDiagnostics).click();
-    expect(syncErrLine.hidden).toBe(false);
-    expect(syncErrLine.textContent).toBe(t.proLoadFailed('net down'));
-    expect(findSheet(t.proLedgerLabel).querySelector('h3 .pill')?.textContent).toBe('—');
-    findBtn(t.proTabOverview).click();
-    failStatus = false;
-    await vi.advanceTimersByTimeAsync(10_000);
-    expect(syncErrLine.hidden).toBe(true);
-    expect(syncErrLine.textContent).toBe('');
-
-    // Turn off sceneAwareEnabled & breakReminder -> thresholdsSheet hides
-    const sceneCheck = findRow(t.proSceneAwareLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    const breakCheck = findRow(t.proBreakLabel).querySelector<HTMLInputElement>('input[type="checkbox"]')!;
-    sceneCheck.checked = false;
-    sceneCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(findRow(t.proGameCompLabel).hidden).toBe(true));
-    expect(findRow(t.proAiSceneLabel).hidden).toBe(true);
-    breakCheck.checked = false;
-    breakCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(findSheet(t.proThresholdsTitle).hidden).toBe(true));
-
-    // Turn off enabled -> pacingSheet hides, disabledNote shows, testBtn stays enabled
-    enabledCheck.checked = false;
-    enabledCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => {
-      expect(findSheet(t.proPacingTitle).hidden).toBe(true);
-      expect(disabledNote.hidden).toBe(false);
-    });
-    expect(testBtn.disabled).toBe(false);
-
-    // Diagnostics tab runs gate test even when enabled is false and shows ledger count pill
-    findBtn(t.proTabDiagnostics).click();
-    expect(overviewPane.hidden).toBe(true);
-    expect(pacingPane.hidden).toBe(true);
-    expect(diagPane.hidden).toBe(false);
-    expect(findSheet(t.proLedgerLabel).querySelector('h3 .pill')?.textContent).toBe('1');
-    testBtn.click();
-    await vi.waitFor(() => expect(diagPane.textContent).toContain(t.proTestSkipped(t.proReasons.disabled)));
+    expect(root.textContent).toContain(t.ctxManual);
+    expect(root.textContent).toContain(t.ctxNone);
+    expect(root.textContent).toContain(t.blkForeground);
+    expect(root.textContent).toContain(t.blkClipboard);
+    // Toggle advanced mode reveals detailed tuning sheet
+    const advCheckbox = [...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')]
+      .find((el) => el.closest('label')?.textContent?.includes(t.advancedModeCheck))!;
+    advCheckbox.click();
+    await vi.waitFor(() => expect(root.textContent).toContain(t.decSectionTitle));
+    expect(root.textContent).toContain(t.ruleSectionTitle);
   });
-});
 
-describe('tiers panel', () => {
-  it('renders decision model pool profiles with reverse refs, ignores stale poll after upsert, and tracks dirty leaveGuard', async () => {
-    let getCount = 0;
-    let resolveStaleSync!: (v: ModelPoolPublicView) => void;
-    const savedView = makeTierView({
-      profiles: [
-        {
-          id: 'old-dec',
-          name: 'Old Dec',
-          capability: 'decision',
-          enabled: true,
-          baseUrl: 'https://new.example.com/v1beta',
-          model: 'new-dec-model',
-          imageResolution: 'low',
-          reusePrimaryGeminiKey: false,
-          hasApiKey: false,
-          usedBy: ['proactive.watch'],
-        },
-      ],
+  it('renders perception panel and guards unsaved sensitive blocklist edits from background poll overwrite', async () => {
+    let desktopStatus = {
+      privacyMode: false,
+      policy: {
+        enabled: true,
+        trackWindows: true,
+        trackBrowserTitles: true,
+        afkDeferEnabled: true,
+        afkMinutes: 5,
+        watchesEnabled: true,
+        allowSelfInitiatedWatches: false,
+        watchAttachScreenshot: true,
+        sensitivePatterns: ['keepass'],
+      },
+      watches: [],
+    };
+    const { root, leaveGuards } = mountPanel(companionBundle.panels.perception, {
+      language: 'zh',
+      invoke: async (method) => {
+        if (method === 'desktop:status') return desktopStatus;
+        if (method === 'vision:status') return {
+          vision: {
+            config: {
+              screenVisionEnabled: true, rollingVideoEnabled: false, snapshotArchiveEnabled: false,
+              snapshotIntervalSec: 60, snapshotMaxCount: 120, videoDurationSec: 15, videoRetentionSec: 60, videoFps: 2, jpegQuality: 75,
+            },
+            pausedReason: null,
+            recorderError: null,
+          },
+          snapshots: { count: 0, totalBytes: 0 },
+        };
+        if (method === 'os:status') return {
+          privacyMode: false,
+          config: { enabled: true, mediaEnabled: true, hardwareEnabled: true, notificationsEnabled: false, clipboardEnabled: false, notificationBlocklist: [] },
+          media: null, audio: null, battery: null, clipboardPreview: null, notificationCount: 0,
+        };
+        return desktopStatus;
+      },
     });
-
-    const { ctx, root, lifecycle, guards } = createPanelContext('tiers', async (method) => {
-      if (method === 'get') {
-        getCount += 1;
-        if (getCount === 1) return makeTierView();
-        return new Promise<ModelPoolPublicView>((resolve) => { resolveStaleSync = resolve; });
-      }
-      if (method === 'upsertProfile') return { view: savedView, profile: savedView.profiles[0] };
-      return {};
-    }, 'zh');
-    activeLifecycles.push(lifecycle);
-
-    const t = tiersText('zh');
-    auxModelsBundle.panels.tiers!.mount(ctx);
-
-    await vi.waitFor(() => {
-      expect(root.textContent).toContain('old-dec-model');
-    });
-    expect(root.textContent).toContain(t.usedByLabel(t.slotNames['proactive.watch']));
-
-    const decSheet = root.querySelectorAll('.sheet')[1]!;
-    const editBtn = [...decSheet.querySelectorAll('button')].find((b) => b.textContent === t.editBtn)!;
-    editBtn.click();
-
-    const inputs = decSheet.querySelectorAll<HTMLInputElement>('input:not([type="checkbox"])');
-    const urlInput = inputs[1]!;
-    const modelInput = inputs[2]!;
-    expect(urlInput.value).toBe('https://old.example.com/v1beta');
-    expect(modelInput.value).toBe('old-dec-model');
-
-    urlInput.value = 'https://new.example.com/v1beta';
-    urlInput.dispatchEvent(new Event('input'));
-    modelInput.value = 'new-dec-model';
-    modelInput.dispatchEvent(new Event('input'));
-    expect([...guards].map((g) => g()).filter(Boolean)).toEqual([t.unsavedLeave]);
-
-    vi.advanceTimersByTime(15_000);
-    expect(getCount).toBe(2);
-
-    const saveBtn = [...decSheet.querySelectorAll('button')].find((b) => b.textContent === t.saveBtn)!;
-    saveBtn.click();
-    await vi.waitFor(() => {
-      expect(root.textContent).toContain('new-dec-model');
-    });
-    expect([...guards].map((g) => g()).filter(Boolean)).toEqual([]);
-
-    resolveStaleSync(makeTierView());
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(root.textContent).toContain('new-dec-model');
-    expect(root.textContent).not.toContain('old-dec-model');
+    const t = perceptionText('zh');
+    await vi.waitFor(() => expect(root.textContent).toContain(t.visionTitle));
+    const sensArea = root.querySelector('textarea')!;
+    sensArea.value = 'keepass\nmybank';
+    sensArea.dispatchEvent(new Event('input', { bubbles: true }));
+    expect(leaveGuards.some((g) => g() !== null)).toBe(true);
   });
-});
 
-describe('expression panel', () => {
-
-  it.each(['zh', 'en', 'ja'] as const)('expression panel renders cleanly in %s and respects worldRunning: false', async (lang) => {
-    const { ctx, root, lifecycle } = createPanelContext('expression', async (method) => {
-      if (method === 'snapshot') return makeExpressionSnapshot(false);
-      return {};
-    }, lang);
-    activeLifecycles.push(lifecycle);
-
-    const t = companionText(lang);
-    expressionBundle.panels.expression!.mount(ctx);
-
-    await vi.waitFor(() => {
-      expect(root.querySelector('.pill')?.textContent).toBe(t.worldDeactivated);
+  it('renders brain panel with single active Decision Model and expandable white-box call logs', async () => {
+    const sampleLog: DecisionLogEntry = {
+      id: 'dl-1',
+      at: '2026-12-20T07:00:00.000Z',
+      ts: Date.now(),
+      source: 'proactive',
+      triggerReason: 'visual_spike',
+      outcome: 'react_only',
+      reason: 'react_passed',
+      stage: 'decision_api',
+      model: 'decision-2',
+      latencyMs: 245,
+      imageCount: 4,
+      longFrameCount: 2,
+      shortFrameCount: 2,
+      inputSummary: 'foreground=Game.exe',
+      routeSelected: { petMove: 'jump_active_window', petVibe: 'curious' },
+    };
+    let pool = samplePoolView(false);
+    const { root } = mountPanel(companionBundle.panels.brain, {
+      language: 'zh',
+      invoke: async (method) => {
+        if (method === 'get') return pool;
+        if (method === 'setActiveProfile') { pool = samplePoolView(true); return pool; }
+        if (method === 'getDecisionLogs') return [sampleLog];
+        if (method === 'clearDecisionLogs') return [];
+        throw new Error(`unexpected ${method}`);
+      },
     });
-    expect(root.textContent).toContain(t.exprTitle);
-    const banner = root.querySelector<HTMLElement>('[data-companion-deactivated="true"]')!;
-    expect(banner.hidden).toBe(false);
-    expect(root.querySelectorAll('.pill.on').length).toBe(0);
-  });
-});
+    const t = brainText('zh');
+    await vi.waitFor(() => expect(root.textContent).toContain(t.activeMissing));
+    expect(root.textContent).not.toContain('辅助模型');
+    expect(root.textContent).not.toContain('主对话模型');
+    expect(root.textContent).toContain('visual_spike → react_passed');
 
-describe('11-language i18n sanity', () => {
-  it('resolves non-empty panel labels in all 11 languages', () => {
-    for (const lang of ALL_LANGUAGES) {
-      const comp = COMPANION_STRINGS[lang];
-      const tiers = TIERS_STRINGS[lang];
-      expect(comp.memTitle.trim().length, `memTitle missing for ${lang}`).toBeGreaterThan(0);
-      expect(comp.exprTitle.trim().length, `exprTitle missing for ${lang}`).toBeGreaterThan(0);
-      expect(comp.proTitle.trim().length, `proTitle missing for ${lang}`).toBeGreaterThan(0);
-      expect(comp.proStatCountdown.trim().length, `proStatCountdown missing for ${lang}`).toBeGreaterThan(0);
-      expect(comp.proMainCooldownReady.trim().length, `proMainCooldownReady missing for ${lang}`).toBeGreaterThan(0);
-      for (const [k, v] of Object.entries(comp.proCountdownShort)) {
-        expect(v.trim().length, `proCountdownShort.${k} missing for ${lang}`).toBeGreaterThan(0);
+    // Expand log details
+    const sumBtn = root.querySelector<HTMLButtonElement>('.companion-log-summary')!;
+    sumBtn.click();
+    const detail = root.querySelector<HTMLElement>('.companion-log-detail')!;
+    expect(detail.hidden).toBe(false);
+    expect(detail.textContent).toContain('jump_active_window');
+    expect(detail.textContent).toContain('dual_frames(long=2, short=2)');
+
+    // Activate profile
+    const setActBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.setActiveBtn)!;
+    setActBtn.click();
+    await vi.waitFor(() => expect(root.textContent).toContain(t.activeBadge));
+  });
+
+  it('disables mutations when brain pool is loadBlocked', async () => {
+    const blockedPool: ModelPoolPublicView = {
+      ...samplePoolView(true),
+      loadBlocked: true,
+    };
+    const { root } = mountPanel(companionBundle.panels.brain, {
+      language: 'zh',
+      invoke: async (method) => {
+        if (method === 'get') return blockedPool;
+        if (method === 'getDecisionLogs') return [];
+        throw new Error(`unexpected ${method}`);
+      },
+    });
+    const t = brainText('zh');
+    await vi.waitFor(() => expect(root.textContent).toContain(t.loadBlockedWarn));
+    const addBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent?.includes(t.addBtn))!;
+    expect(addBtn.disabled).toBe(true);
+    const delBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.deleteBtn)!;
+    expect(delBtn.disabled).toBe(true);
+  });
+
+  it('resolves non-empty distinct strings across all 11 languages for all 3 panels', () => {
+    for (const lang of LANGUAGES) {
+      expect(panelText(lang).title).toBeTruthy();
+      expect(companionText(lang).proactiveTitle).toBeTruthy();
+      expect(companionText(lang).unsavedLeave).toBeTruthy();
+      expect(perceptionText(lang).privacyTitle).toBeTruthy();
+      expect(perceptionText(lang).unsavedLeave).toBeTruthy();
+      expect(brainText(lang).decisionTitle).toBeTruthy();
+      expect(brainText(lang).clearKeyCheck).toBeTruthy();
+      expect(COMPANION_STRINGS[lang].memTitle).toBeTruthy();
+      if (lang !== 'en') {
+        expect(companionText(lang).noModelWarn).not.toBe(companionText('en').noModelWarn);
+        expect(perceptionText(lang).privacyDesc).not.toBe(perceptionText('en').privacyDesc);
+        expect(brainText(lang).logsDesc).not.toBe(brainText('en').logsDesc);
       }
-      for (const [k, v] of Object.entries(comp.proCountdownState)) {
-        expect(v.trim().length, `proCountdownState.${k} missing for ${lang}`).toBeGreaterThan(0);
+      if (lang !== 'zh') {
+        expect(companionText(lang).proactiveTitle).not.toBe(companionText('zh').proactiveTitle);
+        expect(perceptionText(lang).privacyTitle).not.toBe(perceptionText('zh').privacyTitle);
+        expect(brainText(lang).decisionTitle).not.toBe(brainText('zh').decisionTitle);
       }
-      expect(comp.snapshotsBtn.trim().length, `snapshotsBtn missing for ${lang}`).toBeGreaterThan(0);
-      expect(tiers.title.trim().length, `tiers title missing for ${lang}`).toBeGreaterThan(0);
-      expect(tiers.capDecisionTitle.trim().length, `tiers capDecisionTitle missing for ${lang}`).toBeGreaterThan(0);
     }
-  });
-});
-
-describe('unknownTemplateVars', () => {
-  it('avoids false warnings when all declared vars are unreported (envPromptVars returned null)', () => {
-    expect(unknownTemplateVars(['memory.entries'], [
-      { name: 'memory.entries', description: '', multiline: true },
-    ])).toEqual([]);
-    expect(unknownTemplateVars(['memory.typo'], [
-      { name: 'memory.entries', description: '', multiline: true },
-    ])).toEqual(['memory.typo']);
-    expect(unknownTemplateVars(['a', 'b'], [
-      { name: 'a', description: '', multiline: false, value: 'ok' },
-      { name: 'b', description: '', multiline: false },
-    ])).toEqual(['b']);
-    expect(unknownTemplateVars(['memory.entries'], [
-      { name: 'memory.entries', description: '', multiline: true },
-    ], false)).toEqual(['memory.entries']);
   });
 });

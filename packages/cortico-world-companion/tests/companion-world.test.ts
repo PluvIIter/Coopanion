@@ -78,13 +78,13 @@ const fakeHost = {
   modelFacts: { model: () => 'test-model', accepts: (m: string) => m.startsWith('image/'), contextWindow: () => 128_000 },
 } as unknown as WorldHost;
 
-describe('cortico-world-companion unified World', () => {
+describe('cortico-world-companion unified 3-panel World', () => {
   const dirs: string[] = [];
   afterEach(() => {
     for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
   });
 
-  it('exposes matching envPromptVars, reacts to HostGuardrails privacy & temporary DND, and attaches watch screenshots via attach/', async () => {
+  it('exposes 3 panels (companion, perception, brain), supports timestamped dialogue ring, and routes watch screenshots', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'coo-companion-suite-'));
     dirs.push(dir);
     const { guardrails, setPrivacy } = makeHostGuardrails();
@@ -110,7 +110,6 @@ describe('cortico-world-companion unified World', () => {
 
     await world.start(fakeHost);
 
-    // envPromptVars covers every placeholder in companion-env.md
     const envTemplate = readFileSync(fileURLToPath(new URL('../src/companion-env.md', import.meta.url)), 'utf8');
     const vars = world.envPromptVars()!;
     expect(vars).not.toBeNull();
@@ -118,20 +117,26 @@ describe('cortico-world-companion unified World', () => {
       expect(Object.prototype.hasOwnProperty.call(vars, match[1]!.trim())).toBe(true);
     }
 
-    // HostGuardrails temporary DND flows into overview status, desktop foreground block, and proactive focus lock
     guardrails.setTemporaryDnd('pomodoro', true, { label: '番茄专注中' });
-    const overview = await world.webUi('zh').invoke!('companion', 'overview:status', []) as {
+    const webUi = world.webUi('zh');
+    expect(webUi.panels?.map((p) => p.id)).toEqual(['companion', 'perception', 'brain']);
+
+    const compStatus = await webUi.invoke!('companion', 'status', []) as {
       temporaryDnd: { active: boolean; label?: string };
+      proactive: { activeDriver: string };
     };
-    expect(overview.temporaryDnd).toMatchObject({ active: true, label: '番茄专注中' });
+    expect(compStatus.temporaryDnd).toMatchObject({ active: true, label: '番茄专注中' });
+    expect(compStatus.proactive.activeDriver).toBe('rule');
+    expect(await webUi.invoke!('perception', 'desktop:status', [])).toBeTruthy();
+    expect(await webUi.invoke!('perception', 'os:status', [])).toBeTruthy();
+    expect(await webUi.invoke!('perception', 'vision:status', [])).toBeTruthy();
+    expect(await webUi.invoke!('brain', 'get', [])).toBeTruthy();
+    expect(await webUi.invoke!('brain', 'getDecisionLogs', [])).toEqual([]);
     expect(world.desktop.formatForegroundBlock()).toContain('番茄专注中');
-    expect(world.proactive.proactive.focusBus.getActiveLock()?.locked).toBe(true);
 
-    guardrails.notifyTemporaryDndEnded('pomodoro', '短休息');
-    expect(world.proactive.proactive.focusBus.getActiveLock()).toBeNull();
-
-    // desktop-context.watch visual attachment is handled one-way by attach/ (no desktop -> vision cycle)
-    await world.vision.webUi('zh').invoke!('screen-vision', 'save', [{ screenVisionEnabled: true }]);
+    // Configure watch screenshot to fixed policy and enable screen vision
+    await webUi.invoke!('companion', 'saveRouter', [{ watchVisualPolicy: 'screenshot' }]);
+    await webUi.invoke!('perception', 'vision:save', [{ screenVisionEnabled: true }]);
     const injected: Array<{ kind?: string; blobCount: number }> = [];
     const watchEv: EventEnvelope = {
       cursor: 1,
@@ -147,12 +152,48 @@ describe('cortico-world-companion unified World', () => {
       injected.push({ kind, blobCount: blobs?.length ?? 0 });
     });
     expect(shots).toBe(1);
-    expect(injected).toContainEqual({ kind: 'watch_visual', blobCount: 1 });
+    expect(injected).toContainEqual({ kind: 'context_visual', blobCount: 1 });
 
-    // Privacy mode suppresses envPromptVars immediately
+    // Dialogue ring keeps up to 24 timestamped lines and hides them under privacy mode
+    for (let i = 0; i < 20; i += 1) {
+      world.onAfterSpeak(`line ${i}`);
+    }
+    expect(world.readRecentDialogue(18, 5000).length).toBe(18);
+    expect(world.readRecentDialogue(18, 5000)[0]).toMatch(/^\[.+ago\] Coo:/);
+
     setPrivacy(true);
     expect(world.envPromptVars()).toBeNull();
+    expect(world.readRecentDialogue(18)).toEqual([]);
 
     await world.stop();
+  });
+
+  it('keeps isUserBusy false during active keyboard/mouse input and true only during main loop run or voice', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-busy-'));
+    const envStore = new CompanionEnvStore(dir);
+    const { guardrails } = makeHostGuardrails();
+    let voiceActive = false;
+    const world = new CompanionWorld({
+      deployDir: dir,
+      envStore,
+      guardrails,
+      sensors: makeFakeSensors(), // idleMs = 1000 (< 5000)
+      readPrimaryProvider: () => null,
+      isVoiceActive: () => voiceActive,
+    });
+    await world.start(fakeHost);
+    const bus = (world as unknown as { bus: { isUserBusy: () => boolean } }).bus;
+    expect(bus.isUserBusy()).toBe(false);
+
+    world.onRunPhase({ state: 'running', trigger: 'test' } as unknown as Parameters<typeof world.onRunPhase>[0]);
+    expect(bus.isUserBusy()).toBe(true);
+    world.onRunPhase({ state: 'idle' } as unknown as Parameters<typeof world.onRunPhase>[0]);
+    expect(bus.isUserBusy()).toBe(false);
+
+    voiceActive = true;
+    expect(bus.isUserBusy()).toBe(true);
+
+    await world.stop();
+    rmSync(dir, { recursive: true, force: true });
   });
 });

@@ -57,6 +57,7 @@ export interface OsHelperPayload {
 const DEFAULT_HELPER_SCRIPT = fileURLToPath(new URL('../../scripts/win-os-helper.ps1', import.meta.url));
 const WINDOWS_EPOCH_OFFSET_MS = 11644473600000;
 const CLIPBOARD_MAX_CHARS = 300;
+const CLIPBOARD_MAX_DECODE_CHARS = 16_384;
 const MAX_RESTARTS_PER_MIN = 3;
 
 const SECRET_CLIPBOARD_RE = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\b(?:sk|pk|ghp|gho|glpat|xox[baprs]|AKIA|AIza)[-_A-Za-z0-9]{16,}|(?:password|passwd|secret|api[_-]?key|access[_-]?token|bearer)\s*[:=]\s*\S{6,})/i;
@@ -433,6 +434,18 @@ interface NativeClipboardApi {
 
 let cachedClipboardApi: NativeClipboardApi | null | undefined;
 
+/** Safely decodes a bounded UTF-16LE buffer locked by `GlobalLock` without dereferencing it as a `str16` pointer-to-pointer. */
+export function decodeClipboardUtf16(
+  koffi: Pick<typeof import('koffi'), 'decode'>,
+  ptr: unknown,
+  byteLength: number,
+): string | null {
+  if (!ptr || !Number.isFinite(byteLength) || byteLength < 2) return null;
+  const maxChars = Math.min(Math.floor(byteLength / 2), CLIPBOARD_MAX_DECODE_CHARS);
+  const decoded = koffi.decode(ptr, 'char16', maxChars);
+  return typeof decoded === 'string' ? decoded : null;
+}
+
 function loadNativeClipboardApi(): NativeClipboardApi | null {
   if (process.platform !== 'win32') return null;
   if (cachedClipboardApi !== undefined) return cachedClipboardApi;
@@ -448,6 +461,7 @@ function loadNativeClipboardApi(): NativeClipboardApi | null {
     const GetClipboardData = user32.func('void * __stdcall GetClipboardData(uint32 uFormat)');
     const GlobalLock = kernel32.func('void * __stdcall GlobalLock(void *hMem)');
     const GlobalUnlock = kernel32.func('int __stdcall GlobalUnlock(void *hMem)');
+    const GlobalSize = kernel32.func('size_t __stdcall GlobalSize(void *hMem)');
     cachedClipboardApi = {
       getSequence: () => Number(GetClipboardSequenceNumber()),
       readText: () => {
@@ -459,8 +473,7 @@ function loadNativeClipboardApi(): NativeClipboardApi | null {
           const ptr = GlobalLock(handle);
           if (!ptr) return undefined;
           try {
-            const decoded = koffi.decode(ptr, 'str16');
-            return typeof decoded === 'string' ? decoded : null;
+            return decodeClipboardUtf16(koffi, ptr, Number(GlobalSize(handle)));
           } finally {
             GlobalUnlock(handle);
           }

@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   ContextBlockRegistry,
-  sanitizeTriggerRecipe,
   type ContextBlockCollectRequest,
 } from 'companion-runtime';
 
@@ -12,7 +11,7 @@ const baseReq: ContextBlockCollectRequest = {
   acceptsVideo: false,
 };
 
-describe('companion-sdk ContextBlockRegistry & TriggerRecipe', () => {
+describe('companion-sdk ContextBlockRegistry', () => {
   it('supports register/unregister lifecycle, deduplication, error isolation, and privacy gating', async () => {
     let privacy = false;
     const registry = new ContextBlockRegistry(() => ({
@@ -58,7 +57,6 @@ describe('companion-sdk ContextBlockRegistry & TriggerRecipe', () => {
     expect(collected.text).toBe('[当前前台] VS Code');
     expect(collected.includedIds).toEqual(['desktop.foreground']);
 
-    // Privacy mode blocks all block collection
     privacy = true;
     expect(await registry.collectBlocks(['desktop.foreground'], baseReq)).toEqual({
       text: '',
@@ -68,26 +66,11 @@ describe('companion-sdk ContextBlockRegistry & TriggerRecipe', () => {
 
     privacy = false;
     disposeA();
-    disposeA(); // idempotent
+    disposeA();
     disposeBad();
     disposeOff();
     unsub();
     expect(changes).toBe(6);
     expect(registry.list()).toEqual([]);
-  });
-
-  it('sanitizes TriggerRecipe strictly against allowed visual modes', () => {
-    const fallback = { enabled: true, contextBlocks: ['desktop.foreground'], visualMode: 'off' as const };
-    expect(sanitizeTriggerRecipe({
-      enabled: false,
-      contextBlocks: ['desktop.foreground', ' desktop.foreground ', '', 123, 'os.media'],
-      visualMode: 'pulse_frames',
-      promptKey: 'proactive.custom',
-    }, fallback, ['off', 'screenshot'])).toEqual({
-      enabled: false,
-      contextBlocks: ['desktop.foreground', 'os.media'],
-      visualMode: 'off',
-      promptKey: 'proactive.custom',
-    });
   });
 });

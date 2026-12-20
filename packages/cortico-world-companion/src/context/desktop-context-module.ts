@@ -147,8 +147,16 @@ export class DesktopContextWorld implements World {
   private unsubWatch: (() => void) | null = null;
   private unsubTransition: (() => void) | null = null;
   private serviceInstance: InternalDesktopContextService | null = null;
-  private readonly transitionListeners = new Set<(ev: InternalDesktopTransitionEvent) => void>();
+  private transitionListeners = new Set<(ev: InternalDesktopTransitionEvent) => void>();
   private disposers: Array<() => void> = [];
+  private signalTimer: ReturnType<typeof setInterval> | null = null;
+  private lastStableWinKey = '';
+  private pendingWinKey = '';
+  private pendingWinSince = 0;
+  private pendingWinSummary = '';
+  private wasIntense = false;
+  private pauseSince = 0;
+  private burstPauseFired = false;
 
   constructor(private readonly a: DesktopContextWorldAssembly) {
     this.bus = a.bus ?? createInternalCompanionBus();
@@ -283,7 +291,7 @@ export class DesktopContextWorld implements World {
     }, { trigger: 'flush' });
   }
 
-  // Visual/context attachment for `desktop-context.watch` is handled one-way by `attach/context-attach-module.ts`.
+  // Visual/context attachment for `desktop-context.watch` is handled one-way by `attach/context-router.ts`.
   async handleDelivery(
     _events: readonly EventEnvelope[],
     _injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void,
@@ -479,6 +487,15 @@ export class DesktopContextWorld implements World {
         },
       }),
       this.bus.onGuardrailsChange(() => {
+        if (this.isPrivacy()) {
+          this.lastStableWinKey = '';
+          this.pendingWinKey = '';
+          this.pendingWinSince = 0;
+          this.pendingWinSummary = '';
+          this.wasIntense = false;
+          this.pauseSince = 0;
+          this.burstPauseFired = false;
+        }
         this.a.engine.onPrivacyChanged();
         void this.a.reloadPrefix?.().catch(() => {});
       }),
@@ -504,12 +521,104 @@ export class DesktopContextWorld implements World {
     });
     this.a.engine.setWatchDeliveryGate((w) => this.canTriggerWatch(w));
     this.a.engine.start();
+    if (this.signalTimer) clearInterval(this.signalTimer);
+    this.signalTimer = setInterval(() => this.sampleCompanionEvents(Date.now()), 1_500);
+    this.signalTimer.unref?.();
     this.bus.notifyServicesChanged();
     this.a.onActiveChange?.(this);
   }
 
+  private sampleCompanionEvents(nowMs: number): void {
+    const cfg = this.a.engine.policy.getConfig();
+    if (!this.running || !cfg.enabled || this.isPrivacy()) {
+      this.lastStableWinKey = '';
+      this.pendingWinKey = '';
+      this.pendingWinSince = 0;
+      this.pendingWinSummary = '';
+      this.wasIntense = false;
+      this.pauseSince = 0;
+      this.burstPauseFired = false;
+      return;
+    }
+    const rawFg = this.a.sensors.readForegroundWindow(true);
+    if (isSensitiveWindow(rawFg, cfg.sensitivePatterns)) {
+      this.lastStableWinKey = '';
+      this.pendingWinKey = '';
+      this.pendingWinSince = 0;
+      this.pendingWinSummary = '';
+      this.wasIntense = false;
+      this.pauseSince = 0;
+      this.burstPauseFired = false;
+      return;
+    }
+    const snap = this.a.engine.getSnapshot();
+    if (cfg.trackWindows) {
+      const title = snap.browser.isBrowser
+        ? (cfg.trackBrowserTitles ? (snap.browser.pageTitle ?? '') : '')
+        : (snap.scene.title ?? '');
+      const winKey = `${snap.scene.processName ?? ''}|${title}`;
+      const summary = snap.browser.isBrowser
+        ? (cfg.trackBrowserTitles && snap.browser.pageTitle
+          ? `${snap.browser.browserName ?? '浏览器'} · ${snap.browser.pageTitle.slice(0, 60)}`
+          : (snap.browser.browserName || snap.scene.processName || '浏览器'))
+        : [snap.scene.processName, snap.scene.title?.slice(0, 60)].filter(Boolean).join(' — ');
+      if (winKey !== this.lastStableWinKey) {
+        if (winKey !== this.pendingWinKey) {
+          this.pendingWinKey = winKey;
+          this.pendingWinSince = nowMs;
+          this.pendingWinSummary = summary;
+        } else if (nowMs - this.pendingWinSince >= 2_000) {
+          const hadStable = this.lastStableWinKey !== '';
+          this.lastStableWinKey = winKey;
+          this.pendingWinKey = '';
+          this.pendingWinSince = 0;
+          if (hadStable && this.pendingWinSummary) {
+            this.bus.emitCompanionEvent({ kind: 'window_switch', at: nowMs, summary: this.pendingWinSummary });
+          }
+        }
+      } else {
+        this.pendingWinKey = '';
+        this.pendingWinSince = 0;
+      }
+    } else {
+      this.lastStableWinKey = '';
+      this.pendingWinKey = '';
+      this.pendingWinSince = 0;
+      this.pendingWinSummary = '';
+    }
+    if (snap.input.intensity === 'intense') {
+      this.wasIntense = true;
+      this.pauseSince = 0;
+      this.burstPauseFired = false;
+    } else if (this.wasIntense) {
+      if (this.pauseSince === 0) {
+        this.pauseSince = nowMs;
+      } else if (!this.burstPauseFired && nowMs - this.pauseSince >= 2_500) {
+        this.burstPauseFired = true;
+        this.wasIntense = false;
+        this.pauseSince = 0;
+        const label = cfg.trackWindows && snap.scene.processName
+          ? `高强度操作后停手（${snap.scene.processName}）`
+          : '高强度操作后停手';
+        this.bus.emitCompanionEvent({
+          kind: 'burst_pause',
+          at: nowMs,
+          summary: label,
+        });
+      }
+    }
+  }
+
   async stop(): Promise<void> {
     this.running = false;
+    if (this.signalTimer) { clearInterval(this.signalTimer); this.signalTimer = null; }
+    this.lastStableWinKey = '';
+    this.pendingWinKey = '';
+    this.pendingWinSince = 0;
+    this.pendingWinSummary = '';
+    this.wasIntense = false;
+    this.pauseSince = 0;
+    this.burstPauseFired = false;
     this.unsubWatch?.();
     this.unsubWatch = null;
     this.unsubTransition?.();

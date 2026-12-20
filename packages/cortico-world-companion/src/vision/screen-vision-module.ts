@@ -24,6 +24,8 @@ import {
 } from 'companion-context';
 import { type ContextBlockBlob } from 'companion-runtime';
 import {
+  type InternalDualScaleFramesResult,
+  type InternalTimedFrame,
   type InternalTurnAnchor as SharedTurnAnchor,
   type InternalVisualPulseFrame as SharedVisualPulseFrame,
 } from '../internal-bus.ts';
@@ -92,6 +94,7 @@ export interface ScreenVisionBackend {
     nowMs?: number;
     dryRun?: boolean;
   }): Promise<{ ok: true; frames: SharedVisualPulseFrame[]; visualDelta: number } | { ok: false; error: string }>;
+  getMacroFrames?(maxCount: number, nowMs: number, maxSpanMs: number): SharedVisualPulseFrame[];
   clearVisualPulse(): void;
   pinBookmark(id: string, anchorAt: number, ttlMs?: number): void;
   clearBookmark(id?: string): void;
@@ -265,10 +268,9 @@ export class ScreenVisionWorld implements World {
   }
 
   private readSensitivePatterns(): string[] {
-    const local = this.a.vision.getConfig().sensitivePatterns;
-    const shared = this.bus.desktopContext?.getSensitivePatterns?.() ?? [];
-    if (shared.length === 0) return local;
-    return [...new Set([...local, ...shared])];
+    const shared = this.bus.desktopContext?.getSensitivePatterns?.();
+    if (shared) return [...shared];
+    return this.a.vision.getConfig().sensitivePatterns;
   }
 
   private async readCaptureWindows(privacy: boolean): Promise<{
@@ -303,6 +305,146 @@ export class ScreenVisionWorld implements World {
 
   isRollingVideoEnabled(): boolean {
     return this.running && this.a.vision.isWorldEnabled() && this.a.vision.getConfig().rollingVideoEnabled;
+  }
+
+  isSnapshotArchiveEnabled(): boolean {
+    return this.running && this.a.vision.isWorldEnabled() && this.a.vision.getConfig().snapshotArchiveEnabled && Boolean(this.a.snapshots);
+  }
+
+  /**
+   * Reuses existing visual foundations with zero redundant capture loops:
+   * - Short-horizon (last few seconds): prefers `rollingVideo` RAM keyframes, falling back to `pulseRing`.
+   * - Long-horizon (last few minutes): prefers `snapshotArchive` (with retroactive sensitive filtering),
+   *   falling back to RAM-only `macroRing` collected alongside pulse sampling.
+   */
+  async readDualScaleFrames(opts: {
+    nowMs: number;
+    longCount: number;
+    shortCount: number;
+    longSpanMinutes: number;
+    dryRun?: boolean;
+  }): Promise<InternalDualScaleFramesResult | null> {
+    if (!this.running || !this.a.vision.isWorldEnabled() || this.isPrivacy()) {
+      this.a.vision.clearVisualPulse();
+      return null;
+    }
+    const privacy = this.isPrivacy();
+    const { winInfo, visibleWindows } = await this.readCaptureWindows(privacy);
+    const sensitive = findSensitiveWindow(winInfo, this.readSensitivePatterns(), visibleWindows);
+    if (sensitive || this.isPrivacy() || !this.running) {
+      this.a.vision.clearVisualPulse();
+      return null;
+    }
+
+    const visCfg = this.a.vision.getConfig();
+    const wantShort = Math.max(1, Math.min(4, Math.trunc(opts.shortCount)));
+    const wantLong = Math.max(0, Math.min(4, Math.trunc(opts.longCount)));
+    const spanMs = Math.max(60_000, Math.trunc(opts.longSpanMinutes) * 60_000);
+
+    let shortFrames: InternalTimedFrame[] = [];
+    let shortSource: InternalDualScaleFramesResult['sources']['short'] = 'none';
+    let visualDelta = 0;
+
+    if (visCfg.rollingVideoEnabled) {
+      const clip = await this.a.vision.captureRecentReplay({
+        windowInfo: winInfo,
+        visibleWindows,
+        privacyMode: this.isPrivacy(),
+        modelAcceptsVideo: false,
+        maxFrames: wantShort,
+      });
+      if (clip.ok && clip.frames && clip.frames.length > 0) {
+        shortFrames = clip.frames.slice(-wantShort).map((f) => ({
+          at: opts.nowMs - Math.max(0, Math.round(f.offsetSec * 1000)),
+          ageSec: Math.max(0, Math.round(f.offsetSec)),
+          jpegBase64: f.bytes.toString('base64'),
+        }));
+        shortSource = 'rolling_video';
+      }
+    }
+
+    if (shortFrames.length === 0 && visCfg.screenVisionEnabled) {
+      const sampled = await this.sampleVisualPulse(opts.nowMs, { dryRun: opts.dryRun });
+      if (sampled && sampled.frames.length > 0) {
+        visualDelta = sampled.visualDelta;
+        shortFrames = sampled.frames.slice(-wantShort).map((f) => ({
+          at: f.at,
+          ageSec: Math.max(0, Math.round((opts.nowMs - f.at) / 1000)),
+          jpegBase64: f.jpegBase64,
+          width: f.width,
+          height: f.height,
+        }));
+        shortSource = 'pulse';
+      }
+    }
+
+    // Re-check sensitivity & privacy after async capture before returning any cached/archived frames.
+    const afterShort = await this.readCaptureWindows(this.isPrivacy());
+    if (
+      !this.running
+      || this.isPrivacy()
+      || findSensitiveWindow(afterShort.winInfo, this.readSensitivePatterns(), afterShort.visibleWindows)
+    ) {
+      this.a.vision.clearVisualPulse();
+      return null;
+    }
+
+    let longFrames: InternalTimedFrame[] = [];
+    let longSource: InternalDualScaleFramesResult['sources']['long'] = 'none';
+    if (wantLong > 0) {
+      if (visCfg.snapshotArchiveEnabled && this.a.snapshots) {
+        const dc = this.bus.desktopContext;
+        const matched = this.a.snapshots.query({
+          minutesAgo: Math.max(1, Math.trunc(opts.longSpanMinutes)),
+          sensitivePatterns: this.readSensitivePatterns(),
+          trackBrowserTitles: dc?.isTrackBrowserTitlesEnabled?.() !== false,
+          nowMs: opts.nowMs,
+        }).filter((e) => opts.nowMs - e.ts >= 15_000);
+        if (matched.length > 0) {
+          const loaded = this.a.snapshots.loadFrames(matched, wantLong);
+          if (loaded.length > 0) {
+            longFrames = loaded.map(({ entry, bytes }) => ({
+              at: entry.ts,
+              ageSec: Math.max(0, Math.round((opts.nowMs - entry.ts) / 1000)),
+              jpegBase64: bytes.toString('base64'),
+              width: entry.width,
+              height: entry.height,
+            }));
+            longSource = 'archive';
+          }
+        }
+      }
+      if (longFrames.length === 0 && this.a.vision.getMacroFrames) {
+        const mem = this.a.vision.getMacroFrames(wantLong, opts.nowMs, spanMs);
+        if (mem.length > 0) {
+          longFrames = mem.map((f) => ({
+            at: f.at,
+            ageSec: Math.max(0, Math.round((opts.nowMs - f.at) / 1000)),
+            jpegBase64: f.jpegBase64,
+            width: f.width,
+            height: f.height,
+          }));
+          longSource = 'memory';
+        }
+      }
+    }
+
+    if (shortFrames.length === 0 && longFrames.length === 0) return null;
+    const finalCheck = await this.readCaptureWindows(this.isPrivacy());
+    if (
+      !this.running
+      || this.isPrivacy()
+      || findSensitiveWindow(finalCheck.winInfo, this.readSensitivePatterns(), finalCheck.visibleWindows)
+    ) {
+      this.a.vision.clearVisualPulse();
+      return null;
+    }
+    return {
+      longFrames,
+      shortFrames,
+      visualDelta,
+      sources: { long: longSource, short: shortSource },
+    };
   }
 
   getTurnAnchor(): SharedTurnAnchor | null {
@@ -469,7 +611,7 @@ export class ScreenVisionWorld implements World {
     // Anchored frame extraction from rolling ring buffer when available
     if (this.a.vision.getConfig().rollingVideoEnabled && (opts?.anchorAt || opts?.bookmarkId)) {
       try {
-        const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+        const { winInfo, visibleWindows } = await this.readCaptureWindows(this.isPrivacy());
         if (this.captureBlockedReason()) return null;
         const anchored = await this.a.vision.captureRecentReplay({
           windowInfo: winInfo,
@@ -481,7 +623,7 @@ export class ScreenVisionWorld implements World {
           bookmarkId: opts.bookmarkId,
         });
         if (!this.captureBlockedReason() && anchored.ok && anchored.frames && anchored.frames.length > 0) {
-          const after = await this.readCaptureWindows(false);
+          const after = await this.readCaptureWindows(this.isPrivacy());
           if (this.captureBlockedReason() || findSensitiveWindow(after.winInfo, this.readSensitivePatterns(), after.visibleWindows)) {
             return null;
           }
@@ -496,11 +638,11 @@ export class ScreenVisionWorld implements World {
     }
 
     try {
-      const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+      const { winInfo, visibleWindows } = await this.readCaptureWindows(this.isPrivacy());
       if (this.captureBlockedReason()) return null;
       const res = await this.a.vision.captureScreen(winInfo, this.isPrivacy(), visibleWindows, { allowWhenOnDemandOff: true });
       if (this.captureBlockedReason() || !res.ok || !res.bytes) return null;
-      const after = await this.readCaptureWindows(false);
+      const after = await this.readCaptureWindows(this.isPrivacy());
       if (this.captureBlockedReason() || findSensitiveWindow(after.winInfo, this.readSensitivePatterns(), after.visibleWindows)) {
         return null;
       }
@@ -524,7 +666,7 @@ export class ScreenVisionWorld implements World {
     const acceptsImage = opts?.acceptsImage ?? (this.host?.modelFacts?.accepts?.('image/jpeg') !== false);
     if (!acceptsVideo && !acceptsImage) return null;
     try {
-      const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+      const { winInfo, visibleWindows } = await this.readCaptureWindows(this.isPrivacy());
       if (this.captureBlockedReason()) return null;
       const clip = await this.a.vision.captureRecentReplay({
         windowInfo: winInfo,
@@ -536,7 +678,7 @@ export class ScreenVisionWorld implements World {
         ...(opts?.bookmarkId ? { bookmarkId: opts.bookmarkId } : {}),
       });
       if (this.captureBlockedReason()) return null;
-      const after = await this.readCaptureWindows(false);
+      const after = await this.readCaptureWindows(this.isPrivacy());
       if (this.captureBlockedReason() || findSensitiveWindow(after.winInfo, this.readSensitivePatterns(), after.visibleWindows)) {
         return null;
       }
@@ -565,23 +707,6 @@ export class ScreenVisionWorld implements World {
     }
   }
 
-  async captureDirectProactiveVisual(opts?: { acceptsVideo?: boolean; acceptsImage?: boolean }): Promise<{ text: string; blobs: ContextBlockBlob[] } | null> {
-    if (!this.running || !this.a.vision.isWorldEnabled() || this.isPrivacy()) return null;
-    const cfg = this.a.vision.getConfig();
-    if (cfg.rollingVideoEnabled) {
-      const clip = await this.captureRecentReplay('[当前屏幕回放] 已附带近期屏幕回放', {
-        acceptsVideo: opts?.acceptsVideo,
-        acceptsImage: opts?.acceptsImage,
-        maxFrames: 4,
-      });
-      if (clip) return clip;
-    }
-    if (cfg.screenVisionEnabled) {
-      return this.captureScreenshot('[当前屏幕画面] 已附带当前屏幕截图');
-    }
-    return null;
-  }
-
   async sampleVisualPulse(
     nowMs = Date.now(),
     opts?: { dryRun?: boolean },
@@ -592,7 +717,7 @@ export class ScreenVisionWorld implements World {
       return null;
     }
     try {
-      const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+      const { winInfo, visibleWindows } = await this.readCaptureWindows(this.isPrivacy());
       if (this.captureBlockedReason()) {
         this.a.vision.clearVisualPulse();
         return null;
@@ -609,7 +734,7 @@ export class ScreenVisionWorld implements World {
         this.a.vision.clearVisualPulse();
         return null;
       }
-      const after = await this.readCaptureWindows(false);
+      const after = await this.readCaptureWindows(this.isPrivacy());
       if (
         this.captureBlockedReason()
         || !this.a.vision.getConfig().screenVisionEnabled
@@ -700,11 +825,11 @@ export class ScreenVisionWorld implements World {
         handler: async () => {
           const blocked = this.captureBlockedReason();
           if (blocked) return { text: blocked, failed: true };
-          const { winInfo, visibleWindows } = await this.readCaptureWindows(false);
+          const { winInfo, visibleWindows } = await this.readCaptureWindows(this.isPrivacy());
           if (this.captureBlockedReason()) return { text: this.captureBlockedReason()!, failed: true };
           const res = await this.a.vision.captureScreen(winInfo, this.isPrivacy(), visibleWindows, { allowWhenOnDemandOff: true });
           if (this.captureBlockedReason()) return { text: this.captureBlockedReason()!, failed: true };
-          const after = await this.readCaptureWindows(false);
+          const after = await this.readCaptureWindows(this.isPrivacy());
           if (this.captureBlockedReason()) return { text: this.captureBlockedReason()!, failed: true };
           if (findSensitiveWindow(after.winInfo, this.readSensitivePatterns(), after.visibleWindows)) {
             return { text: '检测到敏感窗口，已跳过当前屏幕截图。', failed: true };
@@ -886,11 +1011,12 @@ export class ScreenVisionWorld implements World {
       isScreenshotAvailable: () => this.isScreenshotAvailable(),
       isAnyVisualAvailable: () => this.isAnyVisualAvailable(),
       isRollingVideoEnabled: () => this.isRollingVideoEnabled(),
+      isSnapshotArchiveEnabled: () => this.isSnapshotArchiveEnabled(),
       sampleVisualPulse: (nowMs, opts) => this.sampleVisualPulse(nowMs, opts),
+      readDualScaleFrames: (opts) => this.readDualScaleFrames(opts),
       clearVisualPulse: () => this.a.vision.clearVisualPulse(),
       captureScreenshot: (prefix, opts) => this.captureScreenshot(prefix, opts),
       captureRecentReplay: (prefix, opts) => this.captureRecentReplay(prefix, opts),
-      captureDirectProactiveVisual: (opts) => this.captureDirectProactiveVisual(opts),
       getTurnAnchor: () => this.getTurnAnchor(),
       recordUserTurnAnchor: (anchorAt) => this.recordUserTurnAnchor(anchorAt),
     };

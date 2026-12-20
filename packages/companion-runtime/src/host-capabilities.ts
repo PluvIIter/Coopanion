@@ -147,3 +147,34 @@ export interface HostResponsePostProcessor<TClient = unknown> {
   isActive(): boolean;
   wrap(client: TClient): TClient;
 }
+
+/* -------------------- Desktop Pet Director Bridge -------------------- */
+
+export type PetMoveIntent =
+  | 'stay'
+  | 'jump_active_window'
+  | 'jump_down'
+  | 'near_cursor'
+  | 'step_aside'
+  | 'pace_center';
+
+export type PetReactionVibe =
+  | 'curious'
+  | 'amused'
+  | 'shocked'
+  | 'cheering'
+  | 'sympathy'
+  | 'vibe_music'
+  | 'chill_sit';
+
+export interface HostPetStateSnapshot {
+  connected: boolean;
+  onDesktop: boolean;
+  quietActive: boolean;
+  onWindowSurface?: boolean;
+}
+
+export interface HostPetDirector {
+  getState(): HostPetStateSnapshot;
+  performReaction(req: { move?: PetMoveIntent; vibe?: PetReactionVibe }): Promise<{ ok: boolean; reason?: string }>;
+}

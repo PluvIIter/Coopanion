@@ -15,7 +15,12 @@ import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
 import { SerializedJsonStore } from 'companion-runtime';
-import { createInternalCompanionBus, type InternalCompanionBus } from '../internal-bus.ts';
+import {
+  createInternalCompanionBus,
+  type InternalCompanionBus,
+  type InternalContextBlockItem,
+  type InternalOsSensorsReader,
+} from '../internal-bus.ts';
 import {
   ClipboardWatcher,
   readBatteryStatus,
@@ -167,6 +172,13 @@ export class OsSensorsWorld implements World {
   private lastNotifPollMs = 0;
   private notifEpoch = 0;
   private wasPrivacy = false;
+  private lastMediaKey = '';
+  private lastMediaChangedAt = 0;
+  private lastNotifSig = '';
+  private lastNotifChangedAt = 0;
+  private lastClipText = '';
+  private lastClipChangedAt = 0;
+  private osReaderInstance: InternalOsSensorsReader | null = null;
 
   constructor(private readonly a: OsSensorsWorldAssembly) {
     this.bus = a.bus ?? createInternalCompanionBus();
@@ -239,16 +251,26 @@ export class OsSensorsWorld implements World {
     });
     if (!this.running || !cfg.enabled || !cfg.clipboardEnabled) {
       this.clipboard.clear();
+      this.lastClipText = '';
+      this.lastClipChangedAt = 0;
     } else if (privacy || this.wasPrivacy) {
       // Advance lastSequence both during privacy and on the privacy true -> false transition
       // so secrets copied during privacy mode are never read after exiting it.
       this.clipboard.poll({ enabled: true, privacyMode: true, sensitiveForeground: false });
+      this.lastClipText = '';
+      this.lastClipChangedAt = 0;
     }
     this.wasPrivacy = this.running ? privacy : false;
+    if (!active || !cfg.mediaEnabled) {
+      this.lastMediaKey = '';
+      this.lastMediaChangedAt = 0;
+    }
     if (!active || !cfg.notificationsEnabled) {
       this.notifEpoch += 1;
       this.cachedNotifications = [];
       this.lastNotifPollMs = 0;
+      this.lastNotifSig = '';
+      this.lastNotifChangedAt = 0;
     }
   }
 
@@ -260,9 +282,40 @@ export class OsSensorsWorld implements World {
       this.syncHelperAndCaches();
       return;
     }
+    if (cfg.mediaEnabled) {
+      const m = this.helper.getLatest().media;
+      const key = m && (m.title || m.artist) ? `${m.title ?? ''}|${m.artist ?? ''}|${m.status ?? ''}` : '';
+      if (key !== this.lastMediaKey) {
+        const hadPrev = this.lastMediaKey !== '';
+        this.lastMediaKey = key;
+        this.lastMediaChangedAt = nowMs;
+        if (hadPrev && m && m.status === 'Playing' && (m.title || m.artist)) {
+          this.bus.emitCompanionEvent({
+            kind: 'media_changed',
+            at: nowMs,
+            summary: [m.title, m.artist].filter(Boolean).join(' - '),
+          });
+        }
+      }
+    }
     if (cfg.clipboardEnabled) {
       const sensitive = Boolean(this.bus.desktopContext?.isSensitiveForeground?.());
-      this.clipboard.poll({ enabled: true, privacyMode: privacy, sensitiveForeground: sensitive, nowMs });
+      const clip = this.clipboard.poll({ enabled: true, privacyMode: privacy, sensitiveForeground: sensitive, nowMs });
+      if (!sensitive && clip?.text && clip.text !== this.lastClipText) {
+        const hadPrev = this.lastClipText !== '';
+        this.lastClipText = clip.text;
+        this.lastClipChangedAt = nowMs;
+        if (hadPrev) {
+          this.bus.emitCompanionEvent({
+            kind: 'clipboard_updated',
+            at: nowMs,
+            summary: clip.text.slice(0, 80),
+          });
+        }
+      } else if (sensitive) {
+        this.lastClipText = '';
+        this.lastClipChangedAt = 0;
+      }
     }
     if (cfg.notificationsEnabled && nowMs - this.lastNotifPollMs >= 10_000) {
       this.lastNotifPollMs = nowMs;
@@ -270,8 +323,53 @@ export class OsSensorsWorld implements World {
       const items = await this.readNotificationsFn({ blocklist: cfg.notificationBlocklist, limit: 5 });
       if (epoch === this.notifEpoch && this.running && this.store.get().enabled && this.store.get().notificationsEnabled && !this.isPrivacy()) {
         this.cachedNotifications = items;
+        const sig = items.map((n) => `${n.appId}:${n.title}:${n.body}`).join('|');
+        if (sig && sig !== this.lastNotifSig) {
+          const hadPrev = this.lastNotifSig !== '';
+          this.lastNotifSig = sig;
+          this.lastNotifChangedAt = nowMs;
+          if (hadPrev) {
+            const head = items[0]!;
+            this.bus.emitCompanionEvent({
+              kind: 'notification_arrived',
+              at: nowMs,
+              summary: `[${head.appId}] ${[head.title, head.body].filter(Boolean).join(': ')}`.slice(0, 120),
+            });
+          }
+        }
       }
     }
+  }
+
+  async readAuthorizedSnapshot(nowMs = Date.now()): Promise<{
+    media: InternalContextBlockItem | null;
+    hardware: InternalContextBlockItem | null;
+    notifications: InternalContextBlockItem | null;
+    clipboard: InternalContextBlockItem | null;
+  }> {
+    const cfg = this.store.get();
+    if (!this.running || !cfg.enabled || this.isPrivacy()) {
+      return { media: null, hardware: null, notifications: null, clipboard: null };
+    }
+    const FRESH_MS = 120_000;
+    const mediaText = this.collectMedia();
+    const hardwareText = this.collectHardware();
+    const notifText = await this.collectNotifications();
+    const clipText = this.collectClipboard();
+    return {
+      media: mediaText
+        ? { text: mediaText, updatedAt: this.lastMediaChangedAt || nowMs, fresh: this.lastMediaChangedAt > 0 && nowMs - this.lastMediaChangedAt <= FRESH_MS }
+        : null,
+      hardware: hardwareText
+        ? { text: hardwareText, updatedAt: nowMs, fresh: false }
+        : null,
+      notifications: notifText
+        ? { text: notifText, updatedAt: this.lastNotifChangedAt || 0, fresh: this.lastNotifChangedAt > 0 && nowMs - this.lastNotifChangedAt <= FRESH_MS }
+        : null,
+      clipboard: clipText
+        ? { text: clipText, updatedAt: this.lastClipChangedAt || 0, fresh: this.lastClipChangedAt > 0 && nowMs - this.lastClipChangedAt <= FRESH_MS }
+        : null,
+    };
   }
 
   private collectMedia(): string | null {
@@ -453,6 +551,10 @@ export class OsSensorsWorld implements World {
         void this.a.reloadPrefix?.().catch(() => {});
       }),
     ];
+    this.osReaderInstance = {
+      readAuthorizedSnapshot: (nowMs) => this.readAuthorizedSnapshot(nowMs),
+    };
+    this.bus.osSensors = this.osReaderInstance;
     this.syncHelperAndCaches();
     if (this.pollTimer) clearInterval(this.pollTimer);
     this.pollTimer = setInterval(() => {
@@ -469,6 +571,10 @@ export class OsSensorsWorld implements World {
     this.running = false;
     if (this.pollTimer) { clearInterval(this.pollTimer); this.pollTimer = null; }
     for (const d of this.disposers.splice(0)) d();
+    if (this.osReaderInstance && this.bus.osSensors === this.osReaderInstance) {
+      this.bus.osSensors = null;
+    }
+    this.osReaderInstance = null;
     this.helper.stop();
     this.clipboard.clear();
     this.wasPrivacy = false;

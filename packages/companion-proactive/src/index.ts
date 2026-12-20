@@ -4,8 +4,55 @@ export {
 } from './anti-repeat.ts';
 
 export {
+  cloneProactiveConfig,
+  defaultProactiveConfig,
+  presetDefaults,
+  sanitizeProactiveConfig,
+  type CompanionActivityPreset,
+  type ProactiveConfig,
+  type ProactiveConfigPatch,
+  type ProactiveDecisionConfig,
+  type ProactiveDriverMode,
+  type ProactiveRuleConfig,
+  type ProactiveRuleVisualMode,
+} from './config.ts';
+
+export {
+  runProactiveDecision,
+  type AuthorizedContextBlockInput,
+  type AuthorizedContextSnapshotInput,
+  type DecisionActionMode,
+  type DecisionEvalSnapshot,
+  type DecisionVisualChoice,
+  type DualScaleFramesInput,
+  type RoutableContextBlockId,
+  type TimedFrameInput,
+} from './decision-router.ts';
+
+export {
+  isWithinQuietHours,
+  ProactiveEngine,
+  type MicroReactionRecord,
+  type ProactiveBudgetSnapshot,
+  type ProactiveCandidate,
+  type ProactiveCountdownKind,
+  type ProactiveCountdownSnapshot,
+  type ProactiveDriverActive,
+  type ProactiveEngineDeps,
+  type ProactiveOutcome,
+  type ProactiveReasonCode,
+  type ProactiveScenarioKind,
+} from './engine.ts';
+
+export {
+  computeEffectiveCooldownMinutes,
+  pickRuleCandidate,
+  type RuleCandidate,
+  type RuleCandidateKind,
+} from './rule-fallback.ts';
+
+export {
   classifyScene,
-  classifyUnknownAppWithAi,
   FocusSignalBus,
   sanitizeSceneRules,
   type ActivityScene,
@@ -22,24 +69,8 @@ export {
 } from './scene.ts';
 
 export {
-  defaultProactiveConfig,
-  defaultProactiveRecipes,
-  isWithinQuietHours,
-  PROACTIVE_SCENARIO_KINDS,
-  PROACTIVE_VISUAL_MODES,
-  ProactiveEngine,
-  type DeliverResult,
-  type ProactiveCandidate,
-  type ProactiveConfig,
-  type ProactiveCountdownKind,
-  type ProactiveCountdownSnapshot,
-  type ProactiveDecisionBudgetSnapshot,
-  type ProactiveDeliveryPayload,
-  type ProactiveEngineDeps,
-  type ProactiveOutcome,
-  type ProactiveReasonCode,
-  type ProactiveScenarioKind,
-  type VisualWatchBlob,
-  type VisualWatchEvalSnapshot,
-  type VisualWatchFrame,
-} from './engine.ts';
+  FAST_EVENT_MIN_GAP_MS,
+  ProactiveTriggerBus,
+  type ProactiveTriggerReason,
+  type QueuedTriggerEvent,
+} from './trigger-bus.ts';

@@ -9,31 +9,37 @@ export {
 export {
   DEFAULT_DECISION_BASE_URL,
   DEFAULT_DECISION_MODEL,
-  defaultBindings,
   defaultModelPoolSettings,
-  getModelSlotDecl,
-  isModelSlotId,
-  MODEL_SLOTS,
   ModelPoolStore,
   PRIMARY_CHAT_PROFILE_ID,
   profileSecretEnvKey,
   sanitizeBaseUrl,
   type DecisionImageResolution,
-  type DecisionSlotId,
   type ModelCapability,
   type ModelPoolPublicView,
   type ModelPoolSettings,
   type ModelProfile,
   type ModelProfilePublicView,
   type ModelProfileUpsertInput,
-  type ModelSlotDecl,
-  type ModelSlotId,
-  type PluginModelSlotsView,
   type PrimaryChatProviderSnapshot,
   type PrimaryGeminiCredsSnapshot,
   type ResolvedChatEndpoint,
   type ResolvedDecisionEndpoint,
 } from './model-pool.ts';
+
+export {
+  DecisionLogStore,
+  MAX_DECISION_INPUT_SUMMARY_CHARS,
+  MAX_DECISION_LOGS,
+  type DecisionCallSource,
+  type DecisionLogEntry,
+  type DecisionLogFilter,
+  type DecisionLogInput,
+  type DecisionLogOutcome,
+  type DecisionLogPatch,
+  type DecisionLogStage,
+  type DecisionRouteSelected,
+} from './decision-log.ts';
 
 export {
   AuxiliaryModelClient,
@@ -90,6 +96,8 @@ export {
   type HostAudioPlayer,
   type HostGuardrails,
   type HostNetworkProxy,
+  type HostPetDirector,
+  type HostPetStateSnapshot,
   type HostRecorderConfig,
   type HostRecorderStateEvent,
   type HostResponsePostProcessor,
@@ -99,6 +107,8 @@ export {
   type HostStartupRestoreBridge,
   type HostTemporaryDndEndedEvent,
   type HostTemporaryDndSnapshot,
+  type PetMoveIntent,
+  type PetReactionVibe,
   type StartupRestoreEnvKeyRule,
   type StartupRestoreMarker,
 } from './host-capabilities.ts';
@@ -116,9 +126,6 @@ export {
 
 export {
   ContextBlockRegistry,
-  isVisualAttachMode,
-  sanitizeTriggerRecipe,
-  VISUAL_ATTACH_MODES,
   type CollectedContextBlocks,
   type ContextBlockBlob,
   type ContextBlockCollectRequest,
@@ -126,6 +133,4 @@ export {
   type ContextBlockKind,
   type ContextBlockPayload,
   type ContextBlockProvider,
-  type TriggerRecipe,
-  type VisualAttachMode,
 } from './sdk.ts';

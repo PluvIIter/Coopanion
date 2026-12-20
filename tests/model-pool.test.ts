@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -6,235 +6,134 @@ import {
   AuxiliaryModelClient,
   CompanionEnvStore,
   DEFAULT_DECISION_BASE_URL,
+  DecisionLogStore,
   ModelPoolStore,
-  PRIMARY_CHAT_PROFILE_ID,
-} from 'companion-runtime';
+  profileSecretEnvKey,
+} from '../packages/companion-runtime/src/index.ts';
 
-const dirs: string[] = [];
+const tempDirs: string[] = [];
+function makeDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), 'coo-model-pool-v4-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
 afterEach(() => {
-  while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
+  while (tempDirs.length > 0) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
-describe('ModelPoolStore (Decision-only v3) & Decisions client', () => {
-  it('migrates v2 companion-tiers.json preserving decision profiles and mapping environment.visualAttach -> context-attach.visual', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'coo-pool-mig-'));
-    dirs.push(dir);
-    writeFileSync(join(dir, '.env.companion'), [
-      'COMPANION_PROFILE_KEY_DEC_ONE=dec-secret-1',
-      'COMPANION_PROFILE_KEY_OLD_CHAT=chat-secret',
-      '',
-    ].join('\n'));
-    writeFileSync(join(dir, 'companion-tiers.json'), JSON.stringify({
-      version: 2,
-      primaryThinking: true,
-      profiles: [
-        { id: 'old-chat', name: 'Old Chat', capability: 'chat', enabled: true, baseUrl: 'https://chat.test/v1', model: 'm-chat' },
-        { id: 'old-emb', name: 'Old Emb', capability: 'embedding', enabled: true, baseUrl: 'https://emb.test/v1', model: 'm-emb' },
-        { id: 'dec-one', name: 'Gemini Dec', capability: 'decision', enabled: true, baseUrl: DEFAULT_DECISION_BASE_URL, model: 'gemini-decision-2', imageResolution: 'medium' },
-      ],
-      bindings: {
-        'memory.synthesis': 'old-chat',
-        'memory.embedding': 'old-emb',
-        'proactive.watch': 'dec-one',
-        'environment.visualAttach': 'dec-one',
-      },
-    }, null, 2));
-
+describe('ModelPoolStore v4 (single active Decision Model) & DecisionLogStore', () => {
+  it('migrates v3 companion-tiers.json preserving decision profiles and picking single active profile', async () => {
+    const dir = makeDir();
+    writeFileSync(
+      join(dir, 'companion-tiers.json'),
+      JSON.stringify({
+        version: 3,
+        primaryThinking: true,
+        profiles: [
+          {
+            id: 'p-watch',
+            name: 'Watch',
+            capability: 'decision',
+            enabled: true,
+            baseUrl: DEFAULT_DECISION_BASE_URL,
+            model: 'decision-m',
+            imageResolution: 'low',
+            reusePrimaryGeminiKey: false,
+          },
+        ],
+        bindings: {
+          'proactive.watch': 'p-watch',
+          'proactive.scene': null,
+          'context-attach.visual': null,
+        },
+      }),
+      'utf8',
+    );
     const store = new ModelPoolStore(dir);
     expect(store.getPrimaryThinking()).toBe(true);
-    const view = store.getPublicView();
-    expect(view.profiles).toHaveLength(1);
-    expect(view.profiles[0]!.id).toBe('dec-one');
-    expect(view.profiles[0]!.imageResolution).toBe('medium');
-    expect(view.profiles[0]!.hasApiKey).toBe(true);
-    expect(view.bindings['proactive.watch']).toBe('dec-one');
-    expect(view.bindings['context-attach.visual']).toBe('dec-one');
-    expect(view.bindings['proactive.scene']).toBeNull();
+    expect(store.getActiveDecisionProfileId()).toBe('p-watch');
+    expect(store.getPublicView().profiles[0]?.active).toBe(true);
     await store.flush();
-
-    const reloaded = new ModelPoolStore(dir);
-    expect(reloaded.getBoundProfileId('context-attach.visual')).toBe('dec-one');
-    await reloaded.flush();
+    const persisted = JSON.parse(readFileSync(join(dir, 'companion-tiers.json'), 'utf8')) as { version: number; activeDecisionProfileId: string };
+    expect(persisted.version).toBe(4);
+    expect(persisted.activeDecisionProfileId).toBe('p-watch');
   });
 
-  it('reuses primary Gemini key for decision profiles, rejects non-decision capabilities, and unbinds on disable/delete', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'coo-pool-crud-'));
-    dirs.push(dir);
-    let geminiKey = 'gem-primary-123';
+  it('activates, deactivates, deletes cleanly and keeps secrets in .env.companion', async () => {
+    const dir = makeDir();
     const envStore = new CompanionEnvStore(dir);
-    const store = new ModelPoolStore(
-      dir,
-      () => ({ available: true, model: 'primary-m', providerName: 'main', kind: 'gemini' }),
-      envStore,
-      () => (geminiKey ? { baseUrl: DEFAULT_DECISION_BASE_URL, apiKey: geminiKey } : null),
-    );
-
-    expect(() => store.upsertProfile({ id: 'bad', capability: 'chat' as unknown as 'decision', baseUrl: 'https://x.test/v1', model: 'm' })).toThrow();
-
-    const { profile: dec } = store.upsertProfile({
-      id: 'gem-dec',
+    const store = new ModelPoolStore(dir, undefined, envStore);
+    const { profile } = await store.upsertProfile({
+      name: 'Main Decision',
       capability: 'decision',
-      reusePrimaryGeminiKey: true,
+      baseUrl: 'https://example.com/v1beta',
+      model: 'decision-1',
+      apiKey: 'secret-123',
+      activate: true,
     });
-    expect(dec.baseUrl).toBe(DEFAULT_DECISION_BASE_URL);
-    expect(dec.hasApiKey).toBe(true);
-    expect(store.resolveDecision('proactive.watch')).toBeNull();
-    store.bindSlot('proactive.watch', dec.id);
-    expect(store.resolveDecision('proactive.watch')?.apiKey).toBe('gem-primary-123');
+    expect(store.getActiveDecisionProfileId()).toBe(profile.id);
+    expect(store.resolveActiveDecision()?.apiKey).toBe('secret-123');
+    expect(envStore.get(profileSecretEnvKey(profile.id))).toBe('secret-123');
 
-    // Disabling Gemini key hides availability until key returns
-    geminiKey = '';
-    expect(store.resolveDecision('proactive.watch')).toBeNull();
-    geminiKey = 'gem-primary-456';
-    expect(store.resolveDecision('proactive.watch')?.apiKey).toBe('gem-primary-456');
+    await store.setActiveDecisionProfile(null);
+    expect(store.resolveActiveDecision()).toBeNull();
 
-    // Disabling profile unbinds slot
-    store.upsertProfile({ id: dec.id, capability: 'decision', enabled: false });
-    expect(store.getBoundProfileId('proactive.watch')).toBeNull();
+    await store.setActiveDecisionProfile(profile.id);
+    expect(store.resolveActiveDecision()?.profileId).toBe(profile.id);
 
-    // Deleting profile removes it cleanly
-    store.upsertProfile({ id: dec.id, capability: 'decision', enabled: true });
-    store.bindSlot('context-attach.visual', dec.id);
-    store.deleteProfile(dec.id);
-    expect(store.getProfile(dec.id)).toBeNull();
-    expect(store.getBoundProfileId('context-attach.visual')).toBeNull();
-
-    // Primary test resolves properly
-    const primaryRes = store.resolveProfileForTest(PRIMARY_CHAT_PROFILE_ID);
-    expect('capability' in primaryRes && primaryRes.capability).toBe('primary');
+    await store.deleteProfile(profile.id);
+    expect(store.getActiveDecisionProfileId()).toBeNull();
+    expect(envStore.get(profileSecretEnvKey(profile.id))).toBe('');
     await store.flush();
   });
 
-  it('calls Decisions API with proper headers, clamps answers, isolates breakers, and preserves auto-generated p-<hex> IDs', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'coo-pool-dec-'));
-    dirs.push(dir);
+  it('blocks overwrite when companion-tiers.json is corrupted or unknown shape (loadBlocked)', async () => {
+    const dir = makeDir();
+    writeFileSync(join(dir, 'companion-tiers.json'), 'BROKEN{', 'utf8');
     const store = new ModelPoolStore(dir);
-    const { profile: pOfficial } = store.upsertProfile({
-      id: 'dec-official',
-      capability: 'decision',
-      baseUrl: DEFAULT_DECISION_BASE_URL,
-      model: 'gemini-decision-2',
-      apiKey: 'gm-key-1',
-    });
-    const { profile: pProxy } = store.upsertProfile({
-      id: 'dec-proxy',
-      capability: 'decision',
-      baseUrl: 'https://proxy.example.com/v1',
-      model: 'gemini-decision-2',
-      apiKey: 'px-key-2',
-    });
-    store.bindSlot('proactive.watch', pOfficial.id);
-    store.bindSlot('context-attach.visual', pProxy.id);
+    expect(store.isLoadBlocked()).toBe(true);
+    await expect(store.setPrimaryThinking(true)).rejects.toThrow();
+    expect(readFileSync(join(dir, 'companion-tiers.json'), 'utf8')).toBe('BROKEN{');
 
-    const calls: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
-    let failOfficial = false;
-    const client = new AuxiliaryModelClient({
-      store,
-      failureThreshold: 2,
-      fetchImpl: async (url, init) => {
-        const u = String(url);
-        const h = (init?.headers ?? {}) as Record<string, string>;
-        const b = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
-        calls.push({ url: u, headers: h, body: b });
-        if (failOfficial && u.includes('generativelanguage.googleapis.com')) {
-          return new Response('boom', { status: 500 });
-        }
-        return new Response(JSON.stringify({
-          answers: {
-            speak_now: { type: 'noul', noul: 1.8, confidence: 1.5 },
-            moment_value: { type: 'score', score: 99, probabilities: { '5': 1.4, '1': -0.2 }, confidence: -0.5 },
-            visual_need: { type: 'choice', choice: 'recent_video', probabilities: { recent_video: 0.88 }, confidence: 0.9 },
-          },
-          usage: { inputTokens: 320, outputTokens: 0 },
-        }), { status: 200 });
-      },
-    });
+    const dir2 = makeDir();
+    const unknown = '{"version":99,"profiles":[{"id":"x"}]}';
+    writeFileSync(join(dir2, 'companion-tiers.json'), unknown, 'utf8');
+    const store2 = new ModelPoolStore(dir2);
+    expect(store2.isLoadBlocked()).toBe(true);
+    expect(readFileSync(join(dir2, 'companion-tiers.json'), 'utf8')).toBe(unknown);
 
-    const r1 = await client.decide({
-      slot: 'proactive.watch',
-      input: [
-        { type: 'text', text: 'context' },
-        { type: 'image', dataBase64: 'data:image/jpeg;base64,AAAA' },
-      ],
-      questions: {
-        speak_now: { type: 'noul', instructions: 'speak?' },
-        moment_value: { type: 'score', instructions: 'value?', criteria: ['1', '2', '3', '4', '5'] },
-      },
-      timeoutMs: 3_000,
-    });
-    expect(r1?.answers.speak_now).toEqual({ type: 'noul', probability: 1, confidence: 1 });
-    expect(r1?.answers.moment_value).toEqual({ type: 'score', score: 5, probabilities: { '5': 1, '1': 0 }, confidence: 0 });
-    expect(calls[0]!.url).toBe('https://generativelanguage.googleapis.com/v1beta/decisions');
-    expect(calls[0]!.headers['x-goog-api-key']).toBe('gm-key-1');
-    expect(calls[0]!.headers.Authorization).toBeUndefined();
+    const dir3 = makeDir();
+    const garbage = '{"corrupted":true}';
+    writeFileSync(join(dir3, 'companion-tiers.json'), garbage, 'utf8');
+    const store3 = new ModelPoolStore(dir3);
+    expect(store3.isLoadBlocked()).toBe(true);
+    expect(readFileSync(join(dir3, 'companion-tiers.json'), 'utf8')).toBe(garbage);
+  });
 
-    const r2 = await client.decide({
-      slot: 'context-attach.visual',
-      input: [{ type: 'text', text: 'what happened just now?' }],
-      questions: {
-        visual_need: { type: 'choice', instructions: 'need?', criteria: { none: 'n', screenshot: 's', recent_video: 'v' } },
-      },
-      timeoutMs: 3_000,
-    });
-    expect(r2?.answers.visual_need).toEqual({ type: 'choice', choice: 'recent_video', probabilities: { recent_video: 0.88 }, confidence: 0.9 });
-    expect(calls[1]!.headers['x-goog-api-key']).toBe('px-key-2');
-    expect(calls[1]!.headers.Authorization).toBe('Bearer px-key-2');
+  it('logs local_gate blocks and remote API answers/errors unconditionally in DecisionLogStore', async () => {
+    const dir = makeDir();
+    const store = new ModelPoolStore(dir);
+    const log = new DecisionLogStore({ maxEntries: 10 });
+    const client = new AuxiliaryModelClient({ store, decisionLog: log });
 
-    // Tripping official breaker does not affect proxy breaker
-    failOfficial = true;
-    expect(await client.decide({ slot: 'proactive.watch', input: [{ type: 'text', text: 'x' }], questions: { speak_now: { type: 'noul', instructions: '?' } }, timeoutMs: 2_000 })).toBeNull();
-    expect(await client.decide({ slot: 'proactive.watch', input: [{ type: 'text', text: 'x' }], questions: { speak_now: { type: 'noul', instructions: '?' } }, timeoutMs: 2_000 })).toBeNull();
-    expect(client.hasSlot('proactive.watch')).toBe(false);
-    expect(client.hasSlot('context-attach.visual')).toBe(true);
+    // No active model -> logs blocked
+    expect(await client.decide({
+      source: 'context-router',
+      triggerReason: 'user_message',
+      input: [{ type: 'text', text: 'hello' }],
+      questions: { q: { type: 'noul', instructions: '?' } },
+      timeoutMs: 2_000,
+    })).toBeNull();
+    expect(log.list({ outcome: 'blocked' })[0]?.reason).toBe('no_decision_model');
 
-    // Reserved / invalid draft IDs return { ok: false, error }
-    expect((await client.testProfile({ id: 'primary', capability: 'decision', baseUrl: DEFAULT_DECISION_BASE_URL, model: 'gemini-decision-2' })).ok).toBe(false);
-    expect((await client.testProfile({ id: '!!!', capability: 'decision', baseUrl: DEFAULT_DECISION_BASE_URL, model: 'gemini-decision-2' })).ok).toBe(false);
-
-    // Auto-generated profile IDs (UI flow) are fixed points of sanitizeProfileId
-    const { profile: autoProf } = store.upsertProfile({
-      capability: 'decision',
-      baseUrl: 'https://auto.test/v1beta',
-      model: 'auto-dec',
-      apiKey: 'auto-secret',
-    });
-    expect(autoProf.id).toMatch(/^p-[a-f0-9]{8}$/);
-    store.upsertProfile({ id: autoProf.id, capability: 'decision', enabled: false });
-    expect(store.getProfile(autoProf.id)?.enabled).toBe(false);
-    store.upsertProfile({ id: autoProf.id, capability: 'decision', enabled: true, model: 'auto-dec2' });
-    expect(store.getSettings().profiles.filter((p) => p.model.startsWith('auto-dec'))).toHaveLength(1);
-    const resolvedAuto = store.resolveProfileForTest({ id: autoProf.id, capability: 'decision', baseUrl: 'https://auto.test/v1beta', model: 'auto-dec2' });
-    expect('error' in resolvedAuto).toBe(false);
-    if (!('error' in resolvedAuto) && resolvedAuto.capability === 'decision') {
-      expect(resolvedAuto.endpoint.apiKey).toBe('auto-secret');
+    // Ring buffer caps at maxEntries and returns deep clones
+    for (let i = 0; i < 15; i += 1) {
+      log.record({ source: 'proactive', triggerReason: `t-${i}`, stage: 'local_gate', outcome: 'silent', reason: 'ok' });
     }
-    store.bindSlot('proactive.scene', autoProf.id);
-    await store.flush();
-    const reloaded = new ModelPoolStore(dir);
-    expect(reloaded.getProfile(autoProf.id)?.model).toBe('auto-dec2');
-    expect(reloaded.getBoundProfileId('proactive.scene')).toBe(autoProf.id);
-
-    // Legacy v2 JSON with underscore profile ID (p_<hex>) normalizes cleanly and preserves binding + secret
-    const legacyDir = mkdtempSync(join(tmpdir(), 'coo-pool-legacy-v2-'));
-    dirs.push(legacyDir);
-    writeFileSync(join(legacyDir, 'companion-tiers.json'), JSON.stringify({
-      version: 2,
-      primaryThinking: false,
-      profiles: [{
-        id: 'p_deadbeef',
-        name: 'Legacy Auto',
-        capability: 'decision',
-        enabled: true,
-        baseUrl: 'https://legacy-v2.test/v1beta',
-        model: 'legacy-dec',
-      }],
-      bindings: { 'proactive.scene': 'p_deadbeef' },
-    }, null, 2));
-    writeFileSync(join(legacyDir, '.env.companion'), 'COMPANION_PROFILE_KEY_P_DEADBEEF=legacy-secret\n');
-    const legacyStore = new ModelPoolStore(legacyDir);
-    expect(legacyStore.getProfile('p-deadbeef')?.model).toBe('legacy-dec');
-    expect(legacyStore.getBoundProfileId('proactive.scene')).toBe('p-deadbeef');
-    expect(legacyStore.resolveDecision('proactive.scene')?.apiKey).toBe('legacy-secret');
-    await legacyStore.flush();
+    expect(log.size).toBe(10);
+    const first = log.list()[0]!;
+    first.reason = 'mutated';
+    expect(log.list()[0]!.reason).toBe('ok');
   });
 });

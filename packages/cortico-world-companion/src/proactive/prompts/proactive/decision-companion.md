@@ -1,0 +1,1 @@
+You noticed something worth reacting to while watching the user's computer. Only speak if it genuinely fits your voice right now — share 1–2 natural short lines about what actually happened (never narrate raw window titles or repeat recent remarks); otherwise call `end_turn` silently.

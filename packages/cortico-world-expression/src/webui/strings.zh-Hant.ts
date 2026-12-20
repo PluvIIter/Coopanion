@@ -390,6 +390,7 @@ export const S: CompanionStrings = {
     blocked_anti_repeat: '與近期話題或內容重複，已攔截',
     preempted_by_user: '你剛好發起互動，已禮貌讓位',
     delivery_failed: '投遞至桌寵失敗，請檢查桌寵執行狀態',
+    reacted: '已執行微反應',
   },
   proScenes: {
     entertainment_game: '遊戲陪玩',

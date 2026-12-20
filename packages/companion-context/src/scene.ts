@@ -9,7 +9,6 @@
  *  3. Optional cached AI classification for unknown apps -> conservative `casual` fallback
  */
 import { randomUUID } from 'node:crypto';
-import type { AuxiliaryModelClient } from 'companion-runtime';
 import type {
   ActivityScene,
   FocusSignal,
@@ -242,49 +241,7 @@ export function classifyScene(params: ClassifySceneParams): SceneAssessment {
         return build('deep_work', 'builtin_rule', '浏览器当前为开发/文档工作页面');
       }
     }
-    const cacheKey = aiSceneCacheKey(windowInfo);
-    if (cacheKey && params.aiCache) {
-      const cached = params.aiCache.get(cacheKey);
-      if (cached && cached.expiresAtMs > nowMs) {
-        return build(cached.scene, 'ai_cache', `AI 智能归类缓存（${procName}）`);
-      }
-    }
   }
 
   return build('casual', 'fallback', procName ? `日常使用中（${procName}）` : '日常使用中');
-}
-
-/** Optional lightweight Decisions classification for unknown desktop apps (cached by caller). */
-export async function classifyUnknownAppWithAi(
-  client: AuxiliaryModelClient,
-  info: ForegroundWindowInfo,
-  signal?: AbortSignal,
-): Promise<Exclude<ActivityScene, 'away'> | null> {
-  if (!info.processName && !info.title) return null;
-  const decided = await client.decide({
-    slot: 'proactive.scene',
-    input: [
-      {
-        type: 'text',
-        text: `Process: ${info.processName ?? 'unknown'}\nWindow title: ${info.title ?? 'unknown'}\nFullscreen: ${info.fullscreen ? 'yes' : 'no'}`,
-      },
-    ],
-    questions: {
-      scene: {
-        type: 'choice',
-        instructions: 'Classify the user\'s current desktop activity into one scene category.',
-        criteria: {
-          entertainment_game: 'Playing games, watching videos/streams/anime/movies, or relaxing entertainment.',
-          deep_work: 'Coding, writing docs, design/3D modeling, meetings/calls, or focused study.',
-          casual: 'Chatting, browsing general pages, file management, or routine desktop use.',
-        },
-      },
-    },
-    timeoutMs: 6_000,
-    signal,
-  });
-  const ans = decided?.answers.scene;
-  const s = ans?.type === 'choice' ? ans.choice : '';
-  if (s === 'entertainment_game' || s === 'deep_work' || s === 'casual') return s;
-  return null;
 }

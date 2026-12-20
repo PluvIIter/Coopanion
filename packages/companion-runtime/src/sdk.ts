@@ -1,5 +1,5 @@
 /**
- * Composable context block & trigger recipe primitives (`ContextBlockRegistry`, `TriggerRecipe`).
+ * Composable context block registry primitive (`ContextBlockRegistry`).
  *
  * Strictly generic building blocks with zero cross-plugin global service bus singleton.
  */
@@ -157,52 +157,4 @@ export class ContextBlockRegistry {
     }
     return { text: texts.join('\n'), blobs, includedIds };
   }
-}
-
-export type VisualAttachMode = 'off' | 'screenshot' | 'recent_video' | 'decision_auto' | 'pulse_frames';
-
-export const VISUAL_ATTACH_MODES: readonly VisualAttachMode[] = [
-  'off',
-  'screenshot',
-  'recent_video',
-  'decision_auto',
-  'pulse_frames',
-];
-
-export interface TriggerRecipe {
-  enabled: boolean;
-  /** Ordered list of context block IDs attached when this trigger fires. */
-  contextBlocks: string[];
-  /** Visual attachment strategy for this trigger. */
-  visualMode: VisualAttachMode;
-  /** Optional prompt document key for scenarios with customizable guidance. */
-  promptKey?: string;
-}
-
-export function isVisualAttachMode(value: unknown): value is VisualAttachMode {
-  return typeof value === 'string' && (VISUAL_ATTACH_MODES as readonly string[]).includes(value);
-}
-
-/** Validates and normalizes an untrusted trigger recipe against a default recipe. */
-export function sanitizeTriggerRecipe(
-  raw: unknown,
-  fallback: TriggerRecipe,
-  allowedVisualModes: readonly VisualAttachMode[] = VISUAL_ATTACH_MODES,
-): TriggerRecipe {
-  const rec = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {};
-  const enabled = typeof rec.enabled === 'boolean' ? rec.enabled : fallback.enabled;
-  const contextBlocks = Array.isArray(rec.contextBlocks)
-    ? [...new Set(rec.contextBlocks.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map((s) => s.trim()))]
-    : [...fallback.contextBlocks];
-  const candidateMode = isVisualAttachMode(rec.visualMode) ? rec.visualMode : fallback.visualMode;
-  const visualMode = allowedVisualModes.includes(candidateMode) ? candidateMode : fallback.visualMode;
-  const promptKey = typeof rec.promptKey === 'string' && rec.promptKey.trim()
-    ? rec.promptKey.trim()
-    : fallback.promptKey;
-  return {
-    enabled,
-    contextBlocks,
-    visualMode,
-    ...(promptKey ? { promptKey } : {}),
-  };
 }

@@ -7,6 +7,7 @@ import { createInternalCompanionBus } from '../src/internal-bus.ts';
 import { OsSensorsWorld } from '../src/context/os-sensors-module.ts';
 import {
   ClipboardWatcher,
+  decodeClipboardUtf16,
   parseToastXml,
   readRecentNotifications,
   sanitizeClipboardText,
@@ -213,5 +214,42 @@ describe('cortico-world-os-sensors', () => {
     bus.emitGuardrailsChanged();
     expect(await bus.blocks.collectOne('os.clipboard', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false })).toBeNull();
     await world.stop();
+  });
+
+  it.runIf(process.platform === 'win32')('decodes UTF-16LE buffers safely via GlobalLock without str16 pointer dereference', async () => {
+    const koffi = (await import('koffi')).default;
+    const kernel32 = koffi.load('kernel32.dll');
+    const GlobalAlloc = kernel32.func('void * __stdcall GlobalAlloc(uint32 uFlags, size_t dwBytes)');
+    const GlobalLock = kernel32.func('void * __stdcall GlobalLock(void *hMem)');
+    const GlobalUnlock = kernel32.func('int __stdcall GlobalUnlock(void *hMem)');
+    const GlobalFree = kernel32.func('void * __stdcall GlobalFree(void *hMem)');
+    const GlobalSize = kernel32.func('size_t __stdcall GlobalSize(void *hMem)');
+    const RtlMoveMemory = kernel32.func('void __stdcall RtlMoveMemory(void *dst, const void *src, size_t len)');
+
+    const cases: Array<[string, string]> = [
+      ['Hello 世界\0tail', 'Hello 世界'],
+      ['\0', ''],
+      ['ABCDE', 'ABCDE'],
+    ];
+
+    for (const [raw, expected] of cases) {
+      const src = Buffer.from(raw, 'utf16le');
+      const handle = GlobalAlloc(0x0042, src.length);
+      expect(handle).toBeTruthy();
+      let locked = false;
+      try {
+        const ptr = GlobalLock(handle);
+        expect(ptr).toBeTruthy();
+        locked = true;
+        RtlMoveMemory(ptr, src, src.length);
+        expect(decodeClipboardUtf16(koffi, ptr, Number(GlobalSize(handle)))).toBe(expected);
+        expect(decodeClipboardUtf16(koffi, ptr, 0)).toBeNull();
+        expect(decodeClipboardUtf16(koffi, ptr, 1)).toBeNull();
+      } finally {
+        if (locked) GlobalUnlock(handle);
+        GlobalFree(handle);
+      }
+    }
+    expect(decodeClipboardUtf16(koffi, null, 64)).toBeNull();
   });
 });

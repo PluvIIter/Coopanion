@@ -1,12 +1,12 @@
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AuxiliaryModelClient,
-  BackgroundQueue,
   CompanionEnvStore,
   DEFAULT_DECISION_BASE_URL,
+  DecisionLogStore,
   extractJson,
   FileWriteQueue,
   ModelPoolStore,
@@ -44,7 +44,7 @@ describe('budget helpers', () => {
   });
 });
 
-describe('ModelPoolStore (Decision-only) & AuxiliaryModelClient', () => {
+describe('ModelPoolStore (Single Decision Model v4) & AuxiliaryModelClient', () => {
   it('delegates chat/chatJson directly to primaryInvoker and honors primaryThinking', async () => {
     const dir = makeDir();
     const store = new ModelPoolStore(dir, () => ({ available: true, model: 'primary-m', providerName: 'main', kind: 'coo' }));
@@ -64,7 +64,7 @@ describe('ModelPoolStore (Decision-only) & AuxiliaryModelClient', () => {
     })).toEqual({ ok: true });
     expect(seenThinking).toBe(false);
 
-    store.setPrimaryThinking(true);
+    await store.setPrimaryThinking(true);
     await client.chat({
       slot: 'expression.analysis',
       messages: [{ role: 'user', content: 'hi' }],
@@ -75,24 +75,26 @@ describe('ModelPoolStore (Decision-only) & AuxiliaryModelClient', () => {
     await store.flush();
   });
 
-  it('isolates stale in-flight failures across breakerEpoch and hashes API keys', async () => {
+  it('isolates stale in-flight failures across breakerEpoch and logs failures without swallowing', async () => {
     const dir = makeDir();
     const envStore = new CompanionEnvStore(dir);
     const store = new ModelPoolStore(dir, undefined, envStore);
-    store.upsertProfile({
+    await store.upsertProfile({
       id: 'dec-race',
       capability: 'decision',
       baseUrl: DEFAULT_DECISION_BASE_URL,
       model: 'gemini-decision-2',
       apiKey: 'sk-old-1111',
+      activate: true,
     });
-    store.bindSlot('proactive.watch', 'dec-race');
 
+    const decisionLog = new DecisionLogStore();
     let now = 1_000_000;
     let rejectPending!: (err: Error) => void;
     let mode: 'pending' | 'ok' | '422' = 'pending';
     const client = new AuxiliaryModelClient({
       store,
+      decisionLog,
       now: () => now,
       failureThreshold: 1,
       cooldownMs: 60_000,
@@ -111,32 +113,71 @@ describe('ModelPoolStore (Decision-only) & AuxiliaryModelClient', () => {
     });
 
     const stale = client.decide({
-      slot: 'proactive.watch',
+      source: 'proactive',
+      triggerReason: 'heartbeat_normal',
       input: [{ type: 'text', text: 'hi' }],
       questions: { ping: { type: 'noul', instructions: '?' } },
       timeoutMs: 5_000,
     });
-    store.upsertProfile({ id: 'dec-race', capability: 'decision', apiKey: 'sk-new-2222' });
+    await store.upsertProfile({ id: 'dec-race', capability: 'decision', apiKey: 'sk-new-2222' });
     rejectPending(new Error('old endpoint timeout'));
     expect(await stale).toBeNull();
     expect(client.isCircuitOpen('dec-race')).toBe(false);
 
     mode = '422';
     expect(await client.decide({
-      slot: 'proactive.watch',
+      source: 'context-router',
+      triggerReason: 'user_message',
       input: [{ type: 'text', text: 'hi' }],
       questions: { ping: { type: 'noul', instructions: '?' } },
       timeoutMs: Number.NaN,
     })).toBeNull();
     expect(client.isCircuitOpen('dec-race')).toBe(true);
+    expect(decisionLog.list({ outcome: 'error' })[0]?.error).toContain('HTTP 422');
     expect(await client.testProfile(PRIMARY_CHAT_PROFILE_ID)).toMatchObject({ ok: false });
+
+    // 0-indexed Gemini score (0..4 with probability key '0') normalizes to 1..5
+    let scorePayload: Record<string, unknown> = {
+      answers: {
+        mv: { type: 'score', score: 1.5, probabilities: { 0: 0.1, 1: 0.5, 2: 0.4, 3: 0, 4: 0 }, confidence: 0.7 },
+      },
+    };
+    const scoreClient = new AuxiliaryModelClient({
+      store,
+      decisionLog,
+      fetchImpl: (async () => new Response(JSON.stringify(scorePayload), { status: 200 })) as typeof fetch,
+    });
+    const normRes = await scoreClient.decide({
+      source: 'proactive',
+      triggerReason: 'heartbeat_normal',
+      input: [{ type: 'text', text: 'check' }],
+      questions: { mv: { type: 'score', instructions: 'rate', criteria: ['1', '2', '3', '4', '5'] } },
+      timeoutMs: 5_000,
+    });
+    expect(normRes?.answers.mv).toMatchObject({ type: 'score', score: 2.5 });
+
+    // 1-indexed score (no '0' key) stays untouched
+    scorePayload = {
+      answers: {
+        mv: { type: 'score', score: 3.5, probabilities: { 1: 0.1, 3: 0.4, 4: 0.5 }, confidence: 0.8 },
+      },
+    };
+    const oneRes = await scoreClient.decide({
+      source: 'proactive',
+      triggerReason: 'heartbeat_normal',
+      input: [{ type: 'text', text: 'check' }],
+      questions: { mv: { type: 'score', instructions: 'rate', criteria: ['1', '2', '3', '4', '5'] } },
+      timeoutMs: 5_000,
+    });
+    expect(oneRes?.answers.mv).toMatchObject({ type: 'score', score: 3.5 });
+
     await store.flush();
     await envStore.flush();
   });
 });
 
-describe('BackgroundQueue & FileWriteQueue', () => {
-  it('catches already-completed write failures in FileWriteQueue.flushStrict without poisoning subsequent saves', async () => {
+describe('FileWriteQueue', () => {
+  it('catches already-completed write failures without poisoning subsequent saves', async () => {
     const file = join(makeDir(), 'blocked');
     mkdirSync(file, { recursive: true });
     const q = new FileWriteQueue();
@@ -149,7 +190,7 @@ describe('BackgroundQueue & FileWriteQueue', () => {
     expect(readFileSync(good, 'utf8')).toBe('hello');
   });
 
-  it('isolates concurrent callers on a shared FileWriteQueue via markSeq and flushStrictSince', async () => {
+  it('isolates concurrent callers via markSeq and flushStrictSince', async () => {
     const dir = makeDir();
     const badFile = join(dir, 'bad.txt');
     mkdirSync(badFile, { recursive: true });
@@ -158,39 +199,11 @@ describe('BackgroundQueue & FileWriteQueue', () => {
 
     const seqA = q.markSeq();
     void q.writeAtomic(badFile, 'fail');
-    await new Promise((r) => setTimeout(r, 30));
-
     const seqB = q.markSeq();
     void q.writeAtomic(goodFile, 'ok');
-    await expect(q.flushStrictSince(seqB)).resolves.toBeUndefined();
+
     await expect(q.flushStrictSince(seqA)).rejects.toThrow();
-  });
-
-  it('runs BackgroundQueue tasks sequentially and deduplicates waiting keys', async () => {
-    const q = new BackgroundQueue();
-    const order: string[] = [];
-    q.enqueue('a', async () => {
-      order.push('a-start');
-      await new Promise((r) => setTimeout(r, 20));
-      order.push('a-end');
-    });
-    q.enqueue('b', async () => { order.push('b-old'); });
-    q.enqueue('b', async () => { order.push('b-new'); });
-    await q.drain();
-    expect(order).toEqual(['a-start', 'a-end', 'b-new']);
-  });
-
-  it('persists companion-tiers.json v3 and ignores retired v1 memory/embedding entries', async () => {
-    const dir = makeDir();
-    writeFileSync(join(dir, 'companion-tiers.json'), JSON.stringify({
-      memory: { mode: 'custom', thinking: true, baseUrl: 'https://old.test/v1', model: 'm' },
-      embedding: { enabled: true, baseUrl: 'https://emb.test/v1', model: 'e' },
-    }));
-    const store = new ModelPoolStore(dir);
-    expect(store.getPrimaryThinking()).toBe(true);
-    expect(store.getSettings().profiles).toEqual([]);
-    await store.flush();
-    const persisted = JSON.parse(readFileSync(join(dir, 'companion-tiers.json'), 'utf8')) as { version: number };
-    expect(persisted.version).toBe(3);
+    await q.flushStrictSince(seqB);
+    expect(readFileSync(goodFile, 'utf8')).toBe('ok');
   });
 });

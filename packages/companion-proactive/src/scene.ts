@@ -1,11 +1,9 @@
 /**
- * Re-exported from `companion-context` (single source of truth for scene classification,
- * FocusSignalBus, and foreground/input types).
+ * Re-exported from `companion-context` (single source of truth for local scene classification,
+ * FocusSignalBus, and foreground/input types). Remote AI `.exe` classification is retired.
  */
 export {
-  aiSceneCacheKey,
   classifyScene,
-  classifyUnknownAppWithAi,
   FocusSignalBus,
   sanitizeSceneRules,
   type ActivityScene,
@@ -20,4 +18,3 @@ export {
   type SceneRuleMode,
   type SceneSource,
 } from 'companion-context';
-

@@ -127,6 +127,9 @@ function sanitizePatterns(raw: unknown): string[] {
 }
 
 const WORLD_DISABLED_REASON = '屏幕视觉扩展已停用';
+const PULSE_RING_MAX_FRAMES = 4;
+const MACRO_RING_MAX_FRAMES = 4;
+const MACRO_FRAME_INTERVAL_MS = 60_000;
 
 export class ScreenVisionController {
   private readonly cfgStore: SerializedJsonStore<ScreenVisionConfig>;
@@ -146,6 +149,7 @@ export class ScreenVisionController {
   private worldEnabled = true;
   private unsubState: (() => void) | null = null;
   private pulseRing: VisualPulseFrame[] = [];
+  private macroRing: VisualPulseFrame[] = [];
   private lastPulseLuma: string | undefined;
   private pulseClearEpoch = 0;
 
@@ -285,7 +289,9 @@ export class ScreenVisionController {
     }
     const prevTools = `${this.config.screenVisionEnabled}|${this.config.rollingVideoEnabled}|${this.config.snapshotArchiveEnabled}`;
     const next = this.applyNormalizedConfig(patch);
-    void this.cfgStore.enqueueSave(next).catch(() => {});
+    void this.cfgStore.enqueueSave(next).catch((err) => {
+      console.warn('[screen-vision] failed to persist vision_config.json:', err instanceof Error ? err.message : String(err));
+    });
     const nextTools = `${next.screenVisionEnabled}|${next.rollingVideoEnabled}|${next.snapshotArchiveEnabled}`;
     return { config: this.getConfig(), toolsChanged: prevTools !== nextTools };
   }
@@ -307,6 +313,9 @@ export class ScreenVisionController {
       sensitivePatterns: patch.sensitivePatterns !== undefined ? sanitizePatterns(patch.sensitivePatterns) : this.config.sensitivePatterns,
     };
     this.config = next;
+    if (!next.screenVisionEnabled || patch.sensitivePatterns !== undefined) {
+      this.clearVisualPulse();
+    }
     const shouldForceResync = !this.recorderRunning || this.recorderError !== null;
     this.consecutiveErrors = 0;
     this.retryAfterMs = 0;
@@ -518,14 +527,21 @@ export class ScreenVisionController {
     if (dryRun) {
       return {
         ok: true,
-        frames: [...this.pulseRing.map((f) => ({ ...f })), frame].slice(-3),
+        frames: [...this.pulseRing.map((f) => ({ ...f })), frame].slice(-PULSE_RING_MAX_FRAMES),
         visualDelta: delta,
       };
     }
     this.lastPulseLuma = res.lumaGridBase64;
     this.pulseRing.push(frame);
-    if (this.pulseRing.length > 3) {
-      this.pulseRing = this.pulseRing.slice(-3);
+    if (this.pulseRing.length > PULSE_RING_MAX_FRAMES) {
+      this.pulseRing = this.pulseRing.slice(-PULSE_RING_MAX_FRAMES);
+    }
+    const lastMacro = this.macroRing.at(-1);
+    if (!lastMacro || frame.at - lastMacro.at >= MACRO_FRAME_INTERVAL_MS) {
+      this.macroRing.push(frame);
+      if (this.macroRing.length > MACRO_RING_MAX_FRAMES) {
+        this.macroRing = this.macroRing.slice(-MACRO_RING_MAX_FRAMES);
+      }
     }
     return {
       ok: true,
@@ -534,10 +550,22 @@ export class ScreenVisionController {
     };
   }
 
-  /** Clears the RAM-only visual pulse ring (e.g. on privacy toggle or stop). */
+  /** Returns RAM-only long-horizon thumbnail frames collected alongside pulse sampling (zero extra captures). */
+  getMacroFrames(maxCount: number, nowMs: number, maxSpanMs: number): VisualPulseFrame[] {
+    const limit = Math.max(0, Math.min(MACRO_RING_MAX_FRAMES, Math.trunc(maxCount)));
+    if (limit === 0) return [];
+    const cutoff = nowMs - Math.max(60_000, maxSpanMs);
+    return this.macroRing
+      .filter((f) => f.at >= cutoff && nowMs - f.at >= 15_000)
+      .slice(-limit)
+      .map((f) => ({ ...f }));
+  }
+
+  /** Clears both RAM-only visual pulse and macro thumbnail rings (e.g. on privacy toggle, sensitive window, or stop). */
   clearVisualPulse(): void {
     this.pulseClearEpoch += 1;
     this.pulseRing = [];
+    this.macroRing = [];
     this.lastPulseLuma = undefined;
   }
 

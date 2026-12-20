@@ -390,6 +390,7 @@ export const S: CompanionStrings = {
     blocked_anti_repeat: 'Bloqué car trop répétitif',
     preempted_by_user: 'Priorité laissée à votre interaction',
     delivery_failed: 'Échec de l’envoi vers le compagnon',
+    reacted: 'Micro-réaction effectuée',
   },
   proScenes: {
     entertainment_game: 'Jeu',

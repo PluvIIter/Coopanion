@@ -1,27 +1,19 @@
 /**
- * In-panel tab navigation signal shared by `cortico-world-companion` sub-tabs.
+ * Native ConsolePageHost hash-route navigation helper for `cortico-world-companion` 3-panel WebUI.
  * Pure browser utility with zero Node dependencies.
  */
-export type CompanionTabId = 'overview' | 'desktop-os' | 'vision' | 'attach' | 'proactive' | 'models';
+export type CompanionTabId = 'companion' | 'perception' | 'brain';
 
-const navTargets = new WeakMap<Element, (tab: CompanionTabId) => void>();
+export const COMPANION_PAGE_HASH = '#/provider/world%3Acompanion';
 
-export function registerCompanionTabNavigator(root: Element, navigate: (tab: CompanionTabId) => void): () => void {
-  navTargets.set(root, navigate);
-  return () => {
-    if (navTargets.get(root) === navigate) navTargets.delete(root);
-  };
+export function companionPanelHash(tab: CompanionTabId): string {
+  return `${COMPANION_PAGE_HASH}/${encodeURIComponent(tab)}`;
 }
 
-export function navigateCompanionTab(fromEl: Element, tab: CompanionTabId): boolean {
-  let cur: Element | null = fromEl;
-  while (cur) {
-    const fn = navTargets.get(cur);
-    if (fn) {
-      fn(tab);
-      return true;
-    }
-    cur = cur.parentElement;
-  }
-  return false;
+export function navigateCompanionTab(fromEl: Element | Document, tab: CompanionTabId): boolean {
+  const doc = 'defaultView' in fromEl ? fromEl : fromEl.ownerDocument;
+  const win = doc?.defaultView;
+  if (!win) return false;
+  win.location.hash = companionPanelHash(tab);
+  return true;
 }

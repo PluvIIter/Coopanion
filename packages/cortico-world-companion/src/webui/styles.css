@@ -1,83 +1,240 @@
-.companion-suite-tabs {
+/* Shared styles for `cortico-world-companion` 3-panel WebUI. Scoped strictly to `.companion-suite-scope`. */
+
+.companion-suite-scope .companion-guardrails-bar {
   display: flex;
+  align-items: center;
+  gap: 8px;
   flex-wrap: wrap;
-  gap: 6px;
-  padding: 6px;
-  margin-bottom: 14px;
-  border: 1px solid var(--line, rgba(0, 0, 0, 0.1));
-  border-radius: 12px;
-  background: var(--panel-2, rgba(0, 0, 0, 0.03));
-}
-
-.companion-suite-tab {
-  appearance: none;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--ink-2, inherit);
-  font: inherit;
+  padding: 8px 12px;
+  margin-bottom: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
   font-size: 13px;
-  font-weight: 500;
-  padding: 6px 12px;
-  border-radius: 8px;
-  cursor: pointer;
-  white-space: nowrap;
-  transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
 }
 
-.companion-suite-tab:hover {
-  color: var(--ink, inherit);
-  background: var(--panel, rgba(255, 255, 255, 0.55));
+.companion-suite-scope .pill.companion-pill-bad {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
 }
 
-.companion-suite-tab[aria-selected="true"] {
-  background: var(--accent, #2d8a68);
-  color: #fff;
-  border-color: transparent;
-  font-weight: 600;
+.companion-suite-scope .companion-banner-note {
+  margin: 0 0 10px;
+  padding: 8px 12px;
+  border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--warn) 8%, transparent);
+  color: var(--warn);
+  font-size: 13px;
+  line-height: 1.5;
 }
-
-.companion-suite-pane[hidden] {
+.companion-suite-scope .companion-banner-note.bad {
+  border-color: color-mix(in srgb, var(--danger) 42%, transparent);
+  background: color-mix(in srgb, var(--danger) 8%, transparent);
+  color: var(--danger);
+}
+.companion-suite-scope .companion-banner-note[hidden] {
   display: none;
 }
 
-.companion-suite-stack {
+.companion-suite-scope .companion-preset-bar {
+  display: inline-flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.companion-suite-scope .companion-preset-bar > button.is-active {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+
+.companion-suite-scope .companion-textarea-stack {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 8px;
+  max-width: 520px;
+}
+.companion-suite-scope .companion-textarea-stack > textarea.field {
+  width: 100%;
+  max-width: 520px;
+  min-height: 78px;
+  resize: vertical;
+  line-height: 1.5;
+}
+.companion-suite-scope .companion-textarea-stack > .rowbar,
+.companion-suite-scope .companion-control > .rowbar {
+  margin-bottom: 0;
+}
+.companion-suite-scope .companion-row:has(.companion-textarea-stack),
+.companion-suite-scope .companion-row:has(.companion-rangebox),
+.companion-suite-scope .companion-row:has(.companion-checks),
+.companion-suite-scope .companion-row:has(select.field),
+.companion-suite-scope .companion-row:has(> .companion-control > .rowbar:first-child) {
+  align-items: start;
+}
+.companion-suite-scope .companion-row:has(.companion-textarea-stack) > .companion-label,
+.companion-suite-scope .companion-row:has(.companion-rangebox) > .companion-label,
+.companion-suite-scope .companion-row:has(select.field) > .companion-label {
+  padding-top: 8px;
+}
+.companion-suite-scope .companion-row:has(> .companion-control > .rowbar:first-child) > .companion-label {
+  padding-top: 6px;
+}
+.companion-suite-scope .companion-control > select.field,
+.companion-suite-scope .companion-control > .rowbar > select.field {
+  min-width: 180px;
+  max-width: 360px;
+}
+.companion-suite-scope .companion-rangebox > input[type="number"] {
+  min-height: 36px;
+}
+.companion-suite-scope .companion-inline-switch {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
 
-.companion-suite-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
-  gap: 10px;
+.companion-suite-scope .companion-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
 }
-
-.companion-suite-mod {
+.companion-suite-scope .companion-item-card {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 12px;
-  border: 1px solid var(--line, rgba(0, 0, 0, 0.1));
-  border-radius: 10px;
-  background: var(--panel, #fff);
-  text-align: left;
-  cursor: pointer;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+}
+.companion-suite-scope .companion-item-card.is-active {
+  border-color: var(--accent);
+}
+.companion-suite-scope .companion-item-card > .rowbar:last-child {
+  margin-bottom: 0;
+}
+.companion-suite-scope .companion-item-card > .home-note {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
-.companion-suite-mod:hover {
-  border-color: var(--accent, #2d8a68);
-}
-
-.companion-suite-mod-head {
+.companion-suite-scope .companion-list-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
+  margin: 14px 0 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+.companion-suite-scope .companion-list-head > .companion-label {
   font-weight: 600;
-  font-size: 13.5px;
+  color: var(--ink);
 }
 
-.companion-suite-mod-meta {
+.companion-suite-scope .companion-kv-status {
+  margin: 8px 0 0;
+  padding: 8px 10px;
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+
+.companion-suite-scope .companion-log-entry {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  overflow: hidden;
+}
+.companion-suite-scope .companion-log-summary {
+  appearance: none;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border: 0;
+  background: transparent;
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.companion-suite-scope .companion-log-summary:hover {
+  background: var(--hover);
+}
+.companion-suite-scope .companion-log-time {
+  font-family: var(--font-mono, monospace);
   font-size: 12px;
-  color: var(--ink-2, #666);
+  color: var(--ink-dim);
+}
+.companion-suite-scope .companion-log-detail {
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--border);
+  background: var(--surface-hover);
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+  word-break: break-word;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.companion-suite-scope .companion-log-detail[hidden] {
+  display: none;
+}
+
+.companion-suite-scope .companion-preview-box {
+  margin-top: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
+  font-size: 12.5px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.companion-suite-scope .companion-preview-box[hidden] {
+  display: none;
+}
+
+.companion-suite-scope .companion-rule-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.companion-suite-scope .companion-rule-row > input.field {
+  flex: 1 1 160px;
+}
+.companion-suite-scope .companion-rule-row > select.field {
+  min-width: 130px;
+}
+
+.companion-suite-scope .companion-wide-inputs .companion-control > input.field,
+.companion-suite-scope .companion-wide-inputs .companion-control > .rowbar > input.field {
+  min-width: 220px;
+}
+.companion-suite-scope .companion-empty-inline {
+  padding: 8px 0;
+  font-size: 13px;
+  color: var(--ink-dim);
+}
+.companion-suite-scope .companion-adv-badge {
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+:where(:root[data-motion="low"]) .companion-suite-scope .companion-log-summary {
+  transition: none;
 }

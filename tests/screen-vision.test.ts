@@ -8,9 +8,9 @@ import { AuxiliaryModelClient, CompanionEnvStore, FileWriteQueue, ModelPoolStore
 import { createInternalCompanionBus } from 'cortico-world-companion';
 import { ExpressionGuard } from 'companion-expression';
 import { DesktopContextEngine, type DesktopSensorProvider, type ForegroundWindowInfo } from 'companion-context';
-import { FocusSignalBus, ProactiveEngine } from 'companion-proactive';
+import { ProactiveEngine } from 'companion-proactive';
 import { DesktopContextWorld } from 'cortico-world-companion';
-import { ScreenVisionWorld, screenVisionWorldDefinition } from 'cortico-world-companion';
+import { ScreenSnapshotArchive, ScreenVisionWorld, screenVisionWorldDefinition } from 'cortico-world-companion';
 import { CompanionGuardrails } from '../core/guardrails.ts';
 import { ExpressionWorld } from 'cortico-world-expression';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from 'cortico-world-companion';
@@ -431,32 +431,25 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(badEnv.setMany({ TEST_RETRY_KEY: 'secret-1' })).toBe(true);
     await expect(badEnv.flushStrict()).rejects.toThrow();
 
-    // 4. ModelPoolStore preserves existing profile fields when upsert omits optional flags
-    const tiers = new ModelPoolStore(dir, () => ({ available: true, model: 'test-model', kind: 'coo', providerName: 'test' }));
-    const { profile } = tiers.upsertProfile({
+    // 4. ModelPoolStore v4 preserves existing profile fields when upsert omits optional flags
+    const tiers = new ModelPoolStore(dir);
+    const { profile } = await tiers.upsertProfile({
       id: 'fast-dec',
       name: 'Fast Decision',
       capability: 'decision',
       model: 'gemini-decision-2',
       baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
       imageResolution: 'medium',
+      activate: true,
     });
-    tiers.bindSlot('proactive.watch', profile.id);
-    tiers.upsertProfile({ id: 'fast-dec', capability: 'decision', imageResolution: 'low' });
+    await tiers.upsertProfile({ id: 'fast-dec', capability: 'decision', imageResolution: 'low' });
     expect(tiers.getProfile('fast-dec')?.imageResolution).toBe('low');
     expect(tiers.getProfile('fast-dec')?.model).toBe('gemini-decision-2');
-    expect(tiers.getBoundProfileId('proactive.watch')).toBe('fast-dec');
+    expect(tiers.getActiveDecisionProfileId()).toBe(profile.id);
     await tiers.flush();
 
-    // 5. ProactiveEngine canDeliver pre-check + abortPendingDelivery backoff prevent LLM spin loops (real AuxiliaryModelClient, zero `as unknown as`)
-    let llmCalls = 0;
-    const realClient = new AuxiliaryModelClient({
-      store: tiers,
-      primaryInvoker: async () => {
-        llmCalls += 1;
-        return { text: '你好呀，今天怎么样？', model: 'test-model', promptTokens: 10, completionTokens: 10 };
-      },
-    });
+    // 5. ProactiveEngine canDeliver pre-check + backoff prevent LLM spin loops (real AuxiliaryModelClient)
+    const realClient = new AuxiliaryModelClient({ store: tiers });
     const expr = new ExpressionGuard(join(dir, 'expr'));
     let deliverable = false;
     let fakeNow = Date.now();
@@ -465,29 +458,18 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       guardrails: makeTestGuardrails({ quietStartHour: 0, quietEndHour: 0 }).guardrails,
       client: realClient,
       canDeliver: () => deliverable,
-      deliver: () => 'queued',
+      deliverCandidate: async (cand) => ({ ok: true, reasonCode: 'queued', topicKey: cand.topicKey }),
       now: () => fakeNow,
     });
-    proactive.updateConfig({ enabled: true });
-    const blocked = await proactive.maybeTrigger({ force: true });
-    expect(blocked.ok).toBe(false);
-    expect(blocked.reasonCode).toBe('delivery_failed');
-    expect(llmCalls).toBe(0);
+    await proactive.saveConfig({ enabled: true, driverMode: 'rule', startupGreeting: true });
+    fakeNow += 20_000;
+    expect(await proactive.tick(fakeNow)).toBeNull();
 
-    // Once deliverable, queuing hands objective cues to the main model (zero small-model drafting calls) and aborting sets backoff so an immediate non-forced tick does NOT spin-loop
     deliverable = true;
-    const queued = await proactive.maybeTrigger({ force: true });
-    expect(queued.ok).toBe(true);
-    expect(queued.reasonCode).toBe('queued');
-    expect(llmCalls).toBe(0);
-    proactive.abortPendingDelivery();
-    fakeNow += 60_000;
-    const backedOff = await proactive.maybeTrigger({ force: false });
-    expect(backedOff.ok).toBe(false);
-    expect(backedOff.reasonCode).toBe('cooldown_active');
-    expect(llmCalls).toBe(0);
+    const queued = await proactive.tick(fakeNow);
+    expect(queued?.ok).toBe(true);
+    expect(queued?.reasonCode).toBe('queued');
 
-    proactive.dispose();
     await proactive.flush();
     await expr.flush();
     vision.stop();
@@ -594,7 +576,6 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
 
     const tierStore = new ModelPoolStore(dir);
     const auxClient = new AuxiliaryModelClient({ store: tierStore });
-    const focusBus = new FocusSignalBus();
 
     const gameWin: ForegroundWindowInfo = { title: 'Elden Ring', processName: 'eldenring.exe', processPath: null, fullscreen: true, fullscreenKind: 'd3d_game' };
     const sensitiveWin: ForegroundWindowInfo = { title: '1Password - Vault', processName: '1Password.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
@@ -641,83 +622,60 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(shotCount).toBe(1);
     guardCfg.privacyMode = false;
 
-    // 5. Independent ProactiveWorld runs cleanly WITHOUT MemoryWorld/ExpressionWorld and attaches direct visual on game_companion
+    // 5. Independent ProactiveWorld runs cleanly via InternalCompanionBus and attaches direct visual on rule game companion
+    const pushedEvents: Array<{ type: string; blobs?: unknown[] }> = [];
+    const proHost = {
+      ...makeWorldHost((mime) => mime === 'image/jpeg'),
+      pushDeferred: (ev: { type: string; blobs?: unknown[]; render?: () => string | null }) => {
+        ev.render?.();
+        pushedEvents.push({ type: ev.type, blobs: ev.blobs });
+      },
+    } as unknown as WorldHost;
+    touchBus.auxClient = auxClient;
     const proactiveWorld = new ProactiveWorld({
       deployDir: dir,
-      client: auxClient,
-      guardrails,
-      focusBus,
-      isVisionAvailable: () => envWorld.isAnyVisualAvailable(),
-      captureProactiveVisual: () => envWorld.captureDirectProactiveVisual(),
-      readForegroundWindow: () => gameWin,
-      readInputActivity: () => ({
-        idleMs: 100,
-        keyboardMouseIdleMs: 100,
-        gamepadIdleMs: 100,
-        gamepadActive: true,
-        intensity: 'intense',
-        activeTicksInWindow: 25,
-        windowSec: 30,
-      }),
+      bus: touchBus,
+      canDeliver: () => true,
     });
-    await proactiveWorld.start(makeWorldHost((mime) => mime === 'image/jpeg'));
-    proactiveWorld.proactive.updateConfig({ enabled: true, startupGreeting: false, gameCompanionEnabled: true, attachVisual: true });
-    const trig = await proactiveWorld.proactive.maybeTrigger({ force: true });
-    expect(trig.ok).toBe(true);
-    expect(proactiveWorld.proactive.getPendingKind()).toBe('game_companion');
-    const proBatch = [{
-      cursor: 10,
-      type: PROACTIVE_EVENT_TYPE,
-      source: 'proactive',
-      ts: new Date().toISOString(),
-      text: '[主动陪伴提示]',
-      origin: 'internal' as const,
-    }];
-    const proInjected: Array<{ text: string; kind?: string; blobs?: unknown[] }> = [];
-    await proactiveWorld.handleDelivery(proBatch, (text, kind, blobs) => {
-      proInjected.push({ text, kind, blobs });
+    await proactiveWorld.start(proHost);
+    await proactiveWorld.engine.saveConfig({
+      enabled: true,
+      driverMode: 'rule',
+      startupGreeting: false,
+      rule: { gameCompanionEnabled: true, visualMode: 'screenshot' },
     });
+    const farNow = Date.now() + 60 * 60_000;
+    const trig = await proactiveWorld.engine.tick(farNow);
+    expect(trig?.ok).toBe(true);
     expect(shotCount).toBe(2);
-    expect(proInjected.some((e) => e.kind === 'proactive_visual' && (e.blobs?.length ?? 0) > 0)).toBe(true);
-    proactiveWorld.onBatchOrTurnEnded();
+    expect(pushedEvents.at(-1)?.type).toBe(PROACTIVE_EVENT_TYPE);
+    expect(pushedEvents.at(-1)?.blobs?.length).toBeGreaterThan(0);
 
-    // Turning attachVisual off skips direct capture on game_companion
-    proactiveWorld.proactive.updateConfig({ attachVisual: false });
-    await proactiveWorld.proactive.maybeTrigger({ force: true });
-    const proInjectedOff: Array<{ text: string; kind?: string; blobs?: unknown[] }> = [];
-    await proactiveWorld.handleDelivery(proBatch, (text, kind, blobs) => {
-      proInjectedOff.push({ text, kind, blobs });
-    });
+    // Turning rule visualMode off skips direct capture
+    pushedEvents.length = 0;
+    await proactiveWorld.engine.saveConfig({ rule: { visualMode: 'off' } });
+    const farNow2 = farNow + 60 * 60_000;
+    await proactiveWorld.engine.tick(farNow2);
     expect(shotCount).toBe(2);
-    expect(proInjectedOff).toHaveLength(0);
-    proactiveWorld.onBatchOrTurnEnded();
+    expect(pushedEvents.at(-1)?.blobs ?? []).toHaveLength(0);
 
     await proactiveWorld.stop();
 
-    // Existing proactive_config.json without explicit attachVisual migrates legacyAttachVisual: false
+    // Legacy v1 proactive/proactive_config.json migrates one-way to v2 config
     const migDir = mkdtempSync(join(tmpdir(), 'companion-pro-mig-'));
     dirs.push(migDir);
     const { mkdirSync: mkd, writeFileSync: wfs } = await import('node:fs');
     mkd(join(migDir, 'proactive'), { recursive: true });
-    wfs(join(migDir, 'proactive', 'proactive_config.json'), JSON.stringify({ enabled: true, intervalMinutes: 40 }), 'utf8');
-    const migWorld = new ProactiveWorld({
-      deployDir: migDir,
-      client: auxClient,
-      guardrails,
-      legacyAttachVisual: false,
-    });
-    expect(migWorld.proactive.getConfig().attachVisual).toBe(false);
-    await migWorld.proactive.flushStrict();
-    // Explicit attachVisual: true saved on disk is never overwritten on restart by legacyAttachVisual: false
-    migWorld.proactive.updateConfig({ attachVisual: true });
-    await migWorld.proactive.flushStrict();
-    const migWorld2 = new ProactiveWorld({
-      deployDir: migDir,
-      client: auxClient,
-      guardrails,
-      legacyAttachVisual: false,
-    });
-    expect(migWorld2.proactive.getConfig().attachVisual).toBe(true);
+    wfs(join(migDir, 'proactive', 'config.json'), JSON.stringify({ enabled: true, intervalMinutes: 40, attachVisual: false }), 'utf8');
+    const migBus = createInternalCompanionBus({ guardrails });
+    migBus.auxClient = auxClient;
+    const migWorld = new ProactiveWorld({ deployDir: migDir, bus: migBus });
+    expect(migWorld.engine.getConfig().rule.intervalMinutes).toBe(40);
+    expect(migWorld.engine.getConfig().rule.visualMode).toBe('off');
+    await migWorld.engine.saveConfig({ rule: { visualMode: 'screenshot' } });
+    await migWorld.engine.flush();
+    const migWorld2 = new ProactiveWorld({ deployDir: migDir, bus: migBus });
+    expect(migWorld2.engine.getConfig().rule.visualMode).toBe('screenshot');
 
     await envWorld.stop();
     vision.stop();
@@ -1121,7 +1079,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(computeLumaDelta(gridA, gridB)).toBe(0);
     expect(computeLumaDelta(gridA, gridC)).toBeCloseTo(128 / 255, 4);
 
-    const grids = [gridA, gridB, gridC, gridA, gridA, gridA, gridC, gridA, gridB];
+    const grids = [gridA, gridB, gridC, gridA, gridA, gridA, gridA, gridC, gridA, gridB];
     let idx = 0;
     const vision = new ScreenVisionController(join(dir, 'v'), {
       captureScreenshot: async (opts) => {
@@ -1155,7 +1113,9 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(s3.ok && s3.frames).toHaveLength(3);
 
     const s4 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 4000 });
-    expect(s4.ok && s4.frames.map((f) => f.at)).toEqual([2000, 3000, 4000]);
+    expect(s4.ok && s4.frames.map((f) => f.at)).toEqual([1000, 2000, 3000, 4000]);
+    const s4b = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 4500 });
+    expect(s4b.ok && s4b.frames.map((f) => f.at)).toEqual([2000, 3000, 4000, 4500]);
 
     vision.stop();
     const s5 = await vision.sampleVisualPulse({ windowInfo: win, privacyMode: false, nowMs: 5000 });
@@ -1210,6 +1170,122 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     } finally {
       transport.dispose();
       (process as { send?: typeof origSend }).send = origSend;
+    }
+  });
+
+  it('reuses rollingVideo and snapshotArchive in readDualScaleFrames, falls back to RAM rings, and clears on privacy/sensitive hot-toggle', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-dual-scale-'));
+    dirs.push(dir);
+    const baseNow = Date.now();
+    const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x01, 0x02]);
+    const fakeJpegB64 = fakeJpeg.toString('base64');
+    const gameWin: ForegroundWindowInfo = { title: 'Arena', processName: 'game.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    const sensitiveWin: ForegroundWindowInfo = { title: 'KeePass Vault', processName: 'keepass.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    let currentWin = gameWin;
+    let clipCalls = 0;
+
+    const transport: ScreenVisionTransport = {
+      captureScreenshot: async () => ({ ok: true, jpegBase64: fakeJpegB64, width: 640, height: 360 }),
+      configureRecorder: () => {},
+      captureClip: async () => {
+        clipCalls += 1;
+        return {
+          ok: true,
+          frames: [
+            { jpegBase64: fakeJpegB64, offsetSec: -4 },
+            { jpegBase64: fakeJpegB64, offsetSec: -1 },
+          ],
+          frameCount: 2,
+          actualSpanSec: 3,
+        };
+      },
+      dispose: () => {},
+    };
+    const vision = new ScreenVisionController(join(dir, 'v'), transport, {
+      getSensitivePatterns: () => ['keepass'],
+    });
+    vision.updateConfig({ screenVisionEnabled: true, rollingVideoEnabled: true, snapshotArchiveEnabled: true });
+
+    const snapshots = new ScreenSnapshotArchive(join(dir, 'snaps'));
+    await snapshots.append(
+      { ts: baseNow - 600_000, width: 640, height: 360, processName: 'game.exe', title: 'Arena', browserPageTitle: null, appLabel: 'game.exe', scene: 'entertainment_game' },
+      fakeJpeg,
+      10,
+    );
+    await snapshots.append(
+      { ts: baseNow - 120_000, width: 640, height: 360, processName: 'game.exe', title: 'Arena', browserPageTitle: null, appLabel: 'game.exe', scene: 'entertainment_game' },
+      fakeJpeg,
+      10,
+    );
+
+    const { guardrails, cfg: guardCfg } = makeTestGuardrails();
+    const sensors = makeSensors(() => currentWin, () => [currentWin]);
+    const bus = createInternalCompanionBus({ guardrails });
+    const world = new ScreenVisionWorld({
+      vision,
+      snapshots,
+      readVisibleWindows: (i) => sensors.readVisibleWindows?.(i) ?? [],
+      readForegroundWindowFresh: async (i) => sensors.readForegroundWindow(i),
+      bus,
+    });
+    await world.start(makeWorldHost((mime) => mime === 'image/jpeg'));
+
+    try {
+      // 1. Reuses rollingVideo (short) + snapshotArchive (long)
+      const reused = await world.readDualScaleFrames({
+        nowMs: baseNow,
+        longCount: 2,
+        shortCount: 2,
+        longSpanMinutes: 15,
+      });
+      expect(reused).not.toBeNull();
+      expect(reused!.sources.short).toBe('rolling_video');
+      expect(reused!.sources.long).toBe('archive');
+      expect(reused!.shortFrames.length).toBeGreaterThanOrEqual(1);
+      expect(reused!.longFrames).toHaveLength(2);
+      expect(clipCalls).toBeGreaterThanOrEqual(1);
+
+      // 2. Falls back to RAM pulse/macro rings when rolling video & archive are off
+      vision.updateConfig({ rollingVideoEnabled: false, snapshotArchiveEnabled: false });
+      await world.sampleVisualPulse(baseNow + 1_000);
+      const fallback = await world.readDualScaleFrames({
+        nowMs: baseNow + 20_000,
+        longCount: 2,
+        shortCount: 2,
+        longSpanMinutes: 15,
+        dryRun: true,
+      });
+      expect(fallback).not.toBeNull();
+      expect(fallback!.sources.short).toBe('pulse');
+      expect(fallback!.sources.long).toBe('memory');
+
+      // 3. Sensitive window returns null and clears RAM pulse/macro rings
+      currentWin = sensitiveWin;
+      expect(await world.readDualScaleFrames({
+        nowMs: baseNow + 25_000,
+        longCount: 2,
+        shortCount: 2,
+        longSpanMinutes: 15,
+      })).toBeNull();
+      expect(vision.getMacroFrames(4, baseNow + 25_000, 15 * 60_000)).toHaveLength(0);
+
+      // 4. Privacy hot-toggle returns null and clears RAM rings
+      currentWin = gameWin;
+      await world.sampleVisualPulse(baseNow + 30_000);
+      expect(vision.getMacroFrames(4, baseNow + 50_000, 15 * 60_000).length).toBeGreaterThanOrEqual(1);
+      guardCfg.privacyMode = true;
+      world.onGuardrailsChanged();
+      expect(vision.getMacroFrames(4, baseNow + 55_000, 15 * 60_000)).toHaveLength(0);
+      expect(await world.readDualScaleFrames({
+        nowMs: baseNow + 60_000,
+        longCount: 2,
+        shortCount: 2,
+        longSpanMinutes: 15,
+      })).toBeNull();
+    } finally {
+      await world.stop();
+      vision.stop();
+      await vision.flush();
     }
   });
 });

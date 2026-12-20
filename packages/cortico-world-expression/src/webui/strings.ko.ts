@@ -390,6 +390,7 @@ export const S: CompanionStrings = {
     blocked_anti_repeat: '최근 주제와 중복되어 차단됨',
     preempted_by_user: '사용자 상호작용을 우선함',
     delivery_failed: '데스크톱 펫 전달 실패',
+    reacted: '마이크로 반응 실행됨',
   },
   proScenes: {
     entertainment_game: '게임',

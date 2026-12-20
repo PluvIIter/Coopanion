@@ -3,11 +3,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { LANGUAGES, type Language } from 'cortico/core/language.ts';
 import { panelText } from '../core/webui/strings.ts';
 import { COMPANION_STRINGS } from '../packages/cortico-world-expression/src/webui/strings.ts';
-import { TIERS_STRINGS } from '../packages/cortico-world-companion/src/webui/models/tiers-strings.ts';
+import { companionText } from '../packages/cortico-world-companion/src/webui/companion/strings.ts';
+import { perceptionText } from '../packages/cortico-world-companion/src/webui/perception/strings.ts';
+import { brainText } from '../packages/cortico-world-companion/src/webui/brain/strings.ts';
 import { POMODORO_TEXT } from '../packages/cortico-world-pomodoro/src/webui/strings.ts';
-import { DESKTOP_CONTEXT_TEXT } from '../packages/cortico-world-companion/src/webui/desktop-context/strings.ts';
-import { SCREEN_VISION_TEXT } from '../packages/cortico-world-companion/src/webui/screen-vision/strings.ts';
-import { CONTEXT_ATTACH_TEXT } from '../packages/cortico-world-companion/src/webui/context-attach/strings.ts';
 import { TTS_TEXT } from '../packages/cortico-world-tts/src/webui/strings.ts';
 import { WEBDAV_SYNC_TEXT } from '../packages/cortico-world-webdav-sync/src/webui/strings.ts';
 import { WEB_SEARCH_TEXT } from '../packages/cortico-world-web-search/src/webui/strings.ts';
@@ -41,12 +40,8 @@ let createConsoleUi!: (deps: {
   memo: { get<T>(k: string, fallback: T): T; set(k: string, v: unknown): void };
 }) => unknown;
 let coopanionBundle!: BundleLike;
-let auxModelsBundle!: BundleLike;
 let expressionBundle!: BundleLike;
-let desktopContextBundle!: BundleLike;
-let screenVisionBundle!: BundleLike;
-let contextAttachBundle!: BundleLike;
-let proactiveBundle!: BundleLike;
+let companionBundle!: BundleLike;
 let pomodoroBundle!: BundleLike;
 let ttsBundle!: BundleLike;
 let webdavBundle!: BundleLike;
@@ -56,12 +51,8 @@ beforeAll(async () => {
   const uiMod = await loadBrowserModule<{ createConsoleUi: typeof createConsoleUi }>('../console/base/ui/index.ts');
   createConsoleUi = uiMod.createConsoleUi;
   coopanionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/client.ts')).default;
-  auxModelsBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/models/client.ts')).default;
   expressionBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-expression/src/webui/client.ts')).default;
-  desktopContextBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/desktop-context/client.ts')).default;
-  screenVisionBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/screen-vision/client.ts')).default;
-  contextAttachBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/context-attach/client.ts')).default;
-  proactiveBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/proactive/client.ts')).default;
+  companionBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/client.ts')).default;
   pomodoroBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-pomodoro/src/webui/client.ts')).default;
   ttsBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-tts/src/webui/client.ts')).default;
   webdavBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-webdav-sync/src/webui/client.ts')).default;
@@ -449,56 +440,9 @@ function sampleContextAttachStatus(overrides: Record<string, unknown> = {}) {
   };
 }
 
-describe('standalone desktop-context / screen-vision / context-attach panels', () => {
-  it('mounts desktop-context panel and shows privacy notice when privacyMode is on', async () => {
-    const { root } = mountPanel(desktopContextBundle.panels['desktop-context'], {
-      language: 'zh',
-      invoke: async () => sampleDesktopContextStatus({ privacyMode: true }),
-    });
-    const t = DESKTOP_CONTEXT_TEXT.zh;
-    await vi.waitFor(() => {
-      expect(root.textContent).toContain(t.title);
-      expect(root.textContent).toContain(t.privacyNote);
-    });
-  });
-
-  it('mounts screen-vision panel and saves snapshotIntervalSec', async () => {
-    const saved: Array<Record<string, unknown>> = [];
-    let cur = sampleScreenVisionStatus();
-    const { root } = mountPanel(screenVisionBundle.panels['screen-vision'], {
-      language: 'zh',
-      invoke: async (method, args = []) => {
-        if (method === 'status') return cur;
-        if (method === 'save') {
-          const patch = (args[0] ?? {}) as Record<string, unknown>;
-          saved.push(patch);
-          cur = {
-            ...cur,
-            vision: { ...cur.vision, config: { ...cur.vision.config, ...patch } },
-          };
-          return cur;
-        }
-        throw new Error(`unexpected method ${method}`);
-      },
-    });
-    const t = SCREEN_VISION_TEXT.zh;
-    await vi.waitFor(() => expect(root.textContent).toContain(t.title));
-    const archCheck = [...root.querySelectorAll<HTMLInputElement>('input[type="checkbox"]')][2]!;
-    archCheck.checked = true;
-    archCheck.dispatchEvent(new Event('change'));
-    await vi.waitFor(() => expect(saved).toContainEqual({ snapshotArchiveEnabled: true }));
-  });
-
-  it('mounts context-attach panel and renders available composable text blocks', async () => {
-    const { root } = mountPanel(contextAttachBundle.panels['context-attach'], {
-      language: 'zh',
-      invoke: async () => sampleContextAttachStatus(),
-    });
-    const t = CONTEXT_ATTACH_TEXT.zh;
-    await vi.waitFor(() => {
-      expect(root.textContent).toContain(t.title);
-      expect(root.textContent).toContain('当前前台窗口');
-    });
+describe('cortico-world-companion 3-panel host contract', () => {
+  it('exports exactly companion, perception, and brain panels', () => {
+    expect(Object.keys(companionBundle.panels)).toEqual(['companion', 'perception', 'brain']);
   });
 });
 
@@ -701,14 +645,10 @@ describe('tts-client', () => {
 });
 
 describe('web-search-client and atomic companion panel bundles', () => {
-  it('separates expression, desktop-context, screen-vision, context-attach, proactive, coopanion (alarms), and aux-models (tiers)', () => {
+  it('separates expression, companion (3 panels), and coopanion (alarms)', () => {
     expect(Object.keys(expressionBundle.panels)).toEqual(['expression']);
-    expect(Object.keys(desktopContextBundle.panels)).toEqual(['desktop-context']);
-    expect(Object.keys(screenVisionBundle.panels)).toEqual(['screen-vision']);
-    expect(Object.keys(contextAttachBundle.panels)).toEqual(['context-attach']);
-    expect(Object.keys(proactiveBundle.panels)).toEqual(['proactive']);
+    expect(Object.keys(companionBundle.panels)).toEqual(['companion', 'perception', 'brain']);
     expect(Object.keys(coopanionBundle.panels)).toEqual(['alarms']);
-    expect(Object.keys(auxModelsBundle.panels)).toEqual(['tiers']);
   });
 
   it('web-search disables both saveBtn and testBtn during save and guards unsaved edits', async () => {
@@ -743,17 +683,16 @@ describe('web-search-client and atomic companion panel bundles', () => {
     expect(mounted.leaveGuards.some((g) => g() !== null)).toBe(false);
   });
 
-  it('renders all 8 panel bundles cleanly across all 11 languages without missing keys', async () => {
+  it('renders active panel bundles cleanly across all 11 languages without missing keys', async () => {
     vi.stubGlobal('ResizeObserver', undefined);
 
     for (const lang of LANGUAGES) {
       expect(panelText(lang).title).toBeTruthy();
       expect(COMPANION_STRINGS[lang].memTitle).toBeTruthy();
-      expect(TIERS_STRINGS[lang].title).toBeTruthy();
+      expect(companionText(lang).proactiveTitle).toBeTruthy();
+      expect(perceptionText(lang).privacyTitle).toBeTruthy();
+      expect(brainText(lang).decisionTitle).toBeTruthy();
       expect(POMODORO_TEXT[lang].title).toBeTruthy();
-      expect(DESKTOP_CONTEXT_TEXT[lang].title).toBeTruthy();
-      expect(SCREEN_VISION_TEXT[lang].title).toBeTruthy();
-      expect(CONTEXT_ATTACH_TEXT[lang].title).toBeTruthy();
       expect(TTS_TEXT[lang].title).toBeTruthy();
       expect(WEBDAV_SYNC_TEXT[lang].title).toBeTruthy();
       expect(WEB_SEARCH_TEXT[lang].title).toBeTruthy();
@@ -765,90 +704,12 @@ describe('web-search-client and atomic companion panel bundles', () => {
       await vi.waitFor(() => expect(alarms.root.textContent).toContain(panelText(lang).empty));
       alarms.unmount();
 
-      const tiers = mountPanel(auxModelsBundle.panels.tiers, {
-        language: lang,
-        invoke: async () => ({
-          primary: { available: false, model: '', kind: '', providerName: '', hasGeminiKey: false },
-          primaryThinking: false,
-          profiles: [],
-          bindings: {},
-          slots: [],
-        }),
-      });
-      await vi.waitFor(() => expect(tiers.root.textContent).toContain(TIERS_STRINGS[lang].title));
-      tiers.unmount();
-
-      const proactive = mountPanel(proactiveBundle.panels.proactive, {
-        language: lang,
-        invoke: async () => ({
-          config: {
-            enabled: true,
-            intervalMinutes: 30,
-            naturalRhythm: true,
-            naturalRhythmMinMultiplier: 0.75,
-            naturalRhythmMaxMultiplier: 1.3,
-            recoveryBufferEnabled: true,
-            recoveryBufferMinSeconds: 30,
-            recoveryBufferMaxSeconds: 150,
-            startupGreeting: true,
-            breakReminder: true,
-            breakMinutes: 90,
-            breakResetAwayMinutes: 15,
-            sceneAwareEnabled: true,
-            gameCompanionEnabled: true,
-            attachVisual: true,
-            workQuietEnabled: true,
-            aiSceneClassifierEnabled: false,
-            transitionTriggersEnabled: true,
-            intensityWindowSeconds: 30,
-            intenseThresholdPct: 75,
-            gameCooldownMultiplier: 0.5,
-            gameMinIntervalMinutes: 8,
-          },
-          guardrails: {
-            privacyMode: false,
-            quietHoursEnabled: true,
-            quietStartHour: 23,
-            quietEndHour: 8,
-          },
-          unansweredStreak: 0,
-          effectiveCooldownMinutes: 30,
-          recentOutreach: [],
-          worldRunning: true,
-          environmentAvailable: true,
-          visionAvailable: true,
-        }),
-      });
-      await vi.waitFor(() => expect(proactive.root.textContent).toContain(COMPANION_STRINGS[lang].proTitle));
-      proactive.unmount();
-
       const pomo = mountPanel(pomodoroBundle.panels.pomodoro, {
         language: lang,
         invoke: async () => samplePomodoroStatus(true),
       });
       await vi.waitFor(() => expect(pomo.root.textContent).toContain(POMODORO_TEXT[lang].title));
       pomo.unmount();
-
-      const dc = mountPanel(desktopContextBundle.panels['desktop-context'], {
-        language: lang,
-        invoke: async () => sampleDesktopContextStatus(),
-      });
-      await vi.waitFor(() => expect(dc.root.textContent).toContain(DESKTOP_CONTEXT_TEXT[lang].title));
-      dc.unmount();
-
-      const sv = mountPanel(screenVisionBundle.panels['screen-vision'], {
-        language: lang,
-        invoke: async () => sampleScreenVisionStatus(),
-      });
-      await vi.waitFor(() => expect(sv.root.textContent).toContain(SCREEN_VISION_TEXT[lang].title));
-      sv.unmount();
-
-      const ca = mountPanel(contextAttachBundle.panels['context-attach'], {
-        language: lang,
-        invoke: async () => sampleContextAttachStatus(),
-      });
-      await vi.waitFor(() => expect(ca.root.textContent).toContain(CONTEXT_ATTACH_TEXT[lang].title));
-      ca.unmount();
 
       const tts = mountPanel(ttsBundle.panels.tts, {
         language: lang,

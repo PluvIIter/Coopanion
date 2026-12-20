@@ -1,1 +1,0 @@
-You noticed something worth commenting on across the attached recent screen frames (`[实时注视画面]`). If it fits naturally in your voice, share 1–2 short lines about what is actually visible on screen (avoid narrating window titles or repeating recent remarks); otherwise call `end_turn` silently.

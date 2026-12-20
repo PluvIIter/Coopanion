@@ -1,126 +1,50 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { BlobInput, EventEnvelope, WorldHost } from 'cortico/core/types.ts';
+import type { WorldHost } from 'cortico/core/types.ts';
 import { afterEach, describe, expect, it } from 'vitest';
+import { AuxiliaryModelClient, DecisionLogStore, ModelPoolStore } from 'companion-runtime';
 import { createInternalCompanionBus } from '../src/internal-bus.ts';
-import { PROACTIVE_EVENT_TYPE, ProactiveWorld } from '../src/proactive/proactive-module.ts';
+import { ProactiveWorld } from '../src/proactive/proactive-module.ts';
 
-describe('cortico-world-proactive', () => {
+describe('cortico-world-companion ProactiveWorld', () => {
   const dirs: string[] = [];
   afterEach(() => {
     while (dirs.length > 0) rmSync(dirs.pop()!, { recursive: true, force: true });
   });
 
-  it('assembles TriggerRecipe text blocks across sensor plugins and attaches visual via service bus', async () => {
+  it('delivers decision-routed dual-scale blobs & multi-select noul blocks and drops them under privacy', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'coo-pro-world-'));
     dirs.push(dir);
     let privacy = false;
-    const bus = createInternalCompanionBus({
-      guardrails: {
-        isPrivacyMode: () => privacy,
-        isQuietHours: () => false,
-        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
-      },
+    const modelPool = new ModelPoolStore(dir);
+    await modelPool.upsertProfile({
+      id: 'dec-1',
+      capability: 'decision',
+      baseUrl: 'https://example.com/v1beta',
+      model: 'decision-test',
+      apiKey: 'k',
+      activate: true,
     });
-    bus.blocks.register({
-      id: 'desktop.foreground',
-      label: '前台',
-      kind: 'text',
-      pluginId: 'desktop-context',
-      isAvailable: () => true,
-      collect: () => ({ text: '[当前前台] Elden Ring' }),
-    });
-    bus.blocks.register({
-      id: 'os.media',
-      label: '媒体',
-      kind: 'text',
-      pluginId: 'os-sensors',
-      isAvailable: () => true,
-      collect: () => ({ text: '[当前媒体] Boss Theme' }),
-    });
-    bus.visualPulse = {
-      isScreenshotAvailable: () => true,
-      isAnyVisualAvailable: () => true,
-      isRollingVideoEnabled: () => false,
-      sampleVisualPulse: async () => null,
-      clearVisualPulse: () => {},
-      captureScreenshot: async (prefix = '[当前屏幕画面]') => ({
-        text: prefix,
-        blobs: [{ bytes: Buffer.from([1, 2, 3]), mime: 'image/jpeg', name: 's.jpg', fallbackText: 's' }],
-      }),
-      captureRecentReplay: async () => null,
-      captureDirectProactiveVisual: async () => ({
-        text: '[当前屏幕画面]',
-        blobs: [{ bytes: Buffer.from([4, 5, 6]), mime: 'image/jpeg', name: 'g.jpg', fallbackText: 'g' }],
-      }),
-      getTurnAnchor: () => null,
-      recordUserTurnAnchor: () => null,
-    };
-
-    const world = new ProactiveWorld({ deployDir: dir, bus });
-    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: (m: string) => m.startsWith('image/') } } as unknown as WorldHost);
-    world.proactive.updateConfig({
-      enabled: true,
-      recipes: {
-        ...world.proactive.getConfig().recipes,
-        game_companion: {
-          enabled: true,
-          contextBlocks: ['desktop.foreground', 'os.media'],
-          visualMode: 'screenshot',
+    const decisionLog = new DecisionLogStore();
+    const auxClient = new AuxiliaryModelClient({
+      store: modelPool,
+      decisionLog,
+      fetchImpl: (async () => new Response(JSON.stringify({
+        answers: {
+          moment_value: { type: 'score', score: 4.6, confidence: 0.9 },
+          interrupt_cost: { type: 'score', score: 1.5, confidence: 0.9 },
+          action_mode: { type: 'choice', choice: 'speak', probabilities: { speak: 0.88 }, confidence: 0.88 },
+          pet_move: { type: 'choice', choice: 'jump_active_window', confidence: 0.8 },
+          pet_vibe: { type: 'choice', choice: 'amused', confidence: 0.8 },
+          visual_for_main: { type: 'choice', choice: 'timeline_and_burst', confidence: 0.85 },
+          need_timeline: { type: 'noul', noul: 0.85, confidence: 0.9 },
+          need_notifications: { type: 'noul', noul: 0.12, confidence: 0.9 },
         },
-      },
+        usage: { inputTokens: 120 },
+      }), { status: 200 })) as typeof fetch,
     });
 
-    const injected: Array<{ text: string; kind?: string; blobs?: BlobInput[] }> = [];
-    const ev: EventEnvelope = {
-      cursor: 1,
-      type: PROACTIVE_EVENT_TYPE,
-      ts: new Date().toISOString(),
-      source: 'proactive',
-      origin: 'internal',
-      meta: { kind: 'game_companion' },
-      text: '[游戏陪玩]',
-    };
-    await world.handleDelivery([ev], (text, kind, blobs) => {
-      injected.push({ text, kind, blobs });
-    });
-
-    expect(injected.some((i) => i.kind === 'proactive_context' && i.text.includes('Elden Ring') && i.text.includes('Boss Theme'))).toBe(true);
-    expect(injected.some((i) => i.kind === 'proactive_visual' && (i.blobs?.length ?? 0) === 1)).toBe(true);
-
-    // Privacy mode suppresses both blocks and visuals
-    privacy = true;
-    const privInjected: Array<{ kind?: string }> = [];
-    await world.handleDelivery([ev], (_t, kind) => privInjected.push({ kind }));
-    expect(privInjected).toHaveLength(0);
-
-    await world.stop();
-  });
-
-  it('degrades gracefully when desktopContext and visualPulse are absent', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'coo-pro-solo-'));
-    dirs.push(dir);
-    const bus = createInternalCompanionBus({
-      guardrails: {
-        isPrivacyMode: () => false,
-        isQuietHours: () => false,
-        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
-      },
-    });
-    const world = new ProactiveWorld({ deployDir: dir, bus });
-    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => false } } as unknown as WorldHost);
-    const status = await world.webUi('zh').invoke!('proactive', 'status', []) as { environmentAvailable: boolean; visionAvailable: boolean; availableBlocks: unknown[] };
-    expect(status.environmentAvailable).toBe(false);
-    expect(status.visionAvailable).toBe(false);
-    expect(status.availableBlocks).toEqual([]);
-    await world.stop();
-  });
-
-  it('re-checks privacyMode after async collectBlocks before attaching visuals', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'coo-pro-priv-race-'));
-    dirs.push(dir);
-    let privacy = false;
     const bus = createInternalCompanionBus({
       guardrails: {
         isPrivacyMode: () => privacy,
@@ -128,52 +52,124 @@ describe('cortico-world-proactive', () => {
         getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
       },
     });
-    bus.blocks.register({
-      id: 'os.notifications',
-      label: '通知',
-      kind: 'text',
-      pluginId: 'os-sensors',
-      isAvailable: () => true,
-      collect: async () => {
-        // Privacy turns ON mid-await inside collectBlocks
-        privacy = true;
-        return { text: '[通知] x' };
-      },
+    bus.modelPool = modelPool;
+    bus.decisionLog = decisionLog;
+    bus.auxClient = auxClient;
+    bus.readAuthorizedContextSnapshot = async (nowMs = Date.now()) => ({
+      foreground: '[当前前台] Game.exe',
+      timeline: { text: '[近期轨迹] IDE -> Game.exe', updatedAt: nowMs, fresh: true },
+      media: { text: '[当前媒体] Boss Theme', updatedAt: nowMs, fresh: true },
+      hardware: null,
+      notifications: { text: '[系统通知] Old ping', updatedAt: nowMs - 200_000, fresh: false },
+      clipboard: null,
     });
-    let captureCalls = 0;
     bus.visualPulse = {
       isScreenshotAvailable: () => true,
       isAnyVisualAvailable: () => true,
       isRollingVideoEnabled: () => false,
+      isSnapshotArchiveEnabled: () => false,
       sampleVisualPulse: async () => null,
+      readDualScaleFrames: async (opts) => ({
+        longFrames: [{ at: opts.nowMs - 120_000, ageSec: 120, jpegBase64: Buffer.from('L1').toString('base64') }],
+        shortFrames: [{ at: opts.nowMs - 2_000, ageSec: 2, jpegBase64: Buffer.from('S1').toString('base64') }],
+        visualDelta: 0.18,
+        sources: { long: 'memory', short: 'pulse' },
+      }),
       clearVisualPulse: () => {},
-      captureScreenshot: async () => { captureCalls += 1; return { text: 's', blobs: [{ bytes: Buffer.from([1]), mime: 'image/jpeg', name: 's.jpg', fallbackText: 's' }] }; },
+      captureScreenshot: async () => null,
       captureRecentReplay: async () => null,
-      captureDirectProactiveVisual: async () => { captureCalls += 1; return null; },
       getTurnAnchor: () => null,
       recordUserTurnAnchor: () => null,
     };
-    const world = new ProactiveWorld({ deployDir: dir, bus });
-    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
-    world.proactive.updateConfig({
-      enabled: true,
-      recipes: {
-        ...world.proactive.getConfig().recipes,
-        game_companion: { enabled: true, contextBlocks: ['os.notifications'], visualMode: 'screenshot' },
+
+    const delivered: Array<{ text: string; blobs?: unknown[] }> = [];
+    const world = new ProactiveWorld({ deployDir: dir, bus, canDeliver: () => true });
+    await world.start({
+      pushDeferred: (ev: { render: () => string | null; blobs?: unknown[] }) => {
+        const rendered = ev.render();
+        if (rendered !== null) delivered.push({ text: rendered, blobs: ev.blobs });
+      },
+      modelFacts: { accepts: (m: string) => m.startsWith('image/') },
+    } as unknown as WorldHost);
+
+    await world.saveConfig({ decision: { minSilenceSeconds: 5 } });
+    const out = await world.engine.tick(Date.now() + 60_000);
+    expect(out?.ok).toBe(true);
+    expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.blobs).toHaveLength(2);
+    expect(delivered[0]!.text).toContain('IDE -> Game.exe');
+    expect(delivered[0]!.text).not.toContain('Old ping');
+
+    const latestLog = decisionLog.list({ source: 'proactive' })[0]!;
+    expect(latestLog.outcome).toBe('speak');
+    expect(latestLog.routeSelected?.visual).toBe('timeline_and_burst');
+    expect(latestLog.routeSelected?.blocks).toEqual(['desktop.timeline']);
+
+    privacy = true;
+    expect(await world.engine.tick(Date.now() + 200_000)).toBeNull();
+    await world.stop();
+    await modelPool.flush();
+  });
+
+  it('degrades recent_video to screenshot in rule mode and does not commit streak if render drops', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-pro-defer-'));
+    dirs.push(dir);
+    const modelPool = new ModelPoolStore(dir);
+    const decisionLog = new DecisionLogStore();
+    const auxClient = new AuxiliaryModelClient({ store: modelPool, decisionLog });
+    let privacy = false;
+    let shotCalls = 0;
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => privacy,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
       },
     });
-    const injected: Array<{ kind?: string }> = [];
-    await world.handleDelivery([{
-      cursor: 1,
-      type: PROACTIVE_EVENT_TYPE,
-      ts: new Date().toISOString(),
-      source: 'proactive',
-      origin: 'internal',
-      meta: { kind: 'game_companion' },
-      text: '[游戏陪玩]',
-    }], (_t, kind) => injected.push({ kind }));
-    expect(captureCalls).toBe(0);
-    expect(injected).toHaveLength(0);
+    bus.modelPool = modelPool;
+    bus.decisionLog = decisionLog;
+    bus.auxClient = auxClient;
+    bus.visualPulse = {
+      isScreenshotAvailable: () => true,
+      isAnyVisualAvailable: () => true,
+      isRollingVideoEnabled: () => false,
+      isSnapshotArchiveEnabled: () => false,
+      sampleVisualPulse: async () => null,
+      readDualScaleFrames: async () => null,
+      clearVisualPulse: () => {},
+      captureScreenshot: async () => {
+        shotCalls += 1;
+        return { text: '[shot]', blobs: [{ bytes: Buffer.from([1, 2]), mime: 'image/jpeg', name: 's.jpg', fallbackText: 's' }] };
+      },
+      captureRecentReplay: async () => null,
+      getTurnAnchor: () => null,
+      recordUserTurnAnchor: () => null,
+    };
+
+    const pendingRenders: Array<() => string | null> = [];
+    const pushedBlobs: unknown[] = [];
+    const world = new ProactiveWorld({ deployDir: dir, bus, canDeliver: () => true });
+    await world.start({
+      pushDeferred: (ev: { blobs?: unknown[]; render?: () => string | null }) => {
+        pushedBlobs.push(...(ev.blobs ?? []));
+        if (ev.render) pendingRenders.push(ev.render);
+      },
+      modelFacts: { accepts: (m: string) => m.startsWith('image/') },
+    } as unknown as WorldHost);
+
+    await world.saveConfig({ enabled: true, driverMode: 'rule', startupGreeting: true, rule: { visualMode: 'recent_video' } });
+    const out = await world.engine.tick(Date.now() + 20_000);
+    expect(out?.reasonCode).toBe('queued');
+    expect(shotCalls).toBe(1);
+    expect(pushedBlobs.length).toBe(1);
+    expect(world.engine.getStatus().unansweredStreak).toBe(0);
+
+    // Flip privacy before render() runs -> drops cleanly without bumping unansweredStreak
+    privacy = true;
+    expect(pendingRenders[0]!()).toBeNull();
+    expect(world.engine.getStatus().unansweredStreak).toBe(0);
+
     await world.stop();
+    await modelPool.flush();
   });
 });

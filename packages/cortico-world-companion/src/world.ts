@@ -1,16 +1,16 @@
 /**
  * Unified Cortico World Plugin: `cortico-world-companion` (情感陪伴)
  *
- * Consolidates the 6 tightly-coupled companion/perception modules into one zero-cross-plugin-dependency
- * World with strict unidirectional internal layering:
- *   Layer 0: `sensors/` (desktop koffi + Win OS sensors), `models/` (Decisions model pool)
- *   Layer 1: `context/` (desktop-context + os-sensors)
- *   Layer 2: `vision/` (screen-vision + snapshot archive)
- *   Layer 3: `attach/` (userMessage, petTouch, desktopWatch recipes) + `proactive/` (rhythm + Catch-and-Confirm)
+ * Consolidates the companion/perception modules into one zero-cross-plugin-dependency World
+ * with strict unidirectional internal layering and a 3-panel WebUI:
+ *   - `companion` (陪伴方式): Decision-first proactive engine + rule fallback + chat context policy + Normal/Advanced toggle
+ *   - `perception` (感知与隐私): Privacy kill switch, sensitive blacklist, screen vision/replay/archive, desktop & OS permissions
+ *   - `brain` (决策大脑与日志): Single global Decision Model config + white-box live call log viewer
  *
- * Communicates with unrelated host capabilities solely through `HostGuardrails` and `HostScreenCapture`.
+ * Communicates with unrelated host capabilities solely through `HostGuardrails`,
+ * `HostScreenCapture`, and `HostPetDirector`.
  */
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
@@ -26,12 +26,14 @@ import type {
   AuxiliaryUsageEntry,
   CompanionEnvStore,
   HostGuardrails,
+  HostPetDirector,
   HostScreenCapture,
   PrimaryChatProviderSnapshot,
   PrimaryGeminiCredsSnapshot,
   PrimaryLlmInvoker,
 } from 'companion-runtime';
-import { ContextAttachWorld } from './attach/context-attach-module.ts';
+import type { ProactiveConfigPatch } from 'companion-proactive';
+import { ContextRouterWorld, type ContextRouterConfig } from './attach/context-router.ts';
 import {
   DESKTOP_GET_TIMELINE_TOOL_DECL,
   DESKTOP_WATCH_ADD_TOOL_DECL,
@@ -41,7 +43,11 @@ import {
   DesktopContextWorld,
 } from './context/desktop-context-module.ts';
 import { OS_GET_STATUS_TOOL_DECL, OsSensorsWorld } from './context/os-sensors-module.ts';
-import { createInternalCompanionBus, type InternalCompanionBus } from './internal-bus.ts';
+import {
+  createInternalCompanionBus,
+  type InternalAuthorizedContextSnapshot,
+  type InternalCompanionBus,
+} from './internal-bus.ts';
 import { ModelsModule } from './models/models-module.ts';
 import { PROACTIVE_EVENT_TYPE, ProactiveWorld } from './proactive/proactive-module.ts';
 import { createDesktopSensors } from './sensors/desktop-sensors.ts';
@@ -57,6 +63,7 @@ import {
 export const COMPANION_WORLD_ID = 'companion';
 
 const ENV_PROMPT_PATH = fileURLToPath(new URL('./companion-env.md', import.meta.url));
+const MAX_DIALOGUE_BUFFER = 24;
 
 const LABELS: Readonly<Record<Language, string>> = {
   zh: '情感陪伴',
@@ -72,15 +79,57 @@ const LABELS: Readonly<Record<Language, string>> = {
   ru: 'Компаньон',
 };
 
+const PANEL_TITLES: Readonly<Record<'companion' | 'perception' | 'brain', Readonly<Record<Language, string>>>> = {
+  companion: {
+    zh: '陪伴方式',
+    'zh-Hant': '陪伴方式',
+    en: 'Companion',
+    ja: 'コンパニオン設定',
+    ko: '동행 방식',
+    fr: 'Accompagnement',
+    de: 'Begleitung',
+    'es-419': 'Compañía',
+    'pt-BR': 'Companhia',
+    it: 'Accompagnamento',
+    ru: 'Режим общения',
+  },
+  perception: {
+    zh: '感知与隐私',
+    'zh-Hant': '感知與隱私',
+    en: 'Perception & Privacy',
+    ja: '感知とプライバシー',
+    ko: '감지 및 개인정보',
+    fr: 'Perception et confidentialité',
+    de: 'Wahrnehmung & Datenschutz',
+    'es-419': 'Percepción y privacidad',
+    'pt-BR': 'Percepção e privacidade',
+    it: 'Percezione e privacy',
+    ru: 'Восприятие и приватность',
+  },
+  brain: {
+    zh: '决策大脑与日志',
+    'zh-Hant': '決策大腦與日誌',
+    en: 'Decision Brain & Logs',
+    ja: '判断モデルとログ',
+    ko: '결정 모델 및 로그',
+    fr: 'Modèle de décision et journaux',
+    de: 'Entscheidungsmodell & Protokolle',
+    'es-419': 'Modelo de decisión y registros',
+    'pt-BR': 'Modelo de decisão e logs',
+    it: 'Modello decisionale e log',
+    ru: 'Модель решений и журнал',
+  },
+};
+
 export interface CompanionLegacyContextSeed {
   seed?: Partial<DesktopContextConfig> & { sceneRules?: SceneAppRule[] };
-  legacyProactiveAttachVisual?: boolean;
 }
 
 export interface CompanionWorldAssembly {
   deployDir: string;
   envStore: CompanionEnvStore;
   guardrails?: HostGuardrails | null;
+  petDirector?: HostPetDirector | null;
   screenCapture?: HostScreenCapture;
   sensors?: DesktopSensorProvider & { start?: () => void; stop?: () => void };
   readPrimaryProvider: () => PrimaryChatProviderSnapshot | null;
@@ -96,29 +145,16 @@ export interface CompanionWorldAssembly {
   onActiveChange?: (world: CompanionWorld | null) => void;
 }
 
-export interface CompanionOverviewStatus {
-  worldRunning: boolean;
-  guardrails: ReturnType<HostGuardrails['getSnapshot']>;
-  temporaryDnd: ReturnType<HostGuardrails['getTemporaryDnd']>;
-  modules: {
-    desktop: { enabled: boolean; scene: string | null };
-    os: { enabled: boolean; helperRunning: boolean };
-    vision: { enabled: boolean; screenshotAvailable: boolean; rollingVideo: boolean; snapshotArchive: boolean };
-    attach: { enabled: boolean; decisionSlotBound: boolean };
-    proactive: { enabled: boolean; nextTickInMs: number | null };
-    models: { profileCount: number; boundSlots: number };
-  };
+interface DialogueEntry {
+  role: 'user' | 'assistant';
+  text: string;
+  at: number;
 }
 
-function readOptionalLegacyAttach(deployDir: string): boolean | undefined {
-  const path = join(deployDir, 'context', 'context_config.json');
-  if (!existsSync(path)) return undefined;
-  try {
-    const raw = JSON.parse(readFileSync(path, 'utf8')) as { proactiveAttachVisual?: unknown };
-    return typeof raw?.proactiveAttachVisual === 'boolean' ? raw.proactiveAttachVisual : undefined;
-  } catch {
-    return undefined;
-  }
+function formatRelAge(ageSec: number): string {
+  if (ageSec >= 3600) return `${Math.round(ageSec / 3600)}h ago`;
+  if (ageSec >= 60) return `${Math.round(ageSec / 60)}m ago`;
+  return `${Math.max(0, Math.round(ageSec))}s ago`;
 }
 
 export class CompanionWorld implements World {
@@ -132,19 +168,20 @@ export class CompanionWorld implements World {
   readonly visionController: ScreenVisionController;
   readonly snapshots: ScreenSnapshotArchive;
   readonly vision: ScreenVisionWorld;
-  readonly attach: ContextAttachWorld;
+  readonly router: ContextRouterWorld;
   readonly proactive: ProactiveWorld;
-  private readonly recentDialogue: Array<{ role: 'user' | 'assistant'; text: string }> = [];
+  private readonly recentDialogue: DialogueEntry[] = [];
   private readonly unsubs: Array<() => void> = [];
   private host: WorldHost | null = null;
   private running = false;
+  private mainLoopBusy = false;
 
   constructor(private readonly a: CompanionWorldAssembly) {
     const guardrails = a.guardrails ?? null;
     this.bus = createInternalCompanionBus({ guardrails });
     this.sensors = a.sensors ?? createDesktopSensors();
 
-    // Layer 0: Decisions model pool
+    // Layer 0: Single Decision Model Pool & White-Box Log Store
     this.models = new ModelsModule({
       deployDir: a.deployDir,
       envStore: a.envStore,
@@ -154,20 +191,20 @@ export class CompanionWorld implements World {
       onUsage: a.onUsage,
     });
     this.bus.modelPool = this.models.modelPool;
+    this.bus.decisionLog = this.models.decisionLog;
     this.bus.auxClient = this.models.auxClient;
+    this.bus.petDirector = a.petDirector ?? null;
     this.bus.isFullscreenActive = () => this.sensors.isFullscreenActive();
     this.bus.getSystemIdleMs = () => this.sensors.getSystemIdleMs();
     this.bus.reloadPrefix = a.reloadPrefix;
     this.bus.isVoiceActive = a.isVoiceActive;
-    this.bus.isUserBusy = () => {
-      if (a.isVoiceActive?.()) return true;
-      const idleMs = this.sensors.getSystemIdleMs();
-      return idleMs !== null && idleMs < 5_000;
-    };
+    this.bus.isUserBusy = () => a.isVoiceActive?.() === true || this.mainLoopBusy;
     this.bus.canDeliverProactive = a.canDeliverProactive;
-    this.bus.readRecentDialogue = (limit) => this.readRecentDialogue(limit);
+    this.bus.readRecentDialogue = (limit = 18, maxChars = 1800) => this.readRecentDialogue(limit, maxChars);
+    this.bus.readRecentOutreachSummary = (limit = 6) => this.proactive.readRecentOutreachSummary(limit);
+    this.bus.readAuthorizedContextSnapshot = (nowMs = Date.now()) => this.readAuthorizedContextSnapshot(nowMs);
 
-    // Layer 1: Desktop context + OS sensors (no vision dependency)
+    // Layer 1: Desktop context + OS sensors
     const contextDir = join(a.deployDir, 'context');
     const legacySeed = a.legacyContext?.seed;
     this.desktopEngine = new DesktopContextEngine({
@@ -191,7 +228,7 @@ export class CompanionWorld implements World {
       language: a.language,
     });
 
-    // Layer 2: Screen vision + archive (one-way read of desktop context)
+    // Layer 2: Screen vision + archive
     const capture = a.screenCapture ?? {
       captureScreenshot: async () => ({ ok: false, error: '当前运行环境不支持截屏' }),
       configureRecorder: () => {},
@@ -216,20 +253,15 @@ export class CompanionWorld implements World {
       language: a.language,
     });
 
-    // Layer 3: Context attach (userMessage + petTouch + desktopWatch) & Proactive
-    this.attach = new ContextAttachWorld({
+    // Layer 3: Decision-first Context Router & Proactive Companion Engine
+    this.router = new ContextRouterWorld({
       deployDir: a.deployDir,
       bus: this.bus,
-      reloadPrefix: a.reloadPrefix,
-      language: a.language,
     });
-    const legacyAttach = a.legacyContext?.legacyProactiveAttachVisual ?? readOptionalLegacyAttach(a.deployDir);
     this.proactive = new ProactiveWorld({
       deployDir: a.deployDir,
-      ownerWorldId: COMPANION_WORLD_ID,
       bus: this.bus,
-      legacyAttachVisual: legacyAttach,
-      language: a.language,
+      canDeliver: a.canDeliverProactive,
     });
   }
 
@@ -245,24 +277,54 @@ export class CompanionWorld implements World {
     if (this.isPrivacy()) return;
     const clean = raw.replace(/【[^】]*】|<[^>]*>|＜[^＞]*＞/g, ' ').replace(/\s+/g, ' ').trim();
     if (!clean) return;
-    this.recentDialogue.push({ role, text: clean.slice(0, 200) });
-    if (this.recentDialogue.length > 6) this.recentDialogue.splice(0, this.recentDialogue.length - 6);
+    this.recentDialogue.push({ role, text: clean.slice(0, 260), at: Date.now() });
+    if (this.recentDialogue.length > MAX_DIALOGUE_BUFFER) {
+      this.recentDialogue.splice(0, this.recentDialogue.length - MAX_DIALOGUE_BUFFER);
+    }
   }
 
-  private readRecentDialogue(limit: number): string[] {
+  readRecentDialogue(limit = 18, maxChars = 1800): string[] {
     if (this.isPrivacy()) return [];
-    return this.recentDialogue
-      .slice(-Math.max(1, limit))
-      .map((e) => `${e.role === 'user' ? 'User' : 'Bot'}: ${e.text}`);
+    const nowMs = Date.now();
+    const slice = this.recentDialogue.slice(-Math.max(1, Math.min(MAX_DIALOGUE_BUFFER, limit)));
+    const lines: string[] = [];
+    let usedChars = 0;
+    for (let i = slice.length - 1; i >= 0; i -= 1) {
+      const e = slice[i]!;
+      const line = `[${formatRelAge((nowMs - e.at) / 1000)}] ${e.role === 'user' ? 'User' : 'Coo'}: ${e.text}`;
+      if (usedChars + line.length > maxChars && lines.length > 0) break;
+      lines.push(line);
+      usedChars += line.length;
+    }
+    return lines.reverse();
   }
 
-  /** Called by host when talk-key / speech begins so rolling video can pin a turn anchor. */
+  private async readAuthorizedContextSnapshot(nowMs = Date.now()): Promise<InternalAuthorizedContextSnapshot> {
+    if (this.isPrivacy() || !this.running) {
+      return { foreground: null, timeline: null, media: null, hardware: null, notifications: null, clipboard: null };
+    }
+    const dc = this.bus.desktopContext;
+    const foreground = dc?.isTrackWindowsEnabled() ? dc.readSanitizedActivitySummary() : null;
+    const timelineText = dc?.isTrackWindowsEnabled() ? dc.readSanitizedTimelineSummary(12) : null;
+    const osSnap = this.bus.osSensors
+      ? await this.bus.osSensors.readAuthorizedSnapshot(nowMs)
+      : { media: null, hardware: null, notifications: null, clipboard: null };
+    return {
+      foreground,
+      timeline: timelineText ? { text: timelineText, updatedAt: nowMs, fresh: true } : null,
+      media: osSnap.media,
+      hardware: osSnap.hardware,
+      notifications: osSnap.notifications,
+      clipboard: osSnap.clipboard,
+    };
+  }
+
   onSpeechStart(): void {
     if (!this.running) return;
     this.vision.onSpeechStart();
+    this.proactive.onSpeechStart();
   }
 
-  /** Unified lifecycle delivery hook (called in exact internal layer order). */
   async handleDelivery(
     events: readonly EventEnvelope[],
     injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void,
@@ -274,13 +336,13 @@ export class CompanionWorld implements World {
       }
     }
     this.vision.handleDelivery(events);
-    await this.attach.handleDelivery(events, injectInternal);
+    await this.router.handleDelivery(events, injectInternal);
     await this.proactive.handleDelivery(events, injectInternal);
   }
 
   validateSpeech(text: string): string | null {
     if (!this.running) return null;
-    return this.proactive.validateProactiveSpeech(text) ?? null;
+    return this.proactive.validateSpeech(text);
   }
 
   onAfterSpeak(displayText: string): void {
@@ -296,6 +358,7 @@ export class CompanionWorld implements World {
 
   onRunPhase(phase: RunPhase): void {
     if (!this.running) return;
+    this.mainLoopBusy = phase.state !== 'idle';
     this.desktop.onRunPhase(phase);
     this.vision.onRunPhase(phase);
     this.proactive.onRunPhase(phase);
@@ -307,8 +370,8 @@ export class CompanionWorld implements World {
       this.desktopEngine.flush(),
       this.visionController.flush(),
       this.snapshots.flush(),
-      this.attach.flush(),
-      this.proactive.proactive.flush(),
+      this.router.flush(),
+      this.proactive.flush(),
       this.os.flush(),
     ]);
   }
@@ -318,12 +381,11 @@ export class CompanionWorld implements World {
     const dc = this.desktop.envPromptVars();
     const vs = this.vision.envPromptVars();
     const os = this.os.envPromptVars();
-    const pr = this.proactive.envPromptVars();
     return {
       'desktop.section': dc?.['desktop.section'] ?? '',
       'vision.section': vs?.['vision.section'] ?? '',
       'os.section': os?.['os.section'] ?? '',
-      'proactive.section': pr?.['proactive.section'] ?? '',
+      'proactive.section': '',
     };
   }
 
@@ -336,54 +398,30 @@ export class CompanionWorld implements World {
     ];
   }
 
-  private async buildOverview(): Promise<CompanionOverviewStatus> {
-    const lang = this.a.language?.() ?? 'zh';
-    const dcStatus = await this.desktop.webUi(lang).invoke?.('desktop-context', 'status', []) as {
-      policy?: { enabled?: boolean };
-      scene?: string;
-    } | undefined;
-    const osStatus = await this.os.webUi(lang).invoke?.('os-sensors', 'status', []) as {
-      config?: { enabled?: boolean };
-      helperRunning?: boolean;
-    } | undefined;
-    const vsStatus = await this.vision.webUi(lang).invoke?.('screen-vision', 'status', []) as {
-      vision?: { config?: { screenVisionEnabled?: boolean; rollingVideoEnabled?: boolean; snapshotArchiveEnabled?: boolean } };
-    } | undefined;
-    const caStatus = await this.attach.webUi(lang).invoke?.('context-attach', 'status', []) as {
-      config?: { enabled?: boolean };
-      decisionSlotBound?: boolean;
-    } | undefined;
-    const prStatus = await this.proactive.webUi(lang).invoke?.('proactive', 'status', []) as {
-      config?: { enabled?: boolean };
-      nextTickInMs?: number | null;
-    } | undefined;
-    const poolView = this.models.modelPool.getPublicView();
-    const guardSnap = this.a.guardrails?.getSnapshot() ?? { privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 };
-    const tempDnd = this.a.guardrails?.getTemporaryDnd() ?? { active: false };
+  private buildCompanionStatus() {
+    const guardrails = this.a.guardrails?.getSnapshot() ?? {
+      privacyMode: false,
+      quietHoursEnabled: false,
+      quietStartHour: 0,
+      quietEndHour: 0,
+    };
+    const temporaryDnd = this.a.guardrails?.getTemporaryDnd() ?? { active: false };
+    const proactive = this.proactive.getStatus();
+    const routerConfig = this.router.getConfig();
+    const pool = this.models.modelPool.getPublicView();
+    const desktopPolicy = this.desktopEngine.policy.getConfig();
     return {
       worldRunning: this.running,
-      guardrails: guardSnap,
-      temporaryDnd: tempDnd,
-      modules: {
-        desktop: { enabled: dcStatus?.policy?.enabled !== false, scene: dcStatus?.scene ?? null },
-        os: { enabled: osStatus?.config?.enabled === true, helperRunning: osStatus?.helperRunning === true },
-        vision: {
-          enabled: Boolean(
-            vsStatus?.vision?.config?.screenVisionEnabled
-            || vsStatus?.vision?.config?.rollingVideoEnabled
-            || vsStatus?.vision?.config?.snapshotArchiveEnabled,
-          ),
-          screenshotAvailable: this.vision.isScreenshotAvailable(),
-          rollingVideo: vsStatus?.vision?.config?.rollingVideoEnabled === true,
-          snapshotArchive: vsStatus?.vision?.config?.snapshotArchiveEnabled === true,
-        },
-        attach: { enabled: caStatus?.config?.enabled === true, decisionSlotBound: caStatus?.decisionSlotBound === true },
-        proactive: { enabled: prStatus?.config?.enabled === true, nextTickInMs: prStatus?.nextTickInMs ?? null },
-        models: {
-          profileCount: poolView.profiles.length,
-          boundSlots: Object.values(poolView.bindings).filter(Boolean).length,
-        },
-      },
+      guardrails,
+      temporaryDnd,
+      decisionModelReady: this.models.auxClient.hasDecisionModel(),
+      activeDecisionProfileName: pool.profiles.find((p) => p.active)?.name ?? null,
+      visionAvailable: this.vision.isAnyVisualAvailable(),
+      screenshotAvailable: this.vision.isScreenshotAvailable(),
+      rollingVideoEnabled: this.vision.isRollingVideoEnabled(),
+      proactive,
+      routerConfig,
+      sceneRules: desktopPolicy.sceneRules,
     };
   }
 
@@ -393,8 +431,6 @@ export class CompanionWorld implements World {
     const desktopUi = this.desktop.webUi(language);
     const osUi = this.os.webUi(language);
     const visionUi = this.vision.webUi(language);
-    const attachUi = this.attach.webUi(language);
-    const proactiveUi = this.proactive.webUi(language);
 
     return {
       label,
@@ -402,48 +438,79 @@ export class CompanionWorld implements World {
         {
           key: 'companion.envPrompt',
           title: isZh ? '情感陪伴提示词' : 'Companion prompt',
-          description: isZh ? '组合桌面感知、屏幕视觉、系统感知与主动陪伴的环境提示词。' : 'Combined companion environment prompt.',
+          description: isZh ? '组合桌面感知、屏幕视觉与系统感知的环境提示词。' : 'Combined companion environment prompt.',
           path: ENV_PROMPT_PATH,
           role: 'envPrompt',
           vars: [
-            { name: 'desktop.section', description: isZh ? '桌面感知工具与轨迹说明。' : 'Desktop context tools guidance.', multiline: true },
+            { name: 'desktop.section', description: isZh ? '桌面感知工具说明。' : 'Desktop context tools guidance.', multiline: true },
             { name: 'vision.section', description: isZh ? '屏幕视觉工具说明。' : 'Screen vision tools guidance.', multiline: true },
             { name: 'os.section', description: isZh ? '系统感知工具说明。' : 'OS sensors tools guidance.', multiline: true },
-            { name: 'proactive.section', description: isZh ? '主动陪伴准则。' : 'Proactive companion guidance.', multiline: true },
+            { name: 'proactive.section', description: isZh ? '主动陪伴说明。' : 'Proactive companion guidance.', multiline: true },
           ],
         },
-        ...this.proactive.promptDocs(language, this.id),
       ],
       panels: [
         {
           id: 'companion',
-          title: label,
-          getMethods: [
-            'overview:status',
-            'desktop:status',
-            'os:status',
-            'vision:status',
-            'attach:status',
-            'proactive:status',
-            'proactive:modelSlots',
-            'models:get',
-          ],
+          title: PANEL_TITLES.companion[language] ?? PANEL_TITLES.companion.en,
+          getMethods: ['status'],
+        },
+        {
+          id: 'perception',
+          title: PANEL_TITLES.perception[language] ?? PANEL_TITLES.perception.en,
+          getMethods: ['desktop:status', 'os:status', 'vision:status'],
+        },
+        {
+          id: 'brain',
+          title: PANEL_TITLES.brain[language] ?? PANEL_TITLES.brain.en,
+          getMethods: ['get', 'getDecisionLogs'],
         },
       ],
       invoke: async (panel, method, args) => {
-        if (panel !== 'companion') throw new Error(`no panel ${panel}`);
-        if (method === 'overview:status') return this.buildOverview();
-        const colon = method.indexOf(':');
-        if (colon <= 0) throw new Error(`no method ${method}`);
-        const ns = method.slice(0, colon);
-        const sub = method.slice(colon + 1);
-        if (ns === 'desktop') return desktopUi.invoke?.('desktop-context', sub, args);
-        if (ns === 'os') return osUi.invoke?.('os-sensors', sub, args);
-        if (ns === 'vision') return visionUi.invoke?.('screen-vision', sub, args);
-        if (ns === 'attach') return attachUi.invoke?.('context-attach', sub, args);
-        if (ns === 'proactive') return proactiveUi.invoke?.('proactive', sub, args);
-        if (ns === 'models') return this.models.invoke(sub, args);
-        throw new Error(`no namespace ${ns}`);
+        if (panel === 'companion') {
+          if (method === 'status') return this.buildCompanionStatus();
+          if (method === 'saveProactive') {
+            const patch = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as ProactiveConfigPatch;
+            await this.proactive.saveConfig(patch);
+            return this.buildCompanionStatus();
+          }
+          if (method === 'applyPreset') {
+            const preset = args[0];
+            if (preset !== 'quiet' && preset !== 'balanced' && preset !== 'lively') {
+              throw new Error('无效的活跃度档位');
+            }
+            await this.proactive.engine.applyPreset(preset);
+            return this.buildCompanionStatus();
+          }
+          if (method === 'saveRouter') {
+            const patch = (args[0] && typeof args[0] === 'object' ? args[0] : {}) as Partial<ContextRouterConfig>;
+            await this.router.saveConfig(patch);
+            return this.buildCompanionStatus();
+          }
+          if (method === 'saveSceneRules') {
+            const rules = Array.isArray(args[0]) ? args[0] as SceneAppRule[] : [];
+            await desktopUi.invoke?.('desktop-context', 'save', [{ sceneRules: rules }]);
+            return this.buildCompanionStatus();
+          }
+          if (method === 'previewDecision') {
+            return this.proactive.previewDecisionNow();
+          }
+          throw new Error(`no method ${method}`);
+        }
+        if (panel === 'perception') {
+          const colon = method.indexOf(':');
+          if (colon <= 0) throw new Error(`no method ${method}`);
+          const ns = method.slice(0, colon);
+          const sub = method.slice(colon + 1);
+          if (ns === 'desktop') return desktopUi.invoke?.('desktop-context', sub, args);
+          if (ns === 'os') return osUi.invoke?.('os-sensors', sub, args);
+          if (ns === 'vision') return visionUi.invoke?.('screen-vision', sub, args);
+          throw new Error(`no namespace ${ns}`);
+        }
+        if (panel === 'brain') {
+          return this.models.invoke(method, args);
+        }
+        throw new Error(`no panel ${panel}`);
       },
     };
   }
@@ -455,6 +522,7 @@ export class CompanionWorld implements World {
     }
     this.host = host;
     this.running = true;
+    this.mainLoopBusy = false;
     this.sensors.start?.();
     if (this.a.guardrails) {
       this.unsubs.push(
@@ -472,7 +540,7 @@ export class CompanionWorld implements World {
     await this.desktop.start(host);
     await this.os.start(host);
     await this.vision.start(host);
-    await this.attach.start(host);
+    await this.router.start(host);
     await this.proactive.start(host);
     this.a.onActiveChange?.(this);
   }
@@ -480,10 +548,11 @@ export class CompanionWorld implements World {
   async stop(): Promise<void> {
     if (!this.running && !this.host) return;
     this.running = false;
+    this.mainLoopBusy = false;
     this.a.onActiveChange?.(null);
     for (const u of this.unsubs.splice(0)) u();
     await this.proactive.stop();
-    await this.attach.stop();
+    await this.router.stop();
     await this.vision.stop();
     await this.os.stop();
     await this.desktop.stop();
@@ -526,7 +595,7 @@ const DESCRIBE: WorldDescribe = {
     },
     {
       type: PROACTIVE_EVENT_TYPE,
-      description: { zh: '主动陪伴引擎通过防打扰门控后投递的一次主动搭话提示。', en: 'Approved proactive companion prompt.' },
+      description: { zh: '主动陪伴引擎通过防打扰门控后投递的一次主动观察或提醒。', en: 'Approved proactive companion event.' },
       trigger: 'flush',
     },
   ],

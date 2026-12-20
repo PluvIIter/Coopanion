@@ -390,6 +390,7 @@ export const S: CompanionStrings = {
     blocked_anti_repeat: 'Wegen Wiederholung blockiert',
     preempted_by_user: 'Deiner Interaktion Vortritt gelassen',
     delivery_failed: 'Zustellung an Desktop-Haustier fehlgeschlagen',
+    reacted: 'Mikroreaktion ausgeführt',
   },
   proScenes: {
     entertainment_game: 'Spiel',

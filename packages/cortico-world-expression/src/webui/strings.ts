@@ -827,6 +827,7 @@ export const en: CompanionStrings = {
     blocked_anti_repeat: 'Blocked as repetitive',
     preempted_by_user: 'Yielded to your interaction',
     delivery_failed: 'Delivery to desktop pet failed',
+    reacted: 'Pet micro-reaction performed',
   },
   proScenes: {
     entertainment_game: 'Gaming',

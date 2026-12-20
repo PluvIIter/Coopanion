@@ -3,7 +3,6 @@ export {
   CompanionWorld,
   companionWorldDefinition,
   type CompanionLegacyContextSeed,
-  type CompanionOverviewStatus,
   type CompanionWorldAssembly,
 } from './world.ts';
 
@@ -78,13 +77,16 @@ export {
 } from './vision/screen-vision-module.ts';
 
 export {
-  CONTEXT_ATTACH_VISUAL_SLOT,
-  ContextAttachWorld,
-  defaultContextAttachConfig,
-  sanitizeContextAttachConfig,
-  type ContextAttachConfig,
-  type ContextAttachStatusView,
-} from './attach/context-attach-module.ts';
+  CONTEXT_ROUTER_WORLD_ID,
+  ContextRouterWorld,
+  DESKTOP_WATCH_EVENT_TYPE_REF,
+  defaultContextRouterConfig,
+  sanitizeContextRouterConfig,
+  type ChatVisualPolicy,
+  type ContextRouterConfig,
+  type ContextRoutingOverride,
+  type SimpleVisualPolicy,
+} from './attach/context-router.ts';
 
 export {
   PROACTIVE_EVENT_TYPE,

@@ -50,4 +50,47 @@ describe('cortico-world-desktop-context', () => {
     expect(bus.desktopContext).toBeNull();
     expect(bus.blocks.list()).toEqual([]);
   });
+
+  it('suppresses burst_pause and window_switch when raw foreground window matches sensitivePatterns', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-dc-sens-'));
+    dirs.push(dir);
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    let fg = { title: 'KeePass Vault', processName: 'keepass.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+    let intensity: 'intense' | 'low' = 'intense';
+    const sensors: DesktopSensorProvider = {
+      start: () => {},
+      stop: () => {},
+      readForegroundWindow: () => fg,
+      readInputActivity: () => ({ idleMs: 100, keyboardMouseIdleMs: 100, gamepadIdleMs: null, gamepadActive: false, intensity, activeTicksInWindow: 20, windowSec: 30 }),
+      isFullscreenActive: () => false,
+      getSystemIdleMs: () => 100,
+    };
+    const engine = new DesktopContextEngine({ dir, sensors, isPrivacyMode: () => false });
+    engine.policy.update({ sensitivePatterns: ['keepass'] });
+    const world = new DesktopContextWorld({ engine, sensors, bus });
+    const emitted: string[] = [];
+    bus.onCompanionEvent((ev) => emitted.push(`${ev.kind}:${ev.summary}`));
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+
+    const sample = (world as unknown as { sampleCompanionEvents: (ms: number) => void }).sampleCompanionEvents.bind(world);
+    sample(1_000);
+    intensity = 'low';
+    sample(2_000);
+    sample(5_000);
+    expect(emitted).toEqual([]);
+
+    // Switching away from sensitive window establishes a fresh baseline instead of firing spurious window_switch
+    fg = { title: 'Notes', processName: 'notepad.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    sample(6_000);
+    sample(9_000);
+    expect(emitted).toEqual([]);
+
+    await world.stop();
+  });
 });

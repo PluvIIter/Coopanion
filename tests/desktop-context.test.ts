@@ -10,13 +10,13 @@ import {
   type ForegroundWindowInfo,
   type InputActivitySnapshot,
 } from 'companion-context';
-import { ProactiveEngine } from 'companion-proactive';
-import { type AuxiliaryModelClient, type CompanionGuardrailsReader } from 'companion-runtime';
+import { classifyScene, ProactiveEngine, type ProactiveCandidate } from 'companion-proactive';
+import { DecisionLogStore, type AuxiliaryModelClient, type CompanionGuardrailsReader } from 'companion-runtime';
 import {
   DESKTOP_WATCH_EVENT_TYPE,
   DesktopContextWorld,
   ScreenVisionWorld,
-  ContextAttachWorld,
+  ContextRouterWorld,
   ScreenVisionController,
   ScreenSnapshotArchive,
   createInternalCompanionBus,
@@ -69,10 +69,9 @@ function makeFakeHost() {
 
 function makeFakeClient(): AuxiliaryModelClient {
   return {
-    chatJson: vi.fn(async () => ({ facts: [] })),
-    chatText: vi.fn(async () => ''),
-    embed: vi.fn(async () => null),
-    hasSlot: vi.fn(() => false),
+    hasDecisionModel: vi.fn(() => false),
+    decisionLog: new DecisionLogStore(),
+    decide: vi.fn(async () => ({ ok: false, error: 'no_model' })),
   } as unknown as AuxiliaryModelClient;
 }
 
@@ -110,6 +109,19 @@ function makeEnvRig(opts: {
   if (opts.client) bus.auxClient = opts.client;
   if (opts.isVoiceActive) bus.isVoiceActive = opts.isVoiceActive;
   if (opts.readRecentDialogue) bus.readRecentDialogue = opts.readRecentDialogue;
+  bus.readAuthorizedContextSnapshot = async (nowMs = Date.now()) => {
+    const dcSvc = bus.desktopContext;
+    const fg = dcSvc?.readSanitizedActivitySummary() ?? null;
+    const tl = dcSvc?.readSanitizedTimelineSummary(8) ?? null;
+    return {
+      foreground: fg,
+      timeline: tl ? { text: tl, updatedAt: nowMs, fresh: true } : null,
+      media: null,
+      hardware: null,
+      notifications: null,
+      clipboard: null,
+    };
+  };
   const dc = new DesktopContextWorld({
     engine: opts.engine,
     sensors: opts.sensors,
@@ -129,10 +141,9 @@ function makeEnvRig(opts: {
     bus,
     reloadPrefix: opts.reloadPrefix,
   });
-  const ca = new ContextAttachWorld({
+  const ca = new ContextRouterWorld({
     deployDir: opts.deployDir ?? makeTempDir('coo-ca-rig-'),
     bus,
-    reloadPrefix: opts.reloadPrefix,
   });
   return {
     bus,
@@ -179,7 +190,7 @@ function makeEnvRig(opts: {
   };
 }
 
-describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integration', () => {
+describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integration', () => {
   const dirs: string[] = [];
   afterEach(() => {
     while (dirs.length > 0) {
@@ -411,6 +422,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
       expect(rendered).toContain('你自主订阅');
       expect(rendered).toContain('Notice when user launches Elden Ring');
 
+      await world.ca.saveConfig({ watchVisualPolicy: 'screenshot' });
       // handleDelivery captures screenshot for watch event with attachScreenshot: true
       const injected: Array<{ text: string; kind?: string; blobs?: BlobInput[] }> = [];
       const watchEv = {
@@ -421,7 +433,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
       } as unknown as EventEnvelope;
       await world.handleDelivery([watchEv], (text, kind, blobs) => injected.push({ text, kind, blobs }));
       expect(captureScreenshot).toHaveBeenCalledTimes(1);
-      expect(injected.some((i) => i.kind === 'watch_visual' && i.blobs?.length === 1)).toBe(true);
+      expect(injected.some((i) => i.kind === 'context_visual' && i.blobs?.length === 1)).toBe(true);
     } finally {
       await world.stop();
     }
@@ -440,8 +452,9 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
     engine.policy.update({ minDwellSec: 2 });
     await world.ca.saveConfig({
       enabled: true,
-      userMessage: { enabled: true, contextBlocks: ['desktop.foreground', 'desktop.timeline'], visualMode: 'off' },
-      petTouch: { enabled: true, contextBlocks: ['desktop.foreground'], visualMode: 'screenshot' },
+      chatVisualPolicy: 'off',
+      touchVisualPolicy: 'screenshot',
+      contextOverride: 'all_authorized',
     });
     await world.start(host);
     try {
@@ -485,7 +498,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
     }
   });
 
-  it('routes desktop transitions into ProactiveEngine.triggerFromTransition and respects toggle', async () => {
+  it('routes desktop transitions into ProactiveEngine.notifyTransition and respects rule.transitionTriggersEnabled', async () => {
     const dir = makeTempDir();
     dirs.push(dir);
     let nowMs = Date.parse('2026-12-19T14:00:00');
@@ -506,11 +519,12 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
         activeTicksInWindow: 1,
         windowSec: 30,
       }),
-      deliver: (payload) => {
-        delivered.push({ kind: payload.kind, topicKey: payload.topicKey, contextHint: payload.contextHint });
-        return true;
+      deliverCandidate: async (cand: ProactiveCandidate) => {
+        delivered.push({ kind: cand.kind, topicKey: cand.topicKey, contextHint: cand.contextHint });
+        return { ok: true, reasonCode: 'delivered', topicKey: cand.topicKey };
       },
     });
+    await proactive.saveConfig({ enabled: true, startupGreeting: false, rule: { transitionTriggersEnabled: true } });
     // Advance past min spacing
     nowMs += 20 * 60_000;
 
@@ -525,17 +539,18 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
       title: 'Browser',
     };
 
-    const res = await proactive.triggerFromTransition(ev);
-    expect(res.ok).toBe(true);
-    expect(res.topicKey).toBe('transition:long_focus_ended');
+    proactive.notifyTransition(ev);
+    const res = await proactive.tick(nowMs);
+    expect(res?.ok).toBe(true);
+    expect(res?.topicKey).toContain('transition:long_focus_ended');
     expect(delivered).toHaveLength(1);
-    expect(delivered[0]!.kind).toBe('desktop_transition');
 
-    // Disabling transitionTriggersEnabled blocks subsequent triggers
-    proactive.updateConfig({ transitionTriggersEnabled: false });
-    nowMs += 3 * 3600_000;
-    const disabledRes = await proactive.triggerFromTransition(ev);
-    expect(disabledRes).toEqual({ ok: false, reasonCode: 'disabled' });
+    // Disabling transitionTriggersEnabled blocks subsequent transition triggers
+    await proactive.saveConfig({ rule: { transitionTriggersEnabled: false, intervalMinutes: 120 } });
+    nowMs += 3 * 60_000;
+    proactive.notifyTransition({ ...ev, at: nowMs });
+    const disabledRes = await proactive.tick(nowMs);
+    expect(disabledRes).toBeNull();
     await proactive.flush();
   });
 
@@ -568,7 +583,16 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
     expect(blocked.error).toContain('secretdoc');
     expect(vision.getStatus().sensitivePatternCount).toBe(1);
 
-    // Verify ProactiveEngine reads SSOT afk policy & sceneRules
+    // Verify classifyScene reads SSOT afk policy & sceneRules
+    const input = {
+      idleMs: 120_000, // 2 minutes
+      keyboardMouseIdleMs: 120_000,
+      gamepadIdleMs: null,
+      gamepadActive: false,
+      intensity: 'idle' as const,
+      activeTicksInWindow: 0,
+      windowSec: 30,
+    };
     const proactive = new ProactiveEngine({
       dir: join(dir, 'proactive'),
       guardrails: makeTestGuardrails().guardrails,
@@ -579,28 +603,46 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
       }),
       getSceneRules: () => engine.policy.getConfig().sceneRules,
       readForegroundWindow: () => fg,
-      readInputActivity: () => ({
-        idleMs: 120_000, // 2 minutes
-        keyboardMouseIdleMs: 120_000,
-        gamepadIdleMs: null,
-        gamepadActive: false,
-        intensity: 'idle',
-        activeTicksInWindow: 0,
-        windowSec: 30,
-      }),
-      deliver: () => false,
+      readInputActivity: () => input,
+      deliverCandidate: async () => ({ ok: false, reasonCode: 'delivery_failed' }),
     });
-    expect(proactive.assessCurrentScene().scene).toBe('casual');
+    expect(classifyScene({
+      windowInfo: fg,
+      input,
+      afkDeferEnabled: engine.policy.getConfig().afkDeferEnabled,
+      afkMinutes: engine.policy.getConfig().afkMinutes,
+      privacyMode: false,
+      focusLock: null,
+      rules: engine.policy.getConfig().sceneRules,
+    }).scene).toBe('casual');
 
     engine.policy.update({ afkDeferEnabled: true, afkMinutes: 1 });
-    expect(proactive.assessCurrentScene().scene).toBe('away');
+    expect(classifyScene({
+      windowInfo: fg,
+      input,
+      afkDeferEnabled: engine.policy.getConfig().afkDeferEnabled,
+      afkMinutes: engine.policy.getConfig().afkMinutes,
+      privacyMode: false,
+      focusLock: null,
+      rules: engine.policy.getConfig().sceneRules,
+    }).scene).toBe('away');
 
     engine.policy.update({
       afkDeferEnabled: false,
       sceneRules: [{ id: 'r1', pattern: 'custom.exe', mode: 'deep_work' }],
     });
-    expect(proactive.assessCurrentScene().scene).toBe('deep_work');
-    expect(proactive.assessCurrentScene().source).toBe('user_rule');
+    const assessed = classifyScene({
+      windowInfo: fg,
+      input,
+      afkDeferEnabled: engine.policy.getConfig().afkDeferEnabled,
+      afkMinutes: engine.policy.getConfig().afkMinutes,
+      privacyMode: false,
+      focusLock: null,
+      rules: engine.policy.getConfig().sceneRules,
+    });
+    expect(assessed.scene).toBe('deep_work');
+    expect(assessed.source).toBe('user_rule');
+    expect(proactive.getStatus().currentScene.scene).toBe('deep_work');
 
     vision.stop();
     await vision.flush();
@@ -654,7 +696,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
     }
   });
 
-  it('allows returned_from_away transition even while isUserBusy() is true (P1-2)', async () => {
+  it('blocks transition triggers while isVoiceActive() is true', async () => {
     const dir = makeTempDir();
     dirs.push(dir);
     let nowMs = Date.parse('2026-12-19T14:00:00');
@@ -666,7 +708,6 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
       client: makeFakeClient(),
       now: () => nowMs,
       canDeliver: () => true,
-      isUserBusy: () => true, // user just moved mouse/keyboard on return
       isVoiceActive: () => voiceActive,
       readForegroundWindow: () => ({ title: 'Desktop', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
       readInputActivity: () => ({
@@ -678,11 +719,12 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
         activeTicksInWindow: 1,
         windowSec: 30,
       }),
-      deliver: (payload) => {
-        delivered.push(payload.topicKey);
-        return true;
+      deliverCandidate: async (cand: ProactiveCandidate) => {
+        delivered.push(cand.topicKey);
+        return { ok: true, reasonCode: 'delivered', topicKey: cand.topicKey };
       },
     });
+    await proactive.saveConfig({ enabled: true, startupGreeting: false, rule: { transitionTriggersEnabled: true } });
     nowMs += 20 * 60_000;
     const ev = {
       kind: 'returned_from_away' as const,
@@ -695,15 +737,17 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
       title: 'Desktop',
     };
 
-    const okRes = await proactive.triggerFromTransition(ev);
-    expect(okRes.ok).toBe(true);
-    expect(delivered).toEqual(['transition:returned_from_away']);
+    proactive.notifyTransition(ev);
+    const okRes = await proactive.tick(nowMs);
+    expect(okRes?.ok).toBe(true);
+    expect(delivered[0]).toContain('transition:returned_from_away');
 
     // Voice activity still blocks transition triggers
     nowMs += 3 * 3600_000;
     voiceActive = true;
-    const blockedRes = await proactive.triggerFromTransition(ev);
-    expect(blockedRes).toEqual({ ok: false, reasonCode: 'user_busy', scene: 'casual' });
+    proactive.notifyTransition({ ...ev, at: nowMs });
+    const blockedRes = await proactive.tick(nowMs);
+    expect(blockedRes).toBeNull();
     await proactive.flush();
   });
 
@@ -1148,8 +1192,9 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
       canDeliver: () => true,
       readForegroundWindow: () => ({ title: 'Desktop', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' }),
       readInputActivity: () => ({ idleMs: 10_000, keyboardMouseIdleMs: 10_000, gamepadIdleMs: null, gamepadActive: false, intensity: 'low', activeTicksInWindow: 1, windowSec: 30 }),
-      deliver: () => true,
+      deliverCandidate: async (cand: ProactiveCandidate) => ({ ok: true, reasonCode: 'delivered', topicKey: cand.topicKey, text: '刚结束一段专注，要不要歇一会儿？' }),
     });
+    await proactive.saveConfig({ enabled: true, startupGreeting: false, rule: { transitionTriggersEnabled: true, intervalMinutes: 120 } });
     nowMs += 20 * 60_000;
     const ev = {
       kind: 'long_focus_ended' as const,
@@ -1161,11 +1206,12 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
       processName: 'code.exe',
       title: 'Editor',
     };
-    expect((await proactive.triggerFromTransition(ev)).ok).toBe(true);
-    nowMs += 25 * 60_000; // within 2h transition topic cooldown
-    const dupRes = await proactive.triggerFromTransition(ev);
-    expect(dupRes).toMatchObject({ ok: false, reasonCode: 'blocked_anti_repeat' });
-    expect(proactive.getStatus().countdown.backoffRemainingMs).toBe(0);
+    proactive.notifyTransition(ev);
+    expect((await proactive.tick(nowMs))?.ok).toBe(true);
+    nowMs += 5 * 60_000;
+    proactive.notifyTransition(ev);
+    const dupRes = await proactive.tick(nowMs);
+    expect(dupRes).toBeNull();
     await proactive.flush();
 
     // B. Round-5 P2-2: newly added sensitivePatterns suppress already-queued deferred watch render()
@@ -1743,7 +1789,8 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
     let flipPrivacyDuringDecide = false;
     const seenPromptTexts: string[] = [];
     const fakeClient = {
-      hasSlot: (slot: string) => slot === 'context-attach.visual',
+      hasDecisionModel: () => true,
+      decisionLog: new DecisionLogStore(),
       decide: vi.fn(async (opts: { input: Array<{ type: string; text?: string }> }) => {
         seenPromptTexts.push(opts.input.map((b) => b.text ?? '').join('\n'));
         if (flipPrivacyDuringDecide) gCfg.privacyMode = true;
@@ -1770,8 +1817,10 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
     });
     await world.ca.saveConfig({
       enabled: true,
-      userMessage: { enabled: true, contextBlocks: [], visualMode: 'decision_auto' },
-      petTouch: { enabled: true, contextBlocks: [], visualMode: 'off' },
+      chatVisualPolicy: 'decision_auto',
+      touchVisualPolicy: 'off',
+      contextOverride: 'manual',
+      manualBlocks: ['desktop.foreground'],
     });
     await world.start({
       pushDeferred: () => {},
@@ -1799,23 +1848,23 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextAttachWorld integrati
       await world.handleDelivery([makeMsg('刚才那波太离谱了')], (t, k, b) => inj2.push({ text: t, kind: k, blobs: b }));
       expect(inj2.find((i) => i.kind === 'context_visual')?.blobs).toHaveLength(1);
 
-      // 3. Low confidence / none skips attachment
+      // 3. Low confidence / none skips visual attachment
       nextDecision = { choice: 'screenshot', confidence: 0.3 };
       const inj3: Array<{ kind?: string }> = [];
       await world.handleDelivery([makeMsg('随便聊聊')], (_t, k) => inj3.push({ kind: k }));
-      expect(inj3).toHaveLength(0);
+      expect(inj3.some((i) => i.kind === 'context_visual')).toBe(false);
 
       nextDecision = { choice: 'none', confidence: 0.99 };
       const inj4: Array<{ kind?: string }> = [];
       await world.handleDelivery([makeMsg('今天吃啥')], (_t, k) => inj4.push({ kind: k }));
-      expect(inj4).toHaveLength(0);
+      expect(inj4.some((i) => i.kind === 'context_visual')).toBe(false);
 
-      // 4. Privacy flipped mid-flight blocks attachment
+      // 4. Privacy flipped mid-flight blocks visual attachment
       nextDecision = { choice: 'screenshot', confidence: 0.95 };
       flipPrivacyDuringDecide = true;
       const inj5: Array<{ kind?: string }> = [];
       await world.handleDelivery([makeMsg('帮我看下')], (_t, k) => inj5.push({ kind: k }));
-      expect(inj5).toHaveLength(0);
+      expect(inj5.some((i) => i.kind === 'context_visual')).toBe(false);
       flipPrivacyDuringDecide = false;
       gCfg.privacyMode = false;
 

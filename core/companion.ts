@@ -238,7 +238,7 @@ function createPrimaryLlmInvoker(getCore: () => Core<CoreConfig> | null): Primar
           ts: new Date().toISOString(),
           sessionId: 'companion-aux',
           role: 'companion-aux',
-          label: `辅助模型 (${req.slot})`,
+          label: `表达整理 (${req.slot})`,
           model: resolvedModel,
           promptTokens: m.input ?? 0,
           completionTokens: m.output ?? 0,
@@ -637,6 +637,19 @@ export async function main(): Promise<void> {
     deployDir,
     envStore,
     guardrails,
+    petDirector: {
+      getState: () => {
+        const dp = pet as DesktopPetWorld | null;
+        return dp
+          ? dp.getDirectorState()
+          : { connected: false, onDesktop: false, quietActive: false };
+      },
+      performReaction: async (req) => {
+        const dp = pet as DesktopPetWorld | null;
+        if (!dp) return { ok: false, reason: 'pet_unavailable' };
+        return dp.performReaction(req);
+      },
+    },
     screenCapture: createElectronScreenCapture(),
     readPrimaryProvider: () => readPrimaryProvider(config),
     readGeminiCreds: () => {
@@ -649,9 +662,9 @@ export async function main(): Promise<void> {
       try {
         core.usageLog.append({
           ts: new Date().toISOString(),
-          sessionId: 'companion-aux',
-          role: 'companion-aux',
-          label: `辅助模型 (${u.slot})`,
+          sessionId: 'companion-decision',
+          role: 'companion-decision',
+          label: `决策模型 (${u.source})`,
           model: u.model,
           promptTokens: u.promptTokens,
           completionTokens: u.completionTokens,
