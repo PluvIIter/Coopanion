@@ -215,6 +215,7 @@ function copyLocalEnvFiles(homeDir, stagedDir, skipPrefixes) {
         if (skipPrefixes.has(lowerRel) || lowerRel === 'companion/workspace/.git') continue;
         walk(absChild, relPosix);
       } else if (d.isFile() && isEnvFileName(d.name)) {
+        if (hasUnsafePathSegment(homeDir, relPosix) || hasUnsafePathSegment(stagedDir, relPosix)) continue;
         const dst = join(stagedDir, ...relPosix.split('/'));
         if (lowerRel.startsWith('companion/') || existsSync(dirname(dst))) {
           mkdirSync(dirname(dst), { recursive: true });

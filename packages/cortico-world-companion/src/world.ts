@@ -103,7 +103,7 @@ export interface CompanionOverviewStatus {
   modules: {
     desktop: { enabled: boolean; scene: string | null };
     os: { enabled: boolean; helperRunning: boolean };
-    vision: { enabled: boolean; screenshotAvailable: boolean; rollingVideo: boolean };
+    vision: { enabled: boolean; screenshotAvailable: boolean; rollingVideo: boolean; snapshotArchive: boolean };
     attach: { enabled: boolean; decisionSlotBound: boolean };
     proactive: { enabled: boolean; nextTickInMs: number | null };
     models: { profileCount: number; boundSlots: number };
@@ -226,6 +226,7 @@ export class CompanionWorld implements World {
     const legacyAttach = a.legacyContext?.legacyProactiveAttachVisual ?? readOptionalLegacyAttach(a.deployDir);
     this.proactive = new ProactiveWorld({
       deployDir: a.deployDir,
+      ownerWorldId: COMPANION_WORLD_ID,
       bus: this.bus,
       legacyAttachVisual: legacyAttach,
       language: a.language,
@@ -374,6 +375,7 @@ export class CompanionWorld implements World {
           ),
           screenshotAvailable: this.vision.isScreenshotAvailable(),
           rollingVideo: vsStatus?.vision?.config?.rollingVideoEnabled === true,
+          snapshotArchive: vsStatus?.vision?.config?.snapshotArchiveEnabled === true,
         },
         attach: { enabled: caStatus?.config?.enabled === true, decisionSlotBound: caStatus?.decisionSlotBound === true },
         proactive: { enabled: prStatus?.config?.enabled === true, nextTickInMs: prStatus?.nextTickInMs ?? null },

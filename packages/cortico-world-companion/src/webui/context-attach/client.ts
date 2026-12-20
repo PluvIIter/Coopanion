@@ -74,6 +74,7 @@ export const attachPanel: WebUiPanel = {
         void ctx.invoke<PluginModelSlotsView>('bindModelSlot', [{ slot: SLOT_ID, profileId }])
           .then((nextSlots) => {
             if (signal.aborted) return;
+            slotSeq += 1;
             if (latest) latest = { ...latest, modelSlots: nextSlots };
             if (lastConfirmed) lastConfirmed = { ...lastConfirmed, modelSlots: nextSlots };
             if (saveInFlight === 0) {

@@ -118,6 +118,7 @@ const FALLBACK_GUARDRAILS: CompanionGuardrailsReader = {
 
 export interface ProactiveWorldAssembly {
   deployDir: string;
+  ownerWorldId?: string;
   bus?: InternalCompanionBus;
   /** Optional explicit overrides for standalone unit tests. */
   client?: AuxiliaryModelClient;
@@ -288,7 +289,7 @@ export class ProactiveWorld implements World {
               return null;
             }
             const spec = SCENARIO_SPECS[payload.kind];
-            const guidance = readPromptFile(this.a.deployDir, this.id, spec.filename, spec.defaultPath);
+            const guidance = readPromptFile(this.a.deployDir, this.a.ownerWorldId ?? this.id, spec.filename, spec.defaultPath);
             return guidance
               ? `[${spec.tag}] ${payload.contextHint}\n${guidance}`
               : `[${spec.tag}] ${payload.contextHint}`;
@@ -419,7 +420,7 @@ export class ProactiveWorld implements World {
     };
   }
 
-  promptDocs(language: Language = 'zh', ownerWorldId = this.id) {
+  promptDocs(language: Language = 'zh', ownerWorldId = this.a.ownerWorldId ?? this.id) {
     const isZh = language === 'zh' || language === 'zh-Hant';
     return SCENARIO_KINDS.map((kind) => {
       const spec = SCENARIO_SPECS[kind];
@@ -453,7 +454,7 @@ export class ProactiveWorld implements World {
             key: spec.key,
             title: isZh ? spec.title.zh : spec.title.en,
             description: isZh ? spec.description.zh : spec.description.en,
-            ...resolvePromptFile(this.a.deployDir, this.id, spec.filename, spec.defaultPath),
+            ...resolvePromptFile(this.a.deployDir, this.a.ownerWorldId ?? this.id, spec.filename, spec.defaultPath),
           };
         }),
       ],

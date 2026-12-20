@@ -109,6 +109,10 @@ export class CompanionGuardrails implements HostGuardrails {
   setTemporaryDnd(ownerId: string, active: boolean, detail?: { label?: string; expiresAtMs?: number }): void {
     const key = typeof ownerId === 'string' ? ownerId.trim() : '';
     if (!key) return;
+    if (active && detail?.expiresAtMs !== undefined && (typeof detail.expiresAtMs !== 'number' || !Number.isFinite(detail.expiresAtMs))) {
+      console.warn(`[guardrails] ignoring temporary DND lock "${key}" with non-finite expiresAtMs`);
+      return;
+    }
     const nowMs = Date.now();
     const prev = this.readFirstRawDnd();
     this.pruneExpiredDnd(nowMs);
@@ -117,10 +121,6 @@ export class CompanionGuardrails implements HostGuardrails {
     } else {
       let expiresAtMs: number | undefined;
       if (detail?.expiresAtMs !== undefined) {
-        if (typeof detail.expiresAtMs !== 'number' || !Number.isFinite(detail.expiresAtMs)) {
-          console.warn(`[guardrails] ignoring temporary DND lock "${key}" with non-finite expiresAtMs`);
-          return;
-        }
         if (detail.expiresAtMs <= nowMs) {
           this.dndLocks.delete(key);
           const nextAfterDrop = this.readFirstRawDnd();

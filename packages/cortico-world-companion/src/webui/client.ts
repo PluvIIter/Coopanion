@@ -213,7 +213,9 @@ export const companionPanel: WebUiPanel = {
             ? (isZh ? '视觉功能已关闭' : 'Vision disabled')
             : st.modules.vision.rollingVideo
               ? (isZh ? '滚动回放已启用' : 'Rolling video on')
-              : (isZh ? '仅按需截图' : 'On-demand shot');
+              : !st.modules.vision.screenshotAvailable && st.modules.vision.snapshotArchive
+                ? (isZh ? '仅定时留档' : 'Archive only')
+                : (isZh ? '仅按需截图' : 'On-demand shot');
           setState(cardVision, st.modules.vision.enabled, visionMeta);
           setState(cardAttach, st.modules.attach.enabled, st.modules.attach.decisionSlotBound ? (isZh ? '已绑定决策模型' : 'Decision bound') : (isZh ? '未绑定决策模型' : 'No decision slot'));
           setState(cardPro, st.modules.proactive.enabled, st.modules.proactive.enabled ? (isZh ? '节奏巡检运行中' : 'Scheduler active') : (isZh ? '未启用主动搭话' : 'Paused'));

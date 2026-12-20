@@ -160,7 +160,7 @@ const WIN_EPOCH_SEC = 11644473600;
 interface CachedEdgeProxy {
   url: string;
   agent: https.Agent | null;
-  seq: number;
+  pending: Promise<https.Agent> | null;
 }
 
 const edgeProxyCache = new WeakMap<HostNetworkProxy, CachedEdgeProxy>();
@@ -180,31 +180,36 @@ async function resolveEdgeAgent(proxy?: HostNetworkProxy): Promise<https.Agent> 
   if (!proxy) return https.globalAgent;
   let state = edgeProxyCache.get(proxy);
   if (!state) {
-    state = { url: '', agent: null, seq: 0 };
+    state = { url: '', agent: null, pending: null };
     edgeProxyCache.set(proxy, state);
   }
-  const mySeq = ++state.seq;
-  const proxyUrl = await proxy.lookupProxy(EDGE_PROXY_ORIGIN);
-  if (mySeq !== state.seq) {
-    return state.agent ?? https.globalAgent;
-  }
-  if (!proxyUrl) {
+  if (state.pending) return state.pending;
+  const run = (async (): Promise<https.Agent> => {
+    const proxyUrl = await proxy.lookupProxy(EDGE_PROXY_ORIGIN);
+    if (!proxyUrl) {
+      const prev = state.agent;
+      state.agent = null;
+      state.url = '';
+      destroyFreeSockets(prev);
+      return https.globalAgent;
+    }
+    if (proxyUrl === state.url && state.agent) {
+      return state.agent;
+    }
     const prev = state.agent;
-    state.agent = null;
-    state.url = '';
+    state.url = proxyUrl;
+    state.agent = proxy.isSocks5ProxyUrl(proxyUrl)
+      ? (proxy.createSocks5NodeAgents(proxyUrl).httpsAgent as https.Agent)
+      : new https.Agent({ keepAlive: true, proxyEnv: { HTTPS_PROXY: proxyUrl } } as https.AgentOptions);
     destroyFreeSockets(prev);
-    return https.globalAgent;
-  }
-  if (proxyUrl === state.url && state.agent) {
     return state.agent;
+  })();
+  state.pending = run;
+  try {
+    return await run;
+  } finally {
+    if (state.pending === run) state.pending = null;
   }
-  const prev = state.agent;
-  state.url = proxyUrl;
-  state.agent = proxy.isSocks5ProxyUrl(proxyUrl)
-    ? (proxy.createSocks5NodeAgents(proxyUrl).httpsAgent as https.Agent)
-    : new https.Agent({ keepAlive: true, proxyEnv: { HTTPS_PROXY: proxyUrl } } as https.AgentOptions);
-  destroyFreeSockets(prev);
-  return state.agent;
 }
 
 export function defaultTtsConfig(): TtsConfig {
