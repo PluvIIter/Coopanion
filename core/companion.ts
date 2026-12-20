@@ -960,6 +960,9 @@ export async function main(): Promise<void> {
   let lastSystemHash = hashSystemRecord(bot.core.session.records[0]);
   let scrubbingReset = false;
   bot.core.session.onAppend((rec, idx) => {
+    if (idx === 0 && lastSystemHash === null) {
+      lastSystemHash = hashSystemRecord(rec);
+    }
     noteProactiveAppend?.(rec, idx);
     const hasExternalEvent = Boolean(rec.context.frame?.events?.length);
     const isAssistantTurnActivity = (rec.item.type === 'message' && rec.item.role === 'assistant')
