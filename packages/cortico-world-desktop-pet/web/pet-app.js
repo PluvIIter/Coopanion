@@ -206,6 +206,7 @@ function connect() {
     pauseHeld = false;
     // the World gave up on these steps when the page went; it asks again once the page is back
     dropDialogs();
+    clearWalkTargets(null);
     setStatus(null);
     if (e.code === 4000 && !host) return;
     setTimeout(connect, backoff);
@@ -338,6 +339,7 @@ function reportFigure(id, ok, reason, scheme, known) {
 }
 function bodyFailed(id, err) {
   console.error(err);
+  clearWalkTargets('error');
   reportFigure(id, false, String(err?.message ?? err));
   // Coo stands in; when Coo itself will not run there is nothing left to show
   if (id !== 'coo' && wanted === id) showFigure({ ...skin, figure: 'coo' }).catch((e) => console.error(e));
@@ -393,6 +395,7 @@ async function swapBody(s) {
   next.set({ roam: prefs.roam, roamBehaviors: prefs.roamBehaviors, windowPlay: prefs.windowPlay, idleActions: prefs.idleActions, ...bodyState });
   if (lastDesk) next.setWindows(lastDesk);
   // the old body fades out as the new one fades in; the first one drops in as it is
+  clearWalkTargets('swap');
   const old = body;
   body = next;
   if (!host) { tabPack = pack; tabS = tabFit(pack); }
@@ -598,6 +601,23 @@ function setBody(change) {
 
 /* ---------- body events → World ---------- */
 const walkTargets = new Map();
+function clearWalkTargets(by) {
+  if (reactionStandTimer) { clearTimeout(reactionStandTimer); reactionStandTimer = null; }
+  if (walkTargets.size === 0) return;
+  const pos = by ? at() : null;
+  if (by) {
+    for (const walkId of walkTargets.keys()) {
+      send({
+        t: 'interrupted',
+        walkId,
+        x: (typeof pos?.x === 'number' ? pos.x : innerWidth / 2) / innerWidth,
+        ...(typeof pos?.y === 'number' ? { y: pos.y / innerHeight } : {}),
+        by,
+      });
+    }
+  }
+  walkTargets.clear();
+}
 function onBody(kind, d) {
   if (kind === 'arrived' || kind === 'interrupted') {
     if (!d.walkId || !walkTargets.has(d.walkId)) return;

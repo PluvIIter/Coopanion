@@ -592,6 +592,8 @@ export function createPet(els, opts) {
     return walkTo(clamp(pet.x, W * 0.25, W * 0.75), false, walkId, undefined, true);
   }
 
+const IGNORE_ALL_LEDGES = Symbol('ignoreAllLedges');
+
   /** Jumps down from a window ledge back to the taskbar floor; resolves immediately if already on floor. */
   function jumpToFloor(walkId) {
     if (busy()) return false;
@@ -601,10 +603,9 @@ export function createPet(els, opts) {
     }
     if (pet.mode === 'sleep' || pet.mode === 'sit') setMode('wake', { startle: true });
     if (autoExpr || T >= pet.exprUntil) { pet.expr = null; autoExpr = false; }
-    const fromWinId = surface.windowId ?? null;
     const plan = planJumpOffLedge(pet.x, surface, { W, H, floorY }, bodyDims());
-    if (plan) startJumpTo(plan, fromWinId);
-    else dropFromSurface('jump', pet.facing * 140, -320, fromWinId);
+    if (plan) startJumpTo(plan, IGNORE_ALL_LEDGES);
+    else dropFromSurface('jump', pet.facing * 140, -320, IGNORE_ALL_LEDGES);
     pendingWalk = { walkId, target: pet.x, targetY: floorY, run: false, finishOnLand: true };
     return true;
   }
@@ -944,7 +945,7 @@ export function createPet(els, opts) {
               if (impactX > 520) pet.wallHit = true;
             }
           }
-          if (pet.vy > 0) {
+          if (pet.vy > 0 && ignoreLedgeWinId !== IGNORE_ALL_LEDGES) {
             const landed = findLandingLedge(prevFy, pet.fy, pet.x, world.ledges, dims, ignoreLedgeWinId);
             if (landed) {
               surface = landed;

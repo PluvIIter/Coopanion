@@ -72,7 +72,7 @@ export const PET_VIBE_ACTIONS: Readonly<Record<string, readonly string[]>> = {
   chill_sit: ['sleepy', 'sit'],
 };
 
-const VALID_MOVE_INTENTS = new Set(['stay', 'jump_active_window', 'jump_down', 'near_cursor', 'step_aside', 'pace_center']);
+export const VALID_MOVE_INTENTS = new Set(['stay', 'jump_active_window', 'jump_down', 'near_cursor', 'step_aside', 'pace_center']);
 
 /** The console panels, titled in `language`. */
 function desktopPetPanelDecls(language: Language = 'zh'): WorldPanelDecl[] {

@@ -36,6 +36,7 @@ export interface PetState {
   x: number;
   fy: number;
   gy: number;
+  vy?: number;
   mode: string;
   modeT: number;
   facing: number;
@@ -56,6 +57,8 @@ export interface PetController {
   setExpr(name: string, seconds?: number): void;
   doWord(word: string): boolean;
   walkTo(x: number, run?: boolean, walkId?: number, y?: number): boolean;
+  jumpToActiveWindow(walkId?: number | string): boolean;
+  jumpToFloor(walkId?: number | string): boolean;
   stopWalk(walkId: number): void;
   pointerMove(p: { x: number; y: number; t?: number }): string;
   setSkin(skin: unknown): void;
@@ -78,7 +81,7 @@ export declare function createPet(
       gestures?: readonly string[];
       setSkin?: (skin: unknown) => void;
     };
-    bounds(): { W: number; H: number; floorY: number; S: number };
+    bounds(): { W: number; H: number; floorY: number; S: number; windows?: unknown[]; ledges?: unknown[] };
     sfx: { play(name: string, kind?: string, ...args: unknown[]): void };
     roam?: 'free' | 'calm' | 'off';
     roamBehaviors?: RoamBehaviorsRuntimeConfig;
