@@ -392,6 +392,11 @@ export class ProactiveEngine {
     };
   }
 
+  /** Returns true when a proactive evaluation, queued delivery, or active turn is in progress. */
+  isTurnActive(): boolean {
+    return this.inFlight || this.pendingQueued || Boolean(this.pendingProactiveTurn);
+  }
+
   /** Registers a direct proactive turn (e.g., `companion_wait`) so silent exit tracking stays consistent. */
   registerDirectProactiveTurn(candidate: ProactiveCandidate, nowMs = this.now()): void {
     this.pendingQueued = false;

@@ -351,6 +351,7 @@ export class ProactiveWorld implements World {
       || this.engine.getEngagementSeq() !== expectedSeq
       || this.isPrivacy()
       || this.engine.isPausedByUser(nowMs)
+      || this.engine.isTurnActive()
       || this.bus.guardrails?.isQuietHours(new Date(nowMs).getHours())
       || this.bus.guardrails?.getTemporaryDnd?.(nowMs)?.active
       || this.bus.isVoiceActive?.()
@@ -388,6 +389,7 @@ export class ProactiveWorld implements World {
       || this.engine.getEngagementSeq() !== expectedSeq
       || this.isPrivacy()
       || this.engine.isPausedByUser(postNow)
+      || this.engine.isTurnActive()
       || this.bus.guardrails?.isQuietHours(new Date(postNow).getHours())
       || this.bus.guardrails?.getTemporaryDnd?.(postNow)?.active
     ) return;
@@ -425,6 +427,7 @@ export class ProactiveWorld implements World {
           !this.running
           || this.isPrivacy()
           || this.engine.isPausedByUser(rn)
+          || this.engine.isTurnActive()
           || this.bus.guardrails?.isQuietHours(new Date(rn).getHours())
           || this.bus.guardrails?.getTemporaryDnd?.(rn)?.active
           || this.userSeq !== expectedUserSeq
@@ -567,6 +570,7 @@ export class ProactiveWorld implements World {
       {
         ...COMPANION_PROMISE_DONE_TOOL_DECL,
         handler: async (args) => {
+          if (this.isPrivacy()) return { text: 'Global privacy mode is active; promises are disabled.', failed: true };
           const id = typeof args.id === 'string' ? args.id : '';
           const removed = await this.promises.remove(id);
           return removed ? `Removed promise [${id}].` : `Promise [${id}] not found.`;
@@ -784,6 +788,7 @@ export class ProactiveWorld implements World {
     if (
       this.bus.guardrails?.isPrivacyMode()
       || this.engine.isPausedByUser(nowMs)
+      || this.engine.isTurnActive()
       || this.bus.guardrails?.isQuietHours(new Date(nowMs).getHours())
       || this.bus.guardrails?.getTemporaryDnd?.(nowMs)?.active
     ) return;

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorldHost } from 'cortico/core/types.ts';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { AuxiliaryModelClient, DecisionLogStore, ModelPoolStore } from 'companion-runtime';
 import { createInternalCompanionBus } from '../src/internal-bus.ts';
 import { ProactiveWorld } from '../src/proactive/proactive-module.ts';
@@ -324,5 +324,86 @@ describe('cortico-world-companion ProactiveWorld', () => {
 
     await world.stop();
     await modelPool.flush();
+  });
+
+  it('blocks companion_promise_done under privacy mode without removing the promise', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-pro-priv-done-'));
+    dirs.push(dir);
+    let privacy = false;
+    const modelPool = new ModelPoolStore(dir);
+    const auxClient = new AuxiliaryModelClient({ store: modelPool, decisionLog: new DecisionLogStore() });
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => privacy,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    bus.auxClient = auxClient;
+    const world = new ProactiveWorld({ deployDir: dir, bus });
+    await world.start({
+      pushDeferred: () => {},
+      modelFacts: { accepts: () => true },
+    } as unknown as WorldHost);
+
+    const byName = new Map(world.tools().map((t) => [t.name, t]));
+    await byName.get('companion_promise_add')!.handler({ condition: 'boss cleared', note: 'stretch', expireHours: 2 }, {} as never);
+    const prId = world.listPromises()[0]!.id;
+
+    privacy = true;
+    const res = await byName.get('companion_promise_done')!.handler({ id: prId }, {} as never);
+    expect(typeof res === 'object' && res && 'failed' in res && res.failed).toBe(true);
+
+    privacy = false;
+    expect(world.listPromises().map((p) => p.id)).toEqual([prId]);
+
+    await world.stop();
+    await modelPool.flush();
+  });
+
+  it('skips companion_wait delivery and preserves active turn when engine.isTurnActive() is true', async () => {
+    vi.useFakeTimers();
+    try {
+      const dir = mkdtempSync(join(tmpdir(), 'coo-pro-wait-active-'));
+      dirs.push(dir);
+      const modelPool = new ModelPoolStore(dir);
+      const auxClient = new AuxiliaryModelClient({ store: modelPool, decisionLog: new DecisionLogStore() });
+      const bus = createInternalCompanionBus({
+        guardrails: {
+          isPrivacyMode: () => false,
+          isQuietHours: () => false,
+          getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+        },
+      });
+      bus.auxClient = auxClient;
+      const pushDeferred = vi.fn();
+      const world = new ProactiveWorld({ deployDir: dir, bus });
+      await world.start({
+        pushDeferred,
+        modelFacts: { accepts: () => true },
+      } as unknown as WorldHost);
+
+      const waitTool = world.tools().find((t) => t.name === 'companion_wait')!;
+      expect(await waitTool.handler({ seconds: 15, reason: 'check outcome' }, {} as never)).toContain('1/2');
+
+      const activeCandidate = {
+        kind: 'decision_companion' as const,
+        topicKey: 'active:1',
+        topicCooldownMs: 60_000,
+        contextHint: 'already active',
+        visualChoice: 'none' as const,
+      };
+      world.engine.registerDirectProactiveTurn(activeCandidate, Date.now());
+      expect(world.engine.isTurnActive()).toBe(true);
+
+      await vi.advanceTimersByTimeAsync(15_500);
+      expect(pushDeferred).not.toHaveBeenCalled();
+      expect(world.engine.getDebugSnapshot().flags.pendingProactiveTurn?.topicKey).toBe('active:1');
+
+      await world.stop();
+      await modelPool.flush();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

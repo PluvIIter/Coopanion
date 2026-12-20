@@ -32,6 +32,7 @@ export function createHelpTipController(
   ui: WebUi,
   root: HTMLElement,
   signal: AbortSignal,
+  formatAriaLabel?: (label: string) => string,
 ): HelpTipController {
   const doc = root.ownerDocument;
   const win = doc.defaultView;
@@ -122,7 +123,8 @@ export function createHelpTipController(
     attach(tipText, labelForAria) {
       const btn = ui.h('button', 'companion-help-btn', '?');
       btn.type = 'button';
-      btn.setAttribute('aria-label', `查看「${labelForAria}」说明`);
+      const aria = formatAriaLabel ? formatAriaLabel(labelForAria) : `查看「${labelForAria}」说明`;
+      btn.setAttribute('aria-label', aria);
       btn.setAttribute('aria-expanded', 'false');
       btn.addEventListener('pointerenter', () => {
         if (pinned && activeBtn === btn) {

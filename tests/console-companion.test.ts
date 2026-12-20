@@ -109,7 +109,6 @@ function sampleCompanionStatus(decisionModelReady = false) {
     proactive: {
       config: cfg,
       activeDriver: decisionModelReady ? 'decision' : 'rule',
-      unansweredStreak: 0,
       effectiveCooldownMinutes: 45,
       budget: { usedLastHour: 3, limit: 180, modelReady: decisionModelReady, visualAvailable: true, activeDriver: decisionModelReady ? 'decision' : 'rule' },
       recentOutreach: [],
@@ -313,13 +312,13 @@ describe('cortico-world-companion 4-panel WebUI bundle', () => {
         budget: { usedLastHour: 4, limit: 240, modelReady: true, visualAvailable: true },
         flags: {
           inFlight: false, pendingQueued: false, pendingProactiveTurn: null, pendingTransition: null,
-          startupGreeted: true, startupGreetingAttempted: true, unansweredStreak: 0, inHotChatWindow: false,
+          startupGreeted: true, startupGreetingAttempted: true, inHotChatWindow: false,
         },
         timers: {
           sinceLastMs: 12000, lastUserActivityAt: Date.now() - 12000, lastRealChatAt: Date.now() - 60000,
           lastProactiveAt: 0, lastBreakAttemptAt: 0, lastMicroReactionAt: 0, minSilenceRemainingMs: 3000,
           microReactionCooldownRemainingMs: 0, nextGameHeartbeatInMs: 18000, nextNormalHeartbeatInMs: null,
-          continuousActiveMs: 120000, breakTargetMs: 5400000, awayAccumMs: 0, recoveryRemainingMs: 0, backoffRemainingMs: 0,
+          continuousActiveMs: 120000, breakTargetMs: 5400000, awayAccumMs: 0, backoffRemainingMs: 0,
         },
         triggerBus: { pending: null, lastDispatchedAt: Date.now() - 5000, lastHeartbeatAt: Date.now() - 12000 },
         lastDecisionEval: null,
