@@ -7,12 +7,12 @@ import { defaultBindings, MODEL_SLOTS, type ModelPoolPublicView } from 'companio
 import { Lifecycle } from '../console/base/lifecycle.ts';
 import { unknownTemplateVars } from '../console/advanced/features/prompts/variables.ts';
 import { createConsoleUi } from '../console/base/ui/index.ts';
-import expressionBundle from '../core/webui/expression-client.ts';
+import expressionBundle from '../packages/cortico-world-expression/src/webui/client.ts';
 import proactiveBundle from '../packages/cortico-world-proactive/src/webui/client.ts';
 import coopanionBundle from '../core/webui/client.ts';
 import auxModelsBundle from '../packages/cortico-world-aux-models/src/webui/client.ts';
 import type { ProactiveStatusView } from '../packages/cortico-world-proactive/src/webui/proactive-panel.ts';
-import { COMPANION_STRINGS, companionText } from '../core/webui/companion-brain/strings.ts';
+import { COMPANION_STRINGS, companionText } from '../packages/cortico-world-expression/src/webui/strings.ts';
 import { TIERS_STRINGS, tiersText } from '../packages/cortico-world-aux-models/src/webui/tiers-strings.ts';
 
 const ALL_LANGUAGES: readonly Language[] = [

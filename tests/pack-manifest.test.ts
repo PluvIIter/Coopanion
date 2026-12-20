@@ -142,8 +142,6 @@ describe('Release pack & stage manifest AST guardrails', () => {
         }
       }
     }
-    for (const expected of ['coopanion', 'expression', 'tts', 'webdav-sync']) {
-      expect(ids.has(expected), `scripts/stage.ts PANEL_BUNDLES is missing "${expected}"`).toBe(true);
-    }
+    expect([...ids]).toEqual(['coopanion']);
   });
 });

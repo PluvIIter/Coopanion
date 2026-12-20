@@ -19,9 +19,36 @@ import { pick } from 'cortico/core/language.ts';
 import type { EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import type { WorldDefinition, WorldDescribe, WorldSection } from 'cortico/world.ts';
-import { BackgroundQueue, type AuxiliaryModelClient } from 'companion-runtime';
+import { BackgroundQueue, extractJson, type AuxiliaryModelClient, type ChatCompletionOptions, type PrimaryLlmInvoker } from 'companion-runtime';
 import { ExpressionGuard, type ExpressionConfig } from 'companion-expression';
-import type { PersonaSpeechContext } from '../persona.ts';
+
+export interface ExpressionSpeechContext {
+  turnOrigin: 'user' | 'autonomous';
+}
+
+type ExpressionJsonClient = Pick<AuxiliaryModelClient, 'chatJson'>;
+
+function createPrimaryJsonClient(invoker: PrimaryLlmInvoker): ExpressionJsonClient {
+  return {
+    async chatJson<T = Record<string, unknown>>(opts: ChatCompletionOptions): Promise<T | null> {
+      try {
+        const res = await invoker({
+          slot: opts.slot ?? 'expression.analysis',
+          messages: opts.messages,
+          maxCompletionTokens: opts.maxCompletionTokens,
+          timeoutMs: opts.timeoutMs,
+          thinking: opts.thinking ?? false,
+          jsonMode: opts.jsonMode ?? true,
+          signal: opts.signal,
+        });
+        if (!res?.text) return null;
+        return extractJson<T>(res.text);
+      } catch {
+        return null;
+      }
+    },
+  };
+}
 
 export const EXPRESSION_WORLD_ID = 'expression';
 
@@ -54,7 +81,8 @@ function extractUserEventText(raw: string): string {
 export interface ExpressionWorldAssembly {
   deployDir: string;
   getWorkspaceDir: () => string | null;
-  client: AuxiliaryModelClient;
+  client?: AuxiliaryModelClient | null;
+  primaryInvoker?: PrimaryLlmInvoker;
   reloadPrefix: () => Promise<void>;
   getSystemIdleMs?: () => number | null;
   language?: () => Language;
@@ -75,7 +103,10 @@ export class ExpressionWorld implements World {
   private nextBehaviorCheckAt = 0;
   private directiveSeq = 0;
 
+  private readonly runningClient: ExpressionJsonClient | null;
+
   constructor(private readonly a: ExpressionWorldAssembly) {
+    this.runningClient = a.client ?? (a.primaryInvoker ? createPrimaryJsonClient(a.primaryInvoker) : null);
     this.expression = new ExpressionGuard(join(a.deployDir, 'expression-guard'));
     const savedHabitual = this.expression.habitual.getLastUpdatedAt();
     this.lastHabitualAt = savedHabitual ? (Date.parse(savedHabitual) || 0) : 0;
@@ -137,13 +168,13 @@ export class ExpressionWorld implements World {
     if (!this.running) return;
     const seq = ++this.directiveSeq;
     this.auxQueue.enqueue(`directive:${seq}`, async (signal) => {
-      const added = await this.expression.observeUserMessage(text, this.a.client, signal);
+      const added = await this.expression.observeUserMessage(text, this.runningClient as AuxiliaryModelClient | null, signal);
       if (added) this.triggerReloadAsync();
     });
   }
 
   /** Hard zero-LLM directive gate enforced uniformly on ALL autonomous (non-user-initiated) speech. */
-  validateSpeech(text: string, ctx: PersonaSpeechContext): string | null {
+  validateSpeech(text: string, ctx: ExpressionSpeechContext): string | null {
     if (!this.running) return null;
     if (ctx.turnOrigin !== 'autonomous') return null;
     const clean = stripPetMarkup(text);
@@ -168,7 +199,7 @@ export class ExpressionWorld implements World {
     this.nextHabitualCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
     const turns = this.expression.getRecentAssistantTurns();
     if (turns.length < 3 || !this.expression.getConfig().habitualRadarEnabled) return;
-    const changed = await this.expression.runHabitualMining(turns, this.readConstitution(), this.a.client, signal);
+    const changed = await this.expression.runHabitualMining(turns, this.readConstitution(), this.runningClient as AuxiliaryModelClient | null, signal);
     const updated = this.expression.habitual.getLastUpdatedAt();
     if (updated) {
       const parsedTs = Date.parse(updated) || 0;
@@ -185,7 +216,7 @@ export class ExpressionWorld implements World {
     this.nextBehaviorCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
     const turns = this.expression.getRecentAssistantTurns();
     if (turns.length < 3 || !this.expression.getConfig().behaviorNotesEnabled) return;
-    const changed = await this.expression.runBehaviorReview(turns, this.readConstitution(), this.a.client, signal);
+    const changed = await this.expression.runBehaviorReview(turns, this.readConstitution(), this.runningClient as AuxiliaryModelClient | null, signal);
     const reviewed = this.expression.behavior.getLastReviewedAt();
     if (reviewed) {
       const parsedTs = Date.parse(reviewed) || 0;
@@ -202,7 +233,7 @@ export class ExpressionWorld implements World {
     this.nextHabitualCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
     this.nextBehaviorCheckAt = now + REVIEW_RETRY_BACKOFF_MS;
     const turns = this.expression.getRecentAssistantTurns();
-    const changed = await this.expression.runPeriodicReview(turns, this.readConstitution(), this.a.client, signal);
+    const changed = await this.expression.runPeriodicReview(turns, this.readConstitution(), this.runningClient as AuxiliaryModelClient | null, signal);
     const updated = this.expression.habitual.getLastUpdatedAt();
     if (updated) {
       const parsedTs = Date.parse(updated) || 0;

@@ -1,0 +1,26 @@
+{
+  "name": "cortico-world-tts",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cortico World: Low-latency streaming TTS playback using HostAudioPlayer and optional HostNetworkProxy",
+  "author": "Pal AI Lab",
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["cortico-world", "cortico", "tts"],
+  "engines": { "node": ">=22" },
+  "main": "./src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "webUiClient": "dist/webui.js"
+  },
+  "files": ["src", "dist"],
+  "scripts": {
+    "build": "node scripts/build-webui.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "companion-runtime": "workspace:*",
+    "ws": "^8.21.3"
+  }
+}

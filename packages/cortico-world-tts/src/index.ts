@@ -1,0 +1,31 @@
+export {
+  MAX_TTS_RESPONSE_BYTES,
+  SPEECH_LANGUAGE_NAMES,
+  TTS_ECHO_TAIL_PROTECT_MS,
+  TTS_PLAYBACK_START_GRACE_MS,
+  TtsEngine,
+  alignSpeechToBeats,
+  cleanTtsText,
+  defaultTtsConfig,
+  splitSentencesForStreaming,
+  synthesizeEdgeTts,
+  wrapPcmAsWav,
+  type CrossLanguageSpeechConfig,
+  type EdgeTtsOptions,
+  type SentenceSplitOptions,
+  type TtsAudioChunk,
+  type TtsAudioFormat,
+  type TtsConfig,
+  type TtsCueEvent,
+  type TtsMode,
+  type TtsPlaybackTransport,
+  type TtsSpeakCue,
+  type TtsStatusView,
+} from './tts-engine.ts';
+
+export {
+  TTS_WORLD_ID,
+  TtsWorld,
+  ttsWorldDefinition,
+  type TtsWorldAssembly,
+} from './world.ts';

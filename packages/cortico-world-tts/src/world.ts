@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { WorldDefinition, WorldDescribe, WorldSection } from 'cortico/world.ts';
-import type { TtsConfig, TtsEngine } from '../tts-engine.ts';
+import type { TtsConfig, TtsEngine } from './tts-engine.ts';
 
 export const TTS_WORLD_ID = 'tts';
 const TTS_ENV_PROMPT_PATH = fileURLToPath(new URL('./tts-env.md', import.meta.url));

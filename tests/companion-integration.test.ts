@@ -8,7 +8,7 @@ import { record, type ContextRecord } from 'cortico/protocol/open-responses/cont
 import { ExpressionGuard } from 'companion-expression';
 import { AuxiliaryModelClient, ModelPoolStore } from 'companion-runtime';
 import { CompanionGuardrails } from '../core/guardrails.ts';
-import { ExpressionWorld, wrapResponseClientForSlop } from '../core/plugins/expression-world.ts';
+import { ExpressionWorld, wrapResponseClientForSlop } from 'cortico-world-expression';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from 'cortico-world-proactive';
 import { createDesktopSensors } from '../core/desktop-sensors.ts';
 import type { PersonaSpeechContext } from '../core/persona.ts';

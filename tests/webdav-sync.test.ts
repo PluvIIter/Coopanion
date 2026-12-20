@@ -9,10 +9,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { WorldHost } from 'cortico/core/types.ts';
 import { LANGUAGES } from 'cortico/core/language.ts';
 import { CompanionEnvStore } from 'companion-runtime';
-import { extractTarGz, packTarGz, readTarGzEntries } from '../core/webdav-tar.ts';
-import { parsePropfindBackups, validateWebdavUrl, WebdavClient } from '../core/webdav-client.ts';
-import { isSettingsRelPath, WebdavSyncEngine } from '../core/webdav-sync.ts';
-import { WebdavSyncWorld, webdavSyncWorldDefinition } from '../core/plugins/webdav-sync-world.ts';
+import {
+  extractTarGz,
+  isSettingsRelPath,
+  packTarGz,
+  parsePropfindBackups,
+  readTarGzEntries,
+  validateWebdavUrl,
+  WebdavClient,
+  WebdavSyncEngine,
+  WebdavSyncWorld,
+  webdavSyncWorldDefinition,
+} from 'cortico-world-webdav-sync';
 
 const req = createRequire(import.meta.url);
 const { applyPendingHomeRestore } = req('../app/home-restore.cjs') as {

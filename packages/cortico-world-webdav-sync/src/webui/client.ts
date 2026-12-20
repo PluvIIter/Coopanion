@@ -11,7 +11,7 @@ import type {
   WebdavSyncStatus,
 } from '../webdav-sync.ts';
 import { errText, makeRow, pickText } from './panel-helpers.ts';
-import { WEBDAV_SYNC_TEXT } from './webdav-sync-strings.ts';
+import { WEBDAV_SYNC_TEXT } from './strings.ts';
 
 function formatBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';

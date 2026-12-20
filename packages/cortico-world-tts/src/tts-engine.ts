@@ -22,9 +22,14 @@ import { mkdirSync } from 'node:fs';
 import https from 'node:https';
 import { join } from 'node:path';
 import WebSocket from 'ws';
-import { CompanionEnvStore, FileWriteQueue, readFileSafe } from 'companion-runtime';
-import { createSocks5NodeAgents, isSocks5ProxyUrl } from './socks5.ts';
-import { lookupSystemProxy } from './system-proxy.ts';
+import {
+  CompanionEnvStore,
+  FileWriteQueue,
+  readFileSafe,
+  type HostAudioChunk,
+  type HostAudioPlayer,
+  type HostNetworkProxy,
+} from 'companion-runtime';
 
 export type TtsMode = 'off' | 'muted' | 'openai_compat' | 'edge_tts';
 export type TtsAudioFormat = 'mp3' | 'wav' | 'opus' | 'pcm';
@@ -99,31 +104,8 @@ function normalizeSpeechStyle(raw: unknown, fallback = ''): string {
   return raw.replace(/[\r\n]+/g, ' ').trim().slice(0, 200);
 }
 
-export interface TtsAudioChunk {
-  generationId: number;
-  /** Sentence sequence index (0, 1, 2, ...). */
-  seq: number;
-  /** Streaming sub-chunk index within sentence `seq` (0, 1, 2, ...). */
-  partSeq?: number;
-  /** True when this is the final part of sentence `seq` (defaults to true for whole-sentence chunks). */
-  final?: boolean;
-  mime: string;
-  audioBase64: string;
-  volume: number;
-  /** Optional PCM sample rate in Hz when `mime === 'audio/pcm'` (default 24000). */
-  sampleRate?: number;
-  /** Optional PCM channel count when `mime === 'audio/pcm'` (default 1). */
-  channels?: number;
-}
-
-export interface TtsPlaybackTransport {
-  enqueueChunk(chunk: TtsAudioChunk): void;
-  stop(generationId: number): void;
-  /** Releases the hidden audio renderer process when disabled/off/muted while keeping IPC listeners ready for later re-enable. */
-  release?(): void;
-  onPlaybackState?(listener: (playing: boolean, generationId?: number, seq?: number) => void): () => void;
-  dispose(): void;
-}
+export type TtsAudioChunk = HostAudioChunk;
+export type TtsPlaybackTransport = HostAudioPlayer;
 
 export interface TtsSpeakCue {
   /** Desktop-pet `pet_say` utterance id (e.g. `s1`). */
@@ -178,16 +160,17 @@ const WIN_EPOCH_SEC = 11644473600;
 let cachedEdgeProxyUrl = '';
 let cachedEdgeProxyAgent: https.Agent | null = null;
 
-async function resolveEdgeAgent(): Promise<https.Agent> {
-  const proxyUrl = await lookupSystemProxy(EDGE_PROXY_ORIGIN);
+async function resolveEdgeAgent(proxy?: HostNetworkProxy): Promise<https.Agent> {
+  if (!proxy) return https.globalAgent;
+  const proxyUrl = await proxy.lookupProxy(EDGE_PROXY_ORIGIN);
   if (!proxyUrl) return https.globalAgent;
   if (proxyUrl === cachedEdgeProxyUrl && cachedEdgeProxyAgent) {
     return cachedEdgeProxyAgent;
   }
   const prev = cachedEdgeProxyAgent;
   cachedEdgeProxyUrl = proxyUrl;
-  cachedEdgeProxyAgent = isSocks5ProxyUrl(proxyUrl)
-    ? createSocks5NodeAgents(proxyUrl).httpsAgent
+  cachedEdgeProxyAgent = proxy.isSocks5ProxyUrl(proxyUrl)
+    ? (proxy.createSocks5NodeAgents(proxyUrl).httpsAgent as https.Agent)
     : new https.Agent({ keepAlive: true, proxyEnv: { HTTPS_PROXY: proxyUrl } } as https.AgentOptions);
   if (prev) {
     try {
@@ -533,6 +516,7 @@ export interface EdgeTtsOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   agent?: https.Agent;
+  proxy?: HostNetworkProxy;
   /** Optional byte-streaming callback invoked immediately for each incoming MP3 frame. */
   onChunk?: (chunk: Buffer) => void;
 }
@@ -545,7 +529,7 @@ export async function synthesizeEdgeTts(
   if (opts.signal?.aborted) {
     throw new Error('已取消语音合成');
   }
-  const agent = opts.agent ?? await resolveEdgeAgent();
+  const agent = opts.agent ?? await resolveEdgeAgent(opts.proxy);
   if (opts.signal?.aborted) {
     throw new Error('已取消语音合成');
   }
@@ -659,59 +643,6 @@ export async function synthesizeEdgeTts(
   });
 }
 
-/** Electron parent-process IPC playback transport for low-latency gapless audio playback. */
-export function createElectronTtsTransport(): TtsPlaybackTransport {
-  const playbackListeners = new Set<(playing: boolean, generationId?: number, seq?: number) => void>();
-  const onMessage = (msg: Record<string, unknown>) => {
-    if (msg && typeof msg === 'object' && msg.type === 'companion:tts-playback') {
-      const playing = Boolean(msg.playing);
-      const gen = typeof msg.generationId === 'number' && Number.isFinite(msg.generationId)
-        ? msg.generationId
-        : undefined;
-      const seq = typeof msg.seq === 'number' && Number.isInteger(msg.seq) && msg.seq >= 0
-        ? msg.seq
-        : undefined;
-      for (const fn of playbackListeners) {
-        try { fn(playing, gen, seq); } catch { /* ignore */ }
-      }
-    }
-  };
-  process.on('message', onMessage);
-
-  return {
-    enqueueChunk(chunk) {
-      if (!process.send) return;
-      try {
-        process.send({ type: 'companion:tts-chunk', ...chunk });
-      } catch { /* channel closing */ }
-    },
-    stop(generationId) {
-      if (!process.send) return;
-      try {
-        process.send({ type: 'companion:tts-stop', generationId });
-      } catch { /* channel closing */ }
-    },
-    release() {
-      if (!process.send) return;
-      try {
-        process.send({ type: 'companion:tts-dispose' });
-      } catch { /* channel closing */ }
-    },
-    onPlaybackState(listener) {
-      playbackListeners.add(listener);
-      return () => { playbackListeners.delete(listener); };
-    },
-    dispose() {
-      process.off('message', onMessage);
-      playbackListeners.clear();
-      if (!process.send) return;
-      try {
-        process.send({ type: 'companion:tts-dispose' });
-      } catch { /* channel closing */ }
-    },
-  };
-}
-
 interface SentenceStreamState {
   mime: string;
   sampleRate?: number;
@@ -728,7 +659,8 @@ export class TtsEngine {
   private readonly cfgFile: string;
   private readonly envStore: CompanionEnvStore;
   private readonly writer = new FileWriteQueue();
-  private readonly transport: TtsPlaybackTransport;
+  private readonly transport: HostAudioPlayer;
+  private readonly proxy?: HostNetworkProxy;
   private readonly fetchImpl: typeof fetch;
   private readonly edgeSynthesizer: typeof synthesizeEdgeTts;
   private config: TtsConfig;
@@ -762,7 +694,8 @@ export class TtsEngine {
 
   constructor(opts: {
     deployDir: string;
-    transport: TtsPlaybackTransport;
+    transport: HostAudioPlayer;
+    proxy?: HostNetworkProxy;
     envStore?: CompanionEnvStore;
     fetchImpl?: typeof fetch;
     edgeSynthesizer?: typeof synthesizeEdgeTts;
@@ -772,6 +705,7 @@ export class TtsEngine {
     this.cfgFile = join(dir, 'tts_config.json');
     this.envStore = opts.envStore ?? new CompanionEnvStore(opts.deployDir);
     this.transport = opts.transport;
+    this.proxy = opts.proxy;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.edgeSynthesizer = opts.edgeSynthesizer ?? synthesizeEdgeTts;
     this.config = this.loadConfig();
@@ -1200,6 +1134,7 @@ export class TtsEngine {
       let streamed = false;
       let streamedBytes = 0;
       const res = await this.edgeSynthesizer(text, {
+        ...(this.proxy ? { proxy: this.proxy } : {}),
         voice: cfg.edge.voice,
         speed: cfg.speed,
         pitch: cfg.edge.pitch,

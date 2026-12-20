@@ -1,0 +1,26 @@
+{
+  "name": "cortico-world-webdav-sync",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cortico World: Tiered atomic WebDAV backup and pre-boot restore via generic StartupRestoreMarker",
+  "author": "Pal AI Lab",
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["cortico-world", "cortico", "webdav", "backup"],
+  "engines": { "node": ">=22" },
+  "main": "./src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "webUiClient": "dist/webui.js"
+  },
+  "files": ["src", "dist"],
+  "scripts": {
+    "build": "node scripts/build-webui.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "companion-runtime": "workspace:*",
+    "tar-stream": "3.2.1"
+  }
+}

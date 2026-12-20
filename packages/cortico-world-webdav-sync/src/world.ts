@@ -12,8 +12,8 @@ import { join, resolve } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type { RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import type { WorldDefinition, WorldDescribe, WorldSection } from 'cortico/world.ts';
-import type { RemoteBackupItem } from '../webdav-client.ts';
-import { isSettingsRelPath, type WebdavSyncConfig, type WebdavSyncEngine } from '../webdav-sync.ts';
+import type { RemoteBackupItem } from './webdav-client.ts';
+import { isSettingsRelPath, type WebdavSyncConfig, type WebdavSyncEngine } from './webdav-sync.ts';
 
 export const WEBDAV_SYNC_WORLD_ID = 'webdav-sync';
 const TURN_DEBOUNCE_MS = 15_000;

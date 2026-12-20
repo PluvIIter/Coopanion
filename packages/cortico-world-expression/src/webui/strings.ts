@@ -7,7 +7,7 @@ import type {
 } from 'companion-proactive';
 type PinnedCategory = 'explicit' | 'plan' | 'promise' | 'health_safety' | 'identity';
 import type { Language } from 'cortico/core/language.ts';
-import { pickText, type FullLanguageTable } from '../panel-helpers.ts';
+import { pickText, type FullLanguageTable } from './panel-helpers.ts';
 import { S as zhHant } from './strings.zh-Hant.ts';
 import { S as ja } from './strings.ja.ts';
 import { S as ko } from './strings.ko.ts';

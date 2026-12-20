@@ -82,6 +82,9 @@ const WORLD_PACKAGES = [
   'cortico-world-os-sensors',
   'cortico-world-aux-models',
   'cortico-world-proactive',
+  'cortico-world-expression',
+  'cortico-world-tts',
+  'cortico-world-webdav-sync',
 ];
 const pet = join(ROOT, 'packages', 'cortico-world-desktop-pet');
 for (const pkgName of WORLD_PACKAGES) {
@@ -93,9 +96,6 @@ for (const pkgName of WORLD_PACKAGES) {
 const esbuild = await import('esbuild');
 const PANEL_BUNDLES = [
   { entry: join(ROOT, 'core', 'webui', 'client.ts'), outDir: join(ROOT, 'build', 'panels', 'coopanion') },
-  { entry: join(ROOT, 'core', 'webui', 'expression-client.ts'), outDir: join(ROOT, 'build', 'panels', 'expression') },
-  { entry: join(ROOT, 'core', 'webui', 'tts-client.ts'), outDir: join(ROOT, 'build', 'panels', 'tts') },
-  { entry: join(ROOT, 'core', 'webui', 'webdav-sync-client.ts'), outDir: join(ROOT, 'build', 'panels', 'webdav-sync') },
 ];
 rmSync(join(ROOT, 'build', 'panels'), { recursive: true, force: true });
 for (const b of PANEL_BUNDLES) {

@@ -98,7 +98,7 @@ import {
   expressionWorldDefinition,
   wrapResponseClientForSlop,
   type ExpressionWorld,
-} from './plugins/expression-world.ts';
+} from 'cortico-world-expression';
 import {
   CompanionGuardrails,
   DEFAULT_PRIVACY_MODE,
@@ -135,12 +135,14 @@ import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
 import { createDesktopSensors } from './desktop-sensors.ts';
 import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
 import { ScreenSnapshotArchive } from './screen-snapshot-archive.ts';
-import { createElectronTtsTransport, TtsEngine } from './tts-engine.ts';
+import {
+  createElectronAudioPlayer,
+  createHostNetworkProxy,
+} from './host-capabilities.ts';
+import { TtsEngine, TTS_WORLD_ID, ttsWorldDefinition } from 'cortico-world-tts';
+import { WebdavSyncEngine, WEBDAV_SYNC_WORLD_ID, webdavSyncWorldDefinition, type WebdavSyncWorld } from 'cortico-world-webdav-sync';
 import { POMODORO_WORLD_ID, pomodoroWorldDefinition } from 'cortico-world-pomodoro';
 import { PROACTIVE_WORLD_ID, proactiveWorldDefinition, type ProactiveWorld } from 'cortico-world-proactive';
-import { TTS_WORLD_ID, ttsWorldDefinition } from './plugins/tts-world.ts';
-import { WebdavSyncEngine } from './webdav-sync.ts';
-import { WEBDAV_SYNC_WORLD_ID, webdavSyncWorldDefinition, type WebdavSyncWorld } from './plugins/webdav-sync-world.ts';
 import { WEB_SEARCH_WORLD_ID, webSearchWorldDefinition, type ProviderCredentialSnapshot } from 'cortico-world-web-search';
 
 /** The active endpoint's key is set in the process environment or the endpoint's `.env`; a ChatGPT plan's endpoint is signed in. */
@@ -674,7 +676,7 @@ export async function main(): Promise<void> {
     getSensitivePatterns: () => desktopContextEngine.policy.getConfig().sensitivePatterns,
   });
   const screenSnapshots = new ScreenSnapshotArchive(join(contextDir, 'snapshots'));
-  const ttsEngine = new TtsEngine({ deployDir, envStore, transport: createElectronTtsTransport() });
+  const ttsEngine = new TtsEngine({ deployDir, envStore, transport: createElectronAudioPlayer(), proxy: createHostNetworkProxy() });
   type SayCue = { sayId: string; beatTexts: string[] };
   type SaySlot = { cue: SayCue | null };
   const activeSaySlots: SaySlot[] = [];
@@ -832,8 +834,7 @@ export async function main(): Promise<void> {
   const EXPRESSION = expressionWorldDefinition({
     deployDir,
     getWorkspaceDir: () => resolvedMemoryDir,
-    client: auxClient,
-    getSystemIdleMs: () => desktopSensors.getSystemIdleMs(),
+    primaryInvoker: createPrimaryLlmInvoker(() => core),
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     language,
     onActiveChange: (world) => { expressionWorld = world; },
@@ -1091,12 +1092,12 @@ export async function main(): Promise<void> {
     { id: CONTEXT_ATTACH_WORLD_ID, packageName: 'cortico-world-context-attach' },
     { id: OS_SENSORS_WORLD_ID, packageName: 'cortico-world-os-sensors' },
     { id: PROACTIVE_WORLD_ID, packageName: 'cortico-world-proactive' },
+    { id: EXPRESSION_WORLD_ID, packageName: 'cortico-world-expression' },
+    { id: TTS_WORLD_ID, packageName: 'cortico-world-tts' },
+    { id: WEBDAV_SYNC_WORLD_ID, packageName: 'cortico-world-webdav-sync' },
     { id: WEB_SEARCH_WORLD_ID, packageName: 'cortico-world-web-search' },
     { id: POMODORO_WORLD_ID, packageName: 'cortico-world-pomodoro' },
-  ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION),
-  ...appWebUiAsset(EXPRESSION_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'expression'), APP_VERSION),
-  ...appWebUiAsset(TTS_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'tts'), APP_VERSION),
-  ...appWebUiAsset(WEBDAV_SYNC_WORLD_ID, join(APP_ROOT, 'build', 'panels', 'webdav-sync'), APP_VERSION));
+  ]), ...appWebUiAsset(NOTICE_ID, join(APP_ROOT, 'build', 'panels', 'coopanion'), APP_VERSION));
   const definition = withWorlds(definitionBase, [...bundled, ...extensions.worlds]);
 
   const loaded = loadDeployment(definition, deployDir, repoRoot(), join(repoRoot(), 'bots', 'cormini'), providersRoot());

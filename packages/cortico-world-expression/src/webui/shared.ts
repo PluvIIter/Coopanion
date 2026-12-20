@@ -2,7 +2,7 @@
 import type { ModelCapability, ModelSlotId, PluginModelSlotsView } from 'companion-runtime';
 import type { Language } from 'cortico/core/language.ts';
 import type { WebUi, WebUiPanelContext } from 'cortico/web/shared/client-panel.ts';
-import { errText } from '../panel-helpers.ts';
+import { errText } from './panel-helpers.ts';
 import type { CompanionStrings } from './strings.ts';
 
 export { errText };

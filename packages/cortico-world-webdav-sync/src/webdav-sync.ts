@@ -1479,6 +1479,8 @@ export class WebdavSyncEngine {
         stagedName,
         filename,
         stagedAt: new Date().toISOString(),
+        preservePaths: ['models', 'companion/webdav-sync'],
+        preserveEnvKeys: [{ file: 'companion/.env.companion', key: WEBDAV_PASSWORD_KEY }],
         included: {
           apiKeys: allowApiKeys,
           chatHistory: includeChatHistory,

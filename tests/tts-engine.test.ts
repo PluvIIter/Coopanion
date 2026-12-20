@@ -11,12 +11,12 @@ import {
   TTS_ECHO_TAIL_PROTECT_MS,
   TTS_PLAYBACK_START_GRACE_MS,
   TtsEngine,
+  TtsWorld,
   wrapPcmAsWav,
   type TtsAudioChunk,
   type TtsCueEvent,
   type TtsPlaybackTransport,
-} from '../core/tts-engine.ts';
-import { TtsWorld } from '../core/plugins/tts-world.ts';
+} from 'cortico-world-tts';
 import { coopanionPersona } from '../core/persona.ts';
 import { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts';
 import type { ToolDef, WorldHost } from 'cortico/core/types.ts';

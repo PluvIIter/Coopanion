@@ -11,9 +11,9 @@ import { FocusSignalBus, ProactiveEngine } from 'companion-proactive';
 import { DesktopContextWorld } from 'cortico-world-desktop-context';
 import { ScreenVisionWorld, screenVisionWorldDefinition } from 'cortico-world-screen-vision';
 import { CompanionGuardrails } from '../core/guardrails.ts';
-import { ExpressionWorld } from '../core/plugins/expression-world.ts';
+import { ExpressionWorld } from 'cortico-world-expression';
 import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from 'cortico-world-proactive';
-import { TtsWorld, ttsWorldDefinition } from '../core/plugins/tts-world.ts';
+import { TtsEngine, TtsWorld, ttsWorldDefinition, type TtsPlaybackTransport } from 'cortico-world-tts';
 import {
   computeLumaDelta,
   createElectronVisionTransport,
@@ -27,7 +27,6 @@ import {
 } from '../core/screen-vision.ts';
 import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
-import { TtsEngine, type TtsPlaybackTransport } from '../core/tts-engine.ts';
 
 function makeTestGuardrails(opts: { privacyMode?: boolean; quietStartHour?: number; quietEndHour?: number } = {}) {
   const cfg = {

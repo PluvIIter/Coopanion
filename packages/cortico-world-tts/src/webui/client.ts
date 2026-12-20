@@ -3,10 +3,10 @@
  * Mounted directly under the World page and embedded into Settings.
  */
 import type { WebUiClientBundle, WebUiPanel } from 'cortico/web/shared/client-panel.ts';
-import { scaleSlider } from 'cortico-world-desktop-pet/web/scale-slider.js';
+import { scaleSlider } from './scale-slider.js';
 import type { TtsAudioFormat, TtsConfig, TtsMode, TtsStatusView } from '../tts-engine.ts';
 import { errText, makeRow, pickText } from './panel-helpers.ts';
-import { TTS_TEXT } from './tts-strings.ts';
+import { TTS_TEXT } from './strings.ts';
 
 const ttsPanel: WebUiPanel = {
   mount(ctx) {
