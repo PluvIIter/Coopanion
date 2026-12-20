@@ -50,7 +50,16 @@ import {
   type InternalCompanionBus,
 } from './internal-bus.ts';
 import { ModelsModule } from './models/models-module.ts';
-import { PROACTIVE_EVENT_TYPE, PROACTIVE_SCENARIO_PROMPTS, ProactiveWorld } from './proactive/proactive-module.ts';
+import {
+  COMPANION_PAUSE_TOOL_DECL,
+  COMPANION_PROMISE_ADD_TOOL_DECL,
+  COMPANION_PROMISE_DONE_TOOL_DECL,
+  COMPANION_PROMISE_LIST_TOOL_DECL,
+  COMPANION_WAIT_TOOL_DECL,
+  PROACTIVE_EVENT_TYPE,
+  PROACTIVE_SCENARIO_PROMPTS,
+  ProactiveWorld,
+} from './proactive/proactive-module.ts';
 import { resolvePromptFile } from './proactive/prompt-files.ts';
 import { createDesktopSensors } from './sensors/desktop-sensors.ts';
 import { ScreenSnapshotArchive } from './vision/screen-snapshot-archive.ts';
@@ -410,10 +419,12 @@ export class CompanionWorld implements World {
     const dc = this.desktop.envPromptVars();
     const vs = this.vision.envPromptVars();
     const os = this.os.envPromptVars();
+    const pr = this.proactive.envPromptVars();
     return {
       'desktop.section': dc?.['desktop.section'] ?? '',
       'vision.section': vs?.['vision.section'] ?? '',
       'os.section': os?.['os.section'] ?? '',
+      'proactive.section': pr?.['proactive.section'] ?? '',
     };
   }
 
@@ -423,6 +434,7 @@ export class CompanionWorld implements World {
       ...this.desktop.tools(),
       ...this.os.tools(),
       ...this.vision.tools(),
+      ...this.proactive.tools(),
     ];
   }
 
@@ -490,6 +502,8 @@ export class CompanionWorld implements World {
         breaker,
       },
       proactive: this.proactive.getDebugSnapshot(nowMs),
+      wait: this.proactive.getWaitState(nowMs),
+      promises: this.proactive.listPromises(nowMs),
       desktop: this.desktop.getDebugSnapshot(nowMs),
       vision: this.vision.getDebugSnapshot(),
       os: this.os.getDebugSnapshot(),
@@ -518,6 +532,7 @@ export class CompanionWorld implements World {
             { name: 'desktop.section', description: isZh ? '桌面感知工具说明。' : 'Desktop context tools guidance.', multiline: true },
             { name: 'vision.section', description: isZh ? '屏幕视觉工具说明。' : 'Screen vision tools guidance.', multiline: true },
             { name: 'os.section', description: isZh ? '系统感知工具说明。' : 'OS sensors tools guidance.', multiline: true },
+            { name: 'proactive.section', description: isZh ? '主动陪伴工具说明。' : 'Proactive companion tools guidance.', multiline: true },
           ],
         },
         ...(Object.entries(PROACTIVE_SCENARIO_PROMPTS) as Array<[keyof typeof PROACTIVE_SCENARIO_PROMPTS, typeof PROACTIVE_SCENARIO_PROMPTS['decision_companion']]>).map(([kind, spec]) => {
@@ -546,6 +561,12 @@ export class CompanionWorld implements World {
               en: 'Proactive: Break reminder prompt',
               descZh: '连续使用电脑达到设定时长后触发休息提醒的表达指引。',
               descEn: 'Guidance used when continuous-activity break reminder fires.',
+            },
+            companion_wait: {
+              zh: '主动陪伴：短时回看提示词',
+              en: 'Proactive: Short follow-up check-in prompt',
+              descZh: '模型调用 companion_wait 到点回看时附带的表达指引。',
+              descEn: 'Guidance used when a companion_wait follow-up fires.',
             },
           };
           const meta = titles[kind];
@@ -653,6 +674,19 @@ export class CompanionWorld implements World {
             await desktopUi.invoke?.('desktop-context', 'cancelWatch', args);
             return this.buildDebugSnapshot();
           }
+          if (method === 'cancelPause') {
+            this.proactive.engine.pauseProactive(0);
+            return this.buildDebugSnapshot();
+          }
+          if (method === 'cancelWait') {
+            this.proactive.cancelWait(true);
+            return this.buildDebugSnapshot();
+          }
+          if (method === 'removePromise') {
+            const id = typeof args[0] === 'string' ? args[0] : '';
+            await this.proactive.removePromise(id);
+            return this.buildDebugSnapshot();
+          }
           throw new Error(`no method ${method}`);
         }
         throw new Error(`no panel ${panel}`);
@@ -727,6 +761,11 @@ const DESCRIBE: WorldDescribe = {
       LOOK_SCREEN_TOOL_DECL,
       LOOK_RECENT_VIDEO_TOOL_DECL,
       LOOK_SCREEN_ARCHIVE_TOOL_DECL,
+      COMPANION_PAUSE_TOOL_DECL,
+      COMPANION_WAIT_TOOL_DECL,
+      COMPANION_PROMISE_ADD_TOOL_DECL,
+      COMPANION_PROMISE_LIST_TOOL_DECL,
+      COMPANION_PROMISE_DONE_TOOL_DECL,
     ],
     {
       desktop_get_timeline: { zh: '读取前台窗口与桌面轨迹', en: 'Read foreground window and timeline' },
@@ -737,6 +776,11 @@ const DESCRIBE: WorldDescribe = {
       look_screen: { zh: '按需截取当前屏幕画面', en: 'Capture current screen on demand' },
       look_recent_video: { zh: '查看近期屏幕回放片段', en: 'Inspect recent screen replay clip' },
       look_screen_archive: { zh: '查询已归档的历史屏幕快照', en: 'Query archived screen snapshots' },
+      companion_pause: { zh: '按要求暂停主动发言', en: 'Pause proactive outreach temporarily' },
+      companion_wait: { zh: '预约短时回看屏幕', en: 'Schedule short follow-up screen check-in' },
+      companion_promise_add: { zh: '记录自然条件约定', en: 'Add a natural-condition promise' },
+      companion_promise_list: { zh: '列出活跃约定', en: 'List active promises' },
+      companion_promise_done: { zh: '移除已完成约定', en: 'Remove a completed promise' },
     },
   ),
   events: [

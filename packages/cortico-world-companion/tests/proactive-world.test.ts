@@ -250,4 +250,79 @@ describe('cortico-world-companion ProactiveWorld', () => {
     await world.stop();
     await modelPool.flush();
   });
+
+  it('supports companion_pause, companion_wait (chain cap + user/privacy/pause cancel), and companion_promise with privacy redaction', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-pro-tools-'));
+    dirs.push(dir);
+    let privacy = false;
+    const modelPool = new ModelPoolStore(dir);
+    const auxClient = new AuxiliaryModelClient({ store: modelPool, decisionLog: new DecisionLogStore() });
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => privacy,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    bus.auxClient = auxClient;
+    const world = new ProactiveWorld({ deployDir: dir, bus });
+    await world.start({
+      pushDeferred: () => {},
+      modelFacts: { accepts: () => true },
+    } as unknown as WorldHost);
+
+    // Static envPromptVars never includes dynamic promise/pause state
+    const envBefore = world.envPromptVars()?.['proactive.section'] ?? '';
+    expect(envBefore).toContain('companion_pause');
+    expect(envBefore).toContain('companion_wait');
+    expect(envBefore).toContain('companion_promise_add');
+
+    const byName = new Map(world.tools().map((t) => [t.name, t]));
+    const pauseTool = byName.get('companion_pause')!;
+    const waitTool = byName.get('companion_wait')!;
+    const addPromise = byName.get('companion_promise_add')!;
+    const listPromise = byName.get('companion_promise_list')!;
+    const donePromise = byName.get('companion_promise_done')!;
+
+    // Promise CRUD + persistence + privacy redaction
+    const addRes = await addPromise.handler({ condition: 'match ends', note: 'drink water', expireHours: 2 }, {} as never);
+    expect(String(addRes)).toContain('match ends');
+    expect(world.envPromptVars()?.['proactive.section']).toBe(envBefore);
+    expect(world.listPromises()).toHaveLength(1);
+    const prId = world.listPromises()[0]!.id;
+    expect(String(await listPromise.handler({}, {} as never))).toContain(prId);
+    privacy = true;
+    expect(world.listPromises()).toEqual([]);
+    privacy = false;
+    expect(await donePromise.handler({ id: prId }, {} as never)).toContain('Removed');
+    expect(world.listPromises()).toHaveLength(0);
+
+    // Wait chain cap = 2; user activity resets chain and cancels active wait
+    expect(await waitTool.handler({ seconds: 30, reason: 'first check' }, {} as never)).toContain('1/2');
+    expect(world.getWaitState().active).toBe(true);
+    expect(await waitTool.handler({ seconds: 45, reason: 'second check' }, {} as never)).toContain('2/2');
+    const capped = await waitTool.handler({ seconds: 30, reason: 'third check' }, {} as never);
+    expect(typeof capped === 'object' && capped && 'failed' in capped && capped.failed).toBe(true);
+    world.onUserActivity(Date.now(), true);
+    expect(world.getWaitState().active).toBe(false);
+    expect(world.getWaitState().chainCount).toBe(0);
+
+    // Pause blocks tick + visual wait scheduling and redacts reason under privacy
+    expect(await waitTool.handler({ seconds: 60, reason: 'before pause' }, {} as never)).toContain('1/2');
+    expect(await pauseTool.handler({ minutes: 30, reason: 'meeting' }, {} as never)).toContain('30');
+    expect(world.getWaitState().active).toBe(false);
+    expect(world.engine.isPausedByUser()).toBe(true);
+    expect(world.engine.getStatus().countdown.kind).toBe('paused');
+    privacy = true;
+    expect(world.engine.getPauseState().reason).toBeNull();
+    privacy = false;
+    expect(world.engine.getPauseState().reason).toBe('meeting');
+    const blockedWait = await waitTool.handler({ seconds: 30, reason: 'during pause' }, {} as never);
+    expect(typeof blockedWait === 'object' && blockedWait && 'failed' in blockedWait && blockedWait.failed).toBe(true);
+    expect(await pauseTool.handler({ minutes: 0 }, {} as never)).toContain('resumed');
+    expect(world.engine.isPausedByUser()).toBe(false);
+
+    await world.stop();
+    await modelPool.flush();
+  });
 });

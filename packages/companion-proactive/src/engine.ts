@@ -55,7 +55,7 @@ import { ProactiveTriggerBus, type ProactiveTriggerReason } from './trigger-bus.
 
 export { isWithinQuietHours };
 
-export type ProactiveScenarioKind = 'startup_greeting' | 'break_reminder' | 'decision_companion' | 'gentle_checkin';
+export type ProactiveScenarioKind = 'startup_greeting' | 'break_reminder' | 'decision_companion' | 'gentle_checkin' | 'companion_wait';
 export type ProactiveDriverActive = 'decision' | 'rule';
 
 export type ProactiveReasonCode =
@@ -142,6 +142,7 @@ export interface ProactiveEngineDeps {
   petDirector?: () => HostPetDirector | null;
   readAuthorizedContext?: (nowMs: number) => Promise<AuthorizedContextSnapshotInput>;
   readRecentDialogue?: (limit: number, maxChars?: number) => string[];
+  readActivePromises?: (nowMs: number) => string[];
   readDualScaleFrames?: (opts: {
     nowMs: number;
     longCount: number;
@@ -210,6 +211,9 @@ export class ProactiveEngine {
   private lastMicroReactionAt = 0;
   private inFlight = false;
   private nextAttemptAt = 0;
+  private pausedUntilMs = 0;
+  private pauseReason: string | null = null;
+  private onPauseCallback: (() => void) | null = null;
   private cycleJitterFactor = 1;
   private continuousActiveMs = 0;
   private awayAccumMs = 0;
@@ -329,6 +333,70 @@ export class ProactiveEngine {
     const cfg = this.cfgStore.get();
     if (cfg.driverMode === 'rule') return 'rule';
     return this.isDecisionConfigured() ? 'decision' : 'rule';
+  }
+
+  /** Registers a listener fired whenever `pauseProactive` activates (e.g., to cancel pending `companion_wait`). */
+  setOnPauseCallback(cb: (() => void) | null): void {
+    this.onPauseCallback = cb;
+  }
+
+  /** Pauses all proactive logic for `minutes` (clamped 1..1440); pass `<= 0` to resume immediately. */
+  pauseProactive(minutes: number, reason?: string, nowMs = this.now()): {
+    active: boolean;
+    untilMs: number;
+    remainingMs: number;
+    reason: string | null;
+  } {
+    if (!Number.isFinite(minutes) || minutes <= 0) {
+      this.pausedUntilMs = 0;
+      this.pauseReason = null;
+      this.lastLocalGateKey = '';
+      return { active: false, untilMs: 0, remainingMs: 0, reason: null };
+    }
+    const clampedMin = Math.max(1, Math.min(1440, Math.round(minutes)));
+    this.pausedUntilMs = nowMs + clampedMin * 60_000;
+    this.pauseReason = typeof reason === 'string' && reason.trim() ? reason.replace(/\s+/g, ' ').trim().slice(0, 120) : null;
+    this.triggerBus.clearPending();
+    this.engagementSeq += 1;
+    this.pendingQueued = false;
+    this.lastLocalGateKey = '';
+    try { this.onPauseCallback?.(); } catch { /* isolate callback failure */ }
+    return this.getPauseState(nowMs);
+  }
+
+  isPausedByUser(nowMs = this.now()): boolean {
+    if (this.pausedUntilMs <= 0) return false;
+    if (nowMs >= this.pausedUntilMs) {
+      this.pausedUntilMs = 0;
+      this.pauseReason = null;
+      return false;
+    }
+    return true;
+  }
+
+  getPauseState(nowMs = this.now()): {
+    active: boolean;
+    untilMs: number;
+    remainingMs: number;
+    reason: string | null;
+  } {
+    if (!this.isPausedByUser(nowMs)) {
+      return { active: false, untilMs: 0, remainingMs: 0, reason: null };
+    }
+    const privacy = this.isPrivacyActive();
+    return {
+      active: true,
+      untilMs: this.pausedUntilMs,
+      remainingMs: Math.max(0, this.pausedUntilMs - nowMs),
+      reason: privacy ? null : this.pauseReason,
+    };
+  }
+
+  /** Registers a direct proactive turn (e.g., `companion_wait`) so silent exit tracking stays consistent. */
+  registerDirectProactiveTurn(candidate: ProactiveCandidate, nowMs = this.now()): void {
+    this.pendingQueued = false;
+    this.pendingProactiveTopic = { topicKey: candidate.topicKey, topicCooldownMs: candidate.topicCooldownMs };
+    this.pendingProactiveTurn = { candidate, deliveredAt: nowMs, spoke: false };
   }
 
   notifyUserActivity(at = this.now(), isRealChat = true): void {
@@ -600,6 +668,7 @@ export class ProactiveEngine {
       computedAtMs: nowMs,
     };
     if (!cfg.enabled) return { ...base, kind: 'disabled', remainingMs: 0 };
+    if (this.isPausedByUser(nowMs)) return { ...base, kind: 'paused', remainingMs: Math.max(0, this.pausedUntilMs - nowMs) };
     if (this.inFlight || this.pendingQueued || this.pendingProactiveTurn) return { ...base, kind: 'in_flight', remainingMs: 0 };
     if (this.isPrivacyActive() || this.isQuietHoursNow(nowMs)) return { ...base, kind: 'quiet_hours', remainingMs: 0 };
     if (scene.scene === 'away') return { ...base, kind: 'away', remainingMs: 0 };
@@ -636,6 +705,10 @@ export class ProactiveEngine {
     }
 
     if (!cfg.enabled) return null;
+    if (this.isPausedByUser(nowMs)) {
+      this.triggerBus.clearPending();
+      return null;
+    }
     if (this.pendingQueued && nowMs - this.pendingQueuedSetAt > PENDING_QUEUED_SAFETY_MS) {
       this.pendingQueued = false;
     }
@@ -770,6 +843,7 @@ export class ProactiveEngine {
     }
     const dialogue = this.deps.readRecentDialogue?.(18, 1800) ?? [];
     const outreach = this.readRecentOutreachSummary(6);
+    const activePromises = this.isPrivacyActive() ? [] : (this.deps.readActivePromises?.(nowMs) ?? []);
     const director = this.deps.petDirector?.() ?? null;
     const petState = director?.getState();
     const inHotChatWindow = this.lastRealChatAt > 0 && nowMs - this.lastRealChatAt <= HOT_CHAT_WINDOW_MS;
@@ -785,6 +859,7 @@ export class ProactiveEngine {
       ctx,
       recentDialogue: dialogue,
       recentOutreach: outreach,
+      activePromises,
       frames,
       sinceLastSec: Math.max(0, Math.round(sinceLastMs / 1000)),
       inHotChatWindow,
@@ -1123,6 +1198,7 @@ export class ProactiveEngine {
       ctx,
       recentDialogue: this.deps.readRecentDialogue?.(18, 1800) ?? [],
       recentOutreach: this.readRecentOutreachSummary(6),
+      activePromises: this.isPrivacyActive() ? [] : (this.deps.readActivePromises?.(nowMs) ?? []),
       frames,
       sinceLastSec: Math.max(0, Math.round((nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt)) / 1000)),
       inHotChatWindow: false,
@@ -1165,6 +1241,7 @@ export class ProactiveEngine {
       dryRun: false,
     });
     if (this.isPrivacyActive()) return blocked('privacy_mode');
+    if (this.isPausedByUser(nowMs)) return blocked('paused_by_user');
     if (this.isQuietHoursNow(nowMs)) return blocked('quiet_hours');
     if (this.inFlight) return blocked('in_flight');
     if (this.pendingQueued && nowMs - this.pendingQueuedSetAt < PENDING_QUEUED_SAFETY_MS) return blocked('pending_turn_queued');
@@ -1259,6 +1336,7 @@ export class ProactiveEngine {
       activityPreset: cfg.activityPreset,
       currentScene: scene,
       countdown,
+      pause: this.getPauseState(nowMs),
       budget: this.getBudgetStatus(nowMs),
       flags: {
         inFlight: this.inFlight,

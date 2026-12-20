@@ -37,6 +37,7 @@ interface DebugSnapshot {
     activityPreset: string;
     currentScene: { scene: string; reason: string; source: string; processName: string | null; title: string | null };
     countdown: { effectiveCooldownMinutes: number; remainingMs?: number; [k: string]: unknown };
+    pause?: { active: boolean; untilMs: number; remainingMs: number; reason: string | null };
     budget: { usedLastHour: number; limit: number; modelReady: boolean; visualAvailable: boolean };
     flags: {
       inFlight: boolean;
@@ -72,6 +73,8 @@ interface DebugSnapshot {
     recentOutreach: Array<{ text: string; topicKey: string; deliveredAt: string }>;
     recentReactions: Array<{ at: string; move: string; vibe: string; reason: string }>;
   };
+  wait?: { active: boolean; fireAtMs: number; remainingMs: number; reason: string | null; attachVisual: string; chainCount: number };
+  promises?: Array<{ id: string; condition: string; note: string; createdAt: number; expiresAt: number }>;
   desktop: {
     running: boolean;
     privacyMode: boolean;
@@ -194,6 +197,7 @@ export const debugPanel: WebUiPanel = {
     let lastLogsFingerprint = '';
     const expandedLogs = new Set<string>();
     const pendingCancelWatchIds = new Set<string>();
+    const pendingRemovePromiseIds = new Set<string>();
 
     const makeCard = (grid: HTMLElement, key: string, val: string, sub?: string) => {
       const card = ui.h('div', 'companion-debug-card');
@@ -256,7 +260,43 @@ export const debugPanel: WebUiPanel = {
     /* ---------- 2. Engine State & Timers ---------- */
     const stateSheet = ui.sheet({ title: t.stateTitle, desc: t.stateDesc });
     const stateGrid = ui.h('div', 'companion-debug-grid');
-    stateSheet.body.append(stateGrid);
+    const actionRow = ui.rowbar();
+    actionRow.style.marginTop = '8px';
+    actionRow.style.marginBottom = '0';
+    const runSimpleSnapMutation = (btn: HTMLButtonElement, method: string, args: unknown[] = []) => {
+      snapMutations += 1;
+      const mySeq = ++snapSeq;
+      void runLocked(ui, [btn], () => ctx.invoke<DebugSnapshot>(method, args))
+        .then((next) => {
+          if (signal.aborted) return;
+          if (mySeq !== snapSeq) { snapNeedResync = true; return; }
+          snapSeq += 1;
+          msgLine.classList.remove('bad');
+          msgLine.textContent = '';
+          renderSnapshot(next);
+        })
+        .catch((e) => {
+          if (!signal.aborted && mySeq === snapSeq) {
+            msgLine.classList.add('bad');
+            msgLine.textContent = errText(e);
+          }
+        })
+        .finally(() => {
+          snapMutations = Math.max(0, snapMutations - 1);
+          if (!signal.aborted && snapMutations === 0 && snapNeedResync) {
+            snapNeedResync = false;
+            syncSnapshot();
+          }
+        });
+    };
+    const resumePauseBtn = outlineButton(ui, t.resumePauseBtn, () => runSimpleSnapMutation(resumePauseBtn, 'cancelPause'));
+    resumePauseBtn.hidden = true;
+    const cancelWaitBtn = outlineButton(ui, t.cancelWaitBtn, () => runSimpleSnapMutation(cancelWaitBtn, 'cancelWait'));
+    cancelWaitBtn.hidden = true;
+    actionRow.append(resumePauseBtn, cancelWaitBtn);
+    const promisesHead = ui.h('div', 'companion-debug-subhead', t.secPromises);
+    const promisesList = ui.h('div', 'companion-card-list');
+    stateSheet.body.append(stateGrid, actionRow, promisesHead, promisesList);
 
     /* ---------- 3. Perceived Environment Snapshot ---------- */
     const envSheet = ui.sheet({ title: t.envTitle, desc: t.envDesc });
@@ -449,6 +489,72 @@ export const debugPanel: WebUiPanel = {
           ? `score=${p.lastDecisionEval.netScore} / ${p.lastDecisionEval.threshold} · Δ${p.lastDecisionEval.visualDelta.toFixed(3)}`
           : undefined,
       );
+      const pause = p.pause;
+      makeCard(
+        stateGrid,
+        t.kPauseState,
+        pause?.active ? fmtDur(pause.remainingMs) : t.noLabel,
+        pause?.active ? (pause.reason || undefined) : undefined,
+      );
+      resumePauseBtn.hidden = !pause?.active;
+      const wait = s.wait;
+      makeCard(
+        stateGrid,
+        t.kWaitState,
+        wait?.active ? fmtDur(wait.remainingMs) : t.noLabel,
+        wait?.active ? [wait.reason || '', `chain=${wait.chainCount}`, wait.attachVisual].filter(Boolean).join(' · ') : (wait ? `chain=${wait.chainCount}` : undefined),
+      );
+      cancelWaitBtn.hidden = !wait?.active;
+
+      promisesList.replaceChildren();
+      const promiseItems = s.promises ?? [];
+      if (promiseItems.length === 0) {
+        promisesList.append(emptyInline(ui, t.promisesEmpty));
+      } else {
+        for (const pr of promiseItems) {
+          const card = ui.h('div', 'companion-item-card');
+          const bar = ui.rowbar();
+          bar.style.marginBottom = '0';
+          const rmBtn = outlineButton(ui, t.removePromiseBtn, () => {
+            if (pendingRemovePromiseIds.has(pr.id)) return;
+            pendingRemovePromiseIds.add(pr.id);
+            rmBtn.disabled = true;
+            snapMutations += 1;
+            const mySeq = ++snapSeq;
+            void ctx.invoke<DebugSnapshot>('removePromise', [pr.id])
+              .then((next) => {
+                pendingRemovePromiseIds.delete(pr.id);
+                if (signal.aborted) return;
+                if (mySeq !== snapSeq) { snapNeedResync = true; return; }
+                snapSeq += 1;
+                msgLine.classList.remove('bad');
+                msgLine.textContent = '';
+                renderSnapshot(next);
+              })
+              .catch((e) => {
+                pendingRemovePromiseIds.delete(pr.id);
+                if (signal.aborted) return;
+                if (mySeq === snapSeq) {
+                  msgLine.classList.add('bad');
+                  msgLine.textContent = errText(e);
+                }
+                if (rmBtn.isConnected) rmBtn.disabled = false;
+                else snapNeedResync = true;
+              })
+              .finally(() => {
+                snapMutations = Math.max(0, snapMutations - 1);
+                if (!signal.aborted && snapMutations === 0 && snapNeedResync) {
+                  snapNeedResync = false;
+                  syncSnapshot();
+                }
+              });
+          });
+          rmBtn.disabled = pendingRemovePromiseIds.has(pr.id);
+          bar.append(ui.h('span', 'pill', pr.id), ui.h('span', 'grow'), rmBtn);
+          card.append(bar, ui.h('p', 'home-note', `${pr.condition} → ${pr.note}`));
+          promisesList.append(card);
+        }
+      }
 
       // Desktop & Input
       desktopGrid.replaceChildren();

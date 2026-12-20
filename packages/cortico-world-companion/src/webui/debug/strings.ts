@@ -52,6 +52,13 @@ export interface DebugStrings {
   kBackoff: string;
   kLastActivity: string;
   kLastEval: string;
+  kPauseState: string;
+  kWaitState: string;
+  resumePauseBtn: string;
+  cancelWaitBtn: string;
+  secPromises: string;
+  promisesEmpty: string;
+  removePromiseBtn: string;
   envTitle: string;
   envDesc: string;
   secDesktop: string;
@@ -159,6 +166,13 @@ const zh: DebugStrings = {
   kBackoff: '失败退避剩余',
   kLastActivity: '最近互动时间',
   kLastEval: '最近一次评估',
+  kPauseState: '口头暂停状态',
+  kWaitState: '短时回看倒计时',
+  resumePauseBtn: '立即恢复',
+  cancelWaitBtn: '取消回看',
+  secPromises: '活跃约定 (companion_promise)',
+  promisesEmpty: '暂无活跃约定。',
+  removePromiseBtn: '删除',
   envTitle: '当前感知环境快照',
   envDesc: '展示当前采集到的原始与脱敏前台、输入强度、视觉缓存、系统状态、活跃订阅与近期对话。',
   secDesktop: '桌面与输入感知',
@@ -266,6 +280,13 @@ const en: DebugStrings = {
   kBackoff: 'Backoff left',
   kLastActivity: 'Last timestamps',
   kLastEval: 'Last decision eval',
+  kPauseState: 'User pause',
+  kWaitState: 'Scheduled wait',
+  resumePauseBtn: 'Resume now',
+  cancelWaitBtn: 'Cancel wait',
+  secPromises: 'Active promises',
+  promisesEmpty: 'No active promises.',
+  removePromiseBtn: 'Remove',
   envTitle: 'Perceived Environment Snapshot',
   envDesc: 'Raw and sanitized foreground, input intensity, vision ring/archive stats, OS sensors, active watches, and recent dialogue.',
   secDesktop: 'Desktop & Input',

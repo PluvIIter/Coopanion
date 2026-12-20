@@ -47,6 +47,15 @@ export {
 } from './engine.ts';
 
 export {
+  DEFAULT_PROMISE_EXPIRE_HOURS,
+  MAX_ACTIVE_PROMISES,
+  MAX_PROMISE_EXPIRE_HOURS,
+  MIN_PROMISE_EXPIRE_HOURS,
+  PromiseStore,
+  type CompanionPromise,
+} from './promises.ts';
+
+export {
   computeEffectiveCooldownMinutes,
   pickRuleCandidate,
   type RuleCandidate,
