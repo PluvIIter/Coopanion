@@ -24,7 +24,7 @@ import type {
   SimpleVisualPolicy,
 } from '../../attach/context-router.ts';
 import { navigateCompanionTab } from '../nav.ts';
-import { emptyInline, errText, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
+import { createHelpTipController, emptyInline, errText, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
 import { companionText } from './strings.ts';
 
 interface CompanionPanelStatus {
@@ -54,9 +54,10 @@ export const companionPanel: WebUiPanel = {
     const { ui, signal, language } = ctx;
     const doc = ctx.root.ownerDocument;
     const t = companionText(language);
-    const row = makeRowBuilder(ui);
 
     const wrap = ui.h('div', 'companion-section-group companion-suite-scope companion-wide-inputs');
+    const helpTip = createHelpTipController(ui, wrap, signal);
+    const row = makeRowBuilder(ui, helpTip);
 
     let latest: CompanionPanelStatus | null = null;
     let draftRules: SceneAppRule[] = [];
@@ -123,14 +124,14 @@ export const companionPanel: WebUiPanel = {
       noModelBanner,
       circuitBanner,
       visionOffBanner,
-      row(t.enabledLabel, enabledSw.el),
-      row(t.presetLabel, presetBar),
-      row(t.microLabel, microSw.el),
-      row(t.startupLabel, startupSw.el),
-      row(t.breakLabel, breakSw.el),
-      row(t.breakMinLabel, breakMinNum.box),
-      row(t.breakResetLabel, breakResetNum.box),
-      row(t.advancedModeLabel, advSw.el),
+      row(t.enabledLabel, enabledSw.el, undefined, t.tips?.enabled),
+      row(t.presetLabel, presetBar, undefined, t.tips?.preset),
+      row(t.microLabel, microSw.el, undefined, t.tips?.micro),
+      row(t.startupLabel, startupSw.el, undefined, t.tips?.startup),
+      row(t.breakLabel, breakSw.el, undefined, t.tips?.break),
+      row(t.breakMinLabel, breakMinNum.box, undefined, t.tips?.breakMin),
+      row(t.breakResetLabel, breakResetNum.box, undefined, t.tips?.breakReset),
+      row(t.advancedModeLabel, advSw.el, undefined, t.tips?.advancedMode),
       msgLine,
     );
 
@@ -203,13 +204,13 @@ export const companionPanel: WebUiPanel = {
       manualChecks.set(item.id, sw);
       manualGroup.append(sw.el);
     }
-    const manualRow = row(t.ctxManualLabel, manualGroup);
+    const manualRow = row(t.ctxManualLabel, manualGroup, undefined, t.tips?.ctxManual);
     manualRow.hidden = true;
     chatSheet.body.append(
-      row(t.chatVisLabel, chatVisSel),
-      row(t.touchVisLabel, touchVisSel),
-      row(t.watchVisLabel, watchVisSel),
-      row(t.ctxOverrideLabel, ctxOverrideSel),
+      row(t.chatVisLabel, chatVisSel, undefined, t.tips?.chatVis),
+      row(t.touchVisLabel, touchVisSel, undefined, t.tips?.touchVis),
+      row(t.watchVisLabel, watchVisSel, undefined, t.tips?.watchVis),
+      row(t.ctxOverrideLabel, ctxOverrideSel, undefined, t.tips?.ctxOverride),
       manualRow,
     );
 
@@ -277,29 +278,29 @@ export const companionPanel: WebUiPanel = {
     ruleHead.append(ui.h('span', 'companion-label', t.ruleSectionTitle));
 
     advSheet.body.append(
-      row(t.driverModeLabel, driverSel),
-      row(t.ctxThresholdLabel, ctxThreshNum.box),
-      row(t.ruleTransLabel, transSw.el),
+      row(t.driverModeLabel, driverSel, undefined, t.tips?.driverMode),
+      row(t.ctxThresholdLabel, ctxThreshNum.box, undefined, t.tips?.ctxThreshold),
+      row(t.ruleTransLabel, transSw.el, undefined, t.tips?.ruleTrans),
       decHead,
-      row(t.gameHbLabel, gameHbRow),
-      row(t.normalHbLabel, normHbRow),
-      row(t.deltaLabel, deltaNum.box),
-      row(t.minSilenceLabel, silenceNum.box),
-      row(t.microCdLabel, microCdNum.box),
-      row(t.budgetLabel, budgetNum.box),
-      row(t.longFramesLabel, longFramesNum.box),
-      row(t.longSpanLabel, longSpanNum.box),
-      row(t.shortFramesLabel, shortFramesNum.box),
-      row(t.speakThreshLabel, speakThreshNum.box),
+      row(t.gameHbLabel, gameHbRow, undefined, t.tips?.gameHb),
+      row(t.normalHbLabel, normHbRow, undefined, t.tips?.normalHb),
+      row(t.deltaLabel, deltaNum.box, undefined, t.tips?.delta),
+      row(t.minSilenceLabel, silenceNum.box, undefined, t.tips?.minSilence),
+      row(t.microCdLabel, microCdNum.box, undefined, t.tips?.microCd),
+      row(t.budgetLabel, budgetNum.box, undefined, t.tips?.budget),
+      row(t.longFramesLabel, longFramesNum.box, undefined, t.tips?.longFrames),
+      row(t.longSpanLabel, longSpanNum.box, undefined, t.tips?.longSpan),
+      row(t.shortFramesLabel, shortFramesNum.box, undefined, t.tips?.shortFrames),
+      row(t.speakThreshLabel, speakThreshNum.box, undefined, t.tips?.speakThresh),
       ruleHead,
-      row(t.ruleIntervalLabel, ruleInterval.box),
-      row(t.ruleRhythmLabel, ruleRhythmSw.el),
-      row(t.ruleRhythmMinLabel, ruleRhythmMin.box),
-      row(t.ruleRhythmMaxLabel, ruleRhythmMax.box),
-      row(t.ruleGameLabel, ruleGameSw.el),
-      row(t.ruleGameMultLabel, ruleGameMult.box),
-      row(t.ruleGameFloorLabel, ruleGameFloor.box),
-      row(t.ruleVisLabel, ruleVisSel),
+      row(t.ruleIntervalLabel, ruleInterval.box, undefined, t.tips?.ruleInterval),
+      row(t.ruleRhythmLabel, ruleRhythmSw.el, undefined, t.tips?.ruleRhythm),
+      row(t.ruleRhythmMinLabel, ruleRhythmMin.box, undefined, t.tips?.ruleRhythmMin),
+      row(t.ruleRhythmMaxLabel, ruleRhythmMax.box, undefined, t.tips?.ruleRhythmMax),
+      row(t.ruleGameLabel, ruleGameSw.el, undefined, t.tips?.ruleGame),
+      row(t.ruleGameMultLabel, ruleGameMult.box, undefined, t.tips?.ruleGameMult),
+      row(t.ruleGameFloorLabel, ruleGameFloor.box, undefined, t.tips?.ruleGameFloor),
+      row(t.ruleVisLabel, ruleVisSel, undefined, t.tips?.ruleVis),
     );
 
     // Scene rules editor (visible in Advanced mode)

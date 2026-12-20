@@ -4,7 +4,7 @@
  * screen vision / rolling replay / snapshot archive, desktop context / watches, and OS sensors.
  */
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
-import { errText, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
+import { createHelpTipController, errText, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
 import { perceptionText } from './strings.ts';
 
 interface DesktopStatusView {
@@ -63,8 +63,9 @@ export const perceptionPanel: WebUiPanel = {
     const { ui, signal, language } = ctx;
     const doc = ctx.root.ownerDocument;
     const t = perceptionText(language);
-    const row = makeRowBuilder(ui);
     const wrap = ui.h('div', 'companion-section-group companion-suite-scope companion-wide-inputs');
+    const helpTip = createHelpTipController(ui, wrap, signal);
+    const row = makeRowBuilder(ui, helpTip);
 
     const privMsg = ui.msgline('');
     const visMsg = ui.msgline('');
@@ -116,7 +117,7 @@ export const perceptionPanel: WebUiPanel = {
     const sensBar = ui.rowbar();
     sensBar.append(sensSaveBtn, privMsg);
     sensStack.append(sensArea, sensBar);
-    privSheet.body.append(privBar, row(t.sensitiveLabel, sensStack, t.sensitiveHint));
+    privSheet.body.append(privBar, row(t.sensitiveLabel, sensStack, t.sensitiveHint || undefined, t.tips?.sensitive));
 
     /* ---------- 2. Screen Vision ---------- */
     const visSheet = ui.sheet({ title: t.visionTitle, desc: t.visionDesc });
@@ -173,19 +174,19 @@ export const perceptionPanel: WebUiPanel = {
     const retNum = makeNumberUnit(ui, signal, { min: 30, max: 180, step: '1', unit: t.unitSec, ariaLabel: t.retentionLabel, onCommit: (v) => void saveVision({ videoRetentionSec: v }), onInvalid: showVisErr });
     const fpsNum = makeNumberUnit(ui, signal, { min: 1, max: 15, step: '1', ariaLabel: t.fpsLabel, onCommit: (v) => void saveVision({ videoFps: v }), onInvalid: showVisErr });
     rollFold.body.append(
-      row(t.sysAudioLabel, sysAudioSw.el),
-      row(t.durationLabel, durNum.box),
-      row(t.retentionLabel, retNum.box),
-      row(t.fpsLabel, fpsNum.box),
+      row(t.sysAudioLabel, sysAudioSw.el, undefined, t.tips?.sysAudio),
+      row(t.durationLabel, durNum.box, undefined, t.tips?.duration),
+      row(t.retentionLabel, retNum.box, undefined, t.tips?.retention),
+      row(t.fpsLabel, fpsNum.box, undefined, t.tips?.fps),
     );
     const visHint = ui.h('p', 'home-note', '');
     visSheet.body.append(
-      row(t.screenVisLabel, screenVisSw.el),
-      row(t.rollingLabel, rollingSw.el),
-      row(t.archiveLabel, archiveSw.el),
-      row(t.archiveIntLabel, archiveInt.box),
-      row(t.archiveMaxLabel, archiveMax.box),
-      row(t.qualityLabel, qualNum.box),
+      row(t.screenVisLabel, screenVisSw.el, undefined, t.tips?.screenVis),
+      row(t.rollingLabel, rollingSw.el, undefined, t.tips?.rolling),
+      row(t.archiveLabel, archiveSw.el, undefined, t.tips?.archive),
+      row(t.archiveIntLabel, archiveInt.box, undefined, t.tips?.archiveInt),
+      row(t.archiveMaxLabel, archiveMax.box, undefined, t.tips?.archiveMax),
+      row(t.qualityLabel, qualNum.box, undefined, t.tips?.quality),
       visActBar,
       visHint,
       rollFold.el,
@@ -206,14 +207,14 @@ export const perceptionPanel: WebUiPanel = {
     const watchCheckGroup = ui.h('div', 'companion-checks');
     watchCheckGroup.append(watchSw.el, watchSelfSw.el);
     dcSheet.body.append(
-      row(t.dcEnabledLabel, dcOnSw.el),
-      row(t.trackWinLabel, trackWinSw.el),
-      row(t.trackBrowserLabel, trackBrowserSw.el),
-      row(t.afkLabel, afkSw.el),
-      row(t.afkMinLabel, afkMinNum.box),
-      row(t.intenseWinLabel, intenseWinNum.box),
-      row(t.intensePctLabel, intensePctNum.box),
-      row(t.watchesTitle, watchCheckGroup),
+      row(t.dcEnabledLabel, dcOnSw.el, undefined, t.tips?.dcEnabled),
+      row(t.trackWinLabel, trackWinSw.el, undefined, t.tips?.trackWin),
+      row(t.trackBrowserLabel, trackBrowserSw.el, undefined, t.tips?.trackBrowser),
+      row(t.afkLabel, afkSw.el, undefined, t.tips?.afk),
+      row(t.afkMinLabel, afkMinNum.box, undefined, t.tips?.afkMin),
+      row(t.intenseWinLabel, intenseWinNum.box, undefined, t.tips?.intenseWin),
+      row(t.intensePctLabel, intensePctNum.box, undefined, t.tips?.intensePct),
+      row(t.watchesTitle, watchCheckGroup, undefined, t.tips?.watches),
       dcMsg,
     );
 
@@ -241,12 +242,12 @@ export const perceptionPanel: WebUiPanel = {
     osSheet.body.append(
       osPlatformBanner,
       osHelperBanner,
-      row(t.osEnabledLabel, osOnSw.el),
-      row(t.mediaLabel, mediaSw.el),
-      row(t.hardwareLabel, hwSw.el),
-      row(t.notifLabel, notifSw.el),
-      row(t.notifBlockLabel, notifStack),
-      row(t.clipLabel, clipSw.el),
+      row(t.osEnabledLabel, osOnSw.el, undefined, t.tips?.osEnabled),
+      row(t.mediaLabel, mediaSw.el, undefined, t.tips?.media),
+      row(t.hardwareLabel, hwSw.el, undefined, t.tips?.hardware),
+      row(t.notifLabel, notifSw.el, undefined, t.tips?.notif),
+      row(t.notifBlockLabel, notifStack, undefined, t.tips?.notifBlock),
+      row(t.clipLabel, clipSw.el, undefined, t.tips?.clip),
     );
 
     const applyDesktop = (st: DesktopStatusView) => {

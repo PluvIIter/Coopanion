@@ -290,6 +290,73 @@
   -webkit-user-select: text;
   user-select: text;
 }
+.companion-suite-scope .companion-row {
+  grid-template-columns: 152px minmax(0, 1fr);
+}
+@media (max-width: 640px) {
+  .companion-suite-scope .companion-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.companion-suite-scope .companion-label-with-tip {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: nowrap;
+}
+.companion-suite-scope .companion-help-btn {
+  appearance: none;
+  flex: none;
+  width: 16px;
+  height: 16px;
+  padding: 0;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--surface-hover);
+  color: var(--ink-dim);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: color var(--motion-fast, 120ms), border-color var(--motion-fast, 120ms), background var(--motion-fast, 120ms);
+}
+.companion-suite-scope .companion-help-btn:hover,
+.companion-suite-scope .companion-help-btn:focus-visible,
+.companion-suite-scope .companion-help-btn[aria-expanded="true"] {
+  color: var(--accent);
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  outline: none;
+}
+.companion-suite-scope .companion-help-tip {
+  position: fixed;
+  z-index: 130;
+  box-sizing: border-box;
+  max-width: min(320px, calc(100vw - 16px));
+  padding: 8px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--sheet, var(--surface));
+  color: var(--ink);
+  box-shadow: 0 12px 32px -12px var(--shadow-strong, rgb(0 0 0 / 0.35));
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  pointer-events: auto;
+  transition: opacity var(--motion-fast, 120ms) ease-out;
+}
+.companion-suite-scope .companion-help-tip[hidden] {
+  display: none;
+}
+:where(:root[data-motion="low"]) .companion-suite-scope .companion-help-btn,
+:where(:root[data-motion="low"]) .companion-suite-scope .companion-help-tip {
+  transition: none;
+}
+
 .companion-suite-scope .companion-debug-subhead {
   margin: 12px 0 4px;
   font-size: 12.5px;

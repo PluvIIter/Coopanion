@@ -74,6 +74,34 @@ export interface PerceptionStrings {
   saveFailed: (err: string) => string;
   loadFailed: (err: string) => string;
   unsavedLeave: string;
+  tips?: Partial<Record<
+    | 'sensitive'
+    | 'screenVis'
+    | 'rolling'
+    | 'archive'
+    | 'archiveInt'
+    | 'archiveMax'
+    | 'quality'
+    | 'sysAudio'
+    | 'duration'
+    | 'retention'
+    | 'fps'
+    | 'dcEnabled'
+    | 'trackWin'
+    | 'trackBrowser'
+    | 'afk'
+    | 'afkMin'
+    | 'intenseWin'
+    | 'intensePct'
+    | 'watches'
+    | 'osEnabled'
+    | 'media'
+    | 'hardware'
+    | 'notif'
+    | 'notifBlock'
+    | 'clip',
+    string
+  >>;
 }
 
 const zh: PerceptionStrings = {
@@ -83,7 +111,7 @@ const zh: PerceptionStrings = {
   privacyOff: '隐私模式：已关闭',
   habitsBtn: '前往习惯页切换',
   sensitiveLabel: '敏感窗口屏蔽词',
-  sensitiveHint: '每行一个进程名或标题关键词；命中时跳过截屏、录屏、快照与事件触发。',
+  sensitiveHint: '',
   sensitiveSaveBtn: '保存屏蔽词',
   visionTitle: '屏幕视觉',
   visionDesc: '决策模型直接复用现有环形录屏与定时快照，避免重复截屏。',
@@ -150,6 +178,33 @@ const zh: PerceptionStrings = {
   saveFailed: (e) => `保存失败：${e}`,
   loadFailed: (e) => `读取失败：${e}`,
   unsavedLeave: '屏蔽词有未保存修改，确认离开？',
+  tips: {
+    sensitive: '每行填写一个进程名或窗口标题关键词（不区分大小写）。命中时自动跳过截屏、录屏、快照与事件触发，并清空视觉缓存。',
+    screenVis: '允许 Coo 按需截取当前屏幕画面（look_screen）及在无录屏时进行视觉变化采样。关闭后视觉脉冲缓存立即清空。',
+    rolling: '在内存中维护近期动态屏幕缓冲（不写盘），同时用于决策模型的短时均匀采样帧与主模型 look_recent_video 回放。离席或命中敏感窗口自动暂停。',
+    archive: '定期将当前屏幕压缩保存到本地磁盘，供决策模型读取长时变化帧及 look_screen_archive 按时间/应用回查。',
+    archiveInt: '两次磁盘屏幕快照之间的间隔秒数。范围 10–600 秒，默认 60 秒；调小更细腻但占用磁盘写入。',
+    archiveMax: '本地最多保留的历史快照张数，超出自动淘汰最旧文件。范围 10–500，默认 120。',
+    quality: '截屏与快照的 JPEG 压缩质量。范围 40–95，默认 75；游戏内文字偏糊可调高至 80–85。',
+    sysAudio: '仅 Windows：录制滚动视频时尝试并入系统音频。注意会一并录入 Coo 自己的语音，且需要主模型支持视频音频输入。',
+    duration: '单次 look_recent_video 回放片段时长，也决定决策短时均匀采样帧覆盖的时间窗。范围 10–30 秒，默认 15 秒。',
+    retention: '内存中保留的历史录屏总时长，供回溯几分钟内刚发生的画面。范围 30–180 秒，默认 60 秒。',
+    fps: '后台环形录屏采样帧率。范围 1–15 fps，默认 10 fps；帧率越低越省 CPU 与内存。',
+    dcEnabled: '桌面感知总开关。关闭后停止采集前台窗口、键鼠输入强度、轨迹与桌面事件订阅。',
+    trackWin: '记录最近窗口停留轨迹与今日时长，并向模型提供带相对时间的轨迹上下文。关闭后轨迹与前台标题会一并脱敏。',
+    trackBrowser: '启用时尝试解析浏览器当前标签页标题；关闭后仅保留浏览器进程名称。',
+    afk: '连续无键鼠与手柄操作达到阈值后判定为离席，自动暂停主动观察与后台录屏。',
+    afkMin: '触发离席判定的无操作时长。范围 1–60 分钟，默认 3 分钟。',
+    intenseWin: '统计键鼠高频活跃占比的滑动窗口长度。范围 10–120 秒，默认 15 秒。',
+    intensePct: '滑动窗口内活跃采样占比达到该百分比时判定为激烈操作（intense），停止操作后会触发 burst_pause。范围 35–95%，默认 75%。',
+    watches: '控制 Coo 是否可使用 desktop_watch_* 工具订阅应用启停、窗口聚焦、停留或离席事件；「自主发起」允许其在对话中主动创建提醒。',
+    osEnabled: '系统状态感知总开关（仅 Windows）。关闭后立即停止辅助进程并清空媒体、通知与剪贴板缓存。',
+    media: '读取系统当前播放的媒体标题、歌手与播放/暂停状态（SMTC 接口）。',
+    hardware: '读取系统主音量、静音状态、输出音频设备及笔记本电量信息。',
+    notif: '只读扫描系统 Toast 通知数据库（自动过滤验证码等敏感文本），供模型感知新通知并附带相对时间。',
+    notifBlock: '每行填写一个要忽略的应用名或关键词（不区分大小写），命中通知不会进入缓存或发给模型。',
+    clip: '仅在内存中监听近期复制的非敏感纯文本摘录；命中敏感前台或隐私模式时跳过读取，自动过滤密钥与密码格式。',
+  },
 };
 
 const zhHant: PerceptionStrings = {

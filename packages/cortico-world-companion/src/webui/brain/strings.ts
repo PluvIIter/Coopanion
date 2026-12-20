@@ -43,6 +43,7 @@ export interface BrainStrings {
   deleteConfirm: (name: string) => string;
   urlInvalid: string;
   modelRequired: string;
+  tips?: Partial<Record<'name' | 'url' | 'model' | 'reuseKey' | 'key' | 'clearKey' | 'res', string>>;
 }
 
 const zh: BrainStrings = {
@@ -88,6 +89,15 @@ const zh: BrainStrings = {
   deleteConfirm: (n) => `确认删除档案「${n}」？`,
   urlInvalid: '请输入合法的 http/https 接口地址（不含凭据、查询参数或 #）。',
   modelRequired: '请填写模型名称。',
+  tips: {
+    name: '仅用于在界面区分多个决策模型档案，留空默认使用模型名称。',
+    url: 'Gemini Decisions 兼容接口根地址（通常以 /v1beta 结尾），请求会自动拼接 /decisions。',
+    model: '用于执行零输出 token 决策分类的模型名称，例如 gemini-decision-2。',
+    reuseKey: '开启后直接复用主模型已配置的 Gemini 密钥；若决策接口使用中转站或独立密钥，请关闭并填写独立 API 密钥。',
+    key: '独立保存于本地 .env.companion 的接口密钥；编辑时留空保持原密钥不变。',
+    clearKey: '开启后将在保存时删除该档案对应的本地独立密钥。',
+    res: '发给决策模型的默认图像精度。「中（更清晰）」显著改善游戏内武器名、弹窗与小字识别，建议游戏场景优先选择；「低」更快更省。',
+  },
 };
 
 const zhHant: BrainStrings = {

@@ -12,7 +12,7 @@ import type {
   ModelProfileUpsertInput,
 } from 'companion-runtime';
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
-import { emptyInline, errText, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
+import { createHelpTipController, emptyInline, errText, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
 import { brainText, type BrainStrings } from './strings.ts';
 
 type BrainPoolView = ModelPoolPublicView & { breaker?: DecisionBreakerStatus };
@@ -37,8 +37,9 @@ export const brainPanel: WebUiPanel = {
   mount(ctx) {
     const { ui, signal, language } = ctx;
     const t = brainText(language);
-    const row = makeRowBuilder(ui);
     const wrap = ui.h('div', 'companion-section-group companion-suite-scope companion-wide-inputs');
+    const helpTip = createHelpTipController(ui, wrap, signal);
+    const row = makeRowBuilder(ui, helpTip);
 
     let latestView: BrainPoolView | null = null;
     let formDirty = false;
@@ -114,7 +115,7 @@ export const brainPanel: WebUiPanel = {
         placeholder: existing?.hasApiKey && !existing.reusePrimaryGeminiKey ? t.keySavedPh : t.keyPh,
         onInput: markDirty,
       });
-      const keyRow = row(t.keyLabel, keyIn);
+      const keyRow = row(t.keyLabel, keyIn, undefined, t.tips?.key);
       const clearKeySw = ui.checkbox(t.clearKeyCheck, {
         checked: false,
         onChange: (on) => {
@@ -123,7 +124,7 @@ export const brainPanel: WebUiPanel = {
           if (on) keyIn.value = '';
         },
       });
-      const clearKeyRow = row(t.clearKeyLabel, clearKeySw.el);
+      const clearKeyRow = row(t.clearKeyLabel, clearKeySw.el, undefined, t.tips?.clearKey);
       const showClearKey = Boolean(existing?.hasApiKey && !existing.reusePrimaryGeminiKey);
       clearKeyRow.hidden = !showClearKey;
       const resSel = ui.select({
@@ -211,14 +212,14 @@ export const brainPanel: WebUiPanel = {
 
       const box = ui.h('div', 'companion-item-card');
       box.append(
-        row(t.nameLabel, nameIn),
-        row(t.urlLabel, urlIn),
-        row(t.modelLabel, modelIn),
+        row(t.nameLabel, nameIn, undefined, t.tips?.name),
+        row(t.urlLabel, urlIn, undefined, t.tips?.url),
+        row(t.modelLabel, modelIn, undefined, t.tips?.model),
       );
       if (latestView?.primary.hasGeminiKey || existing?.reusePrimaryGeminiKey) {
-        box.append(row(t.reuseKeyLabel, reuseSw.el));
+        box.append(row(t.reuseKeyLabel, reuseSw.el, undefined, t.tips?.reuseKey));
       }
-      box.append(keyRow, clearKeyRow, row(t.resLabel, resSel), actBar);
+      box.append(keyRow, clearKeyRow, row(t.resLabel, resSel, undefined, t.tips?.res), actBar);
       formHost.replaceChildren(box);
     };
 

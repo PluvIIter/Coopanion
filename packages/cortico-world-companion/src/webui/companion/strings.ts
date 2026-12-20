@@ -102,6 +102,43 @@ export interface CompanionStrings {
   saveFailed: (err: string) => string;
   loadFailed: (err: string) => string;
   unsavedLeave: string;
+  tips?: Partial<Record<
+    | 'enabled'
+    | 'preset'
+    | 'micro'
+    | 'startup'
+    | 'break'
+    | 'breakMin'
+    | 'breakReset'
+    | 'advancedMode'
+    | 'chatVis'
+    | 'touchVis'
+    | 'watchVis'
+    | 'ctxOverride'
+    | 'ctxManual'
+    | 'driverMode'
+    | 'ctxThreshold'
+    | 'ruleTrans'
+    | 'gameHb'
+    | 'normalHb'
+    | 'delta'
+    | 'minSilence'
+    | 'microCd'
+    | 'budget'
+    | 'longFrames'
+    | 'longSpan'
+    | 'shortFrames'
+    | 'speakThresh'
+    | 'ruleInterval'
+    | 'ruleRhythm'
+    | 'ruleRhythmMin'
+    | 'ruleRhythmMax'
+    | 'ruleGame'
+    | 'ruleGameMult'
+    | 'ruleGameFloor'
+    | 'ruleVis',
+    string
+  >>;
 }
 
 const zh: CompanionStrings = {
@@ -206,6 +243,42 @@ const zh: CompanionStrings = {
   saveFailed: (e) => `保存失败：${e}`,
   loadFailed: (e) => `读取失败：${e}`,
   unsavedLeave: '场景规则有未保存修改，确认离开？',
+  tips: {
+    enabled: '控制所有主动观察、规则搭话、状态转折与久坐提醒的总开关。关闭后不再主动发言；直接对话与口头暂停工具不受影响。',
+    preset: '一键调整决策心跳、开口门槛与规则冷却间隔。\n安静：心跳 55 秒、门槛 0.68、规则 75 分钟。\n适中：心跳 35 秒、门槛 0.52、规则 45 分钟。\n活泼（默认）：心跳 20 秒、门槛 0.38、规则 25 分钟。',
+    micro: '仅决策模式生效。当画面值得轻微反应但不足以开口时，允许 Coo 做表情、跳跃或站上窗口边缘，不唤醒主模型。',
+    startup: '每次启动应用 15 秒后尝试问候一次。受免打扰时段、隐私模式与口头暂停限制。',
+    break: '按连续活跃时长提醒休息。离席累计达到「离席重置」阈值后自动清零计时。',
+    breakMin: '连续活跃多久后触发久坐提醒。范围 15–360 分钟，默认 90 分钟；未成功时 10 分钟后重试。',
+    breakReset: '连续离席多久后清零久坐累计计时。范围 3–120 分钟，默认 15 分钟。',
+    advancedMode: '展开或收起驱动方式、决策模型评分参数、规则模式参数及场景匹配规则。默认关闭。',
+    chatVis: '用户发消息或语音时是否自动附带画面。选择「由决策模型判断」可减少无必要附图；选择视频需主模型支持视频，否则自动降级为关键帧。',
+    touchVis: '点击或抚摸桌宠唤醒对话时是否附带当前屏幕截图。',
+    watchVis: '桌面事件订阅（desktop_watch_add）命中并唤醒主模型时是否附带截图。',
+    ctxOverride: '决定每次对话附带哪些环境信息块。自动路由会由决策模型按问题相关性筛选；手动勾选固定附带所选项目。',
+    ctxManual: '仅在「上下文策略」选择手动勾选时生效，且仍受「感知与隐私」页对应开关与隐私模式限制。',
+    driverMode: '「自动」在启用决策模型时走决策模式，未启用时自动切回规则模式；「强制规则」始终使用定时与场景规则。',
+    ctxThreshold: '决策模型为每个候选环境块输出相关性概率（noul），达到该阈值才随消息附带给主模型。范围 0.20–0.95，默认 0.55；调高更精简。',
+    ruleTrans: '在专注结束、游戏结束、离席返回或深夜活跃等状态变化时触发一次主动观察。决策模式与规则模式均生效。',
+    gameHb: '游戏或全屏状态下的定时决策检查间隔。勾选启用后生效，范围 10–300 秒，默认 20 秒。',
+    normalHb: '普通桌面状态下的定时决策检查间隔。默认关闭以减少无变化轮询；开启后范围 30–600 秒。',
+    delta: '16×9 亮度网格均值变化超过该值时触发视觉突变检查（visual_spike）。范围 0.01–0.50，默认 0.15；3D 游戏若误触发偏多可适当调高。',
+    minSilence: '距上次对话或主动发言至少间隔多少秒才再次调用决策模型。范围 5–600 秒，默认 15 秒。',
+    microCd: '两次纯动作微反应之间的最小间隔。范围 10–600 秒，默认 25 秒。',
+    budget: '滑动 60 分钟内主动决策调用上限，填 0 表示不限制。范围 0–1000，默认 240。',
+    longFrames: '每次提交给决策模型的长时监控帧数量（优先从定时快照读取，其次内存缓存）。填 0 关闭，范围 0–4，默认 3。',
+    longSpan: '长时监控帧向前覆盖的时间跨度。范围 2–15 分钟，默认 4 分钟。',
+    shortFrames: '从最近环形录屏或脉冲帧中均匀采样的短时帧数量，避免漏掉短暂弹窗。范围 1–4，默认 3。',
+    speakThresh: '综合得分 = (momentValue - 1) × 0.15 + speakProb × 0.40（约 0.00–1.00）。得分高于该门槛才唤醒主模型开口。范围 0.10–0.95，默认 0.38。',
+    ruleInterval: '仅规则模式生效：距上次互动或主动发言后等待多少分钟考虑常规搭话。范围 5–240 分钟，默认 25 分钟。',
+    ruleRhythm: '仅规则模式生效：每次冷却结束后在下方上下限倍率之间随机浮动，避免固定整点机械触发。',
+    ruleRhythmMin: '仅规则模式生效：随机节奏浮动的最小冷却倍率。范围 0.30–2.50，默认 0.75。',
+    ruleRhythmMax: '仅规则模式生效：随机节奏浮动的最大冷却倍率。范围 0.30–2.50，默认 1.30。',
+    ruleGame: '仅规则模式生效：处于游戏或娱乐场景时按加速倍率缩短冷却。',
+    ruleGameMult: '仅规则模式生效：游戏场景相对于基础间隔的冷却倍率。范围 0.15–1.00，默认 0.30。',
+    ruleGameFloor: '仅规则模式生效：游戏加速后的最短冷却下限。范围 1–60 分钟，默认 5 分钟。',
+    ruleVis: '仅规则模式生效：主动搭话时默认附带的视觉素材。决策模式由决策模型自动挑选。',
+  },
 };
 
 const zhHant: CompanionStrings = {

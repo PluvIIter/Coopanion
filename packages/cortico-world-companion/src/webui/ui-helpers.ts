@@ -19,16 +19,169 @@ export function formatLocalTime(iso: string): string {
   return `${hh}:${mm}:${ss}`;
 }
 
+export interface HelpTipController {
+  attach: (tipText: string, labelForAria: string) => HTMLButtonElement;
+}
+
+/**
+ * Shared floating tooltip controller scoped strictly inside `root` (never `document.body`).
+ * Uses `position: fixed` with viewport edge flipping and never sets `title` / `data-tip`
+ * so the host console's `hover-hint.ts` never spawns a duplicate tooltip.
+ */
+export function createHelpTipController(
+  ui: WebUi,
+  root: HTMLElement,
+  signal: AbortSignal,
+): HelpTipController {
+  const doc = root.ownerDocument;
+  const win = doc.defaultView;
+  const tipEl = ui.h('div', 'companion-help-tip');
+  tipEl.setAttribute('role', 'tooltip');
+  tipEl.hidden = true;
+  const tipId = `companion-help-tip-${Math.random().toString(36).slice(2, 9)}`;
+  tipEl.id = tipId;
+  root.append(tipEl);
+
+  let activeBtn: HTMLButtonElement | null = null;
+  let pinned = false;
+  let showTimer = 0;
+  let hideTimer = 0;
+
+  const clearTimers = () => {
+    if (showTimer && win) { win.clearTimeout(showTimer); showTimer = 0; }
+    if (hideTimer && win) { win.clearTimeout(hideTimer); hideTimer = 0; }
+  };
+
+  const hide = (force = false) => {
+    if (pinned && !force) return;
+    clearTimers();
+    pinned = false;
+    if (activeBtn) {
+      activeBtn.removeAttribute('aria-describedby');
+      activeBtn.setAttribute('aria-expanded', 'false');
+      activeBtn = null;
+    }
+    tipEl.hidden = true;
+  };
+
+  const place = (btn: HTMLButtonElement) => {
+    if (!win || !btn.isConnected) return;
+    const rect = btn.getBoundingClientRect();
+    const edge = 8;
+    const gap = 6;
+    tipEl.style.left = '0px';
+    tipEl.style.top = '0px';
+    tipEl.hidden = false;
+    const tw = tipEl.offsetWidth;
+    const th = tipEl.offsetHeight;
+    const belowTop = rect.bottom + gap;
+    const top = belowTop + th > win.innerHeight - edge
+      ? Math.max(edge, rect.top - gap - th)
+      : belowTop;
+    const rawLeft = rect.left + rect.width / 2 - tw / 2;
+    const left = Math.max(edge, Math.min(win.innerWidth - tw - edge, rawLeft));
+    tipEl.style.top = `${Math.round(top)}px`;
+    tipEl.style.left = `${Math.round(left)}px`;
+  };
+
+  const show = (btn: HTMLButtonElement, text: string, pin = false) => {
+    clearTimers();
+    if (activeBtn && activeBtn !== btn) {
+      activeBtn.removeAttribute('aria-describedby');
+      activeBtn.setAttribute('aria-expanded', 'false');
+    }
+    activeBtn = btn;
+    pinned = pin;
+    btn.setAttribute('aria-describedby', tipId);
+    btn.setAttribute('aria-expanded', 'true');
+    tipEl.textContent = text;
+    place(btn);
+  };
+
+  doc.addEventListener('pointerdown', (ev) => {
+    if (!pinned) return;
+    const target = ev.target as Node | null;
+    if (target && (tipEl.contains(target) || (activeBtn && activeBtn.contains(target)))) return;
+    hide(true);
+  }, { capture: true, signal });
+  doc.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && !tipEl.hidden) hide(true);
+  }, { capture: true, signal });
+  doc.addEventListener('scroll', () => {
+    if (!tipEl.hidden) hide(true);
+  }, { capture: true, passive: true, signal });
+  win?.addEventListener('resize', () => {
+    if (!tipEl.hidden) hide(true);
+  }, { signal });
+  signal.addEventListener('abort', () => {
+    clearTimers();
+    tipEl.remove();
+  }, { once: true });
+
+  return {
+    attach(tipText, labelForAria) {
+      const btn = ui.h('button', 'companion-help-btn', '?');
+      btn.type = 'button';
+      btn.setAttribute('aria-label', `查看「${labelForAria}」说明`);
+      btn.setAttribute('aria-expanded', 'false');
+      btn.addEventListener('pointerenter', () => {
+        if (pinned && activeBtn === btn) {
+          clearTimers();
+          return;
+        }
+        clearTimers();
+        if (win) {
+          showTimer = win.setTimeout(() => { show(btn, tipText, false); }, 120);
+        } else {
+          show(btn, tipText, false);
+        }
+      }, { signal });
+      btn.addEventListener('pointerleave', () => {
+        if (pinned) return;
+        clearTimers();
+        if (win) {
+          hideTimer = win.setTimeout(() => hide(false), 80);
+        } else {
+          hide(false);
+        }
+      }, { signal });
+      btn.addEventListener('focus', () => {
+        if (!pinned) show(btn, tipText, false);
+      }, { signal });
+      btn.addEventListener('blur', () => {
+        if (activeBtn === btn) hide(true);
+      }, { signal });
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (pinned && activeBtn === btn) {
+          hide(true);
+        } else {
+          show(btn, tipText, true);
+        }
+      }, { signal });
+      return btn;
+    },
+  };
+}
+
 export type RowBuilder = (
   label: string,
   control: HTMLElement,
   hint?: string | HTMLElement | readonly string[],
+  tip?: string,
 ) => HTMLElement;
 
-export function makeRowBuilder(ui: WebUi): RowBuilder {
-  return (label, control, hint) => {
+export function makeRowBuilder(ui: WebUi, helpTip?: HelpTipController): RowBuilder {
+  return (label, control, hint, tip) => {
     const r = ui.h('div', 'companion-row');
-    r.append(ui.h('div', 'companion-label', label));
+    if (tip && helpTip) {
+      const labelEl = ui.h('div', 'companion-label companion-label-with-tip');
+      labelEl.append(ui.h('span', null, label), helpTip.attach(tip, label));
+      r.append(labelEl);
+    } else {
+      r.append(ui.h('div', 'companion-label', label));
+    }
     const ctrl = ui.h('div', 'companion-control');
     ctrl.append(control);
     if (hint) {
