@@ -75,7 +75,7 @@ export interface HostRollingClipResult {
   clipStartAt?: number;
   clipEndAt?: number;
   historySpanSec?: number;
-  frames?: Array<{ jpegBase64: string; offsetSec: number }>;
+  frames?: Array<{ jpegBase64: string; offsetSec: number; lumaGridBase64?: string }>;
   error?: string;
 }
 
@@ -89,6 +89,8 @@ export interface HostRecorderConfig {
   jpegQuality: number;
   /** When false (image-only model), only captures periodic JPEG keyframes without running dual MediaRecorders. */
   recordVideo?: boolean;
+  /** Optional Windows desktop loopback audio track alongside WebM rolling video (default false). */
+  captureSystemAudio?: boolean;
 }
 
 export interface HostRecorderStateEvent {
@@ -172,6 +174,8 @@ export interface HostPetStateSnapshot {
   onDesktop: boolean;
   quietActive: boolean;
   onWindowSurface?: boolean;
+  windowPlay?: boolean;
+  roamOff?: boolean;
 }
 
 export interface HostPetDirector {

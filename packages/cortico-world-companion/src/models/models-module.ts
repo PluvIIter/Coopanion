@@ -70,24 +70,39 @@ export class ModelsModule {
     return this.modelPool.flush();
   }
 
+  getPublicViewWithBreaker() {
+    return {
+      ...this.modelPool.getPublicView(),
+      breaker: this.auxClient.getDecisionBreakerStatus(),
+    };
+  }
+
   async invoke(method: string, args: unknown[]): Promise<unknown> {
-    if (method === 'get') return this.modelPool.getPublicView();
+    if (method === 'get') return this.getPublicViewWithBreaker();
     if (method === 'upsertProfile') {
       const input = args[0];
       if (!input || typeof input !== 'object') throw new Error('无效的模型档案参数');
-      return this.modelPool.upsertProfile(input as ModelProfileUpsertInput);
+      const res = await this.modelPool.upsertProfile(input as ModelProfileUpsertInput);
+      return { ...res, view: { ...res.view, breaker: this.auxClient.getDecisionBreakerStatus() } };
     }
     if (method === 'deleteProfile') {
       const id = args[0];
       if (typeof id !== 'string' || !id.trim()) throw new Error('无效的模型档案 ID');
-      return this.modelPool.deleteProfile(id);
+      const view = await this.modelPool.deleteProfile(id);
+      return { ...view, breaker: this.auxClient.getDecisionBreakerStatus() };
     }
     if (method === 'setActiveProfile') {
       const profileId = args[0];
       if (profileId !== null && profileId !== undefined && typeof profileId !== 'string') {
         throw new Error('无效的模型档案 ID');
       }
-      return this.modelPool.setActiveDecisionProfile(profileId ?? null);
+      const view = await this.modelPool.setActiveDecisionProfile(profileId ?? null);
+      return { ...view, breaker: this.auxClient.getDecisionBreakerStatus() };
+    }
+    if (method === 'resetBreaker') {
+      const id = typeof args[0] === 'string' && args[0].trim() ? args[0].trim() : undefined;
+      this.auxClient.resetBreaker(id);
+      return this.getPublicViewWithBreaker();
     }
     if (method === 'testProfile') {
       const target = args[0];

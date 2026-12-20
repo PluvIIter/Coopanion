@@ -99,6 +99,13 @@ export interface DecisionResult {
   latencyMs: number;
 }
 
+export interface DecisionBreakerStatus {
+  open: boolean;
+  remainingMs: number;
+  consecutiveFailures: number;
+  profileId: string | null;
+}
+
 export interface ConnectivityResult {
   ok: boolean;
   latencyMs: number;
@@ -219,7 +226,9 @@ function parseDecisionAnswers(
       if (rawScore === null) continue;
       const maxScore = Math.max(1, spec.criteria.length);
       const probabilities = parseProbMap(ans.probabilities);
-      const isZeroIndexed = '0' in probabilities && !(String(maxScore) in probabilities);
+      const legend = ans.legend && typeof ans.legend === 'object' ? ans.legend as Record<string, unknown> : null;
+      const isZeroIndexed = ('0' in probabilities && !(String(maxScore) in probabilities))
+        || (legend !== null && '0' in legend && !(String(maxScore) in legend));
       const normalized = isZeroIndexed ? rawScore + 1 : rawScore;
       const normalizedProbs = isZeroIndexed
         ? Object.fromEntries(
@@ -380,6 +389,38 @@ export class AuxiliaryModelClient {
     const safeMs = sanitizeTimeoutMs(timeoutMs);
     const timeout = AbortSignal.timeout(Math.max(50, safeMs));
     return external ? AbortSignal.any([timeout, external]) : timeout;
+  }
+
+  /** Returns true when a valid active Decision Model profile is configured (ignoring breaker state). */
+  isDecisionConfigured(): boolean {
+    const ep = this.deps.store.resolveActiveDecision();
+    if (!ep) return false;
+    this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+    return true;
+  }
+
+  /** Returns true when the active Decision Model profile is currently circuit-broken or probing. */
+  isDecisionCircuitOpen(): boolean {
+    const ep = this.deps.store.resolveActiveDecision();
+    if (!ep) return false;
+    this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+    return this.isCircuitOpen(ep.profileId);
+  }
+
+  /** Returns breaker diagnostics for the active Decision Model profile. */
+  getDecisionBreakerStatus(): DecisionBreakerStatus {
+    const ep = this.deps.store.resolveActiveDecision();
+    if (!ep) return { open: false, remainingMs: 0, consecutiveFailures: 0, profileId: null };
+    this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+    const b = this.breakers.get(ep.profileId);
+    if (!b) return { open: false, remainingMs: 0, consecutiveFailures: 0, profileId: ep.profileId };
+    const remainingMs = Math.max(0, b.openUntil - this.now());
+    return {
+      open: remainingMs > 0 || b.probing,
+      remainingMs,
+      consecutiveFailures: b.consecutiveFailures,
+      profileId: ep.profileId,
+    };
   }
 
   /** Returns true when the single global Decision Model is configured, enabled, and not circuit-broken. */
@@ -546,7 +587,13 @@ export class AuxiliaryModelClient {
       let data: {
         model?: string;
         answers?: unknown;
-        usage?: { input_tokens?: number; inputTokens?: number; prompt_tokens?: number };
+        usage?: {
+          total_input_tokens?: number;
+          initial_input_tokens?: number;
+          input_tokens?: number;
+          inputTokens?: number;
+          prompt_tokens?: number;
+        };
         error?: { message?: string } | string;
       };
       try {
@@ -564,7 +611,9 @@ export class AuxiliaryModelClient {
       }
       if (updateBreaker && this.currentEpoch(ep.profileId) === epoch) this.recordSuccess(ep.profileId);
       const latencyMs = Math.max(0, this.now() - t0);
-      const inputTokens = finiteNumber(data.usage?.input_tokens)
+      const inputTokens = finiteNumber(data.usage?.total_input_tokens)
+        ?? finiteNumber(data.usage?.initial_input_tokens)
+        ?? finiteNumber(data.usage?.input_tokens)
         ?? finiteNumber(data.usage?.inputTokens)
         ?? finiteNumber(data.usage?.prompt_tokens)
         ?? 0;
@@ -686,6 +735,9 @@ export class AuxiliaryModelClient {
         },
         { updateBreaker: false, diagnostic: true },
       );
+      if (typeof target === 'string') {
+        this.resetBreaker(resolved.endpoint.profileId);
+      }
       return {
         ok: true,
         latencyMs: Math.max(0, this.now() - t0),

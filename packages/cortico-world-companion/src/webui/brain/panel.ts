@@ -5,6 +5,8 @@
  */
 import type {
   ConnectivityResult,
+  DecisionBreakerStatus,
+  DecisionCallSource,
   DecisionImageResolution,
   DecisionLogEntry,
   DecisionLogOutcome,
@@ -13,8 +15,10 @@ import type {
   ModelProfileUpsertInput,
 } from 'companion-runtime';
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
-import { emptyInline, errText, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
+import { emptyInline, errText, formatLocalTime, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
 import { brainText, type BrainStrings } from './strings.ts';
+
+type BrainPoolView = ModelPoolPublicView & { breaker?: DecisionBreakerStatus };
 
 const DEFAULT_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_DECISION_MODEL = 'gemini-decision-2';
@@ -76,11 +80,13 @@ export const brainPanel: WebUiPanel = {
     const row = makeRowBuilder(ui);
     const wrap = ui.h('div', 'companion-section-group companion-suite-scope companion-wide-inputs');
 
-    let latestView: ModelPoolPublicView | null = null;
+    let latestView: BrainPoolView | null = null;
     let formDirty = false;
     let formEditRev = 0;
     let confirmDeleteId: string | null = null;
     let logFilter: DecisionLogOutcome | 'all' = 'all';
+    let sourceFilter: DecisionCallSource | 'all' = 'all';
+    let lastLogsFingerprint = '';
     let autoRefresh = true;
     let poolSyncSeq = 0;
     let logSyncSeq = 0;
@@ -92,6 +98,16 @@ export const brainPanel: WebUiPanel = {
     /* ---------- 1. Single Active Decision Model Pool ---------- */
     const decisionSheet = ui.sheet({ title: t.decisionTitle, desc: t.decisionDesc });
     const statusBanner = ui.h('div', 'companion-banner-note');
+    const breakerBanner = ui.h('div', 'companion-banner-note bad');
+    breakerBanner.hidden = true;
+    const breakerText = ui.h('span', null, '');
+    const resetBreakerBtn = outlineButton(ui, t.resetBreakerBtn, () => {
+      const id = latestView?.breaker?.profileId ?? undefined;
+      void runLocked(ui, [resetBreakerBtn], () => ctx.invoke<BrainPoolView>('resetBreaker', id ? [id] : []))
+        .then((next) => { if (!signal.aborted) applyPool(next); })
+        .catch(() => {});
+    });
+    breakerBanner.append(breakerText, resetBreakerBtn);
     const blockedBanner = ui.h('div', 'companion-banner-note bad', t.loadBlockedWarn);
     blockedBanner.hidden = true;
     const listEl = ui.h('div', 'companion-card-list');
@@ -100,7 +116,7 @@ export const brainPanel: WebUiPanel = {
     const addBar = ui.rowbar();
     addBar.style.marginBottom = '0';
     addBar.append(addBtn);
-    decisionSheet.body.append(blockedBanner, statusBanner, listEl, formHost, addBar);
+    decisionSheet.body.append(blockedBanner, statusBanner, breakerBanner, listEl, formHost, addBar);
 
     const closeForm = () => {
       formDirty = false;
@@ -122,6 +138,7 @@ export const brainPanel: WebUiPanel = {
         if (cacheKey) probeResults.set(cacheKey, { ok: res.ok, text });
         msgEl.classList.toggle('bad', !res.ok);
         msgEl.textContent = text;
+        if (res.ok && typeof target === 'string') syncPool();
         syncLogs();
       } catch (e) {
         if (signal.aborted) return;
@@ -209,12 +226,15 @@ export const brainPanel: WebUiPanel = {
         msgEl.textContent = t.saving;
         try {
           const res = await runLocked(ui, [saveActBtn, saveBtn, testBtn], () =>
-            ctx.invoke<{ view: ModelPoolPublicView }>('upsertProfile', [buildDraft(activate)]),
+            ctx.invoke<{ view: BrainPoolView }>('upsertProfile', [buildDraft(activate)]),
           );
           if (signal.aborted) return;
           poolSyncSeq += 1;
           if (formEditRev === startRev) {
             closeForm();
+          } else {
+            msgEl.classList.remove('bad');
+            msgEl.textContent = t.saved;
           }
           if (myMut === poolMutSeq) applyPool(res.view);
         } catch (e) {
@@ -249,7 +269,7 @@ export const brainPanel: WebUiPanel = {
       formHost.replaceChildren(box);
     };
 
-    const applyPool = (view: ModelPoolPublicView) => {
+    const applyPool = (view: BrainPoolView) => {
       latestView = view;
       addBtn.disabled = view.loadBlocked;
       blockedBanner.hidden = !view.loadBlocked;
@@ -259,6 +279,13 @@ export const brainPanel: WebUiPanel = {
         ? `${t.activeBadge}: ${activeProfile.name} (${activeProfile.model})`
         : t.activeMissing;
       statusBanner.classList.toggle('bad', !activeProfile);
+
+      const br = view.breaker;
+      breakerBanner.hidden = !br?.open;
+      if (br?.open) {
+        const sec = Math.max(1, Math.ceil(br.remainingMs / 1000));
+        breakerText.textContent = `${t.breakerOpenBanner(sec)} `;
+      }
 
       listEl.replaceChildren();
       if (view.profiles.length === 0) {
@@ -289,10 +316,11 @@ export const brainPanel: WebUiPanel = {
               poolInFlight += 1;
               poolSyncSeq += 1;
               const myMut = ++poolMutSeq;
-              void runLocked(ui, [yesBtn, noBtn], () => ctx.invoke<ModelPoolPublicView>('deleteProfile', [p.id]))
+              void runLocked(ui, [yesBtn, noBtn], () => ctx.invoke<BrainPoolView>('deleteProfile', [p.id]))
                 .then((next) => {
                   if (signal.aborted) return;
                   poolSyncSeq += 1;
+                  probeResults.delete(p.id);
                   if (confirmDeleteId === p.id) confirmDeleteId = null;
                   if (myMut === poolMutSeq) applyPool(next);
                 })
@@ -308,7 +336,7 @@ export const brainPanel: WebUiPanel = {
             poolInFlight += 1;
             poolSyncSeq += 1;
             const myMut = ++poolMutSeq;
-            void runLocked(ui, [activeBtn, delBtn], () => ctx.invoke<ModelPoolPublicView>('setActiveProfile', [p.active ? null : p.id]))
+            void runLocked(ui, [activeBtn, delBtn], () => ctx.invoke<BrainPoolView>('setActiveProfile', [p.active ? null : p.id]))
               .then((next) => {
                 if (signal.aborted) return;
                 poolSyncSeq += 1;
@@ -336,6 +364,21 @@ export const brainPanel: WebUiPanel = {
 
     /* ---------- 3. Live Decision Call Logs ---------- */
     const logsSheet = ui.sheet({ title: t.logsTitle, desc: t.logsDesc });
+    const sourceSel = ui.select({
+      value: 'all',
+      options: [
+        { value: 'all', label: t.srcAll },
+        { value: 'proactive', label: t.srcProactive },
+        { value: 'context-router', label: t.srcRouter },
+        { value: 'diagnostic', label: t.srcDiagnostic },
+        { value: 'probe', label: t.srcProbe },
+      ],
+      onChange: (v) => {
+        sourceFilter = v as DecisionCallSource | 'all';
+        lastLogsFingerprint = '';
+        syncLogs();
+      },
+    });
     const filterSel = ui.select({
       value: 'all',
       options: [
@@ -349,6 +392,7 @@ export const brainPanel: WebUiPanel = {
       ],
       onChange: (v) => {
         logFilter = v as DecisionLogOutcome | 'all';
+        lastLogsFingerprint = '';
         syncLogs();
       },
     });
@@ -357,7 +401,7 @@ export const brainPanel: WebUiPanel = {
       onChange: (on) => { autoRefresh = on; },
     });
     const logMsg = ui.msgline('');
-    const refreshBtn = outlineButton(ui, t.refreshBtn, () => syncLogs());
+    const refreshBtn = outlineButton(ui, t.refreshBtn, () => { lastLogsFingerprint = ''; syncLogs(); });
     const clearBtn = outlineButton(ui, t.clearLogsBtn, () => {
       logSyncSeq += 1;
       void runLocked(ui, [clearBtn], () => ctx.invoke<DecisionLogEntry[]>('clearDecisionLogs', []))
@@ -367,6 +411,7 @@ export const brainPanel: WebUiPanel = {
             logMsg.classList.remove('bad');
             logMsg.textContent = '';
             expandedLogs.clear();
+            lastLogsFingerprint = '';
             renderLogs([]);
           }
         })
@@ -378,11 +423,18 @@ export const brainPanel: WebUiPanel = {
         });
     });
     const logToolbar = ui.rowbar();
-    logToolbar.append(filterSel, refreshBtn, clearBtn, autoRefSw.el, logMsg);
+    logToolbar.append(sourceSel, filterSel, refreshBtn, clearBtn, autoRefSw.el, logMsg);
     const logsList = ui.h('div', 'companion-card-list');
     logsSheet.body.append(logToolbar, logsList);
 
     const renderLogs = (entries: DecisionLogEntry[]) => {
+      const fp = entries.map((e) => `${e.id}:${e.outcome}:${e.reason}:${e.latencyMs ?? ''}`).join('|');
+      if (fp === lastLogsFingerprint && logsList.childElementCount > 0) return;
+      lastLogsFingerprint = fp;
+      const activeIds = new Set(entries.map((e) => e.id));
+      for (const id of expandedLogs) {
+        if (!activeIds.has(id)) expandedLogs.delete(id);
+      }
       logsList.replaceChildren();
       if (entries.length === 0) {
         logsList.append(emptyInline(ui, t.logsEmpty));
@@ -393,7 +445,7 @@ export const brainPanel: WebUiPanel = {
         const headBtn = doc.createElement('button');
         headBtn.type = 'button';
         headBtn.className = 'companion-log-summary';
-        const timeEl = ui.h('span', 'companion-log-time', e.at.slice(11, 19));
+        const timeEl = ui.h('span', 'companion-log-time', formatLocalTime(e.at));
         const srcPill = ui.pill(e.source, 'off');
         const outPill = ui.h('span', outcomePillClass(e.outcome), e.outcome);
         const mainText = ui.h('span', null, `${e.triggerReason} → ${e.reason}`);
@@ -422,7 +474,7 @@ export const brainPanel: WebUiPanel = {
     const syncPool = () => {
       if (poolInFlight > 0) return;
       const mySeq = ++poolSyncSeq;
-      void ctx.invoke<ModelPoolPublicView>('get', [])
+      void ctx.invoke<BrainPoolView>('get', [])
         .then((v) => { if (!signal.aborted && mySeq === poolSyncSeq) applyPool(v); })
         .catch((e) => {
           if (!signal.aborted && mySeq === poolSyncSeq) {
@@ -434,7 +486,9 @@ export const brainPanel: WebUiPanel = {
 
     const syncLogs = () => {
       const mySeq = ++logSyncSeq;
-      const filter = logFilter === 'all' ? { limit: 100 } : { outcome: logFilter, limit: 100 };
+      const filter: Record<string, unknown> = { limit: 100 };
+      if (logFilter !== 'all') filter.outcome = logFilter;
+      if (sourceFilter !== 'all') filter.source = sourceFilter;
       void ctx.invoke<DecisionLogEntry[]>('getDecisionLogs', [filter])
         .then((list) => {
           if (signal.aborted || mySeq !== logSyncSeq) return;

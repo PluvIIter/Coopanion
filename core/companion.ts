@@ -512,9 +512,8 @@ export async function main(): Promise<void> {
   const home = deploymentRoot();
   const deployDir = join(home, DEPLOYMENT);
   const contextDir = join(deployDir, 'context');
-  const readLegacyContextSeed = (): { seed: Partial<DesktopContextConfig>; legacyProactiveAttachVisual?: boolean } => {
+  const readLegacyContextSeed = (): { seed: Partial<DesktopContextConfig> } => {
     const seed: Partial<DesktopContextConfig> = {};
-    let legacyProactiveAttachVisual: boolean | undefined;
     try {
       const rawCfg = JSON.parse(readFileSync(join(deployDir, 'config.json'), 'utf8')) as { companion?: Record<string, unknown> };
       const comp = rawCfg.companion;
@@ -537,7 +536,6 @@ export async function main(): Promise<void> {
       const rawVis = JSON.parse(readFileSync(join(deployDir, 'vision', 'vision_config.json'), 'utf8')) as {
         foregroundContextEnabled?: unknown;
         touchAttachVisual?: unknown;
-        proactiveAttachVisual?: unknown;
         sensitivePatterns?: unknown;
       };
       if (seed.foregroundInjection === undefined && typeof rawVis.foregroundContextEnabled === 'boolean') {
@@ -546,10 +544,9 @@ export async function main(): Promise<void> {
       if (seed.touchAttachVisual === undefined && typeof rawVis.touchAttachVisual === 'boolean') {
         seed.touchAttachVisual = rawVis.touchAttachVisual;
       }
-      if (typeof rawVis.proactiveAttachVisual === 'boolean') legacyProactiveAttachVisual = rawVis.proactiveAttachVisual;
       if (Array.isArray(rawVis.sensitivePatterns)) seed.sensitivePatterns = rawVis.sensitivePatterns.filter((x): x is string => typeof x === 'string');
     } catch { /* no legacy vision config */ }
-    return { seed, legacyProactiveAttachVisual };
+    return { seed };
   };
   // Read legacy keys BEFORE seed() runs migrateAtomicWorldsAndGuardrails() and deletes them from config.json.
   const legacyContext = readLegacyContextSeed();
@@ -620,7 +617,10 @@ export async function main(): Promise<void> {
       if (orphanSayCues.length >= 16) orphanSayCues.shift();
       orphanSayCues.push(cue);
     },
-    onBubbleSkipped: () => ttsEngine.interrupt(),
+    onBubbleSkipped: () => {
+      ttsEngine.interrupt();
+      companionWorld?.onBubbleSkipped();
+    },
     onTalkKeyDown: () => {
       ttsEngine.interrupt();
       companionWorld?.onSpeechStart();
@@ -633,6 +633,7 @@ export async function main(): Promise<void> {
     } | undefined;
     return voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true));
   };
+  const screenCapture = createElectronScreenCapture();
   const COMPANION = companionWorldDefinition({
     deployDir,
     envStore,
@@ -650,7 +651,7 @@ export async function main(): Promise<void> {
         return dp.performReaction(req);
       },
     },
-    screenCapture: createElectronScreenCapture(),
+    screenCapture,
     readPrimaryProvider: () => readPrimaryProvider(config),
     readGeminiCreds: () => {
       const creds = readSearchProviderCreds(config, 'gemini');
@@ -660,11 +661,12 @@ export async function main(): Promise<void> {
     onUsage: (u) => {
       if (u.diagnostic || !core) return;
       try {
+        const isZh = language() === 'zh' || language() === 'zh-Hant';
         core.usageLog.append({
           ts: new Date().toISOString(),
           sessionId: 'companion-decision',
           role: 'companion-decision',
-          label: `决策模型 (${u.source})`,
+          label: isZh ? `决策模型 (${u.source})` : `Decision Model (${u.source})`,
           model: u.model,
           promptTokens: u.promptTokens,
           completionTokens: u.completionTokens,
@@ -978,6 +980,7 @@ export async function main(): Promise<void> {
       }
       // Stop all Worlds & their timers FIRST so 1 Hz vision sync can never respawn the hidden recorder mid-shutdown
       const report = await bot.shutdown(reason);
+      screenCapture.dispose();
       await ttsEngine.stop();
       await flushRegistry.flushAll(5_000);
       await webdavEngine.flush();

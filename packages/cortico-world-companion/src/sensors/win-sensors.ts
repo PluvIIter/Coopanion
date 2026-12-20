@@ -64,7 +64,8 @@ const SECRET_CLIPBOARD_RE = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9
 
 const OTP_NOTIFICATION_RE = /(?:验证码|校验码|动态码|安全码|一次性密码|密码|口令|login\s*code|verification\s*code|security\s*code|auth\s*code|passcode|\b(?:otp|2fa|mfa|pin)\b|password\s*reset)/i;
 
-const DIGITS_OTP_RE = /\b(?:\d{4,8}|\d{3}\s+\d{3})\b/g;
+/** Only redacts numeric tokens explicitly preceded by code/token cue words so normal years/ports/prices remain intact. */
+const CONTEXTUAL_CODE_RE = /(\b(?:code|token|key|secret|auth)\s*[:=#]?\s*)(?:\d{4,8}|\d{3}\s+\d{3})\b/gi;
 
 export function decodeXmlEntities(text: string): string {
   return text
@@ -92,13 +93,13 @@ export function parseToastXml(xml: string | null | undefined): { title: string; 
   };
 }
 
-/** Returns null when notification text contains OTP/password cues, else strips stray long codes. */
+/** Returns null when notification text contains OTP/password cues, else strips code-prefixed numeric tokens. */
 export function scrubNotificationText(title: string, body: string): { title: string; body: string } | null {
   const combined = `${title}\n${body}`;
   if (OTP_NOTIFICATION_RE.test(combined)) return null;
   return {
-    title: title.replace(DIGITS_OTP_RE, '****').trim(),
-    body: body.replace(DIGITS_OTP_RE, '****').trim(),
+    title: title.replace(CONTEXTUAL_CODE_RE, '$1****').trim(),
+    body: body.replace(CONTEXTUAL_CODE_RE, '$1****').trim(),
   };
 }
 
@@ -355,6 +356,7 @@ export async function readRecentNotifications(opts: {
   blocklist?: readonly string[];
   limit?: number;
   nowMs?: number;
+  maxAgeMs?: number;
 } = {}): Promise<ToastNotificationItem[]> {
   const dbPath = opts.dbPath ?? defaultWpnDbPath();
   if (!dbPath || !existsSync(dbPath)) return [];
@@ -391,11 +393,15 @@ export async function readRecentNotifications(opts: {
       appId?: string | null;
     }>;
 
+    const maxAgeMs = opts.maxAgeMs ?? (24 * 3600_000);
     const out: ToastNotificationItem[] = [];
     for (const row of rows) {
       const expiryRaw = Number(row.expiryFtMs ?? 0);
       const expiryMs = expiryRaw > 0 ? expiryRaw - WINDOWS_EPOCH_OFFSET_MS : 0;
       if (expiryMs > 0 && expiryMs < nowMs) continue;
+      const arrivalRaw = Number(row.arrivalFtMs ?? 0);
+      const arrivalMs = arrivalRaw > 0 ? arrivalRaw - WINDOWS_EPOCH_OFFSET_MS : 0;
+      if (expiryMs === 0 && maxAgeMs > 0 && arrivalMs > 0 && nowMs - arrivalMs > maxAgeMs) continue;
       const appId = typeof row.appId === 'string' ? row.appId : '';
       const rawPayload = typeof row.payload === 'string'
         ? row.payload
@@ -408,13 +414,12 @@ export async function readRecentNotifications(opts: {
       if (blocklist.some((b) => matchHay.includes(b))) continue;
       const scrubbed = scrubNotificationText(parsed.title, parsed.body);
       if (!scrubbed) continue;
-      const arrivalRaw = Number(row.arrivalFtMs ?? 0);
       out.push({
         id: Number(row.id ?? 0),
         appId: shortAppName(appId),
         title: scrubbed.title,
         body: scrubbed.body,
-        arrivalMs: arrivalRaw > 0 ? arrivalRaw - WINDOWS_EPOCH_OFFSET_MS : 0,
+        arrivalMs,
       });
       if (out.length >= limit) break;
     }

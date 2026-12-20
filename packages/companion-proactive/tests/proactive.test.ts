@@ -299,4 +299,106 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.flush();
     await pool.flush();
   });
+
+  it('expires stale pending events in TriggerBus, blocks react_only on high interruptCost, and defers streak commit until LLM speaks', async () => {
+    const bus = new ProactiveTriggerBus();
+    const dec = defaultProactiveConfig().decision;
+    bus.enqueue('visual_spike', 'stale flash', 1_000);
+    // After 95s (> 90s TTL), stale pending event is pruned so fresh heartbeat fires instead
+    const peeked = bus.peekDue({ nowMs: 96_000, highActivity: false, cfg: dec });
+    expect(peeked?.event.reason).toBe('heartbeat_normal');
+
+    const dir = makeDir();
+    const pool = new ModelPoolStore(dir);
+    await pool.upsertProfile({
+      id: 'dec-def',
+      capability: 'decision',
+      baseUrl: 'https://example.com/v1beta',
+      model: 'gemini-decision-2',
+      apiKey: 'k',
+      activate: true,
+    });
+    const log = new DecisionLogStore();
+    let mode: 'high_interrupt' | 'speak' = 'high_interrupt';
+    const client = new AuxiliaryModelClient({
+      store: pool,
+      decisionLog: log,
+      fetchImpl: (async () => new Response(JSON.stringify({
+        answers: mode === 'high_interrupt'
+          ? {
+            moment_value: { type: 'score', score: 3, confidence: 0.9 },
+            interrupt_cost: { type: 'score', score: 5, confidence: 0.9 },
+            action_mode: { type: 'choice', choice: 'speak', probabilities: { speak: 0.7, react_only: 0.2, silent: 0.1 }, confidence: 0.7 },
+            pet_move: { type: 'choice', choice: 'jump_active_window', confidence: 0.9 },
+            pet_vibe: { type: 'choice', choice: 'curious', confidence: 0.9 },
+            visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
+          }
+          : {
+            moment_value: { type: 'score', score: 4.5, confidence: 0.95 },
+            interrupt_cost: { type: 'score', score: 1, confidence: 0.95 },
+            action_mode: { type: 'choice', choice: 'speak', probabilities: { speak: 0.9, react_only: 0.05, silent: 0.05 }, confidence: 0.9 },
+            pet_move: { type: 'choice', choice: 'stay', confidence: 0.9 },
+            pet_vibe: { type: 'choice', choice: 'amused', confidence: 0.9 },
+            visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
+          },
+        usage: { total_input_tokens: 55 },
+      }), { status: 200 })) as typeof fetch,
+    });
+
+    let now = 5_000_000;
+    const queued: ProactiveCandidate[] = [];
+    const engine = new ProactiveEngine({
+      dir,
+      client,
+      now: () => now,
+      deliverCandidate: async (c) => { queued.push(c); return { ok: true, reasonCode: 'queued' }; },
+    });
+    await engine.applyPreset('lively');
+    await engine.saveConfig({ decision: { minSilenceSeconds: 10 }, startupGreeting: false });
+
+    // High interrupt_cost (5) must return silent/high_interrupt_cost, NEVER downgrade to react_only
+    now += 60_000;
+    expect(await engine.tick(now)).toMatchObject({ ok: false, reasonCode: 'no_candidate' });
+    expect(log.list({ outcome: 'silent' })[0]?.reason).toBe('high_interrupt_cost');
+
+    // Queued proactive turn where main LLM stays silent must NOT increment unansweredStreak
+    mode = 'speak';
+    now += 60_000;
+    expect(await engine.tick(now)).toMatchObject({ ok: true, reasonCode: 'queued' });
+    expect(queued).toHaveLength(1);
+    engine.commitDeferredProactive(queued[0]!, now);
+    expect(engine.getStatus().unansweredStreak).toBe(0);
+    // LLM finishes turn silently -> log patched to llm_chose_silence and streak remains 0
+    engine.clearPendingProactive();
+    expect(engine.getStatus().unansweredStreak).toBe(0);
+    expect(log.list({ outcome: 'silent' })[0]?.reason).toBe('llm_chose_silence');
+
+    // If LLM actually speaks, multi-beat validateProactiveSpeech passes beat 2 (no self topic_cooldown)
+    // while still blocking verbatim repeats, and unansweredStreak increments once.
+    now += 60_000;
+    expect(await engine.tick(now)).toMatchObject({ ok: true, reasonCode: 'queued' });
+    engine.commitDeferredProactive(queued[1]!, now);
+    expect(engine.validateProactiveSpeech('first line about this build', now + 50)).toBeNull();
+    engine.commitProactiveSpeech('first line about this build', now + 100);
+    expect(engine.validateProactiveSpeech('second distinct follow-up thought', now + 150)).toBeNull();
+    expect(engine.validateProactiveSpeech('first line about this build', now + 160)).toContain('repeats');
+    engine.commitProactiveSpeech('second distinct follow-up thought', now + 200);
+    expect(engine.getStatus().unansweredStreak).toBe(1);
+    engine.clearPendingProactive();
+
+    // startup_greeting evaluated as silent must NOT spam Decision API on subsequent ticks
+    await engine.saveConfig({ startupGreeting: true });
+    mode = 'high_interrupt';
+    const callsBefore = log.list({}).length;
+    now += 60_000;
+    await engine.tick(now);
+    const callsAfterFirst = log.list({}).length;
+    now += 10_000;
+    await engine.tick(now);
+    expect(log.list({}).length).toBe(callsAfterFirst);
+    expect(callsAfterFirst).toBeGreaterThanOrEqual(callsBefore);
+
+    await engine.flush();
+    await pool.flush();
+  });
 });

@@ -8,6 +8,17 @@ export function errText(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** Formats an ISO timestamp into local `HH:MM:SS`, falling back to raw slicing if unparseable. */
+export function formatLocalTime(iso: string): string {
+  const ms = Date.parse(iso);
+  if (!Number.isFinite(ms)) return iso.slice(11, 19);
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  const ss = String(d.getSeconds()).padStart(2, '0');
+  return `${hh}:${mm}:${ss}`;
+}
+
 export type RowBuilder = (
   label: string,
   control: HTMLElement,

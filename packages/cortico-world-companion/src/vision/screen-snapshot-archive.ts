@@ -310,7 +310,9 @@ export class ScreenSnapshotArchive {
   }
 
   async clearAll(): Promise<number> {
-    if (this.store.isLoadBlocked()) return 0;
+    if (this.store.isLoadBlocked()) {
+      throw new Error('截图归档索引文件损坏，已保护性阻止清空操作');
+    }
     return this.enqueueOp(async () => {
       const removedFiles = new Set<string>();
       const prevCount = this.store.get().entries.length;

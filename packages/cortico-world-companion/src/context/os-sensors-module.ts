@@ -79,6 +79,7 @@ export function sanitizeOsSensorsConfig(raw: unknown, fallback: OsSensorsConfig)
 
 export interface OsSensorsStatusView {
   worldRunning: boolean;
+  platformSupported: boolean;
   privacyMode: boolean;
   helperRunning: boolean;
   config: OsSensorsConfig;
@@ -173,10 +174,13 @@ export class OsSensorsWorld implements World {
   private notifEpoch = 0;
   private wasPrivacy = false;
   private lastMediaKey = '';
+  private mediaInitialized = false;
   private lastMediaChangedAt = 0;
-  private lastNotifSig = '';
+  private seenNotifKeys = new Set<string>();
+  private notifInitialized = false;
   private lastNotifChangedAt = 0;
   private lastClipText = '';
+  private clipInitialized = false;
   private lastClipChangedAt = 0;
   private osReaderInstance: InternalOsSensorsReader | null = null;
 
@@ -252,6 +256,7 @@ export class OsSensorsWorld implements World {
     if (!this.running || !cfg.enabled || !cfg.clipboardEnabled) {
       this.clipboard.clear();
       this.lastClipText = '';
+      this.clipInitialized = false;
       this.lastClipChangedAt = 0;
     } else if (privacy || this.wasPrivacy) {
       // Advance lastSequence both during privacy and on the privacy true -> false transition
@@ -263,13 +268,15 @@ export class OsSensorsWorld implements World {
     this.wasPrivacy = this.running ? privacy : false;
     if (!active || !cfg.mediaEnabled) {
       this.lastMediaKey = '';
+      this.mediaInitialized = false;
       this.lastMediaChangedAt = 0;
     }
     if (!active || !cfg.notificationsEnabled) {
       this.notifEpoch += 1;
       this.cachedNotifications = [];
       this.lastNotifPollMs = 0;
-      this.lastNotifSig = '';
+      this.seenNotifKeys.clear();
+      this.notifInitialized = false;
       this.lastNotifChangedAt = 0;
     }
   }
@@ -285,11 +292,14 @@ export class OsSensorsWorld implements World {
     if (cfg.mediaEnabled) {
       const m = this.helper.getLatest().media;
       const key = m && (m.title || m.artist) ? `${m.title ?? ''}|${m.artist ?? ''}|${m.status ?? ''}` : '';
-      if (key !== this.lastMediaKey) {
-        const hadPrev = this.lastMediaKey !== '';
+      if (!this.mediaInitialized) {
+        this.mediaInitialized = true;
+        this.lastMediaKey = key;
+        if (key) this.lastMediaChangedAt = nowMs;
+      } else if (key !== this.lastMediaKey) {
         this.lastMediaKey = key;
         this.lastMediaChangedAt = nowMs;
-        if (hadPrev && m && m.status === 'Playing' && (m.title || m.artist)) {
+        if (m && m.status === 'Playing' && (m.title || m.artist)) {
           this.bus.emitCompanionEvent({
             kind: 'media_changed',
             at: nowMs,
@@ -301,20 +311,21 @@ export class OsSensorsWorld implements World {
     if (cfg.clipboardEnabled) {
       const sensitive = Boolean(this.bus.desktopContext?.isSensitiveForeground?.());
       const clip = this.clipboard.poll({ enabled: true, privacyMode: privacy, sensitiveForeground: sensitive, nowMs });
-      if (!sensitive && clip?.text && clip.text !== this.lastClipText) {
-        const hadPrev = this.lastClipText !== '';
-        this.lastClipText = clip.text;
-        this.lastClipChangedAt = nowMs;
-        if (hadPrev) {
-          this.bus.emitCompanionEvent({
-            kind: 'clipboard_updated',
-            at: nowMs,
-            summary: clip.text.slice(0, 80),
-          });
-        }
-      } else if (sensitive) {
+      if (sensitive) {
         this.lastClipText = '';
         this.lastClipChangedAt = 0;
+      } else if (!this.clipInitialized) {
+        this.clipInitialized = true;
+        this.lastClipText = clip?.text ?? '';
+        if (this.lastClipText) this.lastClipChangedAt = nowMs;
+      } else if (clip?.text && clip.text !== this.lastClipText) {
+        this.lastClipText = clip.text;
+        this.lastClipChangedAt = nowMs;
+        this.bus.emitCompanionEvent({
+          kind: 'clipboard_updated',
+          at: nowMs,
+          summary: clip.text.slice(0, 80),
+        });
       }
     }
     if (cfg.notificationsEnabled && nowMs - this.lastNotifPollMs >= 10_000) {
@@ -323,13 +334,18 @@ export class OsSensorsWorld implements World {
       const items = await this.readNotificationsFn({ blocklist: cfg.notificationBlocklist, limit: 5 });
       if (epoch === this.notifEpoch && this.running && this.store.get().enabled && this.store.get().notificationsEnabled && !this.isPrivacy()) {
         this.cachedNotifications = items;
-        const sig = items.map((n) => `${n.appId}:${n.title}:${n.body}`).join('|');
-        if (sig && sig !== this.lastNotifSig) {
-          const hadPrev = this.lastNotifSig !== '';
-          this.lastNotifSig = sig;
-          this.lastNotifChangedAt = nowMs;
-          if (hadPrev) {
-            const head = items[0]!;
+        const notifKey = (n: ToastNotificationItem) => (n.id ? `id:${n.id}` : `${n.appId}|${n.arrivalMs}|${n.title}|${n.body}`);
+        const curKeys = new Set(items.map(notifKey));
+        if (!this.notifInitialized) {
+          this.notifInitialized = true;
+          this.seenNotifKeys = curKeys;
+          if (items.length > 0) this.lastNotifChangedAt = nowMs;
+        } else {
+          const newlyArrived = items.filter((n) => !this.seenNotifKeys.has(notifKey(n)));
+          this.seenNotifKeys = curKeys;
+          if (newlyArrived.length > 0) {
+            this.lastNotifChangedAt = nowMs;
+            const head = newlyArrived[0]!;
             this.bus.emitCompanionEvent({
               kind: 'notification_arrived',
               at: nowMs,
@@ -454,6 +470,7 @@ export class OsSensorsWorld implements World {
       : this.clipboard.getLatest();
     return {
       worldRunning: this.running,
+      platformSupported: process.platform === 'win32',
       privacyMode: privacy,
       helperRunning: this.helper.isRunning(),
       config: cfg,
@@ -563,7 +580,6 @@ export class OsSensorsWorld implements World {
       });
     }, 2_000);
     this.pollTimer.unref?.();
-    this.bus.notifyServicesChanged();
     this.a.onActiveChange?.(this);
   }
 
@@ -581,30 +597,6 @@ export class OsSensorsWorld implements World {
     this.notifEpoch += 1;
     this.cachedNotifications = [];
     this.lastNotifPollMs = 0;
-    this.bus.notifyServicesChanged();
     this.a.onActiveChange?.(null);
   }
-}
-
-const DESCRIBE: WorldDescribe = {
-  tools: describeTools(
-    [OS_GET_STATUS_TOOL_DECL],
-    {
-      os_get_status: { zh: '读取媒体、音量、电量、通知与剪贴板状态', en: 'Read OS media, audio, battery, notifications, and clipboard status' },
-    },
-  ),
-  events: [],
-};
-
-export function osSensorsWorldDefinition(assembly: OsSensorsWorldAssembly): WorldDefinition<WorldSection> {
-  return {
-    id: OS_SENSORS_WORLD_ID,
-    get label() {
-      const lang = assembly.language?.() ?? 'zh';
-      return LABELS[lang] ?? LABELS.en;
-    },
-    defaults: () => ({ enabled: true }),
-    create: () => new OsSensorsWorld(assembly),
-    describe: DESCRIBE,
-  };
 }

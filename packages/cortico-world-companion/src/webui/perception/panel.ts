@@ -35,6 +35,7 @@ interface VisionStatusView {
       videoRetentionSec: number;
       videoFps: number;
       jpegQuality: number;
+      captureSystemAudio?: boolean;
     };
     pausedReason: string | null;
     recorderError: string | null;
@@ -43,6 +44,8 @@ interface VisionStatusView {
 }
 
 interface OsStatusView {
+  platformSupported?: boolean;
+  helperRunning?: boolean;
   privacyMode: boolean;
   config: {
     enabled: boolean;
@@ -67,9 +70,22 @@ export const perceptionPanel: WebUiPanel = {
     const row = makeRowBuilder(ui);
     const wrap = ui.h('div', 'companion-section-group companion-suite-scope companion-wide-inputs');
 
-    const msgLine = ui.msgline('');
-    const showErr = (msg: string) => { msgLine.classList.add('bad'); msgLine.textContent = msg; };
-    const showOk = (msg: string) => { msgLine.classList.remove('bad'); msgLine.textContent = msg; };
+    const privMsg = ui.msgline('');
+    const visMsg = ui.msgline('');
+    const dcMsg = ui.msgline('');
+    const osMsg = ui.msgline('');
+    const setMsg = (el: HTMLElement, msg: string, bad: boolean) => {
+      el.classList.toggle('bad', bad);
+      el.textContent = msg;
+    };
+    const showPrivErr = (msg: string) => setMsg(privMsg, msg, true);
+    const showPrivOk = (msg: string) => setMsg(privMsg, msg, false);
+    const showVisErr = (msg: string) => setMsg(visMsg, msg, true);
+    const showVisOk = (msg: string) => setMsg(visMsg, msg, false);
+    const showDcErr = (msg: string) => setMsg(dcMsg, msg, true);
+    const showDcOk = (msg: string) => setMsg(dcMsg, msg, false);
+    const showOsErr = (msg: string) => setMsg(osMsg, msg, true);
+    const showOsOk = (msg: string) => setMsg(osMsg, msg, false);
 
     /* ---------- 1. Privacy & Sensitive Blocklist ---------- */
     const privSheet = ui.sheet({ title: t.privacyTitle, desc: t.privacyDesc });
@@ -98,11 +114,11 @@ export const perceptionPanel: WebUiPanel = {
     const sensSaveBtn = outlineButton(ui, t.sensitiveSaveBtn, () => {
       const startRev = sensEditRev;
       const patterns = sensArea.value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
-      void saveDesktop({ sensitivePatterns: patterns }, [sensSaveBtn], () => { if (sensEditRev === startRev) sensDirty = false; });
+      void saveDesktop({ sensitivePatterns: patterns }, [sensSaveBtn], () => { if (sensEditRev === startRev) sensDirty = false; }, privMsg);
     });
     const sensStack = ui.h('div', 'companion-textarea-stack');
     const sensBar = ui.rowbar();
-    sensBar.append(sensSaveBtn, msgLine);
+    sensBar.append(sensSaveBtn, privMsg);
     sensStack.append(sensArea, sensBar);
     privSheet.body.append(privBar, row(t.sensitiveLabel, sensStack, t.sensitiveHint));
 
@@ -110,49 +126,59 @@ export const perceptionPanel: WebUiPanel = {
     const visSheet = ui.sheet({ title: t.visionTitle, desc: t.visionDesc });
     const screenVisSw = ui.checkbox(t.screenVisCheck, { onChange: (on) => void saveVision({ screenVisionEnabled: on }) });
     const rollingSw = ui.checkbox(t.rollingCheck, { onChange: (on) => void saveVision({ rollingVideoEnabled: on }) });
+    const sysAudioSw = ui.checkbox(t.sysAudioCheck, { onChange: (on) => void saveVision({ captureSystemAudio: on }) });
     const archiveSw = ui.checkbox(t.archiveCheck, { onChange: (on) => void saveVision({ snapshotArchiveEnabled: on }) });
-    const archiveInt = makeNumberUnit(ui, signal, { min: 10, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.archiveIntLabel, onCommit: (v) => void saveVision({ snapshotIntervalSec: v }), onInvalid: showErr });
-    const archiveMax = makeNumberUnit(ui, signal, { min: 10, max: 500, step: '1', unit: t.unitCount, ariaLabel: t.archiveMaxLabel, onCommit: (v) => void saveVision({ snapshotMaxCount: v }), onInvalid: showErr });
+    const archiveInt = makeNumberUnit(ui, signal, { min: 10, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.archiveIntLabel, onCommit: (v) => void saveVision({ snapshotIntervalSec: v }), onInvalid: showVisErr });
+    const archiveMax = makeNumberUnit(ui, signal, { min: 10, max: 500, step: '1', unit: t.unitCount, ariaLabel: t.archiveMaxLabel, onCommit: (v) => void saveVision({ snapshotMaxCount: v }), onInvalid: showVisErr });
     const archiveStatsLine = ui.h('p', 'home-note', '—');
     const clearSnapBtn = outlineButton(ui, t.archiveClearBtn, () => {
       inFlight += 1;
       seq += 1;
       const myMut = ++visionMutSeq;
-      showOk(t.saving);
+      showVisOk(t.saving);
       void runLocked(ui, [clearSnapBtn], () => ctx.invoke<VisionStatusView>('vision:clearSnapshots', []))
         .then((next) => {
           if (signal.aborted) return;
           seq += 1;
-          if (myMut === visionMutSeq) { applyVision(next); showOk(t.saved); }
+          if (myMut === visionMutSeq) { applyVision(next); showVisOk(t.saved); }
         })
-        .catch((e) => { if (!signal.aborted && myMut === visionMutSeq) showErr(t.saveFailed(errText(e))); })
+        .catch((e) => { if (!signal.aborted && myMut === visionMutSeq) showVisErr(t.saveFailed(errText(e))); })
         .finally(() => { inFlight = Math.max(0, inFlight - 1); });
     });
     const testVisMsg = ui.msgline('');
     const testShotBtn = outlineButton(ui, t.testShotBtn, () => {
       void runLocked(ui, [testShotBtn], () => ctx.invoke<{ ok: boolean; width?: number; height?: number; error?: string }>('vision:testShot', []))
         .then((r) => {
+          if (signal.aborted) return;
           testVisMsg.classList.toggle('bad', !r.ok);
           testVisMsg.textContent = r.ok ? t.testShotOk(r.width ?? '?', r.height ?? '?') : (r.error ?? t.testFailed);
-        }).catch((e) => { testVisMsg.classList.add('bad'); testVisMsg.textContent = errText(e); });
+        }).catch((e) => { if (!signal.aborted) { testVisMsg.classList.add('bad'); testVisMsg.textContent = errText(e); } });
     });
     const testClipBtn = outlineButton(ui, t.testClipBtn, () => {
       void runLocked(ui, [testClipBtn], () => ctx.invoke<{ ok: boolean; mode?: string; frameCount?: number; durationSec?: number; error?: string }>('vision:testClip', []))
         .then((r) => {
+          if (signal.aborted) return;
           testVisMsg.classList.toggle('bad', !r.ok);
-          testVisMsg.textContent = r.ok ? t.testClipOk(r.mode ?? '', r.frameCount ?? 0) : (r.error ?? t.testFailed);
-        }).catch((e) => { testVisMsg.classList.add('bad'); testVisMsg.textContent = errText(e); });
+          if (!r.ok) {
+            testVisMsg.textContent = r.error ?? t.testFailed;
+          } else if (r.mode === 'video') {
+            testVisMsg.textContent = t.testClipVideoOk(r.durationSec ?? 0);
+          } else {
+            testVisMsg.textContent = t.testClipOk(r.mode ?? '', r.frameCount ?? 0);
+          }
+        }).catch((e) => { if (!signal.aborted) { testVisMsg.classList.add('bad'); testVisMsg.textContent = errText(e); } });
     });
     const visActBar = ui.rowbar();
     visActBar.style.marginBottom = '0';
-    visActBar.append(testShotBtn, testClipBtn, clearSnapBtn, testVisMsg);
+    visActBar.append(testShotBtn, testClipBtn, clearSnapBtn, visMsg, testVisMsg);
 
     const rollFold = ui.foldSheet('perception-rolling-adv', { title: t.rollingAdvTitle });
-    const durNum = makeNumberUnit(ui, signal, { min: 10, max: 30, step: '1', unit: t.unitSec, ariaLabel: t.durationLabel, onCommit: (v) => void saveVision({ videoDurationSec: v }), onInvalid: showErr });
-    const retNum = makeNumberUnit(ui, signal, { min: 30, max: 180, step: '1', unit: t.unitSec, ariaLabel: t.retentionLabel, onCommit: (v) => void saveVision({ videoRetentionSec: v }), onInvalid: showErr });
-    const fpsNum = makeNumberUnit(ui, signal, { min: 1, max: 15, step: '1', ariaLabel: t.fpsLabel, onCommit: (v) => void saveVision({ videoFps: v }), onInvalid: showErr });
-    const qualNum = makeNumberUnit(ui, signal, { min: 40, max: 95, step: '1', ariaLabel: t.qualityLabel, onCommit: (v) => void saveVision({ jpegQuality: v }), onInvalid: showErr });
+    const durNum = makeNumberUnit(ui, signal, { min: 10, max: 30, step: '1', unit: t.unitSec, ariaLabel: t.durationLabel, onCommit: (v) => void saveVision({ videoDurationSec: v }), onInvalid: showVisErr });
+    const retNum = makeNumberUnit(ui, signal, { min: 30, max: 180, step: '1', unit: t.unitSec, ariaLabel: t.retentionLabel, onCommit: (v) => void saveVision({ videoRetentionSec: v }), onInvalid: showVisErr });
+    const fpsNum = makeNumberUnit(ui, signal, { min: 1, max: 15, step: '1', ariaLabel: t.fpsLabel, onCommit: (v) => void saveVision({ videoFps: v }), onInvalid: showVisErr });
+    const qualNum = makeNumberUnit(ui, signal, { min: 40, max: 95, step: '1', ariaLabel: t.qualityLabel, onCommit: (v) => void saveVision({ jpegQuality: v }), onInvalid: showVisErr });
     rollFold.body.append(
+      row(t.sysAudioLabel, sysAudioSw.el),
       row(t.durationLabel, durNum.box),
       row(t.retentionLabel, retNum.box),
       row(t.fpsLabel, fpsNum.box),
@@ -176,7 +202,7 @@ export const perceptionPanel: WebUiPanel = {
     const trackWinSw = ui.checkbox(t.trackWinCheck, { onChange: (on) => void saveDesktop({ trackWindows: on }) });
     const trackBrowserSw = ui.checkbox(t.trackBrowserCheck, { onChange: (on) => void saveDesktop({ trackBrowserTitles: on }) });
     const afkSw = ui.checkbox(t.afkCheck, { onChange: (on) => void saveDesktop({ afkDeferEnabled: on }) });
-    const afkMinNum = makeNumberUnit(ui, signal, { min: 1, max: 120, step: '1', unit: t.unitMin, ariaLabel: t.afkMinLabel, onCommit: (v) => void saveDesktop({ afkMinutes: v }), onInvalid: showErr });
+    const afkMinNum = makeNumberUnit(ui, signal, { min: 1, max: 60, step: '1', unit: t.unitMin, ariaLabel: t.afkMinLabel, onCommit: (v) => void saveDesktop({ afkMinutes: v }), onInvalid: showDcErr });
 
     const watchSw = ui.checkbox(t.watchesEnabledCheck, { onChange: (on) => void saveDesktop({ watchesEnabled: on }) });
     const watchSelfSw = ui.checkbox(t.watchesSelfCheck, { onChange: (on) => void saveDesktop({ allowSelfInitiatedWatches: on }) });
@@ -188,19 +214,19 @@ export const perceptionPanel: WebUiPanel = {
       inFlight += 1;
       seq += 1;
       const myMut = ++desktopMutSeq;
-      showOk(t.saving);
+      showDcOk(t.saving);
       void runLocked(ui, [clearWatchesBtn], () => ctx.invoke<DesktopStatusView>('desktop:clearWatches', []))
         .then((next) => {
           if (signal.aborted) return;
           seq += 1;
-          if (myMut === desktopMutSeq) { applyDesktop(next); showOk(t.saved); }
+          if (myMut === desktopMutSeq) { applyDesktop(next); showDcOk(t.saved); }
         })
-        .catch((e) => { if (!signal.aborted && myMut === desktopMutSeq) showErr(t.saveFailed(errText(e))); })
+        .catch((e) => { if (!signal.aborted && myMut === desktopMutSeq) showDcErr(t.saveFailed(errText(e))); })
         .finally(() => { inFlight = Math.max(0, inFlight - 1); });
     });
     const watchBar = ui.rowbar();
     watchBar.style.marginBottom = '0';
-    watchBar.append(clearWatchesBtn);
+    watchBar.append(clearWatchesBtn, dcMsg);
     dcSheet.body.append(
       row(t.dcEnabledLabel, dcOnSw.el),
       row(t.trackWinLabel, trackWinSw.el),
@@ -214,6 +240,10 @@ export const perceptionPanel: WebUiPanel = {
 
     /* ---------- 4. OS Sensors ---------- */
     const osSheet = ui.sheet({ title: t.osTitle, desc: t.osDesc });
+    const osPlatformBanner = ui.h('div', 'companion-banner-note', t.osUnsupportedNote);
+    osPlatformBanner.hidden = true;
+    const osHelperBanner = ui.h('div', 'companion-banner-note bad', t.osHelperDownNote);
+    osHelperBanner.hidden = true;
     const osOnSw = ui.checkbox(t.osEnabledCheck, { onChange: (on) => void saveOs({ enabled: on }) });
     const mediaSw = ui.checkbox(t.mediaCheck, { onChange: (on) => void saveOs({ mediaEnabled: on }) });
     const hwSw = ui.checkbox(t.hardwareCheck, { onChange: (on) => void saveOs({ hardwareEnabled: on }) });
@@ -226,11 +256,13 @@ export const perceptionPanel: WebUiPanel = {
     });
     const notifStack = ui.h('div', 'companion-textarea-stack');
     const notifBar = ui.rowbar();
-    notifBar.append(notifSaveBtn);
+    notifBar.append(notifSaveBtn, osMsg);
     notifStack.append(notifArea, notifBar);
     const clipSw = ui.checkbox(t.clipCheck, { onChange: (on) => void saveOs({ clipboardEnabled: on }) });
     const osReadout = ui.h('div', 'companion-kv-status', '—');
     osSheet.body.append(
+      osPlatformBanner,
+      osHelperBanner,
       row(t.osEnabledLabel, osOnSw.el),
       row(t.mediaLabel, mediaSw.el),
       row(t.hardwareLabel, hwSw.el),
@@ -266,18 +298,18 @@ export const perceptionPanel: WebUiPanel = {
             inFlight += 1;
             seq += 1;
             const myMut = ++desktopMutSeq;
-            showOk(t.saving);
+            showDcOk(t.saving);
             void runLocked(ui, [cancelBtn], () => ctx.invoke<DesktopStatusView>('desktop:cancelWatch', [w.id]))
               .then((next) => {
                 if (signal.aborted) return;
                 seq += 1;
                 if (myMut === desktopMutSeq) {
                   applyDesktop(next);
-                  showOk(t.saved);
+                  showDcOk(t.saved);
                 }
               })
               .catch((e) => {
-                if (!signal.aborted && myMut === desktopMutSeq) showErr(t.saveFailed(errText(e)));
+                if (!signal.aborted && myMut === desktopMutSeq) showDcErr(t.saveFailed(errText(e)));
               })
               .finally(() => { inFlight = Math.max(0, inFlight - 1); });
           });
@@ -297,6 +329,7 @@ export const perceptionPanel: WebUiPanel = {
       const c = st.vision.config;
       screenVisSw.setChecked(c.screenVisionEnabled);
       rollingSw.setChecked(c.rollingVideoEnabled);
+      sysAudioSw.setChecked(c.captureSystemAudio === true);
       archiveSw.setChecked(c.snapshotArchiveEnabled);
       archiveInt.setValue(c.snapshotIntervalSec);
       archiveMax.setValue(c.snapshotMaxCount);
@@ -312,11 +345,20 @@ export const perceptionPanel: WebUiPanel = {
 
     const applyOs = (st: OsStatusView) => {
       lastOs = st;
+      const supported = st.platformSupported !== false;
+      osPlatformBanner.hidden = supported;
+      osHelperBanner.hidden = !supported || !st.config.enabled || st.privacyMode || st.helperRunning !== false;
       osOnSw.setChecked(st.config.enabled);
       mediaSw.setChecked(st.config.mediaEnabled);
       hwSw.setChecked(st.config.hardwareEnabled);
       notifSw.setChecked(st.config.notificationsEnabled);
       clipSw.setChecked(st.config.clipboardEnabled);
+      for (const sw of [osOnSw, mediaSw, hwSw, notifSw, clipSw]) {
+        const input = sw.el.querySelector('input');
+        if (input) input.disabled = !supported;
+      }
+      notifArea.disabled = !supported;
+      notifSaveBtn.disabled = !supported;
       if (!notifDirty && doc.activeElement !== notifArea) notifArea.value = st.config.notificationBlocklist.join('\n');
       const parts = [
         st.media?.title ? `${st.media.title}` : '—',
@@ -328,21 +370,22 @@ export const perceptionPanel: WebUiPanel = {
       osReadout.textContent = t.liveStatus(parts);
     };
 
-    const saveDesktop = async (patch: Record<string, unknown>, lock: Array<{ disabled: boolean }> = [], onSaved?: () => void) => {
+    const saveDesktop = async (patch: Record<string, unknown>, lock: Array<{ disabled: boolean }> = [], onSaved?: () => void, targetMsg: HTMLElement = dcMsg) => {
       inFlight += 1;
       seq += 1;
       const myMut = ++desktopMutSeq;
-      showOk(t.saving);
+      setMsg(targetMsg, t.saving, false);
       try {
         const fn = () => ctx.invoke<DesktopStatusView>('desktop:save', [patch]);
         const next = lock.length > 0 ? await runLocked(ui, lock, fn) : await fn();
         if (signal.aborted) return;
         onSaved?.();
         seq += 1;
-        if (myMut === desktopMutSeq) { applyDesktop(next); showOk(t.saved); }
+        lastDesktop = next;
+        if (myMut === desktopMutSeq) { applyDesktop(next); setMsg(targetMsg, t.saved, false); }
       } catch (e) {
         if (!signal.aborted && myMut === desktopMutSeq) {
-          showErr(t.saveFailed(errText(e)));
+          setMsg(targetMsg, t.saveFailed(errText(e)), true);
           if (lastDesktop) applyDesktop(lastDesktop);
         }
       } finally { inFlight = Math.max(0, inFlight - 1); }
@@ -352,15 +395,16 @@ export const perceptionPanel: WebUiPanel = {
       inFlight += 1;
       seq += 1;
       const myMut = ++visionMutSeq;
-      showOk(t.saving);
+      showVisOk(t.saving);
       try {
         const next = await ctx.invoke<VisionStatusView>('vision:save', [patch]);
         if (signal.aborted) return;
         seq += 1;
-        if (myMut === visionMutSeq) { applyVision(next); showOk(t.saved); }
+        lastVision = next;
+        if (myMut === visionMutSeq) { applyVision(next); showVisOk(t.saved); }
       } catch (e) {
         if (!signal.aborted && myMut === visionMutSeq) {
-          showErr(t.saveFailed(errText(e)));
+          showVisErr(t.saveFailed(errText(e)));
           if (lastVision) applyVision(lastVision);
         }
       } finally { inFlight = Math.max(0, inFlight - 1); }
@@ -370,17 +414,18 @@ export const perceptionPanel: WebUiPanel = {
       inFlight += 1;
       seq += 1;
       const myMut = ++osMutSeq;
-      showOk(t.saving);
+      showOsOk(t.saving);
       try {
         const fn = () => ctx.invoke<OsStatusView>('os:save', [patch]);
         const next = lock.length > 0 ? await runLocked(ui, lock, fn) : await fn();
         if (signal.aborted) return;
         onSaved?.();
         seq += 1;
-        if (myMut === osMutSeq) { applyOs(next); showOk(t.saved); }
+        lastOs = next;
+        if (myMut === osMutSeq) { applyOs(next); showOsOk(t.saved); }
       } catch (e) {
         if (!signal.aborted && myMut === osMutSeq) {
-          showErr(t.saveFailed(errText(e)));
+          showOsErr(t.saveFailed(errText(e)));
           if (lastOs) applyOs(lastOs);
         }
       } finally { inFlight = Math.max(0, inFlight - 1); }
@@ -399,7 +444,7 @@ export const perceptionPanel: WebUiPanel = {
         applyVision(v);
         applyOs(o);
       }).catch((e) => {
-        if (!signal.aborted && mySeq === seq) showErr(t.loadFailed(errText(e)));
+        if (!signal.aborted && mySeq === seq) showPrivErr(t.loadFailed(errText(e)));
       });
     };
 

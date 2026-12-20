@@ -35,7 +35,7 @@ interface ScenarioPromptSpec {
   defaultPath: string;
 }
 
-const SCENARIO_PROMPTS: Readonly<Record<ProactiveScenarioKind, ScenarioPromptSpec>> = {
+export const PROACTIVE_SCENARIO_PROMPTS: Readonly<Record<ProactiveScenarioKind, ScenarioPromptSpec>> = {
   startup_greeting: {
     tag: '启动问候',
     filename: 'startup-greeting.md',
@@ -57,6 +57,8 @@ const SCENARIO_PROMPTS: Readonly<Record<ProactiveScenarioKind, ScenarioPromptSpe
     defaultPath: fileURLToPath(new URL('./prompts/proactive/gentle-checkin.md', import.meta.url)),
   },
 };
+
+const SCENARIO_PROMPTS = PROACTIVE_SCENARIO_PROMPTS;
 
 const FALLBACK_GUARDRAILS: CompanionGuardrailsReader = {
   isPrivacyMode: () => false,
@@ -130,6 +132,8 @@ export class ProactiveWorld implements World {
       ),
       isScreenshotAvailable: () => this.bus.visualPulse?.isScreenshotAvailable() === true,
       isRollingVideoEnabled: () => this.bus.visualPulse?.isRollingVideoEnabled() === true,
+      mainModelAcceptsImage: () => this.host?.modelFacts?.accepts?.('image/jpeg') !== false,
+      mainModelAcceptsVideo: () => this.host?.modelFacts?.accepts?.('video/webm') === true,
       isFullscreenActive: () => this.bus.desktopContext?.isFullscreenActive() ?? this.bus.isFullscreenActive?.() ?? false,
       getSystemIdleMs: () => this.bus.desktopContext?.getSystemIdleMs() ?? this.bus.getSystemIdleMs?.() ?? null,
       readForegroundWindow: () => this.bus.desktopContext?.readSanitizedForegroundWindow(true) ?? {
@@ -177,6 +181,15 @@ export class ProactiveWorld implements World {
     return this.engine.previewDecisionNow(signal);
   }
 
+  triggerDecisionNow(signal?: AbortSignal) {
+    return this.engine.triggerDecisionNow(signal);
+  }
+
+  onUserDismissed(at = Date.now()): void {
+    this.userSeq += 1;
+    this.engine.notifyUserDismissed(at);
+  }
+
   readRecentOutreachSummary(limit = 6): string[] {
     return this.engine.readRecentOutreachSummary(limit);
   }
@@ -193,9 +206,9 @@ export class ProactiveWorld implements World {
     this.engine.clearPendingProactive();
   }
 
-  onUserActivity(at = Date.now()): void {
+  onUserActivity(at = Date.now(), isRealChat = true): void {
     this.userSeq += 1;
-    this.engine.notifyUserActivity(at);
+    this.engine.notifyUserActivity(at, isRealChat);
   }
 
   onSpeechStart(at = Date.now()): void {
@@ -227,10 +240,17 @@ export class ProactiveWorld implements World {
       if (
         ev.type === 'desktop-pet.message'
         || ev.type === 'desktop-pet.speech'
-        || ev.type === 'desktop-pet.touch'
         || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true)
       ) {
-        this.onUserActivity(Date.now());
+        this.onUserActivity(Date.now(), true);
+        break;
+      }
+      if (ev.type === 'desktop-pet.touch') {
+        this.onUserActivity(Date.now(), false);
+        break;
+      }
+      if (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed === true) {
+        this.onUserDismissed(Date.now());
         break;
       }
     }
@@ -314,10 +334,11 @@ export class ProactiveWorld implements World {
       return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
     }
 
-    // Collect multi-select context blocks chosen by the Decision Model (plus light foreground/media).
+    // Reuse the snapshot already read during decision evaluation (avoid double-polling OS sensors).
     const ctxLines: string[] = [];
-    if (this.bus.readAuthorizedContextSnapshot) {
-      const snap = await this.bus.readAuthorizedContextSnapshot(Date.now());
+    const snap = candidate.authorizedContext
+      ?? (this.bus.readAuthorizedContextSnapshot ? await this.bus.readAuthorizedContextSnapshot(Date.now()) : null);
+    if (snap) {
       if (snap.foreground) ctxLines.push(snap.foreground);
       if (snap.media) ctxLines.push(snap.media.text);
       const selected = new Set(candidate.selectedBlocks ?? []);
@@ -422,7 +443,7 @@ export class ProactiveWorld implements World {
     const idleMs = this.bus.desktopContext?.getSystemIdleMs() ?? this.bus.getSystemIdleMs?.() ?? null;
     if (afk?.afkDeferEnabled && idleMs !== null && idleMs >= afk.afkMinutes * 60_000) return;
     const visual = this.bus.visualPulse;
-    if (!visual?.isScreenshotAvailable()) return;
+    if (!visual?.isAnyVisualAvailable()) return;
 
     this.probeInFlight = true;
     this.lastVisualProbeAt = nowMs;

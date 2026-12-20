@@ -16,8 +16,15 @@ export type ProactiveTriggerReason =
   | 'clipboard_updated'
   | 'burst_pause'
   | 'visual_spike'
+  | 'long_focus_ended'
+  | 'game_session_ended'
+  | 'returned_from_away'
+  | 'late_night_active'
+  | 'break_reminder'
+  | 'startup_greeting'
   | 'heartbeat_game'
   | 'heartbeat_normal'
+  | 'manual_trigger'
   | 'manual_preview';
 
 export interface QueuedTriggerEvent {
@@ -28,9 +35,16 @@ export interface QueuedTriggerEvent {
 
 const EVENT_PRIORITY: Readonly<Record<ProactiveTriggerReason, number>> = {
   manual_preview: 100,
+  manual_trigger: 95,
   visual_spike: 80,
+  break_reminder: 78,
   burst_pause: 75,
+  long_focus_ended: 72,
+  game_session_ended: 72,
+  returned_from_away: 70,
+  late_night_active: 65,
   window_switch: 60,
+  startup_greeting: 55,
   media_changed: 50,
   notification_arrived: 50,
   clipboard_updated: 45,
@@ -39,14 +53,22 @@ const EVENT_PRIORITY: Readonly<Record<ProactiveTriggerReason, number>> = {
 };
 
 export const FAST_EVENT_MIN_GAP_MS = 8_000;
+export const PENDING_EVENT_TTL_MS = 90_000;
 
 export class ProactiveTriggerBus {
   private pending: QueuedTriggerEvent | null = null;
   private lastDispatchedAt = 0;
   private lastHeartbeatAt = 0;
 
+  private pruneExpired(nowMs: number): void {
+    if (this.pending && nowMs - this.pending.at > PENDING_EVENT_TTL_MS) {
+      this.pending = null;
+    }
+  }
+
   /** Queues a fast-track event, keeping the highest-priority summary when multiple arrive close together. */
   enqueue(reason: ProactiveTriggerReason, summary: string, at: number): void {
+    this.pruneExpired(at);
     const incoming: QueuedTriggerEvent = { reason, at, summary };
     if (!this.pending) {
       this.pending = incoming;
@@ -64,6 +86,7 @@ export class ProactiveTriggerBus {
     cfg: ProactiveDecisionConfig;
   }): { event: QueuedTriggerEvent; fromPending: boolean; isHeartbeat: boolean } | null {
     const { nowMs, highActivity, cfg } = opts;
+    this.pruneExpired(nowMs);
     if (this.pending && nowMs - this.lastDispatchedAt >= FAST_EVENT_MIN_GAP_MS) {
       return { event: this.pending, fromPending: true, isHeartbeat: false };
     }

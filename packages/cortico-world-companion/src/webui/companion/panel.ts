@@ -24,14 +24,17 @@ import type {
   SimpleVisualPolicy,
 } from '../../attach/context-router.ts';
 import { navigateCompanionTab } from '../nav.ts';
-import { emptyInline, errText, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
+import { emptyInline, errText, formatLocalTime, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
 import { companionText } from './strings.ts';
 
 interface CompanionPanelStatus {
   worldRunning: boolean;
   guardrails: { privacyMode: boolean; quietHoursEnabled: boolean; quietStartHour: number; quietEndHour: number };
+  quietHoursActive?: boolean;
   temporaryDnd: { active: boolean; label?: string; ownerId?: string };
   decisionModelReady: boolean;
+  decisionCircuitOpen?: boolean;
+  decisionBreakerRemainingMs?: number;
   activeDecisionProfileName: string | null;
   visionAvailable: boolean;
   screenshotAvailable: boolean;
@@ -89,6 +92,18 @@ export const companionPanel: WebUiPanel = {
     const goBrainBtn = outlineButton(ui, t.goBrainBtn, () => navigateCompanionTab(goBrainBtn, 'brain'));
     noModelBanner.append(noModelText, goBrainBtn);
 
+    const circuitBanner = ui.h('div', 'companion-banner-note bad');
+    circuitBanner.hidden = true;
+    const circuitText = ui.h('span', null, '');
+    const goBrainCircuitBtn = outlineButton(ui, t.goBrainBtn, () => navigateCompanionTab(goBrainCircuitBtn, 'brain'));
+    circuitBanner.append(circuitText, goBrainCircuitBtn);
+
+    const visionOffBanner = ui.h('div', 'companion-banner-note');
+    visionOffBanner.hidden = true;
+    const visionOffText = ui.h('span', null, `${t.visionOffWarn} `);
+    const goPerceptionBtn = outlineButton(ui, t.goPerceptionBtn, () => navigateCompanionTab(goPerceptionBtn, 'perception'));
+    visionOffBanner.append(visionOffText, goPerceptionBtn);
+
     const msgLine = ui.msgline('');
 
     /* ---------- Normal Controls ---------- */
@@ -109,14 +124,17 @@ export const companionPanel: WebUiPanel = {
 
     const previewBox = ui.h('div', 'companion-preview-box');
     previewBox.hidden = true;
-    const previewBtn = outlineButton(ui, t.previewBtn, () => void runPreview());
+    const previewBtn = outlineButton(ui, t.previewBtn, () => void runPreview(false));
+    const triggerNowBtn = outlineButton(ui, t.triggerNowBtn, () => void runPreview(true));
     const previewBar = ui.rowbar();
     previewBar.style.marginBottom = '0';
-    previewBar.append(previewBtn, msgLine);
+    previewBar.append(previewBtn, triggerNowBtn, msgLine);
 
     bannerSheet.body.append(
       guardBar,
       noModelBanner,
+      circuitBanner,
+      visionOffBanner,
       row(t.enabledLabel, enabledSw.el),
       row(t.presetLabel, presetBar),
       row(t.microLabel, microSw.el),
@@ -239,7 +257,7 @@ export const companionPanel: WebUiPanel = {
     const longFramesNum = makeNumberUnit(ui, signal, { min: 0, max: 4, step: '1', ariaLabel: t.longFramesLabel, onCommit: (v) => void saveProactive({ decision: { longFrameCount: v } }), onInvalid: showErr });
     const longSpanNum = makeNumberUnit(ui, signal, { min: 2, max: 15, step: '1', unit: t.unitMin, ariaLabel: t.longSpanLabel, onCommit: (v) => void saveProactive({ decision: { longSpanMinutes: v } }), onInvalid: showErr });
     const shortFramesNum = makeNumberUnit(ui, signal, { min: 1, max: 4, step: '1', ariaLabel: t.shortFramesLabel, onCommit: (v) => void saveProactive({ decision: { shortFrameCount: v } }), onInvalid: showErr });
-    const speakThreshNum = makeNumberUnit(ui, signal, { min: 0.1, max: 1.5, step: '0.02', ariaLabel: t.speakThreshLabel, onCommit: (v) => void saveProactive({ decision: { speakThreshold: v } }), onInvalid: showErr });
+    const speakThreshNum = makeNumberUnit(ui, signal, { min: 0.1, max: 1.35, step: '0.02', ariaLabel: t.speakThreshLabel, onCommit: (v) => void saveProactive({ decision: { speakThreshold: v } }), onInvalid: showErr });
     const maxIntNum = makeNumberUnit(ui, signal, { min: 1, max: 5, step: '0.1', ariaLabel: t.maxInterruptLabel, onCommit: (v) => void saveProactive({ decision: { maxInterruptCost: v } }), onInvalid: showErr });
 
     // Rule engine parameters
@@ -345,7 +363,8 @@ export const companionPanel: WebUiPanel = {
           value: rule.pattern,
           placeholder: t.rulesPatternPh,
           onInput: () => {
-            draftRules[idx] = { ...rule, pattern: patIn.value };
+            const cur = draftRules[idx] ?? rule;
+            draftRules[idx] = { ...cur, pattern: patIn.value };
             rulesDirty = true;
             rulesEditRev += 1;
           },
@@ -359,7 +378,8 @@ export const companionPanel: WebUiPanel = {
             { value: 'ignore', label: t.modeIgnore },
           ],
           onChange: (val) => {
-            draftRules[idx] = { ...rule, mode: val as SceneRuleMode };
+            const cur = draftRules[idx] ?? rule;
+            draftRules[idx] = { ...cur, mode: val as SceneRuleMode };
             rulesDirty = true;
             rulesEditRev += 1;
           },
@@ -387,7 +407,9 @@ export const companionPanel: WebUiPanel = {
       const r = st.routerConfig;
 
       const isDec = st.proactive.activeDriver === 'decision';
-      driverPill.textContent = isDec ? t.driverDecision : t.driverRule;
+      driverPill.textContent = isDec
+        ? (st.activeDecisionProfileName ? `${t.driverDecision} · ${st.activeDecisionProfileName}` : t.driverDecision)
+        : t.driverRule;
       driverPill.className = `pill ${isDec ? 'on' : 'off'}`;
       budgetPill.textContent = t.budgetText(st.proactive.budget.usedLastHour, st.proactive.budget.limit);
       budgetPill.className = 'pill off';
@@ -400,7 +422,7 @@ export const companionPanel: WebUiPanel = {
         guardPill.hidden = false;
         guardPill.textContent = t.dndOn;
         guardPill.className = 'pill on';
-      } else if (st.guardrails.quietHoursEnabled && st.guardrails.quietStartHour !== st.guardrails.quietEndHour) {
+      } else if (st.quietHoursActive === true) {
         guardPill.hidden = false;
         guardPill.textContent = t.quietOn;
         guardPill.className = 'pill off';
@@ -416,6 +438,13 @@ export const companionPanel: WebUiPanel = {
       );
       const proactiveNeedsDecision = p.enabled && p.driverMode === 'auto';
       noModelBanner.hidden = st.decisionModelReady || (!routerNeedsDecision && !proactiveNeedsDecision);
+      const breakerOpen = st.decisionModelReady && st.decisionCircuitOpen === true;
+      circuitBanner.hidden = !breakerOpen;
+      if (breakerOpen) {
+        const sec = Math.max(1, Math.ceil((st.decisionBreakerRemainingMs ?? 0) / 1000));
+        circuitText.textContent = `${t.circuitOpenWarn(sec)} `;
+      }
+      visionOffBanner.hidden = !st.decisionModelReady || st.visionAvailable || !p.enabled;
 
       enabledSw.setChecked(p.enabled);
       (['quiet', 'balanced', 'lively'] as CompanionActivityPreset[]).forEach((k) => {
@@ -479,8 +508,8 @@ export const companionPanel: WebUiPanel = {
 
       ledgerList.replaceChildren();
       const items = [
-        ...st.proactive.recentOutreach.map((o) => ({ at: o.deliveredAt, text: `[${o.deliveredAt.slice(11, 19)}] ${o.text}` })),
-        ...st.proactive.recentReactions.map((x) => ({ at: x.at, text: `[${x.at.slice(11, 19)}] ${x.vibe} · ${x.move} (${x.reason})` })),
+        ...st.proactive.recentOutreach.map((o) => ({ at: o.deliveredAt, text: `[${formatLocalTime(o.deliveredAt)}] ${o.text}` })),
+        ...st.proactive.recentReactions.map((x) => ({ at: x.at, text: `[${formatLocalTime(x.at)}] ${x.vibe} · ${x.move} (${x.reason})` })),
       ].sort((a, b) => b.at.localeCompare(a.at));
       if (items.length === 0) {
         ledgerList.append(emptyInline(ui, t.ledgerEmpty));
@@ -568,10 +597,7 @@ export const companionPanel: WebUiPanel = {
       msgLine.classList.remove('bad');
       msgLine.textContent = t.saving;
       try {
-        const mid = await ctx.invoke<CompanionPanelStatus>('saveProactive', [{ decision: { contextBlockThreshold: v } }]);
-        if (signal.aborted) return;
-        if (myMut === mutationSeq) latest = mid;
-        const next = await ctx.invoke<CompanionPanelStatus>('saveRouter', [{ contextBlockThreshold: v }]);
+        const next = await ctx.invoke<CompanionPanelStatus>('saveContextBlockThreshold', [v]);
         if (signal.aborted) return;
         syncSeq += 1;
         latest = next;
@@ -616,28 +642,33 @@ export const companionPanel: WebUiPanel = {
       }
     };
 
-    const runPreview = async () => {
+    const runPreview = async (live: boolean) => {
       previewBox.hidden = false;
       previewBox.textContent = t.previewRunning;
       try {
-        const res = await runLocked(ui, [previewBtn], () =>
-          ctx.invoke<DecisionEvalSnapshot>('previewDecision', []),
+        const res = await runLocked(ui, [previewBtn, triggerNowBtn], () =>
+          ctx.invoke<DecisionEvalSnapshot>(live ? 'triggerDecision' : 'previewDecision', []),
         );
         if (signal.aborted) return;
         if (res.reason === 'no_decision_model') {
           previewBox.textContent = t.previewNoModel;
           return;
         }
+        if (res.reason === 'circuit_open') {
+          previewBox.textContent = t.previewCircuitOpen;
+          return;
+        }
         const lines = [
-          `action: ${res.action} (${res.reason})`,
-          res.momentValue !== undefined ? `moment_value: ${res.momentValue}/5 | interrupt_cost: ${res.interruptCost}/5 | net: ${res.netScore} / thresh: ${res.threshold}` : '',
-          `frames: long=${res.longFrameCount} (${res.visualSources?.long ?? 'none'}) / short=${res.shortFrameCount} (${res.visualSources?.short ?? 'none'}) · Δ${res.visualDelta}`,
-          res.petMove || res.petVibe ? `pet: move=${res.petMove ?? 'stay'} · vibe=${res.petVibe ?? '—'}` : '',
-          res.visualForMain ? `visual_for_main: ${res.visualForMain}` : '',
-          res.selectedBlocks && res.selectedBlocks.length > 0 ? `blocks: ${res.selectedBlocks.join(', ')}` : 'blocks: (none)',
-          res.latencyMs !== undefined ? `latency: ${res.latencyMs}ms · model: ${res.model ?? '—'}` : '',
+          `${t.pvAction}: ${res.action} (${res.reason})`,
+          res.momentValue !== undefined ? `${t.pvScore}: ${res.momentValue}/5 · -${res.interruptCost}/5 · ${res.netScore} / ${res.threshold}` : '',
+          `${t.pvFrames}: ${res.longFrameCount} (${res.visualSources?.long ?? t.pvNone}) + ${res.shortFrameCount} (${res.visualSources?.short ?? t.pvNone}) · Δ${res.visualDelta}`,
+          res.petMove || res.petVibe ? `${t.pvPet}: ${res.petMove ?? 'stay'} · ${res.petVibe ?? '—'}` : '',
+          res.visualForMain ? `${t.pvVisual}: ${res.visualForMain}` : '',
+          `${t.pvBlocks}: ${res.selectedBlocks && res.selectedBlocks.length > 0 ? res.selectedBlocks.join(', ') : t.pvNone}`,
+          res.latencyMs !== undefined ? `${t.pvLatency}: ${res.latencyMs}ms · ${res.model ?? '—'}` : '',
         ].filter(Boolean);
         previewBox.textContent = lines.join('\n');
+        if (live) sync();
       } catch (e) {
         if (!signal.aborted) previewBox.textContent = errText(e);
       }

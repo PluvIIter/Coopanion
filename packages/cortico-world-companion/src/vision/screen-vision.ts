@@ -52,14 +52,10 @@ export interface ScreenVisionConfig {
   maxHeight: number;
   /** JPEG compression quality (40–95). */
   jpegQuality: number;
+  /** Optional Windows desktop loopback audio track when rolling video is enabled (default false). */
+  captureSystemAudio: boolean;
   /** Extra case-insensitive sensitive window/process keywords to skip capture. */
   sensitivePatterns: string[];
-}
-
-export interface LegacyVisionPolicyFlags {
-  foregroundContextEnabled?: boolean;
-  touchAttachVisual?: boolean;
-  proactiveAttachVisual?: boolean;
 }
 
 export const VIDEO_FPS_MIN = 1;
@@ -81,6 +77,7 @@ export function defaultScreenVisionConfig(): ScreenVisionConfig {
     maxWidth: 1280,
     maxHeight: 720,
     jpegQuality: 75,
+    captureSystemAudio: false,
     sensitivePatterns: [],
   };
 }
@@ -139,7 +136,6 @@ export class ScreenVisionController {
   private set config(next: ScreenVisionConfig) {
     this.cfgStore.set(next);
   }
-  private legacyPolicyFlags: LegacyVisionPolicyFlags = {};
   private lastRecorderKey = '';
   private pausedReason: string | null = null;
   private recorderRunning = false;
@@ -168,12 +164,7 @@ export class ScreenVisionController {
       label: 'screen-vision',
       createDefault: () => defaultScreenVisionConfig(),
       parse: (raw) => {
-        const parsed = raw as Partial<ScreenVisionConfig & LegacyVisionPolicyFlags>;
-        this.legacyPolicyFlags = {
-          ...(typeof parsed.foregroundContextEnabled === 'boolean' ? { foregroundContextEnabled: parsed.foregroundContextEnabled } : {}),
-          ...(typeof parsed.touchAttachVisual === 'boolean' ? { touchAttachVisual: parsed.touchAttachVisual } : {}),
-          ...(typeof parsed.proactiveAttachVisual === 'boolean' ? { proactiveAttachVisual: parsed.proactiveAttachVisual } : {}),
-        };
+        const parsed = raw as Partial<ScreenVisionConfig>;
         return {
           screenVisionEnabled: typeof parsed.screenVisionEnabled === 'boolean' ? parsed.screenVisionEnabled : def.screenVisionEnabled,
           rollingVideoEnabled: typeof parsed.rollingVideoEnabled === 'boolean' ? parsed.rollingVideoEnabled : def.rollingVideoEnabled,
@@ -186,6 +177,7 @@ export class ScreenVisionController {
           maxWidth: clampInt(parsed.maxWidth, 640, 1920, def.maxWidth),
           maxHeight: clampInt(parsed.maxHeight, 360, 1080, def.maxHeight),
           jpegQuality: clampInt(parsed.jpegQuality, 40, 95, def.jpegQuality),
+          captureSystemAudio: typeof parsed.captureSystemAudio === 'boolean' ? parsed.captureSystemAudio : def.captureSystemAudio,
           sensitivePatterns: sanitizePatterns(parsed.sensitivePatterns),
         };
       },
@@ -237,11 +229,6 @@ export class ScreenVisionController {
 
   isWorldEnabled(): boolean {
     return this.worldEnabled;
-  }
-
-  /** Returns legacy consumer-policy flags read from pre-refactor `vision_config.json`, if any. */
-  getLegacyPolicyFlags(): LegacyVisionPolicyFlags {
-    return { ...this.legacyPolicyFlags };
   }
 
   getConfig(): ScreenVisionConfig {
@@ -310,6 +297,7 @@ export class ScreenVisionController {
       maxWidth: clampInt(patch.maxWidth, 640, 1920, this.config.maxWidth),
       maxHeight: clampInt(patch.maxHeight, 360, 1080, this.config.maxHeight),
       jpegQuality: clampInt(patch.jpegQuality, 40, 95, this.config.jpegQuality),
+      ...(typeof patch.captureSystemAudio === 'boolean' ? { captureSystemAudio: patch.captureSystemAudio } : {}),
       sensitivePatterns: patch.sensitivePatterns !== undefined ? sanitizePatterns(patch.sensitivePatterns) : this.config.sensitivePatterns,
     };
     this.config = next;
@@ -407,6 +395,7 @@ export class ScreenVisionController {
       maxHeight: this.config.maxHeight,
       jpegQuality: this.config.jpegQuality,
       recordVideo: opts.recordVideo ?? true,
+      captureSystemAudio: Boolean(this.config.captureSystemAudio && (opts.recordVideo ?? true)),
     };
     if (!this.config.rollingVideoEnabled) {
       // Master switch is OFF: send `enabled: false` once if previously active, then reset `lastRecorderKey = ''` so 1 Hz polling stops immediately!
@@ -595,7 +584,7 @@ export class ScreenVisionController {
     clipStartAt?: number;
     clipEndAt?: number;
     historySpanSec?: number;
-    frames?: Array<{ bytes: Buffer; offsetSec: number }>;
+    frames?: Array<{ bytes: Buffer; offsetSec: number; lumaGridBase64?: string }>;
     error?: string;
   }> {
     if (!this.worldEnabled) {
@@ -635,6 +624,7 @@ export class ScreenVisionController {
     const frames = (res.frames ?? []).map((f) => ({
       bytes: Buffer.from(f.jpegBase64, 'base64'),
       offsetSec: f.offsetSec,
+      ...(f.lumaGridBase64 ? { lumaGridBase64: f.lumaGridBase64 } : {}),
     }));
     if (frames.length === 0) {
       return { ok: false, error: '环形录屏尚未采集到可用画面帧，请稍后再试' };
@@ -672,7 +662,6 @@ export class ScreenVisionController {
       maxHeight: this.config.maxHeight,
       jpegQuality: this.config.jpegQuality,
     });
-    this.transport.dispose();
   }
 
   flush(): Promise<void> {

@@ -23,6 +23,14 @@ export const PRIMARY_CHAT_PROFILE_ID = 'primary';
 export const DEFAULT_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const DEFAULT_DECISION_MODEL = 'gemini-decision-2';
 
+function isGoogleGeminiHost(baseUrl: string): boolean {
+  try {
+    return new URL(baseUrl).hostname.toLowerCase() === 'generativelanguage.googleapis.com';
+  } catch {
+    return false;
+  }
+}
+
 export interface ModelProfile {
   id: string;
   name: string;
@@ -652,7 +660,7 @@ export class ModelPoolStore {
     };
   }
 
-  /** Resolves the single active global decision model endpoint, or `null` if unset/disabled/missing reused key. */
+  /** Resolves the single active global decision model endpoint, or `null` if unset/disabled/missing required key. */
   resolveActiveDecision(): ResolvedDecisionEndpoint | null {
     const s = this.store.get();
     const activeId = s.activeDecisionProfileId;
@@ -660,7 +668,7 @@ export class ModelPoolStore {
     const p = s.profiles.find((item) => item.id === activeId);
     if (!p || !p.enabled || !p.baseUrl || !p.model) return null;
     const apiKey = this.resolveSecretForProfile(p);
-    if (!apiKey && p.reusePrimaryGeminiKey) return null;
+    if (!apiKey && (p.reusePrimaryGeminiKey || isGoogleGeminiHost(p.baseUrl))) return null;
     return {
       profileId: p.id,
       name: p.name,
@@ -740,6 +748,9 @@ export class ModelPoolStore {
     const apiKey = this.resolveSecretForProfile(profile, draft);
     if (!apiKey && profile.reusePrimaryGeminiKey) {
       return { error: '当前主模型未配置可用的 Gemini 密钥，请取消复用或填入独立密钥' };
+    }
+    if (!apiKey && isGoogleGeminiHost(profile.baseUrl)) {
+      return { error: 'Google Gemini Decisions 接口需要填写 API 密钥或复用主模型 Gemini 密钥' };
     }
     return {
       capability: 'decision',

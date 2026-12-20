@@ -291,12 +291,6 @@ export class DesktopContextWorld implements World {
     }, { trigger: 'flush' });
   }
 
-  // Visual/context attachment for `desktop-context.watch` is handled one-way by `attach/context-router.ts`.
-  async handleDelivery(
-    _events: readonly EventEnvelope[],
-    _injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void,
-  ): Promise<void> {}
-
   envPromptVars(): Record<string, string> | null {
     if (!this.running || this.isPrivacy()) return null;
     const cfg = this.a.engine.policy.getConfig();
@@ -524,7 +518,6 @@ export class DesktopContextWorld implements World {
     if (this.signalTimer) clearInterval(this.signalTimer);
     this.signalTimer = setInterval(() => this.sampleCompanionEvents(Date.now()), 1_500);
     this.signalTimer.unref?.();
-    this.bus.notifyServicesChanged();
     this.a.onActiveChange?.(this);
   }
 
@@ -627,39 +620,9 @@ export class DesktopContextWorld implements World {
     this.a.engine.stop();
     if (this.serviceInstance && this.bus.desktopContext === this.serviceInstance) {
       this.bus.desktopContext = null;
-      this.bus.notifyServicesChanged();
     }
     this.serviceInstance = null;
     this.host = null;
     this.a.onActiveChange?.(null);
   }
-}
-
-const DESCRIBE: WorldDescribe = {
-  tools: describeTools(
-    [DESKTOP_GET_TIMELINE_TOOL_DECL, DESKTOP_WATCH_ADD_TOOL_DECL, DESKTOP_WATCH_LIST_TOOL_DECL, DESKTOP_WATCH_CANCEL_TOOL_DECL],
-    {
-      desktop_get_timeline: { zh: '读取前台窗口与桌面轨迹', en: 'Read foreground window and timeline' },
-      desktop_watch_add: { zh: '订阅桌面事件', en: 'Subscribe to a desktop event' },
-      desktop_watch_list: { zh: '列出活跃事件订阅', en: 'List active desktop watches' },
-      desktop_watch_cancel: { zh: '取消事件订阅', en: 'Cancel desktop watch' },
-    },
-  ),
-  events: [{
-    type: DESKTOP_WATCH_EVENT_TYPE,
-    description: { zh: '桌面事件订阅触发', en: 'Desktop watch triggered' },
-  }],
-};
-
-export function desktopContextWorldDefinition(assembly: DesktopContextWorldAssembly): WorldDefinition<WorldSection> {
-  return {
-    id: DESKTOP_CONTEXT_WORLD_ID,
-    get label() {
-      const lang = assembly.language?.() ?? 'zh';
-      return LABELS[lang] ?? LABELS.en;
-    },
-    defaults: () => ({ enabled: true }),
-    create: () => new DesktopContextWorld(assembly),
-    describe: DESCRIBE,
-  };
 }

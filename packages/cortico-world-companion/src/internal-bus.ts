@@ -179,15 +179,12 @@ export interface InternalCompanionBus {
   reloadPrefix?: () => Promise<void>;
   onGuardrailsChange(listener: () => void): () => void;
   emitGuardrailsChanged(): void;
-  onServiceChange(listener: () => void): () => void;
-  notifyServicesChanged(): void;
   onCompanionEvent(listener: (ev: InternalCompanionEvent) => void): () => void;
   emitCompanionEvent(ev: InternalCompanionEvent): void;
 }
 
 export function createInternalCompanionBus(init: { guardrails?: InternalGuardrailsReader | null } = {}): InternalCompanionBus {
   const guardrailListeners = new Set<() => void>();
-  const serviceListeners = new Set<() => void>();
   const companionEventListeners = new Set<(ev: InternalCompanionEvent) => void>();
   const bus: InternalCompanionBus = {
     blocks: new ContextBlockRegistry(() => bus.guardrails),
@@ -207,17 +204,6 @@ export function createInternalCompanionBus(init: { guardrails?: InternalGuardrai
       for (const fn of guardrailListeners) {
         try { fn(); } catch (err) {
           console.warn('[companion-bus] guardrails listener failed:', err instanceof Error ? err.message : String(err));
-        }
-      }
-    },
-    onServiceChange(listener) {
-      serviceListeners.add(listener);
-      return () => { serviceListeners.delete(listener); };
-    },
-    notifyServicesChanged() {
-      for (const fn of serviceListeners) {
-        try { fn(); } catch (err) {
-          console.warn('[companion-bus] service listener failed:', err instanceof Error ? err.message : String(err));
         }
       }
     },

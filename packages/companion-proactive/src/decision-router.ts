@@ -136,7 +136,13 @@ export async function runProactiveDecision(params: {
   inHotChatWindow: boolean;
   canScreenshot: boolean;
   canRecentVideo: boolean;
+  acceptsImage?: boolean;
+  acceptsVideo?: boolean;
   petOnWindow?: boolean;
+  canWindowPlay?: boolean;
+  roamOff?: boolean;
+  localClock?: string;
+  continuousActiveMin?: number;
   nowMs: number;
   dryRun?: boolean;
   signal?: AbortSignal;
@@ -148,6 +154,10 @@ export async function runProactiveDecision(params: {
 
   const briefLines: string[] = [
     `Trigger event: ${params.triggerReason}${params.triggerSummary ? ` — ${params.triggerSummary}` : ''}`,
+    ...(params.localClock ? [`Local time: ${params.localClock}`] : []),
+    ...(typeof params.continuousActiveMin === 'number' && params.continuousActiveMin > 0
+      ? [`Continuous active computer session: ~${params.continuousActiveMin} min`]
+      : []),
     `Seconds since last chat or proactive speech: ${params.sinceLastSec}s`,
     `Consecutive unanswered proactive messages: ${params.unansweredStreak}`,
     `Recent warm-chat window active: ${params.inHotChatWindow ? 'yes' : 'no'}`,
@@ -170,27 +180,29 @@ export async function runProactiveDecision(params: {
   if (params.frames) {
     for (const f of params.frames.longFrames) {
       input.push({ type: 'text', text: `[Long-horizon frame ${formatAgeLabel(f.ageSec)}]` });
-      input.push({ type: 'image', dataBase64: f.jpegBase64, mimeType: 'image/jpeg', resolution: 'low' });
+      input.push({ type: 'image', dataBase64: f.jpegBase64, mimeType: 'image/jpeg' });
     }
     for (const f of params.frames.shortFrames) {
       input.push({ type: 'text', text: `[Short-burst frame ${formatAgeLabel(f.ageSec)}]` });
-      input.push({ type: 'image', dataBase64: f.jpegBase64, mimeType: 'image/jpeg', resolution: 'low' });
+      input.push({ type: 'image', dataBase64: f.jpegBase64, mimeType: 'image/jpeg' });
     }
   }
 
+  const acceptsImage = params.acceptsImage !== false;
+  const acceptsVideo = params.acceptsVideo === true;
   const visualCriteria: Record<string, string> = {
     none: 'Text context alone is enough; no image needed for the main companion LLM.',
   };
-  if (params.canScreenshot) {
+  if (params.canScreenshot && acceptsImage) {
     visualCriteria.screenshot = 'One fresh full-resolution screenshot of the current screen is best (code, error, article, webpage, static UI).';
   }
-  if (shortCount > 0) {
+  if (shortCount > 0 && acceptsImage) {
     visualCriteria.short_burst = 'Pass the attached recent short-horizon sequence showing what just happened over the last few seconds.';
   }
-  if (longCount > 0 && shortCount > 0) {
+  if (longCount > 0 && shortCount > 0 && acceptsImage) {
     visualCriteria.timeline_and_burst = 'Pass BOTH the long-horizon monitor frames and short-horizon burst frames to highlight multi-minute progression or change.';
   }
-  if (params.canRecentVideo) {
+  if (params.canRecentVideo && (acceptsVideo || acceptsImage)) {
     visualCriteria.recent_video = 'Fetch the rolling RAM video replay covering the last ~15 seconds (ideal for fast gameplay highlights, deaths, animations).';
   }
 
@@ -200,6 +212,22 @@ export async function runProactiveDecision(params: {
   };
   if (params.allowMicroReactions) {
     actionCriteria.react_only = 'Do a subtle non-verbal desktop pet reaction/move (expression/hop/window perch/step aside) without speaking.';
+  }
+
+  const moveCriteria: Record<string, string> = {
+    stay: 'Stay where it currently is.',
+  };
+  if (!params.roamOff) {
+    const canWindowPlay = params.canWindowPlay !== false;
+    if (canWindowPlay && !params.petOnWindow) {
+      moveCriteria.jump_active_window = 'Hop onto the top edge of the active window to peek closer.';
+    }
+    if (canWindowPlay && params.petOnWindow) {
+      moveCriteria.jump_down = 'Hop down from a window ledge back to the taskbar floor.';
+    }
+    moveCriteria.near_cursor = 'Walk near the cursor (offset aside) to inspect what the user is pointing at.';
+    moveCriteria.step_aside = 'Politely step aside to a screen corner during busy work or intense focus.';
+    moveCriteria.pace_center = 'Walk to the bottom center of the screen to get mild attention.';
   }
 
   const questions: Record<string, DecisionQuestionSpec> = {
@@ -221,14 +249,7 @@ export async function runProactiveDecision(params: {
     pet_move: {
       type: 'choice',
       instructions: 'Where should the desktop pet position itself right now?',
-      criteria: {
-        stay: 'Stay where it currently is.',
-        jump_active_window: 'Hop onto the top edge of the active window to peek closer.',
-        near_cursor: 'Walk near the cursor (offset aside) to inspect what the user is pointing at.',
-        step_aside: 'Politely step aside to a screen corner during busy work or intense focus.',
-        jump_down: 'Hop down from a window ledge back to the taskbar floor.',
-        pace_center: 'Walk to the bottom center of the screen to get mild attention.',
-      },
+      criteria: moveCriteria,
     },
     pet_vibe: {
       type: 'choice',
@@ -328,7 +349,9 @@ export async function runProactiveDecision(params: {
   const speakProb = modeAns?.type === 'choice' ? (modeAns.probabilities.speak ?? (rawMode === 'speak' ? confidence : 0)) : 0;
   const reactProb = modeAns?.type === 'choice' ? (modeAns.probabilities.react_only ?? (rawMode === 'react_only' ? confidence : 0)) : 0;
 
-  const petMove: PetMoveIntent = moveAns?.type === 'choice' && VALID_MOVES.has(moveAns.choice as PetMoveIntent)
+  const petMove: PetMoveIntent = moveAns?.type === 'choice'
+    && VALID_MOVES.has(moveAns.choice as PetMoveIntent)
+    && moveAns.choice in moveCriteria
     ? moveAns.choice as PetMoveIntent
     : 'stay';
   const petVibe: PetReactionVibe = vibeAns?.type === 'choice' && VALID_VIBES.has(vibeAns.choice as PetReactionVibe)
@@ -351,9 +374,9 @@ export async function runProactiveDecision(params: {
 
   const netScore = (momentValue - 1) * 0.22 - (interruptCost - 1) * 0.12 + speakProb * 0.55;
   const earlyDecay = params.inHotChatWindow ? 0 : 0.12 * Math.exp(-params.sinceLastSec / 180);
-  const streakPenalty = Math.min(0.45, params.unansweredStreak * 0.12);
+  const streakPenalty = Math.min(0.32, params.unansweredStreak * 0.10);
   const warmBonus = params.inHotChatWindow ? -0.14 : 0;
-  const threshold = Math.max(0.1, params.cfg.speakThreshold + earlyDecay + streakPenalty + warmBonus);
+  const threshold = Math.min(1.25, Math.max(0.1, params.cfg.speakThreshold + earlyDecay + streakPenalty + warmBonus));
 
   const highInterrupt = interruptCost > params.cfg.maxInterruptCost && momentValue < 4.5;
   let action: DecisionActionMode = 'silent';
@@ -362,6 +385,9 @@ export async function runProactiveDecision(params: {
   if (rawMode === 'speak' && !highInterrupt && netScore >= threshold && confidence >= 0.36) {
     action = 'speak';
     reason = 'speak_passed';
+  } else if (highInterrupt) {
+    action = 'silent';
+    reason = 'high_interrupt_cost';
   } else if (
     params.allowMicroReactions
     && (
@@ -370,12 +396,7 @@ export async function runProactiveDecision(params: {
     )
   ) {
     action = 'react_only';
-    reason = rawMode === 'speak'
-      ? (highInterrupt ? 'downgraded_to_react_busy' : 'downgraded_to_react_moderate')
-      : 'react_passed';
-  } else if (highInterrupt) {
-    action = 'silent';
-    reason = 'high_interrupt_cost';
+    reason = rawMode === 'speak' ? 'downgraded_to_react_moderate' : 'react_passed';
   }
 
   params.client.decisionLog.patch(decided.logId, {

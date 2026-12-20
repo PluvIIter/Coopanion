@@ -27,7 +27,8 @@ describe('cortico-world-os-sensors', () => {
     });
     expect(scrubNotificationText('Bank', 'Your verification code is 123456')).toBeNull();
     expect(scrubNotificationText('短信', '验证码 987654，请勿泄露')).toBeNull();
-    expect(scrubNotificationText('Calendar', 'Meeting at 1400')).toEqual({ title: 'Calendar', body: 'Meeting at ****' });
+    expect(scrubNotificationText('Calendar', 'Meeting at 1400 on port 8080')).toEqual({ title: 'Calendar', body: 'Meeting at 1400 on port 8080' });
+    expect(scrubNotificationText('Alert', 'Use code: 482910 now')).toEqual({ title: 'Alert', body: 'Use code: **** now' });
 
     expect(sanitizeClipboardText('sk-proj-1234567890abcdef1234567890')).toBeNull();
     expect(sanitizeClipboardText('password=mySecretPassword123')).toBeNull();
@@ -76,10 +77,11 @@ describe('cortico-world-os-sensors', () => {
     `);
     db.prepare('INSERT INTO NotificationHandler (RecordId, PrimaryId) VALUES (?, ?)').run(1, 'com.example.Chat');
     db.prepare('INSERT INTO NotificationHandler (RecordId, PrimaryId) VALUES (?, ?)').run(2, 'com.example.Blocked');
+    const recentFt = (Date.now() + 11644473600000) * 10000;
     const ins = db.prepare('INSERT INTO Notification (Id, HandlerId, Type, Payload, ArrivalTime, ExpiryTime) VALUES (?, ?, ?, ?, ?, ?)');
-    ins.run(1, 1, 'toast', '<toast><visual><binding><text>Alice</text><text>Ping!</text></binding></visual></toast>', 133800000000000000, 0);
-    ins.run(2, 1, 'toast', '<toast><visual><binding><text>Auth</text><text>您的验证码是 554433</text></binding></visual></toast>', 133800000010000000, 0);
-    ins.run(3, 2, 'toast', '<toast><visual><binding><text>Spam</text><text>Buy now</text></binding></visual></toast>', 133800000020000000, 0);
+    ins.run(1, 1, 'toast', '<toast><visual><binding><text>Alice</text><text>Ping!</text></binding></visual></toast>', recentFt, 0);
+    ins.run(2, 1, 'toast', '<toast><visual><binding><text>Auth</text><text>您的验证码是 554433</text></binding></visual></toast>', recentFt + 10000000, 0);
+    ins.run(3, 2, 'toast', '<toast><visual><binding><text>Spam</text><text>Buy now</text></binding></visual></toast>', recentFt + 20000000, 0);
     db.close();
 
     const items = await readRecentNotifications({ dbPath, blocklist: ['blocked'], limit: 5 });
@@ -251,5 +253,56 @@ describe('cortico-world-os-sensors', () => {
       }
     }
     expect(decodeClipboardUtf16(koffi, null, 64)).toBeNull();
+  });
+
+  it('emits first media_changed after empty init and ignores notification dismissals', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-os-ev-'));
+    dirs.push(dir);
+    let media: { title: string; artist: string; album: string; appId: string; status: 'Playing' | 'Paused' } | null = null;
+    let notifs = [
+      { id: 10, appId: 'Chat', title: 'A', body: 'first', arrivalMs: 1000 },
+      { id: 11, appId: 'Chat', title: 'B', body: 'second', arrivalMs: 2000 },
+    ];
+    const emitted: Array<{ kind: string; summary: string }> = [];
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    bus.onCompanionEvent((ev) => emitted.push({ kind: ev.kind, summary: ev.summary }));
+    const world = new OsSensorsWorld({
+      deployDir: dir,
+      bus,
+      backends: {
+        helper: { sync: () => {}, stop: () => {}, resetForStart: () => {}, clearCache: () => {}, isRunning: () => true, getLatest: () => ({ media, audio: null }) },
+        clipboard: { poll: () => null, getLatest: () => null, clear: () => {} },
+        readBattery: () => null,
+        readNotifications: async () => notifs,
+      },
+    });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    await world.saveConfig({ mediaEnabled: true, notificationsEnabled: true });
+
+    // Poll 1 establishes baseline without emitting
+    await world.pollOnce(20_000);
+    expect(emitted).toHaveLength(0);
+
+    // First song starts playing -> must emit media_changed (no longer swallowed by empty lastMediaKey)
+    media = { title: 'Song One', artist: 'Band', album: '', appId: 'music', status: 'Playing' };
+    await world.pollOnce(22_000);
+    expect(emitted.filter((e) => e.kind === 'media_changed')).toHaveLength(1);
+
+    // Dismissing an older notification must NOT emit a false notification_arrived
+    notifs = [notifs[0]!];
+    await world.pollOnce(35_000);
+    expect(emitted.filter((e) => e.kind === 'notification_arrived')).toHaveLength(0);
+
+    // A genuinely new notification ID emits notification_arrived
+    notifs = [{ id: 12, appId: 'Chat', title: 'C', body: 'new msg', arrivalMs: 35_000 }, notifs[0]!];
+    await world.pollOnce(50_000);
+    expect(emitted.filter((e) => e.kind === 'notification_arrived')).toHaveLength(1);
+    await world.stop();
   });
 });

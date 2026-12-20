@@ -31,7 +31,7 @@ export interface ProactiveDecisionConfig {
   longSpanMinutes: number;
   /** Short-horizon high-frequency frames fed to Decisions (1–4). */
   shortFrameCount: number;
-  /** Threshold applied to Decision `netScore` before speaking (0.10–1.50). */
+  /** Threshold applied to Decision `netScore` before speaking (0.10–1.35). */
   speakThreshold: number;
   /** Maximum tolerable `interrupt_cost` (1.0–5.0) for unprompted speaking. */
   maxInterruptCost: number;
@@ -338,7 +338,7 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
       longFrameCount: clampNum(decRaw.longFrameCount, 0, 4, fallback.decision.longFrameCount, true),
       longSpanMinutes: clampNum(decRaw.longSpanMinutes, 2, 15, fallback.decision.longSpanMinutes, true),
       shortFrameCount: clampNum(decRaw.shortFrameCount, 1, 4, fallback.decision.shortFrameCount, true),
-      speakThreshold: clampNum(decRaw.speakThreshold, 0.1, 1.5, fallback.decision.speakThreshold),
+      speakThreshold: clampNum(decRaw.speakThreshold, 0.1, 1.35, fallback.decision.speakThreshold),
       maxInterruptCost: clampNum(decRaw.maxInterruptCost, 1, 5, fallback.decision.maxInterruptCost),
       contextBlockThreshold: clampNum(decRaw.contextBlockThreshold, 0.2, 0.95, fallback.decision.contextBlockThreshold),
     },

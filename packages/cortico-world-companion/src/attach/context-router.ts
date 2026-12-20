@@ -180,6 +180,8 @@ export class ContextRouterWorld implements World {
   private readonly store: SerializedJsonStore<ContextRouterConfig>;
   private host: WorldHost | null = null;
   private running = false;
+  private lastBlockedLogKey = '';
+  private lastBlockedLogAt = 0;
 
   constructor(private readonly a: ContextRouterAssembly) {
     this.bus = a.bus ?? createInternalCompanionBus();
@@ -266,12 +268,16 @@ export class ContextRouterWorld implements World {
     let sawWatch = false;
     let sawWatchWantShot = false;
     const userLines: string[] = [];
+    const touchLines: string[] = [];
+    const watchLines: string[] = [];
     for (const ev of events) {
       if (ev.type === 'desktop-pet.touch') {
         sawTouch = true;
+        if (typeof ev.text === 'string' && ev.text.trim()) touchLines.push(ev.text.trim());
       } else if (ev.type === DESKTOP_WATCH_EVENT_TYPE_REF) {
         sawWatch = true;
         if (ev.meta?.attachScreenshot === true) sawWatchWantShot = true;
+        if (typeof ev.text === 'string' && ev.text.trim()) watchLines.push(ev.text.trim());
       } else if (
         ev.type === 'desktop-pet.message'
         || ev.type === 'desktop-pet.speech'
@@ -283,6 +289,7 @@ export class ContextRouterWorld implements World {
     }
     if (!sawUserInput && !sawTouch && !sawWatch) return;
 
+    const hasNonWatch = sawUserInput || sawTouch;
     const triggerReason = sawUserInput ? 'user_message' : (sawTouch ? 'pet_touch' : 'desktop_watch');
     const visualPolicy: ChatVisualPolicy = sawUserInput
       ? cfg.chatVisualPolicy
@@ -308,7 +315,7 @@ export class ContextRouterWorld implements World {
     if (!this.running || this.bus.guardrails?.isPrivacyMode() || !this.store.get().enabled) return;
 
     const wantDecisionForVis = visualPolicy === 'decision_auto' && (canShot || canVid);
-    const wantDecisionForCtx = !sawWatch && cfg.contextOverride === 'decision_auto'
+    const wantDecisionForCtx = hasNonWatch && cfg.contextOverride === 'decision_auto'
       && Boolean(snap.timeline || snap.notifications || snap.clipboard || snap.hardware);
 
     let chosenVisual: 'none' | 'screenshot' | 'recent_video' =
@@ -329,18 +336,40 @@ export class ContextRouterWorld implements World {
 
     if (wantDecisionForVis || wantDecisionForCtx) {
       const client = this.bus.auxClient;
-      if (!client || !client.hasDecisionModel()) {
-        // Explicit fail-loud log instead of silent no-op.
-        this.bus.decisionLog?.record({
-          source: 'context-router',
-          triggerReason,
-          stage: 'local_gate',
-          outcome: 'blocked',
-          reason: 'no_decision_model',
-          inputSummary: userLines.join(' ').slice(0, 120) || triggerReason,
-        });
+      const configured = Boolean(
+        client && (typeof client.isDecisionConfigured === 'function' ? client.isDecisionConfigured() : client.hasDecisionModel()),
+      );
+      const circuitOpen = configured && Boolean(
+        client && typeof client.isDecisionCircuitOpen === 'function' && client.isDecisionCircuitOpen(),
+      );
+      if (!client || !configured || circuitOpen) {
+        const blockReason = !configured ? 'no_decision_model' : 'circuit_open';
+        const nowMs = Date.now();
+        const key = `${triggerReason}|${blockReason}`;
+        if (key !== this.lastBlockedLogKey || nowMs - this.lastBlockedLogAt >= 300_000) {
+          this.lastBlockedLogKey = key;
+          this.lastBlockedLogAt = nowMs;
+          this.bus.decisionLog?.record({
+            source: 'context-router',
+            triggerReason,
+            stage: 'local_gate',
+            outcome: 'blocked',
+            reason: blockReason,
+            inputSummary: userLines.join(' ').slice(0, 120) || triggerReason,
+          });
+        }
       } else {
-        const recent = this.bus.readRecentDialogue?.(18, 1800) ?? [];
+        this.lastBlockedLogKey = '';
+        const rawRecent = this.bus.readRecentDialogue?.(18, 1800) ?? [];
+        const latestUserText = userLines.length > 0 ? userLines[userLines.length - 1] : '';
+        const recent = latestUserText && rawRecent.length > 0 && rawRecent[rawRecent.length - 1]!.includes(latestUserText.slice(0, 80))
+          ? rawRecent.slice(0, -1)
+          : rawRecent;
+        const latestBlock = userLines.length > 0
+          ? `Latest user message:\n${userLines.join('\n')}`
+          : sawTouch
+            ? `Pet touch interaction:\n${touchLines.length > 0 ? touchLines.join('\n') : 'User interacted with/petted the desktop pet.'}`
+            : `Desktop watch event:\n${watchLines.length > 0 ? watchLines.join('\n') : 'Desktop watch event fired.'}`;
         const briefParts = [
           snap.foreground ? snap.foreground : '',
           snap.media ? `${snap.media.text}${snap.media.fresh ? ' [FRESH]' : ''}` : '',
@@ -349,9 +378,7 @@ export class ContextRouterWorld implements World {
           snap.clipboard ? `${snap.clipboard.text.slice(0, 250)}${snap.clipboard.fresh ? ' [FRESH]' : ''}` : '',
           snap.hardware ? snap.hardware.text : '',
           recent.length > 0 ? `Recent dialogue:\n${recent.join('\n')}` : '',
-          userLines.length > 0
-            ? `Latest user message:\n${userLines.join('\n')}`
-            : (sawTouch ? 'User interacted with/petted the desktop pet.' : 'Desktop watch event fired.'),
+          latestBlock,
         ].filter(Boolean);
 
         const questions: Record<string, DecisionQuestionSpec> = {};
@@ -385,7 +412,7 @@ export class ContextRouterWorld implements World {
           const decided = await client.decide({
             source: 'context-router',
             triggerReason,
-            inputSummary: (userLines.join(' ').slice(0, 120) || triggerReason) + (snap.foreground ? ` | ${snap.foreground.slice(0, 80)}` : ''),
+            inputSummary: (userLines.join(' ').slice(0, 120) || touchLines.join(' ').slice(0, 120) || watchLines.join(' ').slice(0, 120) || triggerReason) + (snap.foreground ? ` | ${snap.foreground.slice(0, 80)}` : ''),
             input,
             questions,
             timeoutMs: 3_000,
@@ -399,9 +426,17 @@ export class ContextRouterWorld implements World {
           if (decided) {
             if (wantDecisionForVis) {
               const va = decided.answers.visual_need;
-              if (va?.type === 'choice' && va.confidence >= 0.52) {
-                if (va.choice === 'recent_video' && canVid) chosenVisual = 'recent_video';
-                else if ((va.choice === 'screenshot' || va.choice === 'recent_video') && canShot) chosenVisual = 'screenshot';
+              if (va?.type === 'choice') {
+                const noneProb = va.probabilities.none ?? (va.choice === 'none' ? va.confidence : 1 - va.confidence);
+                const needVisProb = Math.max(0, 1 - noneProb);
+                const shotProb = va.probabilities.screenshot ?? (va.choice === 'screenshot' ? va.confidence : 0);
+                const vidProb = va.probabilities.recent_video ?? (va.choice === 'recent_video' ? va.confidence : 0);
+                if (needVisProb >= 0.52 || (va.choice !== 'none' && va.confidence >= 0.52)) {
+                  const wantVid = va.choice === 'recent_video' || (va.choice === 'none' && vidProb > shotProb);
+                  if (wantVid && canVid) chosenVisual = 'recent_video';
+                  else if (canShot) chosenVisual = 'screenshot';
+                  else if (canVid) chosenVisual = 'recent_video';
+                }
               }
             }
             const thresh = this.store.get().contextBlockThreshold;
@@ -429,7 +464,7 @@ export class ContextRouterWorld implements World {
     }
 
     // 1. Inject selected text context using the snapshot mode consistent with `selectedBlocks` (still honoring live `'none'`).
-    if (!sawWatch && this.store.get().contextOverride !== 'none') {
+    if (hasNonWatch && this.store.get().contextOverride !== 'none') {
       const texts = collectSelectedTexts(snap, selectedBlocks, cfg.contextOverride);
       if (texts.length > 0) {
         injectInternal(texts.join('\n'), 'context_blocks');

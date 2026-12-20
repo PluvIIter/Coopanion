@@ -207,3 +207,78 @@ describe('FileWriteQueue', () => {
     expect(readFileSync(goodFile, 'utf8')).toBe('ok');
   });
 });
+
+describe('Gemini Decisions API usage, legend normalization, empty key guard & breaker separation', () => {
+  it('parses total_input_tokens, legend-based 0-index scores, blocks keyless Gemini host, and resets breaker on testProfile', async () => {
+    const dir = makeDir();
+    const envStore = new CompanionEnvStore(dir);
+    const store = new ModelPoolStore(dir, undefined, envStore);
+
+    // Keyless official Gemini Decisions host must NOT resolve as activeDecisionReady
+    await store.upsertProfile({
+      id: 'keyless-gem',
+      capability: 'decision',
+      baseUrl: DEFAULT_DECISION_BASE_URL,
+      model: 'gemini-decision-2',
+      activate: true,
+    });
+    expect(store.resolveActiveDecision()).toBeNull();
+    expect(store.getPublicView().activeDecisionReady).toBe(false);
+
+    // Provide API key -> ready
+    await store.upsertProfile({ id: 'keyless-gem', capability: 'decision', apiKey: 'sk-valid-key', activate: true });
+    expect(store.getPublicView().activeDecisionReady).toBe(true);
+
+    let failMode = true;
+    const client = new AuxiliaryModelClient({
+      store,
+      failureThreshold: 1,
+      fetchImpl: (async (_url, init) => {
+        if (failMode) throw new Error('network hiccup');
+        const body = typeof init?.body === 'string' ? init.body : '';
+        if (body.includes('"ping"')) {
+          return new Response(JSON.stringify({
+            answers: { ping: { type: 'noul', probability: 0.99, confidence: 0.99 } },
+            usage: { total_input_tokens: 12 },
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          answers: {
+            mv: { type: 'score', score: 2, legend: { 0: 'low', 1: 'mid', 2: 'ok', 3: 'good', 4: 'great' }, confidence: 0.8 },
+          },
+          usage: { total_input_tokens: 432 },
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    // Trigger circuit breaker open
+    expect(await client.decide({
+      source: 'proactive',
+      triggerReason: 'test',
+      timeoutMs: 3_000,
+      input: [{ type: 'text', text: 'hi' }],
+      questions: { mv: { type: 'score', instructions: 'rate', criteria: ['1', '2', '3', '4', '5'] } },
+    })).toBeNull();
+    expect(client.isDecisionConfigured()).toBe(true);
+    expect(client.isDecisionCircuitOpen()).toBe(true);
+
+    // Successful testProfile resets live breaker automatically
+    failMode = false;
+    const probe = await client.testProfile('keyless-gem');
+    expect(probe.ok).toBe(true);
+    expect(client.isDecisionCircuitOpen()).toBe(false);
+
+    // Live call parses total_input_tokens and normalizes legend 0-indexed score 2 -> 3
+    const res = await client.decide({
+      source: 'proactive',
+      triggerReason: 'test',
+      timeoutMs: 3_000,
+      input: [{ type: 'text', text: 'hi' }],
+      questions: { mv: { type: 'score', instructions: 'rate', criteria: ['1', '2', '3', '4', '5'] } },
+    });
+    expect(res?.inputTokens).toBe(432);
+    expect(res?.answers.mv?.type === 'score' ? res.answers.mv.score : null).toBe(3);
+    await store.flush();
+    await envStore.flush();
+  });
+});

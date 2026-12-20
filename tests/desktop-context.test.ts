@@ -175,7 +175,6 @@ function makeEnvRig(opts: {
     ) => {
       sv.handleDelivery(events);
       await ca.handleDelivery(events, inject);
-      await dc.handleDelivery(events, inject);
     },
     markUserSpeechStart: (at?: number) => sv.onSpeechStart(at),
     maybeCaptureArchiveSnapshot: (nowMs?: number) => sv.maybeCaptureArchiveSnapshot(nowMs),

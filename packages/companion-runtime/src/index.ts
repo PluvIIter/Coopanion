@@ -51,6 +51,7 @@ export {
   type ChatMessage,
   type ConnectivityResult,
   type DecisionAnswer,
+  type DecisionBreakerStatus,
   type DecisionInputBlock,
   type DecisionOptions,
   type DecisionQuestionSpec,

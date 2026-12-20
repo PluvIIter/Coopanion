@@ -29,6 +29,7 @@ import {
   type InternalTurnAnchor as SharedTurnAnchor,
   type InternalVisualPulseFrame as SharedVisualPulseFrame,
 } from '../internal-bus.ts';
+import { computeLumaDelta } from './screen-vision.ts';
 
 export const SCREEN_VISION_WORLD_ID = 'screen-vision';
 
@@ -44,6 +45,7 @@ export interface ScreenVisionConfigShape {
   maxWidth: number;
   maxHeight: number;
   jpegQuality: number;
+  captureSystemAudio?: boolean;
   sensitivePatterns: string[];
 }
 
@@ -84,7 +86,7 @@ export interface ScreenVisionBackend {
     clipStartAt?: number;
     clipEndAt?: number;
     historySpanSec?: number;
-    frames?: Array<{ bytes: Buffer; offsetSec: number }>;
+    frames?: Array<{ bytes: Buffer; offsetSec: number; lumaGridBase64?: string }>;
     error?: string;
   }>;
   sampleVisualPulse(opts: {
@@ -354,11 +356,19 @@ export class ScreenVisionWorld implements World {
         maxFrames: wantShort,
       });
       if (clip.ok && clip.frames && clip.frames.length > 0) {
-        shortFrames = clip.frames.slice(-wantShort).map((f) => ({
+        const picked = clip.frames.slice(-wantShort);
+        shortFrames = picked.map((f) => ({
           at: opts.nowMs - Math.max(0, Math.round(f.offsetSec * 1000)),
           ageSec: Math.max(0, Math.round(f.offsetSec)),
           jpegBase64: f.bytes.toString('base64'),
         }));
+        if (picked.length >= 2) {
+          const prevGrid = picked[picked.length - 2]?.lumaGridBase64;
+          const nextGrid = picked[picked.length - 1]?.lumaGridBase64;
+          if (prevGrid && nextGrid) {
+            visualDelta = computeLumaDelta(prevGrid, nextGrid);
+          }
+        }
         shortSource = 'rolling_video';
       }
     }
@@ -712,7 +722,8 @@ export class ScreenVisionWorld implements World {
     opts?: { dryRun?: boolean },
   ): Promise<{ frames: SharedVisualPulseFrame[]; visualDelta: number } | null> {
     if (!this.running || !this.a.vision.isWorldEnabled()) return null;
-    if (this.isPrivacy() || !this.a.vision.getConfig().screenVisionEnabled) {
+    const cfg = this.a.vision.getConfig();
+    if (this.isPrivacy() || (!cfg.screenVisionEnabled && !cfg.rollingVideoEnabled)) {
       this.a.vision.clearVisualPulse();
       return null;
     }
@@ -721,6 +732,41 @@ export class ScreenVisionWorld implements World {
       if (this.captureBlockedReason()) {
         this.a.vision.clearVisualPulse();
         return null;
+      }
+      // Zero duplicate desktopCapturer polling: reuse live rolling video keyframes & 16x9 luma grids when available.
+      if (cfg.rollingVideoEnabled) {
+        const clip = await this.a.vision.captureRecentReplay({
+          windowInfo: winInfo,
+          visibleWindows,
+          privacyMode: this.isPrivacy(),
+          modelAcceptsVideo: false,
+          maxFrames: 2,
+        });
+        if (clip.ok && clip.frames && clip.frames.length >= 2) {
+          const prev = clip.frames[clip.frames.length - 2]!;
+          const next = clip.frames[clip.frames.length - 1]!;
+          if (prev.lumaGridBase64 && next.lumaGridBase64) {
+            const afterRoll = await this.readCaptureWindows(this.isPrivacy());
+            if (
+              this.captureBlockedReason()
+              || findSensitiveWindow(afterRoll.winInfo, this.readSensitivePatterns(), afterRoll.visibleWindows)
+            ) {
+              this.a.vision.clearVisualPulse();
+              return null;
+            }
+            const visualDelta = computeLumaDelta(prev.lumaGridBase64, next.lumaGridBase64);
+            return {
+              frames: clip.frames.map((f) => ({
+                at: nowMs - Math.max(0, Math.round(f.offsetSec * 1000)),
+                jpegBase64: f.bytes.toString('base64'),
+                width: cfg.maxWidth,
+                height: cfg.maxHeight,
+              })),
+              visualDelta,
+            };
+          }
+        }
+        if (!cfg.screenVisionEnabled) return null;
       }
       const res = await this.a.vision.sampleVisualPulse({
         windowInfo: winInfo,
@@ -1074,7 +1120,6 @@ export class ScreenVisionWorld implements World {
       }),
       this.bus.onGuardrailsChange(() => this.onGuardrailsChanged()),
     ];
-    this.bus.notifyServicesChanged();
     this.syncRecorder();
     if (this.syncTimer) clearInterval(this.syncTimer);
     this.syncTimer = setInterval(() => {
@@ -1091,7 +1136,6 @@ export class ScreenVisionWorld implements World {
     for (const d of this.disposers.splice(0)) d();
     if (this.serviceInstance && this.bus.visualPulse === this.serviceInstance) {
       this.bus.visualPulse = null;
-      this.bus.notifyServicesChanged();
     }
     this.serviceInstance = null;
     this.clearReplayAnchor(true);

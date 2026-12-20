@@ -116,6 +116,7 @@ export interface ProactiveCandidate {
   visualChoice?: DecisionVisualChoice;
   selectedBlocks?: RoutableContextBlockId[];
   dualScaleFrames?: DualScaleFramesInput | null;
+  authorizedContext?: AuthorizedContextSnapshotInput;
   logId?: string;
   isTransition?: boolean;
   petMove?: PetMoveIntent;
@@ -154,6 +155,8 @@ export interface ProactiveEngineDeps {
   }) => Promise<DualScaleFramesInput | null>;
   isScreenshotAvailable?: () => boolean;
   isRollingVideoEnabled?: () => boolean;
+  mainModelAcceptsImage?: () => boolean;
+  mainModelAcceptsVideo?: () => boolean;
   isFullscreenActive?: () => boolean;
   getSystemIdleMs?: () => number | null;
   readForegroundWindow?: () => ForegroundWindowInfo;
@@ -171,6 +174,26 @@ export interface ProactiveEngineDeps {
 const MAX_RECENT_REACTIONS = 12;
 const HOT_CHAT_WINDOW_MS = 3 * 60_000;
 const BACKOFF_MS = 90_000;
+const DISMISS_COOLDOWN_MS = 45_000;
+const DECISION_TOPIC_COOLDOWN_MS = 10 * 60_000;
+const BREAK_RETRY_COOLDOWN_MS = 10 * 60_000;
+const PENDING_QUEUED_SAFETY_MS = 60_000;
+
+function formatLocalClock(nowMs: number): string {
+  const d = new Date(nowMs);
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${days[d.getDay()]} ${hh}:${mm}`;
+}
+
+function formatRelativeAge(tsMs: number, nowMs: number): string {
+  const sec = Math.max(0, Math.round((nowMs - tsMs) / 1000));
+  if (sec < 60) return `${sec}s ago`;
+  const min = Math.round(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  return `${Math.round(min / 60)}h ago`;
+}
 
 export class ProactiveEngine {
   readonly focusBus: FocusSignalBus;
@@ -181,7 +204,10 @@ export class ProactiveEngine {
   private readonly rng: () => number;
   private readonly launchedAt: number;
   private startupGreeted = false;
+  private startupGreetingAttempted = false;
+  private lastBreakAttemptAt = 0;
   private lastUserActivityAt: number;
+  private lastRealChatAt = 0;
   private lastProactiveAt = 0;
   private lastMicroReactionAt = 0;
   private unansweredStreak = 0;
@@ -199,7 +225,9 @@ export class ProactiveEngine {
   private lastDecisionEval: DecisionEvalSnapshot | null = null;
   private pendingTransition: DesktopTransitionEvent | null = null;
   private pendingProactiveTopic: { topicKey: string; topicCooldownMs: number } | null = null;
-  private pendingQueuedUntil = 0;
+  private pendingProactiveTurn: { candidate: ProactiveCandidate; deliveredAt: number; spoke: boolean } | null = null;
+  private pendingQueued = false;
+  private pendingQueuedSetAt = 0;
   private lastLocalGateKey = '';
 
   constructor(private readonly deps: ProactiveEngineDeps) {
@@ -289,30 +317,58 @@ export class ProactiveEngine {
     return Promise.all([this.cfgStore.flush(), this.antiRepeat.flush()]).then(() => undefined);
   }
 
-  /** Resolves the single active driver — NEVER runs both simultaneously. */
+  private isDecisionConfigured(): boolean {
+    const c = this.deps.client as Partial<AuxiliaryModelClient>;
+    return typeof c.isDecisionConfigured === 'function'
+      ? c.isDecisionConfigured()
+      : Boolean(c.hasDecisionModel?.());
+  }
+
+  private isDecisionCircuitOpen(): boolean {
+    const c = this.deps.client as Partial<AuxiliaryModelClient>;
+    return typeof c.isDecisionCircuitOpen === 'function' ? c.isDecisionCircuitOpen() : false;
+  }
+
+  /** Resolves the single active driver — NEVER runs both simultaneously or flips to rule on transient breaker trips. */
   getActiveDriver(): ProactiveDriverActive {
     const cfg = this.cfgStore.get();
     if (cfg.driverMode === 'rule') return 'rule';
-    return this.deps.client.hasDecisionModel() ? 'decision' : 'rule';
+    return this.isDecisionConfigured() ? 'decision' : 'rule';
   }
 
-  notifyUserActivity(at = this.now()): void {
+  notifyUserActivity(at = this.now(), isRealChat = true): void {
     this.lastUserActivityAt = at;
+    if (isRealChat) this.lastRealChatAt = at;
     this.unansweredStreak = 0;
     this.engagementSeq += 1;
     this.nextAttemptAt = 0;
     this.lastLocalGateKey = '';
+    this.pendingQueued = false;
+    this.triggerBus.markDispatched(at);
+  }
+
+  /** Applies a short cooldown when the user skips a proactive bubble or dismisses an ask card. */
+  notifyUserDismissed(at = this.now()): void {
+    this.engagementSeq += 1;
+    this.triggerBus.clearPending();
+    this.nextAttemptAt = Math.max(this.nextAttemptAt, at + DISMISS_COOLDOWN_MS);
+    this.lastLocalGateKey = '';
   }
 
   notifySpeechStart(at = this.now()): void {
-    this.notifyUserActivity(at);
+    this.notifyUserActivity(at, true);
   }
 
   notifyTransition(ev: DesktopTransitionEvent): void {
     if (!this.cfgStore.get().enabled || this.isPrivacyActive()) return;
     this.pendingTransition = ev;
-    if (ev.kind === 'long_focus_ended' || ev.kind === 'game_session_ended' || ev.kind === 'returned_from_away') {
-      this.triggerBus.enqueue('window_switch', ev.summary, ev.at);
+    if (
+      ev.kind === 'long_focus_ended'
+      || ev.kind === 'game_session_ended'
+      || ev.kind === 'returned_from_away'
+      || ev.kind === 'late_night_active'
+    ) {
+      this.triggerBus.enqueue(ev.kind, ev.summary, ev.at);
     }
   }
 
@@ -326,6 +382,7 @@ export class ProactiveEngine {
       this.triggerBus.clearPending();
       this.engagementSeq += 1;
       this.lastLocalGateKey = '';
+      this.pendingQueued = false;
     }
   }
 
@@ -364,6 +421,18 @@ export class ProactiveEngine {
 
   private assessScene(nowMs: number): SceneAssessment {
     const afk = this.deps.getAfkPolicy?.() ?? { afkDeferEnabled: true, afkMinutes: 10 };
+    const busLock = this.focusBus.getActiveLock(nowMs);
+    const dnd = (this.deps.guardrails as { getTemporaryDnd?: (ms?: number) => { active: boolean; ownerId?: string; label?: string; expiresAtMs?: number } } | undefined)?.getTemporaryDnd?.(nowMs);
+    const focusLock = busLock?.locked
+      ? busLock
+      : dnd?.active
+        ? {
+          locked: true,
+          source: dnd.ownerId ?? 'host_dnd',
+          label: dnd.label ?? 'Focus',
+          expiresAtMs: dnd.expiresAtMs ?? (nowMs + 60_000),
+        }
+        : null;
     return classifyScene({
       windowInfo: this.readWindowInfo(),
       input: this.readInputSnapshot(),
@@ -371,7 +440,7 @@ export class ProactiveEngine {
       afkMinutes: afk.afkMinutes,
       privacyMode: this.isPrivacyActive(),
       rules: this.deps.getSceneRules?.() ?? [],
-      focusLock: this.focusBus.getActiveLock(nowMs),
+      focusLock,
       nowMs,
     });
   }
@@ -395,9 +464,18 @@ export class ProactiveEngine {
   }
 
   readRecentOutreachSummary(limit = 6): string[] {
-    const speech = this.antiRepeat.getRecent(limit).map((r) => `[Proactive ${r.deliveredAt.slice(11, 19)}] ${r.text.slice(0, 80)}`);
-    const reacts = this.recentReactions.slice(-Math.max(1, limit)).map((r) => `[Reaction ${r.at.slice(11, 19)}] ${r.vibe}/${r.move}`);
-    return [...speech, ...reacts].slice(-limit);
+    const nowMs = this.now();
+    const items: Array<{ ms: number; line: string }> = [];
+    for (const r of this.antiRepeat.getRecent(limit)) {
+      const ms = Date.parse(r.deliveredAt) || nowMs;
+      items.push({ ms, line: `[Proactive ${formatRelativeAge(ms, nowMs)}] ${r.text.slice(0, 80)}` });
+    }
+    for (const r of this.recentReactions.slice(-Math.max(1, limit))) {
+      const ms = Date.parse(r.at) || nowMs;
+      items.push({ ms, line: `[Reaction ${formatRelativeAge(ms, nowMs)}] ${r.vibe}/${r.move}` });
+    }
+    items.sort((a, b) => a.ms - b.ms);
+    return items.slice(-limit).map((i) => i.line);
   }
 
   /** Registers the topic key for an in-flight proactive turn awaiting LLM speech validation/commit. */
@@ -409,7 +487,9 @@ export class ProactiveEngine {
   validateProactiveSpeech(draftText: string, nowMs = this.now()): string | null {
     const pending = this.pendingProactiveTopic;
     if (!pending) return null;
-    const res = this.antiRepeat.check(draftText, pending.topicKey, nowMs, pending.topicCooldownMs);
+    // Once beat 1 in this turn has already spoken and recorded `topicKey`, skip Layer-3 topic cooldown for follow-up beats.
+    const topicCooldownMs = this.pendingProactiveTurn?.spoke ? 0 : pending.topicCooldownMs;
+    const res = this.antiRepeat.check(draftText, pending.topicKey, nowMs, topicCooldownMs);
     if (res.allowed) return null;
     this.nextAttemptAt = nowMs + BACKOFF_MS;
     return res.reason === 'exact_repeat'
@@ -419,41 +499,27 @@ export class ProactiveEngine {
         : 'This topic is still on cooldown; pick another topic or stay silent.';
   }
 
-  /** Commits deferred state only when `pushDeferred`'s `render()` actually emits the proactive turn. */
+  /** Registers an emitted deferred proactive turn; final streak/startup/reaction commit happens only when the LLM actually speaks. */
   commitDeferredProactive(candidate: ProactiveCandidate, nowMs = this.now()): void {
-    this.pendingQueuedUntil = 0;
+    this.pendingQueued = false;
     this.pendingProactiveTopic = { topicKey: candidate.topicKey, topicCooldownMs: candidate.topicCooldownMs };
-    if (candidate.kind === 'startup_greeting') this.startupGreeted = true;
-    if (candidate.isTransition) this.pendingTransition = null;
-    this.lastProactiveAt = nowMs;
-    this.unansweredStreak += 1;
-    this.rollJitter();
-    const director = this.deps.petDirector?.() ?? null;
-    if (director && candidate.petMove && candidate.petMove !== 'stay') {
-      try {
-        void Promise.resolve(director.performReaction({ move: candidate.petMove, vibe: candidate.petVibe })).catch((err) => {
-          console.warn('[companion-proactive] follow-up reaction failed:', err instanceof Error ? err.message : String(err));
-        });
-      } catch (err) {
-        console.warn('[companion-proactive] follow-up reaction threw:', err instanceof Error ? err.message : String(err));
-      }
-    }
+    this.pendingProactiveTurn = { candidate, deliveredAt: nowMs, spoke: false };
   }
 
   /** Clears deferred waiting state and patches decision log when `render()` drops a queued proactive turn. */
   abortDeferredProactive(logId?: string, reason = 'preempted_before_render'): void {
-    this.pendingQueuedUntil = 0;
+    this.pendingQueued = false;
     this.pendingProactiveTopic = null;
+    this.pendingProactiveTurn = null;
     if (logId) {
       this.deps.client.decisionLog.patch(logId, { outcome: 'blocked', reason });
     }
   }
 
-  /** Commits actually delivered proactive speech into the AntiRepeatLedger and clears pending state. */
+  /** Commits actually delivered proactive speech into the AntiRepeatLedger (keeps topic active until turn end). */
   commitProactiveSpeech(deliveredText: string, nowMs = this.now()): void {
     const pending = this.pendingProactiveTopic;
     if (!pending) return;
-    this.pendingProactiveTopic = null;
     const clean = deliveredText.trim();
     if (!clean) return;
     this.antiRepeat.recordDelivered({
@@ -461,11 +527,40 @@ export class ProactiveEngine {
       topicKey: pending.topicKey,
       deliveredAt: new Date(nowMs).toISOString(),
     });
+    const turn = this.pendingProactiveTurn;
+    if (turn && !turn.spoke) {
+      turn.spoke = true;
+      if (turn.candidate.kind === 'startup_greeting') this.startupGreeted = true;
+      if (turn.candidate.isTransition) this.pendingTransition = null;
+      this.lastProactiveAt = nowMs;
+      this.unansweredStreak += 1;
+      this.rollJitter();
+      this.triggerBus.markDispatched(nowMs);
+      const director = this.deps.petDirector?.() ?? null;
+      if (director && turn.candidate.petMove && turn.candidate.petMove !== 'stay') {
+        try {
+          void Promise.resolve(director.performReaction({
+            move: turn.candidate.petMove,
+            vibe: turn.candidate.petVibe,
+          })).catch((err) => {
+            console.warn('[companion-proactive] follow-up reaction failed:', err instanceof Error ? err.message : String(err));
+          });
+        } catch (err) {
+          console.warn('[companion-proactive] follow-up reaction threw:', err instanceof Error ? err.message : String(err));
+        }
+      }
+    }
   }
 
-  /** Clears pending proactive topic at end of batch/turn (prevents stale topic blocking later user replies). */
+  /** Clears pending proactive turn state at end of batch/turn and marks silent LLM exits accurately. */
   clearPendingProactive(): void {
+    const turn = this.pendingProactiveTurn;
+    if (turn && !turn.spoke && turn.candidate.logId) {
+      this.deps.client.decisionLog.patch(turn.candidate.logId, { outcome: 'silent', reason: 'llm_chose_silence' });
+    }
     this.pendingProactiveTopic = null;
+    this.pendingProactiveTurn = null;
+    this.pendingQueued = false;
   }
 
   getBudgetStatus(nowMs = this.now()): ProactiveBudgetSnapshot {
@@ -473,7 +568,7 @@ export class ProactiveEngine {
     return {
       usedLastHour: this.decisionCallTimestamps.length,
       limit: this.cfgStore.get().decision.hourlyBudget,
-      modelReady: this.deps.client.hasDecisionModel(),
+      modelReady: this.isDecisionConfigured(),
       visualAvailable: Boolean(this.deps.isScreenshotAvailable?.() || this.deps.isRollingVideoEnabled?.()),
       activeDriver: this.getActiveDriver(),
     };
@@ -542,12 +637,18 @@ export class ProactiveEngine {
     this.prevScene = scene.scene;
 
     if (!cfg.enabled) return null;
-    if (this.inFlight || nowMs < this.pendingQueuedUntil) return null;
+    if (this.pendingQueued && nowMs - this.pendingQueuedSetAt > PENDING_QUEUED_SAFETY_MS) {
+      this.pendingQueued = false;
+    }
+    if (this.inFlight || this.pendingQueued) return null;
     if (this.isPrivacyActive() || this.isQuietHoursNow(nowMs)) {
       this.triggerBus.clearPending();
       return null;
     }
-    if (scene.scene === 'away') return null;
+    if (scene.scene === 'away') {
+      this.triggerBus.clearPending();
+      return null;
+    }
     if (this.deps.isVoiceActive?.() || this.deps.isUserBusy?.()) return null;
     if (this.deps.canDeliver && !this.deps.canDeliver()) return null;
     if (nowMs < this.nextAttemptAt) return null;
@@ -564,10 +665,39 @@ export class ProactiveEngine {
     scene: SceneAssessment,
     nowMs: number,
   ): Promise<ProactiveOutcome | null> {
+    const dateKey = new Date(nowMs).toISOString().slice(0, 10);
+    if (
+      cfg.breakReminder
+      && this.continuousActiveMs >= cfg.breakMinutes * 60_000
+      && nowMs - this.lastBreakAttemptAt >= BREAK_RETRY_COOLDOWN_MS
+      && !this.antiRepeat.isTopicOnCooldown(`break:${dateKey}`, cfg.breakMinutes * 60_000, nowMs)
+    ) {
+      const mins = Math.round(this.continuousActiveMs / 60_000);
+      this.triggerBus.enqueue('break_reminder', `Continuously active at the computer for ~${mins} minutes`, nowMs);
+    } else if (
+      cfg.startupGreeting
+      && !this.startupGreeted
+      && !this.startupGreetingAttempted
+      && nowMs - this.launchedAt >= 15_000
+      && !this.triggerBus.hasPending()
+    ) {
+      this.triggerBus.enqueue('startup_greeting', `App just started; current scene: ${scene.scene}`, nowMs);
+    }
+
     const highActivity = scene.scene === 'entertainment_game' || this.deps.isFullscreenActive?.() === true;
     const peeked = this.triggerBus.peekDue({ nowMs, highActivity, cfg: cfg.decision });
     if (!peeked) return null;
     const due = peeked.event;
+
+    if (this.isDecisionCircuitOpen()) {
+      this.logLocalGate(due.reason, 'circuit_open');
+      return null;
+    }
+    const directorCheck = this.deps.petDirector?.() ?? null;
+    if (directorCheck?.getState().quietActive === true) {
+      this.logLocalGate(due.reason, 'pet_quiet');
+      return null;
+    }
 
     const sinceLastMs = nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt);
     if (sinceLastMs < cfg.decision.minSilenceSeconds * 1000) {
@@ -585,137 +715,208 @@ export class ProactiveEngine {
     const expectedSeq = this.engagementSeq;
     this.inFlight = true;
     try {
-      const frames = this.deps.readDualScaleFrames
-        ? await this.deps.readDualScaleFrames({
-          nowMs,
-          longCount: cfg.decision.longFrameCount,
-          shortCount: cfg.decision.shortFrameCount,
-          longSpanMinutes: cfg.decision.longSpanMinutes,
-          dryRun: false,
-        })
-        : null;
-
-      if (this.engagementSeq !== expectedSeq || this.isPrivacyActive() || this.isQuietHoursNow(this.now())) {
-        this.logLocalGate(due.reason, 'preempted_or_blocked');
-        return { ok: false, reasonCode: 'preempted_by_user' };
-      }
-
-      const ctx = await (this.deps.readAuthorizedContext?.(nowMs) ?? Promise.resolve<AuthorizedContextSnapshotInput>({
-        foreground: scene.title || scene.processName ? `[Foreground] ${scene.title ?? ''} ${scene.processName ? `(${scene.processName})` : ''}`.trim() : null,
-        timeline: null,
-        media: null,
-        hardware: null,
-        notifications: null,
-        clipboard: null,
-      }));
-      const dialogue = this.deps.readRecentDialogue?.(18, 1800) ?? [];
-      const outreach = this.readRecentOutreachSummary(6);
-      const director = this.deps.petDirector?.() ?? null;
-      const petState = director?.getState();
-      const inHotChatWindow = nowMs - this.lastUserActivityAt <= HOT_CHAT_WINDOW_MS && this.lastProactiveAt > 0;
-
-      const evalSnap = await runProactiveDecision({
-        client: this.deps.client,
-        cfg: cfg.decision,
-        allowMicroReactions: cfg.allowMicroReactions,
-        triggerReason: due.reason,
-        triggerSummary: due.summary,
-        ctx,
-        recentDialogue: dialogue,
-        recentOutreach: outreach,
-        frames,
-        sinceLastSec: Math.max(0, Math.round(sinceLastMs / 1000)),
-        unansweredStreak: this.unansweredStreak,
-        inHotChatWindow,
-        canScreenshot: this.deps.isScreenshotAvailable?.() === true,
-        canRecentVideo: this.deps.isRollingVideoEnabled?.() === true,
-        petOnWindow: petState?.onWindowSurface === true,
-        nowMs: this.now(),
+      const { outcome } = await this.executeDecisionFlow({
+        cfg,
+        scene,
+        due,
+        nowMs,
+        sinceLastMs,
+        expectedSeq,
       });
+      return outcome;
+    } finally {
+      this.inFlight = false;
+    }
+  }
+
+  private async executeDecisionFlow(opts: {
+    cfg: ProactiveConfig;
+    scene: SceneAssessment;
+    due: { reason: ProactiveTriggerReason; at: number; summary: string };
+    nowMs: number;
+    sinceLastMs: number;
+    expectedSeq: number;
+    signal?: AbortSignal;
+  }): Promise<{ evalSnap: DecisionEvalSnapshot | null; outcome: ProactiveOutcome | null }> {
+    const { cfg, scene, due, nowMs, sinceLastMs, expectedSeq, signal } = opts;
+    const frames = this.deps.readDualScaleFrames
+      ? await this.deps.readDualScaleFrames({
+        nowMs,
+        longCount: cfg.decision.longFrameCount,
+        shortCount: cfg.decision.shortFrameCount,
+        longSpanMinutes: cfg.decision.longSpanMinutes,
+        dryRun: false,
+      })
+      : null;
+
+    if (this.engagementSeq !== expectedSeq || this.isPrivacyActive() || this.isQuietHoursNow(this.now())) {
+      this.logLocalGate(due.reason, 'preempted_or_blocked');
+      return { evalSnap: null, outcome: { ok: false, reasonCode: 'preempted_by_user' } };
+    }
+
+    const ctx = await (this.deps.readAuthorizedContext?.(nowMs) ?? Promise.resolve<AuthorizedContextSnapshotInput>({
+      foreground: scene.title || scene.processName ? `[Foreground] ${scene.title ?? ''} ${scene.processName ? `(${scene.processName})` : ''}`.trim() : null,
+      timeline: null,
+      media: null,
+      hardware: null,
+      notifications: null,
+      clipboard: null,
+    }));
+    const dialogue = this.deps.readRecentDialogue?.(18, 1800) ?? [];
+    const outreach = this.readRecentOutreachSummary(6);
+    const director = this.deps.petDirector?.() ?? null;
+    const petState = director?.getState();
+    const inHotChatWindow = this.lastRealChatAt > 0 && nowMs - this.lastRealChatAt <= HOT_CHAT_WINDOW_MS;
+
+    const evalSnap = await runProactiveDecision({
+      client: this.deps.client,
+      cfg: cfg.decision,
+      allowMicroReactions: cfg.allowMicroReactions,
+      triggerReason: due.reason,
+      triggerSummary: due.summary,
+      ctx,
+      recentDialogue: dialogue,
+      recentOutreach: outreach,
+      frames,
+      sinceLastSec: Math.max(0, Math.round(sinceLastMs / 1000)),
+      unansweredStreak: this.unansweredStreak,
+      inHotChatWindow,
+      canScreenshot: this.deps.isScreenshotAvailable?.() === true,
+      canRecentVideo: this.deps.isRollingVideoEnabled?.() === true,
+      acceptsImage: this.deps.mainModelAcceptsImage?.() !== false,
+      acceptsVideo: this.deps.mainModelAcceptsVideo?.() === true,
+      petOnWindow: petState?.onWindowSurface === true,
+      canWindowPlay: petState?.windowPlay !== false,
+      roamOff: petState?.roamOff === true,
+      localClock: formatLocalClock(this.now()),
+      continuousActiveMin: Math.round(this.continuousActiveMs / 60_000),
+      nowMs: this.now(),
+      signal,
+    });
+    if (due.reason === 'startup_greeting') this.startupGreetingAttempted = true;
+    if (due.reason === 'break_reminder') this.lastBreakAttemptAt = this.now();
+    if (evalSnap.logId) {
+      this.decisionCallTimestamps.push(this.now());
+    }
+    this.lastDecisionEval = evalSnap;
+
+    if (this.engagementSeq !== expectedSeq || this.isPrivacyActive() || this.isQuietHoursNow(this.now())) {
       if (evalSnap.logId) {
-        this.decisionCallTimestamps.push(this.now());
+        this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: 'preempted_by_user' });
       }
-      this.lastDecisionEval = evalSnap;
+      return { evalSnap, outcome: { ok: false, reasonCode: 'preempted_by_user' } };
+    }
 
-      if (this.engagementSeq !== expectedSeq || this.isPrivacyActive() || this.isQuietHoursNow(this.now())) {
+    if (evalSnap.action === 'react_only') {
+      const reactCdMs = cfg.decision.microReactionCooldownSeconds * 1000;
+      if (!cfg.allowMicroReactions || (due.reason !== 'manual_trigger' && nowMs - this.lastMicroReactionAt < reactCdMs)) {
         if (evalSnap.logId) {
-          this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: 'preempted_by_user' });
+          this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: 'micro_reaction_cooldown' });
         }
-        return { ok: false, reasonCode: 'preempted_by_user' };
+        return { evalSnap, outcome: { ok: false, reasonCode: 'cooldown_active' } };
       }
-
-      if (evalSnap.action === 'react_only') {
-        const reactCdMs = cfg.decision.microReactionCooldownSeconds * 1000;
-        if (!cfg.allowMicroReactions || nowMs - this.lastMicroReactionAt < reactCdMs) {
+      if (director) {
+        let res: { ok: boolean; reason?: string };
+        try {
+          res = await director.performReaction({ move: evalSnap.petMove, vibe: evalSnap.petVibe });
+        } catch (err) {
           if (evalSnap.logId) {
-            this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: 'micro_reaction_cooldown' });
-          }
-          return { ok: false, reasonCode: 'cooldown_active' };
-        }
-        if (director) {
-          let res: { ok: boolean; reason?: string };
-          try {
-            res = await director.performReaction({ move: evalSnap.petMove, vibe: evalSnap.petVibe });
-          } catch (err) {
-            if (evalSnap.logId) {
-              this.deps.client.decisionLog.patch(evalSnap.logId, {
-                outcome: 'error',
-                reason: 'director_error',
-                error: err instanceof Error ? err.message : String(err),
-              });
-            }
-            return { ok: false, reasonCode: 'delivery_failed' };
-          }
-          if (res.ok) {
-            this.lastMicroReactionAt = this.now();
-            this.recentReactions.push({
-              at: new Date(this.lastMicroReactionAt).toISOString(),
-              move: evalSnap.petMove ?? 'stay',
-              vibe: evalSnap.petVibe ?? 'curious',
-              reason: due.reason,
+            this.deps.client.decisionLog.patch(evalSnap.logId, {
+              outcome: 'error',
+              reason: 'director_error',
+              error: err instanceof Error ? err.message : String(err),
             });
-            if (this.recentReactions.length > MAX_RECENT_REACTIONS) {
-              this.recentReactions = this.recentReactions.slice(-MAX_RECENT_REACTIONS);
-            }
-            return { ok: true, reasonCode: 'reacted', scene: scene.scene };
           }
-          if (evalSnap.logId) {
-            this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: `react_skipped:${res.reason ?? 'unknown'}` });
+          return { evalSnap, outcome: { ok: false, reasonCode: 'delivery_failed' } };
+        }
+        if (res.ok) {
+          this.lastMicroReactionAt = this.now();
+          this.recentReactions.push({
+            at: new Date(this.lastMicroReactionAt).toISOString(),
+            move: evalSnap.petMove ?? 'stay',
+            vibe: evalSnap.petVibe ?? 'curious',
+            reason: due.reason,
+          });
+          if (this.recentReactions.length > MAX_RECENT_REACTIONS) {
+            this.recentReactions = this.recentReactions.slice(-MAX_RECENT_REACTIONS);
           }
-          return { ok: false, reasonCode: 'delivery_failed' };
+          return { evalSnap, outcome: { ok: true, reasonCode: 'reacted', scene: scene.scene } };
         }
         if (evalSnap.logId) {
-          this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: 'director_unavailable' });
+          this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: `react_skipped:${res.reason ?? 'unknown'}` });
         }
-        return { ok: false, reasonCode: 'delivery_failed' };
+        return { evalSnap, outcome: { ok: false, reasonCode: 'delivery_failed' } };
       }
-
-      if (evalSnap.action !== 'speak') {
-        return { ok: false, reasonCode: 'no_candidate' };
+      if (evalSnap.logId) {
+        this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: 'director_unavailable' });
       }
+      return { evalSnap, outcome: { ok: false, reasonCode: 'delivery_failed' } };
+    }
 
-      const candidate: ProactiveCandidate = {
-        kind: 'decision_companion',
-        topicKey: `decision:${due.reason}:${Math.floor(nowMs / 600_000)}`,
-        topicCooldownMs: 0,
-        contextHint: [
-          `Trigger: ${due.reason}${due.summary ? ` (${due.summary})` : ''}`,
-          evalSnap.momentValue !== undefined ? `Value ${evalSnap.momentValue}/5 · Interrupt ${evalSnap.interruptCost}/5` : '',
-        ].filter(Boolean).join(' · '),
-        visualChoice: evalSnap.visualForMain ?? 'none',
-        selectedBlocks: evalSnap.selectedBlocks ?? [],
-        dualScaleFrames: frames,
-        logId: evalSnap.logId,
-        petMove: evalSnap.petMove,
-        petVibe: evalSnap.petVibe,
-      };
-      const outcome = await this.deps.deliverCandidate(candidate, scene, expectedSeq);
-      if (outcome.reasonCode === 'queued' && outcome.ok) {
-        this.pendingQueuedUntil = this.now() + 15_000;
-      } else if (outcome.ok) {
+    if (evalSnap.action !== 'speak') {
+      return { evalSnap, outcome: { ok: false, reasonCode: 'no_candidate' } };
+    }
+
+    const dateKey = new Date(nowMs).toISOString().slice(0, 10);
+    const kind: ProactiveScenarioKind = due.reason === 'startup_greeting'
+      ? 'startup_greeting'
+      : due.reason === 'break_reminder'
+        ? 'break_reminder'
+        : 'decision_companion';
+    const topicKey = kind === 'startup_greeting'
+      ? `startup:${dateKey}`
+      : kind === 'break_reminder'
+        ? `break:${dateKey}`
+        : `decision:${due.reason}:${(scene.processName || scene.scene || 'desktop').toLowerCase().slice(0, 32)}`;
+    const topicCooldownMs = due.reason === 'manual_trigger'
+      ? 0
+      : kind === 'startup_greeting'
+        ? 6 * 3600_000
+        : kind === 'break_reminder'
+          ? cfg.breakMinutes * 60_000
+          : DECISION_TOPIC_COOLDOWN_MS;
+    const isTransition = due.reason === 'long_focus_ended'
+      || due.reason === 'game_session_ended'
+      || due.reason === 'returned_from_away'
+      || due.reason === 'late_night_active';
+
+    const candidate: ProactiveCandidate = {
+      kind,
+      topicKey,
+      topicCooldownMs,
+      contextHint: [
+        `Trigger: ${due.reason}${due.summary ? ` (${due.summary})` : ''}`,
+        evalSnap.petVibe ? `Suggested vibe: ${evalSnap.petVibe}` : '',
+      ].filter(Boolean).join(' · '),
+      visualChoice: evalSnap.visualForMain ?? 'none',
+      selectedBlocks: evalSnap.selectedBlocks ?? [],
+      dualScaleFrames: frames,
+      authorizedContext: ctx,
+      logId: evalSnap.logId,
+      isTransition,
+      petMove: evalSnap.petMove,
+      petVibe: evalSnap.petVibe,
+    };
+    this.pendingQueued = true;
+    this.pendingQueuedSetAt = this.now();
+    let outcome: ProactiveOutcome;
+    try {
+      outcome = await this.deps.deliverCandidate(candidate, scene, expectedSeq);
+    } catch (err) {
+      this.pendingQueued = false;
+      throw err;
+    }
+    if (outcome.reasonCode === 'queued' && outcome.ok) {
+      // Keep pendingQueued as-is: if render() already ran in an earlier microtask, commit/abort cleared it.
+    } else {
+      this.pendingQueued = false;
+      if (outcome.ok) {
+        if (kind === 'startup_greeting') this.startupGreeted = true;
+        if (isTransition) this.pendingTransition = null;
         this.lastProactiveAt = this.now();
         this.unansweredStreak += 1;
         this.rollJitter();
+        this.triggerBus.markDispatched(this.lastProactiveAt);
         if (outcome.text) {
           this.antiRepeat.recordDelivered({
             text: outcome.text,
@@ -740,10 +941,8 @@ export class ProactiveEngine {
           this.nextAttemptAt = this.now() + BACKOFF_MS;
         }
       }
-      return outcome;
-    } finally {
-      this.inFlight = false;
     }
+    return { evalSnap, outcome };
   }
 
   private async tickRuleDriver(
@@ -781,24 +980,36 @@ export class ProactiveEngine {
         visualChoice: cfg.rule.visualMode === 'off' ? 'none' : cfg.rule.visualMode,
         isTransition: cand.isTransition,
       };
-      const outcome = await this.deps.deliverCandidate(candidate, scene, expectedSeq);
+      this.pendingQueued = true;
+      this.pendingQueuedSetAt = this.now();
+      let outcome: ProactiveOutcome;
+      try {
+        outcome = await this.deps.deliverCandidate(candidate, scene, expectedSeq);
+      } catch (err) {
+        this.pendingQueued = false;
+        throw err;
+      }
       if (outcome.reasonCode === 'queued' && outcome.ok) {
-        this.pendingQueuedUntil = this.now() + 15_000;
-      } else if (outcome.ok) {
-        if (cand.kind === 'startup_greeting') this.startupGreeted = true;
-        if (cand.isTransition) this.pendingTransition = null;
-        this.lastProactiveAt = this.now();
-        this.unansweredStreak += 1;
-        this.rollJitter();
-        if (outcome.text) {
-          this.antiRepeat.recordDelivered({
-            text: outcome.text,
-            topicKey: cand.topicKey,
-            deliveredAt: new Date(this.lastProactiveAt).toISOString(),
-          });
+        // Keep pendingQueued as-is unless render() already settled it during await.
+      } else {
+        this.pendingQueued = false;
+        if (outcome.ok) {
+          if (cand.kind === 'startup_greeting') this.startupGreeted = true;
+          if (cand.isTransition) this.pendingTransition = null;
+          this.lastProactiveAt = this.now();
+          this.unansweredStreak += 1;
+          this.rollJitter();
+          this.triggerBus.markDispatched(this.lastProactiveAt);
+          if (outcome.text) {
+            this.antiRepeat.recordDelivered({
+              text: outcome.text,
+              topicKey: cand.topicKey,
+              deliveredAt: new Date(this.lastProactiveAt).toISOString(),
+            });
+          }
+        } else if (outcome.reasonCode === 'delivery_failed' || outcome.reasonCode === 'blocked_anti_repeat') {
+          this.nextAttemptAt = this.now() + BACKOFF_MS;
         }
-      } else if (outcome.reasonCode === 'delivery_failed' || outcome.reasonCode === 'blocked_anti_repeat') {
-        this.nextAttemptAt = this.now() + BACKOFF_MS;
       }
       return outcome;
     } finally {
@@ -822,7 +1033,7 @@ export class ProactiveEngine {
         dryRun: true,
       };
     }
-    if (!this.deps.client.hasDecisionModel()) {
+    if (!this.isDecisionConfigured()) {
       this.deps.client.decisionLog.record({
         source: 'diagnostic',
         triggerReason: 'manual_preview',
@@ -835,6 +1046,25 @@ export class ProactiveEngine {
         triggerReason: 'manual_preview',
         action: 'silent',
         reason: 'no_decision_model',
+        longFrameCount: 0,
+        shortFrameCount: 0,
+        visualDelta: 0,
+        dryRun: true,
+      };
+    }
+    if (this.isDecisionCircuitOpen()) {
+      this.deps.client.decisionLog.record({
+        source: 'diagnostic',
+        triggerReason: 'manual_preview',
+        stage: 'local_gate',
+        outcome: 'blocked',
+        reason: 'circuit_open',
+      });
+      return {
+        at: new Date(nowMs).toISOString(),
+        triggerReason: 'manual_preview',
+        action: 'silent',
+        reason: 'circuit_open',
         longFrameCount: 0,
         shortFrameCount: 0,
         visualDelta: 0,
@@ -858,6 +1088,7 @@ export class ProactiveEngine {
       notifications: null,
       clipboard: null,
     }));
+    const petState = this.deps.petDirector?.()?.getState();
     const snap = await runProactiveDecision({
       client: this.deps.client,
       cfg: cfg.decision,
@@ -873,13 +1104,61 @@ export class ProactiveEngine {
       inHotChatWindow: false,
       canScreenshot: this.deps.isScreenshotAvailable?.() === true,
       canRecentVideo: this.deps.isRollingVideoEnabled?.() === true,
-      petOnWindow: this.deps.petDirector?.()?.getState().onWindowSurface === true,
+      acceptsImage: this.deps.mainModelAcceptsImage?.() !== false,
+      acceptsVideo: this.deps.mainModelAcceptsVideo?.() === true,
+      petOnWindow: petState?.onWindowSurface === true,
+      canWindowPlay: petState?.windowPlay !== false,
+      roamOff: petState?.roamOff === true,
+      localClock: formatLocalClock(nowMs),
+      continuousActiveMin: Math.round(this.continuousActiveMs / 60_000),
       nowMs,
       dryRun: true,
       signal,
     });
     this.lastDecisionEval = snap;
     return snap;
+  }
+
+  /** Manual live trigger from the UI ("立即执行一次真实观察") — runs full Decision + reaction/speak pipeline immediately. */
+  async triggerDecisionNow(signal?: AbortSignal): Promise<DecisionEvalSnapshot> {
+    const nowMs = this.now();
+    const cfg = this.cfgStore.get();
+    const blocked = (reason: string): DecisionEvalSnapshot => ({
+      at: new Date(nowMs).toISOString(),
+      triggerReason: 'manual_trigger',
+      action: 'silent',
+      reason,
+      longFrameCount: 0,
+      shortFrameCount: 0,
+      visualDelta: 0,
+      dryRun: false,
+    });
+    if (this.isPrivacyActive()) return blocked('privacy_mode');
+    if (this.isQuietHoursNow(nowMs)) return blocked('quiet_hours');
+    if (this.inFlight) return blocked('in_flight');
+    if (this.pendingQueued && nowMs - this.pendingQueuedSetAt < PENDING_QUEUED_SAFETY_MS) return blocked('pending_turn_queued');
+    if (!this.isDecisionConfigured()) return blocked('no_decision_model');
+    if (this.isDecisionCircuitOpen()) return blocked('circuit_open');
+    if (this.deps.canDeliver && !this.deps.canDeliver()) return blocked('delivery_unavailable');
+
+    const scene = this.assessScene(nowMs);
+    const expectedSeq = this.engagementSeq;
+    this.inFlight = true;
+    try {
+      const { evalSnap } = await this.executeDecisionFlow({
+        cfg,
+        scene,
+        due: { reason: 'manual_trigger', at: nowMs, summary: 'User requested a live observation now' },
+        nowMs,
+        sinceLastMs: Math.max(0, nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt)),
+        expectedSeq,
+        signal,
+      });
+      this.triggerBus.markDispatched(this.now());
+      return evalSnap ?? blocked('preempted_by_user');
+    } finally {
+      this.inFlight = false;
+    }
   }
 
   getStatus() {

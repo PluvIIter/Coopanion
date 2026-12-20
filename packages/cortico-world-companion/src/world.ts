@@ -49,7 +49,8 @@ import {
   type InternalCompanionBus,
 } from './internal-bus.ts';
 import { ModelsModule } from './models/models-module.ts';
-import { PROACTIVE_EVENT_TYPE, ProactiveWorld } from './proactive/proactive-module.ts';
+import { PROACTIVE_EVENT_TYPE, PROACTIVE_SCENARIO_PROMPTS, ProactiveWorld } from './proactive/proactive-module.ts';
+import { resolvePromptFile } from './proactive/prompt-files.ts';
 import { createDesktopSensors } from './sensors/desktop-sensors.ts';
 import { ScreenSnapshotArchive } from './vision/screen-snapshot-archive.ts';
 import { ScreenVisionController } from './vision/screen-vision.ts';
@@ -303,9 +304,8 @@ export class CompanionWorld implements World {
     if (this.isPrivacy() || !this.running) {
       return { foreground: null, timeline: null, media: null, hardware: null, notifications: null, clipboard: null };
     }
-    const dc = this.bus.desktopContext;
-    const foreground = dc?.isTrackWindowsEnabled() ? dc.readSanitizedActivitySummary() : null;
-    const timelineText = dc?.isTrackWindowsEnabled() ? dc.readSanitizedTimelineSummary(12) : null;
+    const foreground = this.desktop.formatForegroundBlock();
+    const timelineText = this.desktop.formatTimelineBlock(12);
     const osSnap = this.bus.osSensors
       ? await this.bus.osSensors.readAuthorizedSnapshot(nowMs)
       : { media: null, hardware: null, notifications: null, clipboard: null };
@@ -323,6 +323,11 @@ export class CompanionWorld implements World {
     if (!this.running) return;
     this.vision.onSpeechStart();
     this.proactive.onSpeechStart();
+  }
+
+  onBubbleSkipped(): void {
+    if (!this.running) return;
+    this.proactive.onUserDismissed();
   }
 
   async handleDelivery(
@@ -385,7 +390,6 @@ export class CompanionWorld implements World {
       'desktop.section': dc?.['desktop.section'] ?? '',
       'vision.section': vs?.['vision.section'] ?? '',
       'os.section': os?.['os.section'] ?? '',
-      'proactive.section': '',
     };
   }
 
@@ -399,22 +403,28 @@ export class CompanionWorld implements World {
   }
 
   private buildCompanionStatus() {
+    const nowMs = Date.now();
     const guardrails = this.a.guardrails?.getSnapshot() ?? {
       privacyMode: false,
       quietHoursEnabled: false,
       quietStartHour: 0,
       quietEndHour: 0,
     };
-    const temporaryDnd = this.a.guardrails?.getTemporaryDnd() ?? { active: false };
+    const quietHoursActive = this.a.guardrails?.isQuietHours(nowMs) === true;
+    const temporaryDnd = this.a.guardrails?.getTemporaryDnd(nowMs) ?? { active: false };
     const proactive = this.proactive.getStatus();
     const routerConfig = this.router.getConfig();
     const pool = this.models.modelPool.getPublicView();
+    const breaker = this.models.auxClient.getDecisionBreakerStatus();
     const desktopPolicy = this.desktopEngine.policy.getConfig();
     return {
       worldRunning: this.running,
       guardrails,
+      quietHoursActive,
       temporaryDnd,
-      decisionModelReady: this.models.auxClient.hasDecisionModel(),
+      decisionModelReady: this.models.auxClient.isDecisionConfigured(),
+      decisionCircuitOpen: breaker.open,
+      decisionBreakerRemainingMs: breaker.remainingMs,
       activeDecisionProfileName: pool.profiles.find((p) => p.active)?.name ?? null,
       visionAvailable: this.vision.isAnyVisualAvailable(),
       screenshotAvailable: this.vision.isScreenshotAvailable(),
@@ -445,9 +455,46 @@ export class CompanionWorld implements World {
             { name: 'desktop.section', description: isZh ? '桌面感知工具说明。' : 'Desktop context tools guidance.', multiline: true },
             { name: 'vision.section', description: isZh ? '屏幕视觉工具说明。' : 'Screen vision tools guidance.', multiline: true },
             { name: 'os.section', description: isZh ? '系统感知工具说明。' : 'OS sensors tools guidance.', multiline: true },
-            { name: 'proactive.section', description: isZh ? '主动陪伴说明。' : 'Proactive companion guidance.', multiline: true },
           ],
         },
+        ...(Object.entries(PROACTIVE_SCENARIO_PROMPTS) as Array<[keyof typeof PROACTIVE_SCENARIO_PROMPTS, typeof PROACTIVE_SCENARIO_PROMPTS['decision_companion']]>).map(([kind, spec]) => {
+          const resolved = resolvePromptFile(this.a.deployDir, 'companion', spec.filename, spec.defaultPath);
+          const titles: Record<keyof typeof PROACTIVE_SCENARIO_PROMPTS, { zh: string; en: string; descZh: string; descEn: string }> = {
+            decision_companion: {
+              zh: '主动陪伴：决策观察提示词',
+              en: 'Proactive: Decision observation prompt',
+              descZh: '决策模型判定开口时，附在主动观察事件末尾的表达指引。',
+              descEn: 'Guidance appended when the Decision Model triggers an unprompted remark.',
+            },
+            gentle_checkin: {
+              zh: '主动陪伴：日常陪伴提示词',
+              en: 'Proactive: Gentle check-in prompt',
+              descZh: '规则模式下日常主动搭话使用的表达指引。',
+              descEn: 'Guidance used for rule-mode gentle check-ins.',
+            },
+            startup_greeting: {
+              zh: '主动陪伴：启动问候提示词',
+              en: 'Proactive: Startup greeting prompt',
+              descZh: '应用启动后首次问候使用的表达指引。',
+              descEn: 'Guidance used for the initial startup greeting.',
+            },
+            break_reminder: {
+              zh: '主动陪伴：久坐提醒提示词',
+              en: 'Proactive: Break reminder prompt',
+              descZh: '连续使用电脑达到设定时长后触发休息提醒的表达指引。',
+              descEn: 'Guidance used when continuous-activity break reminder fires.',
+            },
+          };
+          const meta = titles[kind];
+          return {
+            key: `companion.proactive.${kind}`,
+            title: isZh ? meta.zh : meta.en,
+            description: isZh ? meta.descZh : meta.descEn,
+            path: resolved.path,
+            ...(resolved.deploymentPath ? { deploymentPath: resolved.deploymentPath } : {}),
+            vars: [],
+          };
+        }),
       ],
       panels: [
         {
@@ -487,6 +534,20 @@ export class CompanionWorld implements World {
             await this.router.saveConfig(patch);
             return this.buildCompanionStatus();
           }
+          if (method === 'saveContextBlockThreshold') {
+            const val = Number(args[0]);
+            if (!Number.isFinite(val)) throw new Error('无效的多选阈值');
+            const clamped = Math.max(0.2, Math.min(0.95, val));
+            const prevPro = this.proactive.getConfig().decision.contextBlockThreshold;
+            await this.proactive.saveConfig({ decision: { contextBlockThreshold: clamped } });
+            try {
+              await this.router.saveConfig({ contextBlockThreshold: clamped });
+            } catch (err) {
+              await this.proactive.saveConfig({ decision: { contextBlockThreshold: prevPro } }).catch(() => {});
+              throw err;
+            }
+            return this.buildCompanionStatus();
+          }
           if (method === 'saveSceneRules') {
             const rules = Array.isArray(args[0]) ? args[0] as SceneAppRule[] : [];
             await desktopUi.invoke?.('desktop-context', 'save', [{ sceneRules: rules }]);
@@ -494,6 +555,9 @@ export class CompanionWorld implements World {
           }
           if (method === 'previewDecision') {
             return this.proactive.previewDecisionNow();
+          }
+          if (method === 'triggerDecision') {
+            return this.proactive.triggerDecisionNow();
           }
           throw new Error(`no method ${method}`);
         }
