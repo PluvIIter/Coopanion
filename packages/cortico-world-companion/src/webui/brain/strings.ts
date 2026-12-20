@@ -20,6 +20,9 @@ export interface BrainStrings {
   saveActivateBtn: string;
   nameLabel: string;
   namePh: string;
+  protocolLabel: string;
+  protocolGemini: string;
+  protocolPerplexity: string;
   urlLabel: string;
   modelLabel: string;
   reuseKeyLabel: string;
@@ -43,7 +46,7 @@ export interface BrainStrings {
   deleteConfirm: (name: string) => string;
   urlInvalid: string;
   modelRequired: string;
-  tips?: Partial<Record<'name' | 'url' | 'model' | 'reuseKey' | 'key' | 'clearKey' | 'res', string>>;
+  tips?: Partial<Record<'name' | 'protocol' | 'url' | 'model' | 'reuseKey' | 'key' | 'clearKey' | 'res', string>>;
 }
 
 const zh: BrainStrings = {
@@ -65,7 +68,10 @@ const zh: BrainStrings = {
   saveBtn: '仅保存',
   saveActivateBtn: '保存并启用',
   nameLabel: '名称',
-  namePh: '例如 Gemini Decision',
+  namePh: '例如 Gemini Decision / pplx-decider',
+  protocolLabel: '接口协议',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: '接口地址',
   modelLabel: '模型名称',
   reuseKeyLabel: '复用密钥',
@@ -91,12 +97,13 @@ const zh: BrainStrings = {
   modelRequired: '请填写模型名称。',
   tips: {
     name: '仅用于在界面区分多个决策模型档案，留空默认使用模型名称。',
-    url: 'Gemini Decisions 兼容接口根地址（通常以 /v1beta 结尾），请求会自动拼接 /decisions。',
-    model: '用于执行零输出 token 决策分类的模型名称，例如 gemini-decision-2。',
+    protocol: '选择决策接口协议：Gemini Decisions（x-goog-api-key + input）或 Perplexity Decisions（Bearer + state，兼容 pplx-decider 官方、OpenRouter 与本地服务）。',
+    url: '兼容接口根地址，请求会自动拼接 /decisions（若已以 /decisions 或 /systemone 结尾则直接使用）。Gemini 默认 https://generativelanguage.googleapis.com/v1beta；Perplexity 官方 https://api.perplexity.ai/v1；OpenRouter https://openrouter.ai/api/v1；本地服务如 http://127.0.0.1:8080/v1。',
+    model: '用于执行零输出 token 决策分类的模型名称，例如 gemini-decision-2、pplx-decider-v1.3、pplx-decider-flash-v1.3 或 perplexity/pplx-decider-v1.3。',
     reuseKey: '开启后直接复用主模型已配置的 Gemini 密钥；若决策接口使用中转站或独立密钥，请关闭并填写独立 API 密钥。',
-    key: '独立保存于本地 .env.companion 的接口密钥；编辑时留空保持原密钥不变。',
+    key: '独立保存于本地 .env.companion 的接口密钥；编辑时留空保持原密钥不变（本地自托管 Perplexity 服务可留空）。',
     clearKey: '开启后将在保存时删除该档案对应的本地独立密钥。',
-    res: '发给决策模型的默认图像精度。「中（更清晰）」显著改善游戏内武器名、弹窗与小字识别，建议游戏场景优先选择；「低」更快更省。',
+    res: '发给 Gemini 决策模型的默认图像精度。「中（更清晰）」显著改善游戏内武器名、弹窗与小字识别，建议游戏场景优先选择；「低」更快更省。',
   },
 };
 
@@ -120,6 +127,9 @@ const zhHant: BrainStrings = {
   saveActivateBtn: '儲存並啟用',
   nameLabel: '名稱',
   namePh: '例如 Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: '介面位址',
   modelLabel: '模型名稱',
   reuseKeyLabel: '複用金鑰',
@@ -165,6 +175,9 @@ const en: BrainStrings = {
   saveActivateBtn: 'Save & activate',
   nameLabel: 'Name',
   namePh: 'e.g. Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: 'Base URL',
   modelLabel: 'Model',
   reuseKeyLabel: 'Reuse key',
@@ -210,6 +223,9 @@ const ja: BrainStrings = {
   saveActivateBtn: '保存して有効化',
   nameLabel: '名前',
   namePh: '例: Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: 'ベースURL',
   modelLabel: 'モデル名',
   reuseKeyLabel: 'キーを再利用',
@@ -255,6 +271,9 @@ const ko: BrainStrings = {
   saveActivateBtn: '저장 후 활성화',
   nameLabel: '이름',
   namePh: '예: Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: '기본 URL',
   modelLabel: '모델명',
   reuseKeyLabel: '키 재사용',
@@ -300,6 +319,9 @@ const fr: BrainStrings = {
   saveActivateBtn: 'Enregistrer et activer',
   nameLabel: 'Nom',
   namePh: 'ex. Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: 'URL de base',
   modelLabel: 'Modèle',
   reuseKeyLabel: 'Réutiliser la clé',
@@ -345,6 +367,9 @@ const de: BrainStrings = {
   saveActivateBtn: 'Speichern & aktivieren',
   nameLabel: 'Name',
   namePh: 'z. B. Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: 'Basis-URL',
   modelLabel: 'Modell',
   reuseKeyLabel: 'Schlüssel teilen',
@@ -390,6 +415,9 @@ const es: BrainStrings = {
   saveActivateBtn: 'Guardar y activar',
   nameLabel: 'Nombre',
   namePh: 'ej. Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: 'URL base',
   modelLabel: 'Modelo',
   reuseKeyLabel: 'Reutilizar clave',
@@ -435,6 +463,9 @@ const pt: BrainStrings = {
   saveActivateBtn: 'Salvar e ativar',
   nameLabel: 'Nome',
   namePh: 'ex. Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: 'URL base',
   modelLabel: 'Modelo',
   reuseKeyLabel: 'Reutilizar chave',
@@ -480,6 +511,9 @@ const it: BrainStrings = {
   saveActivateBtn: 'Salva e attiva',
   nameLabel: 'Nome',
   namePh: 'es. Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: 'URL base',
   modelLabel: 'Modello',
   reuseKeyLabel: 'Riusa chiave',
@@ -525,6 +559,9 @@ const ru: BrainStrings = {
   saveActivateBtn: 'Сохранить и включить',
   nameLabel: 'Имя',
   namePh: 'напр. Gemini Decision',
+  protocolLabel: 'Protocol',
+  protocolGemini: 'Gemini Decisions',
+  protocolPerplexity: 'Perplexity Decisions (pplx-decider)',
   urlLabel: 'Базовый URL',
   modelLabel: 'Модель',
   reuseKeyLabel: 'Повторить ключ',

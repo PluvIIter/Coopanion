@@ -7,6 +7,7 @@ import type {
   ConnectivityResult,
   DecisionBreakerStatus,
   DecisionImageResolution,
+  DecisionProtocol,
   ModelPoolPublicView,
   ModelProfilePublicView,
   ModelProfileUpsertInput,
@@ -19,6 +20,8 @@ type BrainPoolView = ModelPoolPublicView & { breaker?: DecisionBreakerStatus };
 
 const DEFAULT_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 const DEFAULT_DECISION_MODEL = 'gemini-decision-2';
+const DEFAULT_PERPLEXITY_DECISION_BASE_URL = 'https://api.perplexity.ai/v1';
+const DEFAULT_PERPLEXITY_DECISION_MODEL = 'pplx-decider-v1.3';
 
 function validateUrl(raw: string, t: BrainStrings): string | null {
   const trimmed = raw.trim();
@@ -106,9 +109,16 @@ export const brainPanel: WebUiPanel = {
     const openForm = (existing: ModelProfilePublicView | null) => {
       closeForm();
       const markDirty = () => { formDirty = true; formEditRev += 1; };
+      const initialProtocol: DecisionProtocol = existing?.protocol === 'perplexity' ? 'perplexity' : 'gemini';
+      const defaultUrlFor = (p: DecisionProtocol) => (
+        p === 'perplexity' ? DEFAULT_PERPLEXITY_DECISION_BASE_URL : DEFAULT_DECISION_BASE_URL
+      );
+      const defaultModelFor = (p: DecisionProtocol) => (
+        p === 'perplexity' ? DEFAULT_PERPLEXITY_DECISION_MODEL : DEFAULT_DECISION_MODEL
+      );
       const nameIn = ui.input({ value: existing?.name ?? '', placeholder: t.namePh, onInput: markDirty });
-      const urlIn = ui.input({ value: existing?.baseUrl ?? DEFAULT_DECISION_BASE_URL, onInput: markDirty });
-      const modelIn = ui.input({ value: existing?.model ?? DEFAULT_DECISION_MODEL, onInput: markDirty });
+      const urlIn = ui.input({ value: existing?.baseUrl ?? defaultUrlFor(initialProtocol), onInput: markDirty });
+      const modelIn = ui.input({ value: existing?.model ?? defaultModelFor(initialProtocol), onInput: markDirty });
       const keyIn = ui.input({
         type: 'password',
         value: '',
@@ -135,8 +145,10 @@ export const brainPanel: WebUiPanel = {
         ],
         onChange: markDirty,
       });
+      const resRow = row(t.resLabel, resSel, undefined, t.tips?.res);
+      const canShowReuse = Boolean(latestView?.primary.hasGeminiKey || existing?.reusePrimaryGeminiKey);
       const reuseSw = ui.checkbox(t.reuseKeyCheck, {
-        checked: Boolean(existing?.reusePrimaryGeminiKey),
+        checked: initialProtocol === 'gemini' && Boolean(existing?.reusePrimaryGeminiKey),
         onChange: (on) => {
           markDirty();
           keyRow.hidden = on;
@@ -147,7 +159,42 @@ export const brainPanel: WebUiPanel = {
           clearKeyRow.hidden = on || !existing?.hasApiKey || Boolean(existing.reusePrimaryGeminiKey);
         },
       });
-      if (reuseSw.checked) keyRow.hidden = true;
+      const reuseRow = row(t.reuseKeyLabel, reuseSw.el, undefined, t.tips?.reuseKey);
+      const applyProtocolVisibility = (proto: DecisionProtocol) => {
+        const isGemini = proto === 'gemini';
+        resRow.hidden = !isGemini;
+        reuseRow.hidden = !isGemini || !canShowReuse;
+        if (!isGemini) {
+          reuseSw.setChecked(false);
+          keyRow.hidden = false;
+          clearKeyRow.hidden = !showClearKey;
+        } else {
+          keyRow.hidden = reuseSw.checked;
+          clearKeyRow.hidden = reuseSw.checked || !showClearKey;
+        }
+      };
+      const protocolSel = ui.select({
+        value: initialProtocol,
+        options: [
+          { value: 'gemini', label: t.protocolGemini },
+          { value: 'perplexity', label: t.protocolPerplexity },
+        ],
+        onChange: () => {
+          markDirty();
+          const nextProto: DecisionProtocol = protocolSel.value === 'perplexity' ? 'perplexity' : 'gemini';
+          const otherProto: DecisionProtocol = nextProto === 'perplexity' ? 'gemini' : 'perplexity';
+          const curUrl = urlIn.value.trim();
+          if (!curUrl || curUrl === defaultUrlFor(otherProto)) {
+            urlIn.value = defaultUrlFor(nextProto);
+          }
+          const curModel = modelIn.value.trim();
+          if (!curModel || curModel === defaultModelFor(otherProto)) {
+            modelIn.value = defaultModelFor(nextProto);
+          }
+          applyProtocolVisibility(nextProto);
+        },
+      });
+      applyProtocolVisibility(initialProtocol);
 
       const msgEl = ui.msgline('');
       const validate = () => {
@@ -156,18 +203,22 @@ export const brainPanel: WebUiPanel = {
         if (!modelIn.value.trim()) return t.modelRequired;
         return null;
       };
-      const buildDraft = (activate?: boolean): ModelProfileUpsertInput => ({
-        ...(existing ? { id: existing.id } : {}),
-        name: nameIn.value.trim() || modelIn.value.trim(),
-        capability: 'decision',
-        enabled: true,
-        baseUrl: urlIn.value.trim(),
-        model: modelIn.value.trim(),
-        imageResolution: (resSel.value === 'medium' ? 'medium' : 'low') as DecisionImageResolution,
-        reusePrimaryGeminiKey: reuseSw.checked,
-        ...(clearKeySw.checked ? { clearApiKey: true } : keyIn.value.trim() ? { apiKey: keyIn.value.trim() } : {}),
-        ...(activate !== undefined ? { activate } : {}),
-      });
+      const buildDraft = (activate?: boolean): ModelProfileUpsertInput => {
+        const proto: DecisionProtocol = protocolSel.value === 'perplexity' ? 'perplexity' : 'gemini';
+        return {
+          ...(existing ? { id: existing.id } : {}),
+          name: nameIn.value.trim() || modelIn.value.trim(),
+          capability: 'decision',
+          protocol: proto,
+          enabled: true,
+          baseUrl: urlIn.value.trim(),
+          model: modelIn.value.trim(),
+          imageResolution: (resSel.value === 'medium' ? 'medium' : 'low') as DecisionImageResolution,
+          reusePrimaryGeminiKey: proto === 'gemini' ? reuseSw.checked : false,
+          ...(clearKeySw.checked ? { clearApiKey: true } : keyIn.value.trim() ? { apiKey: keyIn.value.trim() } : {}),
+          ...(activate !== undefined ? { activate } : {}),
+        };
+      };
 
       const submit = async (activate: boolean) => {
         const err = validate();
@@ -213,13 +264,15 @@ export const brainPanel: WebUiPanel = {
       const box = ui.h('div', 'companion-item-card');
       box.append(
         row(t.nameLabel, nameIn, undefined, t.tips?.name),
+        row(t.protocolLabel, protocolSel, undefined, t.tips?.protocol),
         row(t.urlLabel, urlIn, undefined, t.tips?.url),
         row(t.modelLabel, modelIn, undefined, t.tips?.model),
+        reuseRow,
+        keyRow,
+        clearKeyRow,
+        resRow,
+        actBar,
       );
-      if (latestView?.primary.hasGeminiKey || existing?.reusePrimaryGeminiKey) {
-        box.append(row(t.reuseKeyLabel, reuseSw.el, undefined, t.tips?.reuseKey));
-      }
-      box.append(keyRow, clearKeyRow, row(t.resLabel, resSel, undefined, t.tips?.res), actBar);
       formHost.replaceChildren(box);
     };
 
@@ -252,7 +305,8 @@ export const brainPanel: WebUiPanel = {
         head.style.marginBottom = '2px';
         head.append(ui.h('strong', null, p.name));
         if (p.active) head.append(ui.pill(t.activeBadge, 'on'));
-        const meta = ui.h('p', 'home-note', `${p.model} · ${p.baseUrl}`);
+        const protoLabel = p.protocol === 'perplexity' ? t.protocolPerplexity : t.protocolGemini;
+        const meta = ui.h('p', 'home-note', `${protoLabel} · ${p.model} · ${p.baseUrl}`);
         const msgEl = ui.msgline('');
         const cached = probeResults.get(p.id);
         if (cached) {

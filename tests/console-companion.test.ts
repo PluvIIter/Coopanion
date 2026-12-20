@@ -141,6 +141,7 @@ function samplePoolView(active = false): ModelPoolPublicView {
         id: 'p-1',
         name: 'Main Decision',
         capability: 'decision',
+        protocol: 'gemini',
         enabled: true,
         baseUrl: 'https://example.com/v1beta',
         model: 'decision-2',
