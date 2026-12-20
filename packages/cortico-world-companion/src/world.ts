@@ -329,7 +329,7 @@ export class CompanionWorld implements World {
       return { foreground: null, timeline: null, media: null, hardware: null, notifications: null, clipboard: null };
     }
     const foreground = this.desktop.formatForegroundBlock();
-    const timelineText = this.desktop.formatTimelineBlock(this.desktopEngine.policy.getConfig().maxTimelineEntries);
+    const timelineText = this.desktop.formatTimelineBlock(this.desktopEngine.policy.getConfig().maxTimelineEntries, nowMs);
     const osSnap = this.bus.osSensors
       ? await this.bus.osSensors.readAuthorizedSnapshot(nowMs)
       : { media: null, hardware: null, notifications: null, clipboard: null };

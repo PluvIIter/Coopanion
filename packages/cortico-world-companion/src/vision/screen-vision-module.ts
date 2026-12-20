@@ -18,6 +18,8 @@ import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, Wor
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
 import {
   findSensitiveWindow,
+  formatClockHM,
+  formatRelativeAgeZh,
   parseBrowserTitle,
   type ActivityScene,
   type ForegroundWindowInfo,
@@ -243,10 +245,8 @@ function parseTimeFilter(raw: unknown, nowMs: number): number | undefined {
   return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-function formatSnapTime(ts: number): string {
-  const d = new Date(ts);
-  const pad = (n: number) => String(n).padStart(2, '0');
-  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+function formatSnapTime(ts: number, nowMs = Date.now()): string {
+  return `${formatRelativeAgeZh(nowMs - ts)} (${formatClockHM(ts)})`;
 }
 
 export interface ScreenVisionWorldAssembly {
@@ -1008,7 +1008,7 @@ export class ScreenVisionWorld implements World {
           if (matched.length === 0) return 'No archived screenshots matched the filter.';
           const fmt = (e: SnapshotEntryShape) => {
             const label = e.browserPageTitle ? `${e.appLabel} · "${e.browserPageTitle}"` : [e.appLabel, e.title && e.title !== e.appLabel ? `· ${e.title}` : ''].filter(Boolean).join(' ');
-            return `- [${e.id}] ${formatSnapTime(e.ts)} | ${label} (${SCENE_LABELS_ZH[e.scene]}, ${e.width}×${e.height})`;
+            return `- [${e.id}] ${formatSnapTime(e.ts, nowMs)} | ${label} (${SCENE_LABELS_ZH[e.scene]}, ${e.width}×${e.height})`;
           };
           if (mode === 'list') {
             const lim = typeof args.maxFrames === 'number' && Number.isFinite(args.maxFrames) ? Math.max(1, Math.min(40, Math.round(args.maxFrames))) : 20;

@@ -48,9 +48,25 @@ function localDateKey(ms: number): string {
   return `${y}-${m}-${day}`;
 }
 
-function formatClock(ms: number): string {
+export function formatClockHM(ms: number): string {
   const d = new Date(ms);
   return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
+export function formatRelativeAgeZh(ageMs: number): string {
+  const sec = Math.max(0, Math.round(ageMs / 1000));
+  if (sec < 10) return '刚刚';
+  if (sec < 60) return `${sec}秒前`;
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}分钟前`;
+  const hr = Math.floor(min / 60);
+  const remMin = min % 60;
+  if (hr < 6 && remMin > 0) return `${hr}小时${remMin}分钟前`;
+  return `${hr}小时前`;
+}
+
+function formatClock(ms: number): string {
+  return formatClockHM(ms);
 }
 
 function emptyDayStats(dateKey: string): DailyHabitStats {
@@ -411,13 +427,17 @@ export class ActivityTimeline {
     });
     if (sessions.length === 0) return null;
     const lines = sessions.map((s) => {
-      const range = `${formatClock(s.startedAt)}–${s.isActive ? '现在' : formatClock(s.endedAt)}`;
       const dur = s.durationSec >= 60 ? `${Math.max(1, Math.round(s.durationSec / 60))}分钟` : `${Math.max(1, s.durationSec)}秒`;
       const detailRaw = s.browserPageTitle
         ? `网页「${s.browserPageTitle.slice(0, 48)}」`
         : (s.title ? s.title.slice(0, 48) : '');
       const label = detailRaw ? `${s.appLabel} · ${detailRaw}` : s.appLabel;
-      return `- ${range} ${label}（${SCENE_LABELS[s.scene]}，${dur}）`;
+      if (s.isActive) {
+        return `- 当前（已持续${dur}）${label}（${SCENE_LABELS[s.scene]}）`;
+      }
+      const refMs = s.endedAt > s.startedAt ? s.endedAt : s.startedAt;
+      const relAge = formatRelativeAgeZh(nowMs - refMs);
+      return `- ${relAge} ${label}（${SCENE_LABELS[s.scene]}，持续${dur}）`;
     });
     return lines.join('\n');
   }

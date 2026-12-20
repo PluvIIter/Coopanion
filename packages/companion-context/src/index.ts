@@ -23,7 +23,7 @@ export {
   type ClassifySceneParams,
 } from './scene.ts';
 
-export { ActivityTimeline } from './timeline.ts';
+export { ActivityTimeline, formatClockHM, formatRelativeAgeZh } from './timeline.ts';
 export { TransitionDetector } from './transitions.ts';
 export { WatchManager } from './watch.ts';
 

@@ -370,6 +370,8 @@ describe('companion-context', () => {
     expect(summary).toContain('player.exe');
     const timeline = engine.getSnapshot(t0 + 10_000).timelineText ?? '';
     expect(timeline).toContain('Code');
+    expect(timeline).toContain('当前（已持续');
+    expect(timeline).not.toMatch(/\d{2}:\d{2}–/);
     await engine.flush();
   });
 
@@ -701,5 +703,16 @@ describe('companion-context', () => {
     })).toEqual([]);
 
     await wm.flush();
+  });
+
+  it('formats relative ages in Chinese cleanly for model-facing context', async () => {
+    const { formatClockHM, formatRelativeAgeZh } = await import('../src/timeline.ts');
+    expect(formatRelativeAgeZh(0)).toBe('刚刚');
+    expect(formatRelativeAgeZh(9_000)).toBe('刚刚');
+    expect(formatRelativeAgeZh(35_000)).toBe('35秒前');
+    expect(formatRelativeAgeZh(6 * 60_000)).toBe('6分钟前');
+    expect(formatRelativeAgeZh(95 * 60_000)).toBe('1小时35分钟前');
+    expect(formatRelativeAgeZh(7 * 3600_000)).toBe('7小时前');
+    expect(formatClockHM(new Date('2026-12-21T00:30:00').getTime())).toBe('00:30');
   });
 });

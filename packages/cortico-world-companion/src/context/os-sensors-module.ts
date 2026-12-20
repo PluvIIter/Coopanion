@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
+import { formatClockHM, formatRelativeAgeZh } from 'companion-context';
 import { SerializedJsonStore } from 'companion-runtime';
 import {
   createInternalCompanionBus,
@@ -148,10 +149,15 @@ function formatHardwareLine(audio: AudioEndpointSnapshot | null, battery: Batter
   return parts.length > 0 ? `[系统硬件] ${parts.join(' · ')}` : null;
 }
 
-function formatNotificationsBlock(items: readonly ToastNotificationItem[]): string | null {
+function formatNotificationsBlock(items: readonly ToastNotificationItem[], nowMs = Date.now()): string | null {
   if (items.length === 0) return null;
-  const lines = items.map((n) => `- [${n.appId}] ${[n.title, n.body].filter(Boolean).join(': ')}`);
-  return `[近期系统通知]\n${lines.join('\n')}`;
+  const lines = items.map((n) => {
+    const age = typeof n.arrivalMs === 'number' && Number.isFinite(n.arrivalMs) && n.arrivalMs > 0
+      ? `（${formatRelativeAgeZh(nowMs - n.arrivalMs)}）`
+      : '';
+    return `- [${n.appId}]${age} ${[n.title, n.body].filter(Boolean).join(': ')}`;
+  });
+  return `[近期系统通知（当前 ${formatClockHM(nowMs)}）]\n${lines.join('\n')}`;
 }
 
 function formatClipboardLine(clip: ClipboardSnapshot | null): string | null {
@@ -371,7 +377,7 @@ export class OsSensorsWorld implements World {
     const FRESH_MS = 120_000;
     const mediaText = this.collectMedia();
     const hardwareText = this.collectHardware();
-    const notifText = await this.collectNotifications();
+    const notifText = await this.collectNotifications(nowMs);
     if (!this.running || !this.store.get().enabled || this.isPrivacy()) {
       return { media: null, hardware: null, notifications: null, clipboard: null };
     }
@@ -404,18 +410,17 @@ export class OsSensorsWorld implements World {
     return formatHardwareLine(this.helper.getLatest().audio, this.readBatteryFn());
   }
 
-  private async collectNotifications(): Promise<string | null> {
+  private async collectNotifications(nowMs = Date.now()): Promise<string | null> {
     const cfg = this.store.get();
     if (!this.running || !cfg.enabled || !cfg.notificationsEnabled || this.isPrivacy()) return null;
-    const now = Date.now();
-    if (this.cachedNotifications.length === 0 && now - this.lastNotifPollMs >= 10_000) {
-      this.lastNotifPollMs = now;
+    if (this.cachedNotifications.length === 0 && nowMs - this.lastNotifPollMs >= 10_000) {
+      this.lastNotifPollMs = nowMs;
       const epoch = this.notifEpoch;
       const items = await this.readNotificationsFn({ blocklist: cfg.notificationBlocklist, limit: 5 });
       if (epoch !== this.notifEpoch || !this.running || !this.store.get().enabled || !this.store.get().notificationsEnabled || this.isPrivacy()) return null;
       this.cachedNotifications = items;
     }
-    return formatNotificationsBlock(this.cachedNotifications);
+    return formatNotificationsBlock(this.cachedNotifications, nowMs);
   }
 
   private collectClipboard(): string | null {

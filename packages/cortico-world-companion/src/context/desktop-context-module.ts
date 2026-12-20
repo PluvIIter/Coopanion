@@ -14,6 +14,7 @@ import type { Language } from 'cortico/core/language.ts';
 import type { BlobInput, EventEnvelope, RunPhase, ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
 import {
+  formatClockHM,
   isSensitiveWindow,
   parseBrowserTitle,
   type ActivityScene,
@@ -198,16 +199,16 @@ export class DesktopContextWorld implements World {
     return null;
   }
 
-  formatTimelineBlock(maxEntries?: number): string | null {
+  formatTimelineBlock(maxEntries?: number, nowMs = Date.now()): string | null {
     const cfg = this.a.engine.policy.getConfig();
     if (!this.running || !cfg.enabled || this.isPrivacy() || !cfg.trackWindows) return null;
-    const raw = this.a.engine.getSnapshot().timelineText;
+    const raw = this.a.engine.getSnapshot(nowMs).timelineText;
     if (!raw) return null;
     const timeline = maxEntries
       ? raw.split('\n').slice(-Math.max(1, Math.min(maxEntries, cfg.maxTimelineEntries))).join('\n')
       : raw;
     if (!timeline) return null;
-    return `[近期桌面轨迹（最近${cfg.timelineWindowMinutes}分钟）]\n${timeline}`;
+    return `[近期桌面轨迹（最近${cfg.timelineWindowMinutes}分钟，当前 ${formatClockHM(nowMs)}）]\n${timeline}`;
   }
 
   private createService(): InternalDesktopContextService {
