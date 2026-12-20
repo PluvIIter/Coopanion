@@ -178,6 +178,7 @@ const DISMISS_COOLDOWN_MS = 45_000;
 const DECISION_TOPIC_COOLDOWN_MS = 10 * 60_000;
 const BREAK_RETRY_COOLDOWN_MS = 10 * 60_000;
 const PENDING_QUEUED_SAFETY_MS = 60_000;
+const PENDING_TURN_SAFETY_MS = 180_000;
 
 function formatLocalClock(nowMs: number): string {
   const d = new Date(nowMs);
@@ -538,7 +539,11 @@ export class ProactiveEngine {
     const turn = this.pendingProactiveTurn;
     if (turn && !turn.spoke) {
       turn.spoke = true;
-      if (turn.candidate.kind === 'startup_greeting') this.startupGreeted = true;
+      if (turn.candidate.kind === 'startup_greeting') {
+        this.startupGreeted = true;
+        this.startupGreetingAttempted = true;
+      }
+      if (turn.candidate.kind === 'break_reminder') this.lastBreakAttemptAt = nowMs;
       if (turn.candidate.isTransition) this.pendingTransition = null;
       this.lastProactiveAt = nowMs;
       this.unansweredStreak += 1;
@@ -560,11 +565,23 @@ export class ProactiveEngine {
     }
   }
 
-  /** Clears pending proactive turn state at end of batch/turn and marks silent LLM exits accurately. */
+  /** Clears pending proactive turn state at end of batch/turn and settles cooldowns on silent LLM exits. */
   clearPendingProactive(): void {
     const turn = this.pendingProactiveTurn;
-    if (turn && !turn.spoke && turn.candidate.logId) {
-      this.deps.client.decisionLog.patch(turn.candidate.logId, { outcome: 'silent', reason: 'llm_chose_silence' });
+    if (turn && !turn.spoke) {
+      const settledAt = this.now();
+      if (turn.candidate.logId) {
+        this.deps.client.decisionLog.patch(turn.candidate.logId, { outcome: 'silent', reason: 'llm_chose_silence' });
+      }
+      if (turn.candidate.kind === 'startup_greeting') {
+        this.startupGreeted = true;
+        this.startupGreetingAttempted = true;
+      }
+      if (turn.candidate.kind === 'break_reminder') this.lastBreakAttemptAt = settledAt;
+      if (turn.candidate.isTransition) this.pendingTransition = null;
+      this.lastProactiveAt = settledAt;
+      this.rollJitter();
+      this.triggerBus.markDispatched(settledAt);
     }
     this.pendingProactiveTopic = null;
     this.pendingProactiveTurn = null;
@@ -601,7 +618,7 @@ export class ProactiveEngine {
       computedAtMs: nowMs,
     };
     if (!cfg.enabled) return { ...base, kind: 'disabled', remainingMs: 0 };
-    if (this.inFlight) return { ...base, kind: 'in_flight', remainingMs: 0 };
+    if (this.inFlight || this.pendingQueued || this.pendingProactiveTurn) return { ...base, kind: 'in_flight', remainingMs: 0 };
     if (this.isPrivacyActive() || this.isQuietHoursNow(nowMs)) return { ...base, kind: 'quiet_hours', remainingMs: 0 };
     if (scene.scene === 'away') return { ...base, kind: 'away', remainingMs: 0 };
     if (this.deps.canDeliver && !this.deps.canDeliver()) return { ...base, kind: 'delivery_unavailable', remainingMs: 0 };
@@ -648,7 +665,10 @@ export class ProactiveEngine {
     if (this.pendingQueued && nowMs - this.pendingQueuedSetAt > PENDING_QUEUED_SAFETY_MS) {
       this.pendingQueued = false;
     }
-    if (this.inFlight || this.pendingQueued) return null;
+    if (this.pendingProactiveTurn && nowMs - this.pendingProactiveTurn.deliveredAt > PENDING_TURN_SAFETY_MS) {
+      this.clearPendingProactive();
+    }
+    if (this.inFlight || this.pendingQueued || this.pendingProactiveTurn) return null;
     if (this.isPrivacyActive() || this.isQuietHoursNow(nowMs)) {
       this.triggerBus.clearPending();
       return null;
@@ -921,7 +941,11 @@ export class ProactiveEngine {
     } else {
       this.pendingQueued = false;
       if (outcome.ok) {
-        if (kind === 'startup_greeting') this.startupGreeted = true;
+        if (kind === 'startup_greeting') {
+          this.startupGreeted = true;
+          this.startupGreetingAttempted = true;
+        }
+        if (kind === 'break_reminder') this.lastBreakAttemptAt = this.now();
         if (isTransition) this.pendingTransition = null;
         this.lastProactiveAt = this.now();
         this.unansweredStreak += 1;
@@ -975,6 +999,8 @@ export class ProactiveEngine {
       unansweredStreak: this.unansweredStreak,
       cycleJitterFactor: this.cycleJitterFactor,
       pendingTransition: this.pendingTransition,
+      lastBreakAttemptAt: this.lastBreakAttemptAt,
+      breakRetryCooldownMs: BREAK_RETRY_COOLDOWN_MS,
       isTopicOnCooldown: (k, cd, t) => this.antiRepeat.isTopicOnCooldown(k, cd, t),
     });
     if (!cand) return null;
@@ -1004,7 +1030,11 @@ export class ProactiveEngine {
       } else {
         this.pendingQueued = false;
         if (outcome.ok) {
-          if (cand.kind === 'startup_greeting') this.startupGreeted = true;
+          if (cand.kind === 'startup_greeting') {
+            this.startupGreeted = true;
+            this.startupGreetingAttempted = true;
+          }
+          if (cand.kind === 'break_reminder') this.lastBreakAttemptAt = this.now();
           if (cand.isTransition) this.pendingTransition = null;
           this.lastProactiveAt = this.now();
           this.unansweredStreak += 1;

@@ -509,4 +509,107 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.flush();
     await pool.flush();
   });
+
+  it('does not spin-loop rule candidates when main LLM exits a deferred turn silently', async () => {
+    const dir = makeDir();
+    const pool = new ModelPoolStore(dir);
+    const log = new DecisionLogStore();
+    const client = new AuxiliaryModelClient({ store: pool, decisionLog: log });
+
+    let now = 10_000_000;
+    const queued: ProactiveCandidate[] = [];
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client,
+      now: () => now,
+      rng: () => 0.5,
+      deliverCandidate: async (c) => { queued.push(c); return { ok: true, reasonCode: 'queued' }; },
+    });
+    await engine.saveConfig({
+      driverMode: 'rule',
+      startupGreeting: true,
+      breakReminder: true,
+      breakMinutes: 15,
+      rule: {
+        intervalMinutes: 30,
+        naturalRhythm: false,
+        transitionTriggersEnabled: true,
+        workQuietEnabled: false,
+      },
+    });
+    expect(engine.getActiveDriver()).toBe('rule');
+
+    // 1. startup_greeting: queued -> active turn blocks ticks -> silent exit marks startupGreeted
+    now += 20_000;
+    expect(await engine.tick(now)).toMatchObject({ ok: true, reasonCode: 'queued' });
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.kind).toBe('startup_greeting');
+    engine.commitDeferredProactive(queued[0]!, now);
+    expect(await engine.tick(now + 3_000)).toBeNull();
+    engine.clearPendingProactive();
+    expect(engine.getStatus().unansweredStreak).toBe(0);
+    for (const delta of [3_000, 30_000, 60_000]) {
+      now += delta;
+      expect(await engine.tick(now)).toBeNull();
+    }
+    expect(queued).toHaveLength(1);
+
+    // 2. transition: queued -> silent exit clears pendingTransition
+    engine.notifyTransition({
+      kind: 'long_focus_ended',
+      at: now,
+      summary: 'Finished 50m focus',
+      durationMinutes: 50,
+      fromScene: 'deep_work',
+      toScene: 'casual',
+      processName: 'code.exe',
+      title: 'IDE',
+    });
+    now += 3_000;
+    expect(await engine.tick(now)).toMatchObject({ ok: true, reasonCode: 'queued' });
+    expect(queued).toHaveLength(2);
+    expect(queued[1]!.contextHint).toBe('Finished 50m focus');
+    engine.commitDeferredProactive(queued[1]!, now);
+    engine.clearPendingProactive();
+    expect(engine.getStatus().unansweredStreak).toBe(0);
+    now += 3_000;
+    expect(await engine.tick(now)).toBeNull();
+    expect(queued).toHaveLength(2);
+
+    // 3. break_reminder: accumulate >= 15m continuous activity -> silent exit enforces 10m retry cooldown
+    for (let i = 0; i < 8; i += 1) {
+      now += 120_000;
+      const out = await engine.tick(now);
+      if (out) {
+        expect(queued[queued.length - 1]!.kind).toBe('break_reminder');
+        break;
+      }
+    }
+    expect(queued).toHaveLength(3);
+    expect(queued[2]!.kind).toBe('break_reminder');
+    engine.commitDeferredProactive(queued[2]!, now);
+    engine.clearPendingProactive();
+    expect(engine.getStatus().unansweredStreak).toBe(0);
+    now += 3_000;
+    expect(await engine.tick(now)).toBeNull();
+    now += 60_000;
+    expect(await engine.tick(now)).toBeNull();
+    expect(queued).toHaveLength(3);
+
+    // 4. gentle_checkin: after interval cooldown -> silent exit advances lastProactiveAt (no spin)
+    await engine.saveConfig({ breakReminder: false });
+    now += 31 * 60_000;
+    expect(await engine.tick(now)).toMatchObject({ ok: true, reasonCode: 'queued' });
+    expect(queued).toHaveLength(4);
+    expect(queued[3]!.kind).toBe('gentle_checkin');
+    engine.commitDeferredProactive(queued[3]!, now);
+    engine.clearPendingProactive();
+    expect(engine.getStatus().unansweredStreak).toBe(0);
+    now += 3_000;
+    expect(await engine.tick(now)).toBeNull();
+    expect(queued).toHaveLength(4);
+
+    await engine.flush();
+    await pool.flush();
+  });
 });

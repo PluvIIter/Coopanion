@@ -51,6 +51,8 @@ export function pickRuleCandidate(params: {
   unansweredStreak: number;
   cycleJitterFactor: number;
   pendingTransition: DesktopTransitionEvent | null;
+  lastBreakAttemptAt?: number;
+  breakRetryCooldownMs?: number;
   isTopicOnCooldown: (topicKey: string, cooldownMs: number, nowMs: number) => boolean;
 }): RuleCandidate | null {
   const { cfg, scene, nowMs } = params;
@@ -89,6 +91,11 @@ export function pickRuleCandidate(params: {
   if (
     cfg.breakReminder
     && params.continuousActiveMs >= cfg.breakMinutes * 60_000
+    && !(
+      params.lastBreakAttemptAt
+      && params.breakRetryCooldownMs
+      && nowMs - params.lastBreakAttemptAt < params.breakRetryCooldownMs
+    )
     && !params.isTopicOnCooldown(`break:${dateKey}`, cfg.breakMinutes * 60_000, nowMs)
   ) {
     const mins = Math.round(params.continuousActiveMs / 60_000);
