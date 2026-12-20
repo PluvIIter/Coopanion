@@ -184,6 +184,7 @@ export const debugPanel: WebUiPanel = {
     const wrap = ui.h('div', 'companion-section-group companion-suite-scope');
 
     let autoRefresh = true;
+    let privacyActive = false;
     let snapSeq = 0;
     let snapMutations = 0;
     let snapNeedResync = false;
@@ -377,12 +378,15 @@ export const debugPanel: WebUiPanel = {
         p.classList.add('companion-pill-bad');
         statusPills.append(p);
       }
-      if (s.guardrails.privacyMode) {
+      privacyActive = s.guardrails.privacyMode;
+      if (privacyActive) {
         const p = ui.pill(t.privacyOn, 'off');
         p.classList.add('companion-pill-bad');
         statusPills.append(p);
         previewBox.hidden = true;
         previewBox.textContent = '';
+        lastLogsFingerprint = '';
+        renderLogs([]);
       }
       if (s.quietHoursActive) statusPills.append(ui.pill(t.quietOn, 'off'));
       if (s.temporaryDnd.active) statusPills.append(ui.pill(s.temporaryDnd.label || t.dndOn, 'on'));
@@ -664,6 +668,11 @@ export const debugPanel: WebUiPanel = {
           ctx.invoke<DecisionEvalSnapshot>(live ? 'triggerDecision' : 'previewDecision', []),
         );
         if (signal.aborted) return;
+        if (privacyActive || res.reason === 'privacy_mode') {
+          previewBox.hidden = true;
+          previewBox.textContent = '';
+          return;
+        }
         if (res.reason === 'no_decision_model') {
           previewBox.textContent = t.previewNoModel;
           if (logMutations === 0) syncLogs();
@@ -721,7 +730,7 @@ export const debugPanel: WebUiPanel = {
           if (signal.aborted || mySeq !== logSeq) return;
           logMsg.classList.remove('bad');
           logMsg.textContent = '';
-          renderLogs(list);
+          renderLogs(privacyActive ? [] : list);
         })
         .catch((e) => {
           if (signal.aborted || mySeq !== logSeq) return;

@@ -172,8 +172,9 @@ export class DesktopContextEngine {
   readSanitizedForegroundWindow(includeTitle: boolean): ForegroundWindowInfo {
     const cfg = this.policy.getConfig();
     const privacy = this.isPrivacyMode();
-    const raw = this.sensors.readForegroundWindow(includeTitle && cfg.enabled && !privacy);
-    if (!cfg.enabled || privacy) {
+    const allow = includeTitle && cfg.enabled && !privacy && cfg.trackWindows;
+    const raw = this.sensors.readForegroundWindow(allow);
+    if (!cfg.enabled || privacy || !cfg.trackWindows) {
       return { title: null, processName: null, processPath: null, fullscreen: raw.fullscreen, fullscreenKind: raw.fullscreenKind };
     }
     const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(raw, cfg);
