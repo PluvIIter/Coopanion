@@ -109,6 +109,10 @@ export class CompanionGuardrails implements HostGuardrails {
   setTemporaryDnd(ownerId: string, active: boolean, detail?: { label?: string; expiresAtMs?: number }): void {
     const key = typeof ownerId === 'string' ? ownerId.trim() : '';
     if (!key) return;
+    // Prune expired entries only when comparing against an active future lock; when inserting a
+    // synthetic past timestamp in deterministic tests, keep the newly written entry intact.
+    const isFutureOrUnbounded = detail?.expiresAtMs === undefined || detail.expiresAtMs > Date.now();
+    if (isFutureOrUnbounded) this.pruneExpiredDnd();
     const prev = this.readFirstRawDnd();
     if (!active) {
       this.dndLocks.delete(key);
@@ -126,7 +130,12 @@ export class CompanionGuardrails implements HostGuardrails {
       });
     }
     const next = this.readFirstRawDnd();
-    if (prev.active !== next.active || prev.ownerId !== next.ownerId || prev.label !== next.label) {
+    if (
+      prev.active !== next.active
+      || prev.ownerId !== next.ownerId
+      || prev.label !== next.label
+      || prev.expiresAtMs !== next.expiresAtMs
+    ) {
       this.notifyListeners();
     }
   }

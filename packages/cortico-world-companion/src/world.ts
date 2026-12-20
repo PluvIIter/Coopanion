@@ -335,11 +335,26 @@ export class CompanionWorld implements World {
   }
 
   private async buildOverview(): Promise<CompanionOverviewStatus> {
-    const dcStatus = await this.desktop.webUi(this.a.language?.() ?? 'zh').invoke?.('desktop-context', 'status', []) as { config?: { enabled?: boolean }; currentScene?: { scene?: string } } | undefined;
-    const osStatus = await this.os.webUi(this.a.language?.() ?? 'zh').invoke?.('os-sensors', 'status', []) as { config?: { enabled?: boolean }; helperRunning?: boolean } | undefined;
-    const vsStatus = await this.vision.webUi(this.a.language?.() ?? 'zh').invoke?.('screen-vision', 'status', []) as { config?: { screenVisionEnabled?: boolean; rollingVideoEnabled?: boolean } } | undefined;
-    const caStatus = await this.attach.webUi(this.a.language?.() ?? 'zh').invoke?.('context-attach', 'status', []) as { config?: { enabled?: boolean }; decisionSlotBound?: boolean } | undefined;
-    const prStatus = await this.proactive.webUi(this.a.language?.() ?? 'zh').invoke?.('proactive', 'status', []) as { config?: { enabled?: boolean }; nextTickInMs?: number | null } | undefined;
+    const lang = this.a.language?.() ?? 'zh';
+    const dcStatus = await this.desktop.webUi(lang).invoke?.('desktop-context', 'status', []) as {
+      policy?: { enabled?: boolean };
+      scene?: string;
+    } | undefined;
+    const osStatus = await this.os.webUi(lang).invoke?.('os-sensors', 'status', []) as {
+      config?: { enabled?: boolean };
+      helperRunning?: boolean;
+    } | undefined;
+    const vsStatus = await this.vision.webUi(lang).invoke?.('screen-vision', 'status', []) as {
+      vision?: { config?: { screenVisionEnabled?: boolean; rollingVideoEnabled?: boolean } };
+    } | undefined;
+    const caStatus = await this.attach.webUi(lang).invoke?.('context-attach', 'status', []) as {
+      config?: { enabled?: boolean };
+      decisionSlotBound?: boolean;
+    } | undefined;
+    const prStatus = await this.proactive.webUi(lang).invoke?.('proactive', 'status', []) as {
+      config?: { enabled?: boolean };
+      nextTickInMs?: number | null;
+    } | undefined;
     const poolView = this.models.modelPool.getPublicView();
     const guardSnap = this.a.guardrails?.getSnapshot() ?? { privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 };
     const tempDnd = this.a.guardrails?.getTemporaryDnd() ?? { active: false };
@@ -348,12 +363,12 @@ export class CompanionWorld implements World {
       guardrails: guardSnap,
       temporaryDnd: tempDnd,
       modules: {
-        desktop: { enabled: dcStatus?.config?.enabled !== false, scene: dcStatus?.currentScene?.scene ?? null },
+        desktop: { enabled: dcStatus?.policy?.enabled !== false, scene: dcStatus?.scene ?? null },
         os: { enabled: osStatus?.config?.enabled === true, helperRunning: osStatus?.helperRunning === true },
         vision: {
-          enabled: Boolean(vsStatus?.config?.screenVisionEnabled || vsStatus?.config?.rollingVideoEnabled),
+          enabled: Boolean(vsStatus?.vision?.config?.screenVisionEnabled || vsStatus?.vision?.config?.rollingVideoEnabled),
           screenshotAvailable: this.vision.isScreenshotAvailable(),
-          rollingVideo: vsStatus?.config?.rollingVideoEnabled === true,
+          rollingVideo: vsStatus?.vision?.config?.rollingVideoEnabled === true,
         },
         attach: { enabled: caStatus?.config?.enabled === true, decisionSlotBound: caStatus?.decisionSlotBound === true },
         proactive: { enabled: prStatus?.config?.enabled === true, nextTickInMs: prStatus?.nextTickInMs ?? null },
@@ -383,6 +398,12 @@ export class CompanionWorld implements World {
           description: isZh ? '组合桌面感知、屏幕视觉、系统感知与主动陪伴的环境提示词。' : 'Combined companion environment prompt.',
           path: ENV_PROMPT_PATH,
           role: 'envPrompt',
+          vars: [
+            { name: 'desktop.section', description: isZh ? '桌面感知工具与轨迹说明。' : 'Desktop context tools guidance.', multiline: true },
+            { name: 'vision.section', description: isZh ? '屏幕视觉工具说明。' : 'Screen vision tools guidance.', multiline: true },
+            { name: 'os.section', description: isZh ? '系统感知工具说明。' : 'OS sensors tools guidance.', multiline: true },
+            { name: 'proactive.section', description: isZh ? '主动陪伴准则。' : 'Proactive companion guidance.', multiline: true },
+          ],
         },
         ...this.proactive.promptDocs(language, this.id),
       ],

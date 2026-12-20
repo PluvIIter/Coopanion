@@ -23,7 +23,6 @@ import { invokePanel } from '../../base/api.ts';
 import { LANGUAGE } from '../../base/language.ts';
 import type { Page, PageContext } from '../../base/page.ts';
 import { intro } from '../intro.ts';
-import { motionLevel } from '../../base/motion.ts';
 import { revealWhenPainted } from '../frame-reveal.ts';
 import { schemesCard } from '../schemes/index.ts';
 import { CHATGPT_TEXT, openInBrowser } from '../chatgpt/index.ts';
@@ -36,7 +35,6 @@ import {
 import { S } from './strings.ts';
 
 const PET_PAGE = 'world:desktop-pet';
-const AUX_MODELS_PAGE = 'world:aux-models';
 
 interface PetState { connected: boolean; onDesktop?: boolean; url: string | null }
 
@@ -337,23 +335,12 @@ async function mount(ctx: PageContext): Promise<void> {
     requestMode('advanced');
     ctx.router.navigate(['providers']);
   }, opts);
-  const tiersFold = ui.foldSheet('home-tiers', {
-    title: S.auxModelsLink,
-    defaultOpen: false,
-  });
-  const tiersBox = ui.h('div');
-  tiersFold.body.append(tiersBox);
-
   const tiersLink = ui.h('a', 'home-link', S.auxModelsLink);
-  tiersLink.href = '#';
-  tiersLink.hidden = typeof ctx.mountPanel !== 'function';
+  tiersLink.href = '#/provider/world%3Acompanion';
   tiersLink.addEventListener('click', (e) => {
     e.preventDefault();
-    (tiersFold.el as HTMLDetailsElement).open = true;
-    tiersFold.el.scrollIntoView({
-      behavior: motionLevel(root.ownerDocument.defaultView) === 'low' ? 'instant' : 'smooth',
-      block: 'start',
-    });
+    const win = root.ownerDocument.defaultView;
+    if (win) win.location.hash = '#/provider/world%3Acompanion';
   }, opts);
   const links = ui.rowbar();
   links.classList.add('home-links');
@@ -539,20 +526,7 @@ async function mount(ctx: PageContext): Promise<void> {
   /* ---------- color scheme ---------- */
   root.append(schemesCard(ctx, S.schemeTitle));
 
-  /* ---------- auxiliary models (independent world:aux-models plugin) ---------- */
-  const mountTiers = typeof ctx.mountPanel === 'function'
-    ? (() => {
-      root.append(tiersFold.el);
-      return ctx.mountPanel(AUX_MODELS_PAGE, 'tiers', tiersBox).then((d) => ctx.lifecycle.own(d)).catch(() => {
-        if (!signal.aborted) {
-          tiersFold.el.remove();
-          tiersLink.hidden = true;
-        }
-      });
-    })()
-    : Promise.resolve();
-
-  await Promise.all([refreshModel(), refreshPet(), mountTiers]);
+  await Promise.all([refreshModel(), refreshPet()]);
   ctx.lifecycle.interval(() => {
     if (!root.ownerDocument.hidden) {
       void refreshModel();

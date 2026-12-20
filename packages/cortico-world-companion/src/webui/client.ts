@@ -211,7 +211,13 @@ export const companionPanel: WebUiPanel = {
           setState(cardAttach, st.modules.attach.enabled, st.modules.attach.decisionSlotBound ? (isZh ? '已绑定决策模型' : 'Decision bound') : (isZh ? '未绑定决策模型' : 'No decision slot'));
           setState(cardPro, st.modules.proactive.enabled, st.modules.proactive.enabled ? (isZh ? '节奏巡检运行中' : 'Scheduler active') : (isZh ? '未启用主动搭话' : 'Paused'));
           setState(cardModels, st.modules.models.profileCount > 0, isZh ? `${st.modules.models.profileCount} 个档案 · ${st.modules.models.boundSlots} 个槽位已绑` : `${st.modules.models.profileCount} profiles · ${st.modules.models.boundSlots} bound`);
-        }).catch(() => {});
+        }).catch((err) => {
+          if (signal.aborted || mySeq !== syncSeq) return;
+          privacyPill.textContent = isZh
+            ? `读取失败：${err instanceof Error ? err.message : String(err)}`
+            : `Load failed: ${err instanceof Error ? err.message : String(err)}`;
+          privacyPill.className = 'pill bad';
+        });
       };
 
       pane.append(guardSheet.el, modSheet.el);

@@ -118,10 +118,10 @@ export interface ModelSlotRowHandle {
   refresh(view: PluginModelSlotsView | null): void;
 }
 
-/** Navigates the settings window to the Auxiliary Models pool page. */
+/** Navigates the settings window to the Emotional Companion page (Decision Models tab). */
 export function openAuxModelsPage(doc: Document): void {
   const win = doc.defaultView;
-  if (win) win.location.hash = '#/provider/world%3Aaux-models';
+  if (win) win.location.hash = '#/provider/world%3Acompanion';
 }
 
 /**

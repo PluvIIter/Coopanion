@@ -9,7 +9,7 @@
  * - Local `figures/` or chat history when excluded from the backup
  * - Up to 2 local rollback copies (`home.pre-restore-<timestamp>`) beside `homeDir`
  */
-const { chmodSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
 const { basename, dirname, join, resolve } = require('node:path');
 
 const MARKER_SUFFIX = '.restore-pending.json';
@@ -109,11 +109,16 @@ function copyIfMissing(src, dst) {
 const DEFAULT_PRESERVE_PATHS = ['models', 'companion/webdav-sync'];
 const DEFAULT_PRESERVE_ENV_KEYS = [{ file: 'companion/.env.companion', key: 'COMPANION_WEBDAV_PASSWORD' }];
 
+function isSymlinkPath(filePath) {
+  try { return lstatSync(filePath).isSymbolicLink(); } catch { return false; }
+}
+
 function normalizeRelativePosix(raw) {
   if (typeof raw !== 'string') return null;
   const cleaned = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
   if (!cleaned) return null;
   const parts = cleaned.split('/');
+  if (/^[A-Za-z]:/.test(parts[0] || '')) return null;
   if (parts.some((p) => !p || p === '.' || p === '..')) return null;
   return parts.join('/');
 }
@@ -197,7 +202,7 @@ function preserveLocalFilesIntoStaged(homeDir, stagedDir, marker) {
     if (rel.toLowerCase() === 'models') continue;
     const localTarget = join(homeDir, ...rel.split('/'));
     const stagedTarget = join(stagedDir, ...rel.split('/'));
-    if (existsSync(localTarget)) {
+    if (existsSync(localTarget) && !isSymlinkPath(localTarget)) {
       rmSync(stagedTarget, { recursive: true, force: true });
       mkdirSync(dirname(stagedTarget), { recursive: true });
       cpSync(localTarget, stagedTarget, { recursive: true });
@@ -213,6 +218,7 @@ function preserveLocalFilesIntoStaged(homeDir, stagedDir, marker) {
   for (const rule of preserveEnvKeys) {
     const localEnv = join(homeDir, ...rule.file.split('/'));
     const stagedEnv = join(stagedDir, ...rule.file.split('/'));
+    if (isSymlinkPath(localEnv) || isSymlinkPath(stagedEnv)) continue;
     const localVal = readEnvValue(localEnv, rule.key);
     if (localVal) {
       upsertEnvKey(stagedEnv, rule.key, localVal);

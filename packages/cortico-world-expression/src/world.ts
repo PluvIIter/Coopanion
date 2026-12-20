@@ -285,7 +285,7 @@ export class ExpressionWorld implements World {
         },
       ],
       panels: [
-        { id: 'expression', title: ui.panel, getMethods: ['snapshot', 'modelSlots'] },
+        { id: 'expression', title: ui.panel, getMethods: ['snapshot'] },
       ],
       invoke: async (panel, method, args) => {
         if (panel !== 'expression') throw new Error(`no panel ${panel}`);

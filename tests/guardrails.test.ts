@@ -106,6 +106,12 @@ describe('CompanionGuardrails', () => {
     // Expired lock reports inactive automatically.
     expect(guardrails.getTemporaryDnd(5000)).toEqual({ active: false });
 
+    // Extending expiresAtMs notifies listeners so downstream DND consumers stay in sync.
+    guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: Date.now() + 60_000 });
+    const countAfterStart = changes.length;
+    guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: Date.now() + 120_000 });
+    expect(changes.length).toBe(countAfterStart + 1);
+
     guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: 9000 });
     guardrails.notifyTemporaryDndEnded('pomodoro', '短休息');
     expect(guardrails.getTemporaryDnd(6000)).toEqual({ active: false });

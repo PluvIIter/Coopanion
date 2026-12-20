@@ -2,6 +2,7 @@
  * `proactive` panel of `world:proactive`: Proactive Companion Engine,
  * 4-state scene rules, AFK deferral, and live gate test.
  */
+import { navigateCompanionTab } from '../nav.ts';
 import type {
   CompanionGuardrailsSnapshot,
   ContextBlockDescriptor,
@@ -84,8 +85,9 @@ export const proactivePanel: WebUiPanel = {
     const problem = actionProblem(ui, doc, signal);
 
     const openEnvironment = () => {
+      if (navigateCompanionTab(wrap, 'desktop-os')) return;
       const win = doc.defaultView;
-      if (win) win.location.hash = '#/provider/world%3Adesktop-context';
+      if (win) win.location.hash = '#/provider/world%3Acompanion';
     };
     const openHabits = () => {
       const win = doc.defaultView;

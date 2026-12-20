@@ -163,7 +163,21 @@ let cachedEdgeProxyAgent: https.Agent | null = null;
 async function resolveEdgeAgent(proxy?: HostNetworkProxy): Promise<https.Agent> {
   if (!proxy) return https.globalAgent;
   const proxyUrl = await proxy.lookupProxy(EDGE_PROXY_ORIGIN);
-  if (!proxyUrl) return https.globalAgent;
+  if (!proxyUrl) {
+    if (cachedEdgeProxyAgent) {
+      const prev = cachedEdgeProxyAgent;
+      cachedEdgeProxyAgent = null;
+      cachedEdgeProxyUrl = '';
+      try {
+        for (const list of Object.values(prev.freeSockets ?? {})) {
+          for (const sock of list ?? []) {
+            try { sock.destroy(); } catch { /* ignore */ }
+          }
+        }
+      } catch { /* ignore */ }
+    }
+    return https.globalAgent;
+  }
   if (proxyUrl === cachedEdgeProxyUrl && cachedEdgeProxyAgent) {
     return cachedEdgeProxyAgent;
   }

@@ -31,21 +31,25 @@ export const attachPanel: WebUiPanel = {
     let slotBindInFlight = 0;
     let saveChain: Promise<void> = Promise.resolve();
 
-    const cloneStatus = (st: ContextAttachStatusView): ContextAttachStatusView => ({
-      ...st,
-      config: {
-        enabled: st.config.enabled,
-        userMessage: { ...st.config.userMessage, contextBlocks: [...st.config.userMessage.contextBlocks] },
-        petTouch: { ...st.config.petTouch, contextBlocks: [...st.config.petTouch.contextBlocks] },
-        desktopWatch: { ...st.config.desktopWatch, contextBlocks: [...st.config.desktopWatch.contextBlocks] },
-      },
-    });
+    const DEFAULT_WATCH_RECIPE: TriggerRecipe = { enabled: false, contextBlocks: [], visualMode: 'off' };
+    const cloneStatus = (st: ContextAttachStatusView): ContextAttachStatusView => {
+      const dw = st.config.desktopWatch ?? DEFAULT_WATCH_RECIPE;
+      return {
+        ...st,
+        config: {
+          enabled: st.config.enabled,
+          userMessage: { ...st.config.userMessage, contextBlocks: [...st.config.userMessage.contextBlocks] },
+          petTouch: { ...st.config.petTouch, contextBlocks: [...st.config.petTouch.contextBlocks] },
+          desktopWatch: { ...dw, contextBlocks: [...dw.contextBlocks] },
+        },
+      };
+    };
 
     const computeNeedsDecision = (cfg: ContextAttachConfig): boolean =>
       cfg.enabled && (
         (cfg.userMessage.enabled && cfg.userMessage.visualMode === 'decision_auto')
         || (cfg.petTouch.enabled && cfg.petTouch.visualMode === 'decision_auto')
-        || (cfg.desktopWatch.enabled && cfg.desktopWatch.visualMode === 'decision_auto')
+        || (cfg.desktopWatch?.enabled === true && cfg.desktopWatch.visualMode === 'decision_auto')
       );
 
     const topSheet = ui.sheet({ title: t.title, desc: t.desc });
