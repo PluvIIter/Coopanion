@@ -13,7 +13,7 @@ import defaultDefinition, {
   PomodoroWorld,
   defaultPomodoroConfig,
   pomodoroWorldDefinition,
-  type PomodoroFocusSink,
+  type PomodoroGuardrailsSink,
 } from '../src/index.ts';
 
 function createRecordingHost(): { host: WorldHost; deferredTexts: string[] } {
@@ -53,7 +53,7 @@ function createRecordingHost(): { host: WorldHost; deferredTexts: string[] } {
 }
 
 function createFocusSink(): {
-  sink: PomodoroFocusSink;
+  sink: PomodoroGuardrailsSink;
   locks: Array<{ ownerId: string; locked: boolean; detail?: { label?: string; expiresAtMs?: number } }>;
   breaks: Array<{ ownerId: string; label?: string }>;
   currentLocked: () => boolean;
@@ -63,11 +63,12 @@ function createFocusSink(): {
   let active = false;
   return {
     sink: {
-      setFocusLock(ownerId, locked, detail) {
+      setTemporaryDnd(ownerId, locked, detail) {
         active = locked;
         locks.push({ ownerId, locked, detail });
       },
-      notifyBreakStarted(ownerId, label) {
+      notifyTemporaryDndEnded(ownerId, label) {
+        active = false;
         breaks.push({ ownerId, label });
       },
     },
@@ -99,7 +100,7 @@ describe('cortico-world-pomodoro', () => {
 
     const world = new PomodoroWorld({
       deployDir: dir,
-      focusBus: sink,
+      guardrails: sink,
       now: () => now,
     });
     await world.start(host);
@@ -250,7 +251,7 @@ describe('cortico-world-pomodoro', () => {
     const dir = tempDir('pomo-sleep-');
     let now = new Date(2026, 11, 17, 11, 0, 0).getTime();
     const { sink, currentLocked } = createFocusSink();
-    const world = new PomodoroWorld({ deployDir: dir, focusBus: sink, now: () => now });
+    const world = new PomodoroWorld({ deployDir: dir, guardrails: sink, now: () => now });
 
     world.startFocus(25, 'Deep reading');
     expect(currentLocked()).toBe(true);

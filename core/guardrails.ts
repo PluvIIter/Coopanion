@@ -1,15 +1,18 @@
 /**
  * Layer-0 global companion guardrails (`companion.privacyMode`, `companion.quietHoursEnabled`,
- * `companion.quietStartHour`, `companion.quietEndHour`) backed directly by Cortico's live `config.json` `companion` group.
+ * `companion.quietStartHour`, `companion.quietEndHour`) backed directly by Cortico's live `config.json` `companion` group,
+ * plus ephemeral owner-keyed temporary DND locks (`HostGuardrails`).
  *
- * Every World (`environment`, `proactive`, future extensions) reads this single source of truth
- * via `CompanionGuardrailsReader` so disabling any individual extension never removes privacy
- * or quiet-hours protection.
+ * Every World reads this single source of truth via `HostGuardrails` so disabling any individual
+ * extension never removes privacy or quiet-hours protection and unrelated plugins (e.g. Pomodoro,
+ * Proactive) never depend on each other.
  */
 import {
   isWithinQuietHours,
-  type CompanionGuardrailsReader,
   type CompanionGuardrailsSnapshot,
+  type HostGuardrails,
+  type HostTemporaryDndEndedEvent,
+  type HostTemporaryDndSnapshot,
 } from 'companion-runtime';
 
 export const DEFAULT_PRIVACY_MODE = false;
@@ -42,12 +45,20 @@ export function parseStrictHour(raw: unknown, fallback: number): number {
   return fallback;
 }
 
-export class CompanionGuardrails implements CompanionGuardrailsReader {
+interface TemporaryDndEntry {
+  ownerId: string;
+  label?: string;
+  expiresAtMs?: number;
+}
+
+export class CompanionGuardrails implements HostGuardrails {
   private privacyMode: boolean;
   private quietHoursEnabled: boolean;
   private quietStartHour: number;
   private quietEndHour: number;
   private readonly listeners = new Set<(snap: CompanionGuardrailsSnapshot) => void>();
+  private readonly dndEndedListeners = new Set<(ev: HostTemporaryDndEndedEvent) => void>();
+  private readonly dndLocks = new Map<string, TemporaryDndEntry>();
 
   constructor(initial?: CompanionGuardrailsConfigSlice) {
     this.privacyMode = parseStrictPrivacyMode(initial?.privacyMode);
@@ -76,11 +87,103 @@ export class CompanionGuardrails implements CompanionGuardrailsReader {
     };
   }
 
+  private pruneExpiredDnd(nowMs = Date.now()): void {
+    for (const [ownerId, entry] of this.dndLocks) {
+      if (entry.expiresAtMs !== undefined && nowMs >= entry.expiresAtMs) {
+        this.dndLocks.delete(ownerId);
+      }
+    }
+  }
+
+  private readFirstRawDnd(): HostTemporaryDndSnapshot {
+    const first = this.dndLocks.values().next().value;
+    if (!first) return { active: false };
+    return {
+      active: true,
+      ownerId: first.ownerId,
+      ...(first.label ? { label: first.label } : {}),
+      ...(first.expiresAtMs !== undefined ? { expiresAtMs: first.expiresAtMs } : {}),
+    };
+  }
+
+  setTemporaryDnd(ownerId: string, active: boolean, detail?: { label?: string; expiresAtMs?: number }): void {
+    const key = typeof ownerId === 'string' ? ownerId.trim() : '';
+    if (!key) return;
+    const prev = this.readFirstRawDnd();
+    if (!active) {
+      this.dndLocks.delete(key);
+    } else {
+      const expiresAtMs = typeof detail?.expiresAtMs === 'number' && Number.isFinite(detail.expiresAtMs)
+        ? detail.expiresAtMs
+        : undefined;
+      const label = typeof detail?.label === 'string' && detail.label.trim()
+        ? detail.label.trim().slice(0, 120)
+        : undefined;
+      this.dndLocks.set(key, {
+        ownerId: key,
+        ...(label ? { label } : {}),
+        ...(expiresAtMs !== undefined ? { expiresAtMs } : {}),
+      });
+    }
+    const next = this.readFirstRawDnd();
+    if (prev.active !== next.active || prev.ownerId !== next.ownerId || prev.label !== next.label) {
+      this.notifyListeners();
+    }
+  }
+
+  notifyTemporaryDndEnded(ownerId: string, label?: string): void {
+    const key = typeof ownerId === 'string' ? ownerId.trim() : '';
+    if (!key) return;
+    const had = this.dndLocks.delete(key);
+    if (had) this.notifyListeners();
+    const ev: HostTemporaryDndEndedEvent = {
+      ownerId: key,
+      ...(typeof label === 'string' && label.trim() ? { label: label.trim().slice(0, 120) } : {}),
+    };
+    for (const listener of this.dndEndedListeners) {
+      try {
+        listener(ev);
+      } catch (err) {
+        console.warn('[guardrails] onTemporaryDndEnded listener failed:', err instanceof Error ? err.message : String(err));
+      }
+    }
+  }
+
+  getTemporaryDnd(nowMs = Date.now()): HostTemporaryDndSnapshot {
+    this.pruneExpiredDnd(nowMs);
+    const first = this.dndLocks.values().next().value;
+    if (!first) return { active: false };
+    return {
+      active: true,
+      ownerId: first.ownerId,
+      ...(first.label ? { label: first.label } : {}),
+      ...(first.expiresAtMs !== undefined ? { expiresAtMs: first.expiresAtMs } : {}),
+    };
+  }
+
   onChange(listener: (snap: CompanionGuardrailsSnapshot) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
+  }
+
+  onTemporaryDndEnded(listener: (ev: HostTemporaryDndEndedEvent) => void): () => void {
+    this.dndEndedListeners.add(listener);
+    return () => {
+      this.dndEndedListeners.delete(listener);
+    };
+  }
+
+  private notifyListeners(): void {
+    const next = this.getSnapshot();
+    for (const listener of this.listeners) {
+      try {
+        listener(next);
+      } catch (err) {
+        console.warn('[guardrails] onChange listener failed:', err instanceof Error ? err.message : String(err));
+      }
+    }
   }
 
   private emitIfChanged(prev: CompanionGuardrailsSnapshot): void {
@@ -92,14 +195,7 @@ export class CompanionGuardrails implements CompanionGuardrailsReader {
     ) {
       return;
     }
-    const next = this.getSnapshot();
-    for (const listener of this.listeners) {
-      try {
-        listener(next);
-      } catch (err) {
-        console.warn('[guardrails] onChange listener failed:', err instanceof Error ? err.message : String(err));
-      }
-    }
+    this.notifyListeners();
   }
 
   /**

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { WorldHost } from 'cortico/core/types.ts';
-import { FocusSignalBus } from 'companion-proactive';
+import { CompanionGuardrails } from '../core/guardrails.ts';
 import { PomodoroWorld } from 'cortico-world-pomodoro';
 import { isPublicHttpUrl, isPublicIpAddress, resolveAndValidatePublicHost, WebSearchWorld } from 'cortico-world-web-search';
 
@@ -105,14 +105,14 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-pomo-2c-'));
     dirs.push(dir);
     let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
-    const bus = new FocusSignalBus();
+    const guardrails = new CompanionGuardrails();
     const events: string[] = [];
     const pushed: string[] = [];
-    bus.onEvent((ev) => events.push(`${ev.source}:${ev.kind}`));
+    guardrails.onTemporaryDndEnded((ev) => events.push(`${ev.ownerId}:break_started`));
 
     const pomo = new PomodoroWorld({
       deployDir: dir,
-      focusBus: bus,
+      guardrails,
       reloadPrefix: async () => {},
       now: () => now,
     });
@@ -128,16 +128,16 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
 
     expect(pomo.tools().map((t) => t.name)).toContain('pomodoro_start');
 
-    // Start 25m focus -> locks deep_work on FocusSignalBus
+    // Start 25m focus -> locks temporary DND on HostGuardrails
     pomo.startFocus(25, '写设计文档');
-    expect(bus.getActiveLock(now)?.locked).toBe(true);
-    expect(bus.getActiveLock(now)?.label).toContain('写设计文档');
+    expect(guardrails.getTemporaryDnd(now).active).toBe(true);
+    expect(guardrails.getTemporaryDnd(now).label).toContain('写设计文档');
 
     // Pause -> releases lock temporarily; resume -> re-locks
     pomo.pause();
-    expect(bus.getActiveLock(now)).toBeNull();
+    expect(guardrails.getTemporaryDnd(now).active).toBe(false);
     pomo.resume();
-    expect(bus.getActiveLock(now)?.locked).toBe(true);
+    expect(guardrails.getTemporaryDnd(now).active).toBe(true);
 
     // Complete 25m focus -> releases lock, enters short_break, increments daily stats, notifies break
     now += 26 * 60_000;
@@ -146,7 +146,7 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     expect(st.phase).toBe('short_break');
     expect(st.today.completedFocus).toBe(1);
     expect(st.today.focusedMinutes).toBe(25);
-    expect(bus.getActiveLock(now)).toBeNull();
+    expect(guardrails.getTemporaryDnd(now).active).toBe(false);
     expect(events).toContain('pomodoro:break_started');
     expect(pushed.some((t) => t.includes('写设计文档'))).toBe(true);
 
@@ -189,8 +189,7 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
 
     // Skipping Pomodoro focus (even while paused!) must NOT credit stats, and MUST restart break timer cleanly
     let now = new Date(2026, 11, 17, 16, 0, 0).getTime();
-    const bus = new FocusSignalBus();
-    const pomo = new PomodoroWorld({ deployDir: dir, focusBus: bus, reloadPrefix: async () => {}, now: () => now });
+    const pomo = new PomodoroWorld({ deployDir: dir, guardrails: new CompanionGuardrails(), reloadPrefix: async () => {}, now: () => now });
     pomo.startFocus(25, '旧任务');
     pomo.pause();
     pomo.skipPhase();
@@ -284,7 +283,7 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     let pomoRestarts = 0;
     const pomo = new PomodoroWorld({
       deployDir: dir,
-      focusBus: new FocusSignalBus(),
+      guardrails: new CompanionGuardrails(),
       reloadPrefix: async () => {},
     }, {
       cfg: pomoCfg,
@@ -382,7 +381,7 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     let now = new Date(2026, 11, 17, 10, 0, 0).getTime();
     const pomo = new PomodoroWorld({
       deployDir: dir,
-      focusBus: new FocusSignalBus(),
+      guardrails: new CompanionGuardrails(),
       reloadPrefix: async () => {},
       now: () => now,
     });

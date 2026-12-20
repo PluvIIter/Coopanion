@@ -1071,7 +1071,7 @@ export async function main(): Promise<void> {
   });
   const POMODORO = pomodoroWorldDefinition({
     deployDir,
-    focusBus,
+    guardrails,
     language,
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
   });

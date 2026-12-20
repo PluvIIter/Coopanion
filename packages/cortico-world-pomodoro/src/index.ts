@@ -11,7 +11,7 @@ export {
   pomodoroWorldDefinition,
   type PomodoroConfig,
   type PomodoroDailyStats,
-  type PomodoroFocusSink,
+  type PomodoroGuardrailsSink,
   type PomodoroPhase,
   type PomodoroStatusView,
   type PomodoroWorldAssembly,

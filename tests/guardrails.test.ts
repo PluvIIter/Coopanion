@@ -89,4 +89,26 @@ describe('CompanionGuardrails', () => {
     expect(warnSpy).toHaveBeenCalled();
     warnSpy.mockRestore();
   });
+
+  it('tracks temporary DND locks, auto-expires them, and notifies when ended', () => {
+    const guardrails = new CompanionGuardrails();
+    const ended: Array<{ ownerId: string; label?: string }> = [];
+    const changes: number[] = [];
+    guardrails.onChange(() => changes.push(Date.now()));
+    guardrails.onTemporaryDndEnded((ev) => ended.push(ev));
+
+    expect(guardrails.getTemporaryDnd(1000)).toEqual({ active: false });
+
+    guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: 5000 });
+    expect(guardrails.getTemporaryDnd(2000)).toEqual({ active: true, ownerId: 'pomodoro', label: '专注中', expiresAtMs: 5000 });
+    expect(changes).toHaveLength(1);
+
+    // Expired lock reports inactive automatically.
+    expect(guardrails.getTemporaryDnd(5000)).toEqual({ active: false });
+
+    guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: 9000 });
+    guardrails.notifyTemporaryDndEnded('pomodoro', '短休息');
+    expect(guardrails.getTemporaryDnd(6000)).toEqual({ active: false });
+    expect(ended).toEqual([{ ownerId: 'pomodoro', label: '短休息' }]);
+  });
 });

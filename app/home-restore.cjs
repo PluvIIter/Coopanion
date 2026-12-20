@@ -106,7 +106,41 @@ function copyIfMissing(src, dst) {
   cpSync(src, dst, { recursive: true });
 }
 
-function removeStagedEnvFiles(stagedDir) {
+const DEFAULT_PRESERVE_PATHS = ['models', 'companion/webdav-sync'];
+const DEFAULT_PRESERVE_ENV_KEYS = [{ file: 'companion/.env.companion', key: 'COMPANION_WEBDAV_PASSWORD' }];
+
+function normalizeRelativePosix(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+  if (!cleaned) return null;
+  const parts = cleaned.split('/');
+  if (parts.some((p) => !p || p === '.' || p === '..')) return null;
+  return parts.join('/');
+}
+
+function resolvePreservePaths(marker) {
+  const list = Array.isArray(marker?.preservePaths) ? marker.preservePaths : DEFAULT_PRESERVE_PATHS;
+  const out = [];
+  for (const raw of list) {
+    const rel = normalizeRelativePosix(raw);
+    if (rel && !out.includes(rel)) out.push(rel);
+  }
+  return out;
+}
+
+function resolvePreserveEnvKeys(marker) {
+  const list = Array.isArray(marker?.preserveEnvKeys) ? marker.preserveEnvKeys : DEFAULT_PRESERVE_ENV_KEYS;
+  const out = [];
+  for (const item of list) {
+    if (!item || typeof item !== 'object') continue;
+    const rel = normalizeRelativePosix(item.file);
+    const key = typeof item.key === 'string' && /^[A-Z0-9_]+$/i.test(item.key.trim()) ? item.key.trim() : null;
+    if (rel && key) out.push({ file: rel, key });
+  }
+  return out;
+}
+
+function removeStagedEnvFiles(stagedDir, skipPrefixes) {
   const walk = (absDir, relPrefix) => {
     let dirents;
     try { dirents = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
@@ -116,7 +150,7 @@ function removeStagedEnvFiles(stagedDir) {
       const lowerRel = relPosix.toLowerCase();
       const absChild = join(absDir, d.name);
       if (d.isDirectory()) {
-        if (lowerRel === 'models' || lowerRel === 'companion/webdav-sync' || lowerRel === 'companion/workspace/.git') continue;
+        if (skipPrefixes.has(lowerRel) || lowerRel === 'companion/workspace/.git') continue;
         walk(absChild, relPosix);
       } else if (d.isFile() && isEnvFileName(d.name)) {
         try { rmSync(absChild, { force: true }); } catch { /* ignore */ }
@@ -126,8 +160,8 @@ function removeStagedEnvFiles(stagedDir) {
   walk(stagedDir, '');
 }
 
-function copyLocalEnvFiles(homeDir, stagedDir) {
-  removeStagedEnvFiles(stagedDir);
+function copyLocalEnvFiles(homeDir, stagedDir, skipPrefixes) {
+  removeStagedEnvFiles(stagedDir, skipPrefixes);
   const walk = (absDir, relPrefix) => {
     let dirents;
     try { dirents = readdirSync(absDir, { withFileTypes: true }); } catch { return; }
@@ -137,7 +171,7 @@ function copyLocalEnvFiles(homeDir, stagedDir) {
       const lowerRel = relPosix.toLowerCase();
       const absChild = join(absDir, d.name);
       if (d.isDirectory()) {
-        if (lowerRel === 'models' || lowerRel === 'companion/webdav-sync' || lowerRel === 'companion/workspace/.git') continue;
+        if (skipPrefixes.has(lowerRel) || lowerRel === 'companion/workspace/.git') continue;
         walk(absChild, relPosix);
       } else if (d.isFile() && isEnvFileName(d.name)) {
         const dst = join(stagedDir, ...relPosix.split('/'));
@@ -152,29 +186,39 @@ function copyLocalEnvFiles(homeDir, stagedDir) {
   walk(homeDir, '');
 }
 
-function preserveLocalFilesIntoStaged(homeDir, stagedDir, included) {
-  // Always keep local WebDAV sync configuration & state so device stays connected
-  const localSyncDir = join(homeDir, 'companion', 'webdav-sync');
-  const stagedSyncDir = join(stagedDir, 'companion', 'webdav-sync');
-  if (existsSync(localSyncDir)) {
-    rmSync(stagedSyncDir, { recursive: true, force: true });
-    mkdirSync(dirname(stagedSyncDir), { recursive: true });
-    cpSync(localSyncDir, stagedSyncDir, { recursive: true });
+function preserveLocalFilesIntoStaged(homeDir, stagedDir, marker) {
+  const included = marker.included || {};
+  const preservePaths = resolvePreservePaths(marker);
+  const preserveEnvKeys = resolvePreserveEnvKeys(marker);
+  const skipPrefixes = new Set(['models', ...preservePaths.map((p) => p.toLowerCase())]);
+
+  // Preserve marker-declared local directories/files verbatim across restore (e.g. plugin config/state)
+  for (const rel of preservePaths) {
+    if (rel.toLowerCase() === 'models') continue;
+    const localTarget = join(homeDir, ...rel.split('/'));
+    const stagedTarget = join(stagedDir, ...rel.split('/'));
+    if (existsSync(localTarget)) {
+      rmSync(stagedTarget, { recursive: true, force: true });
+      mkdirSync(dirname(stagedTarget), { recursive: true });
+      cpSync(localTarget, stagedTarget, { recursive: true });
+    }
   }
 
   // If backup excluded API keys, keep all local .env* files (companion/.env, .env.companion, providers/*/.env, etc.)
   if (included?.apiKeys !== true) {
-    copyLocalEnvFiles(homeDir, stagedDir);
+    copyLocalEnvFiles(homeDir, stagedDir, skipPrefixes);
   }
 
-  // Always preserve this device's own COMPANION_WEBDAV_PASSWORD (never adopt one from a remote archive)
-  const localCompEnv = join(homeDir, 'companion', '.env.companion');
-  const stagedCompEnv = join(stagedDir, 'companion', '.env.companion');
-  const localWebdavPw = readEnvValue(localCompEnv, 'COMPANION_WEBDAV_PASSWORD');
-  if (localWebdavPw) {
-    upsertEnvKey(stagedCompEnv, 'COMPANION_WEBDAV_PASSWORD', localWebdavPw);
-  } else {
-    removeEnvKey(stagedCompEnv, 'COMPANION_WEBDAV_PASSWORD');
+  // Always preserve marker-declared device-local env keys (never adopt them from a remote archive)
+  for (const rule of preserveEnvKeys) {
+    const localEnv = join(homeDir, ...rule.file.split('/'));
+    const stagedEnv = join(stagedDir, ...rule.file.split('/'));
+    const localVal = readEnvValue(localEnv, rule.key);
+    if (localVal) {
+      upsertEnvKey(stagedEnv, rule.key, localVal);
+    } else {
+      removeEnvKey(stagedEnv, rule.key);
+    }
   }
 
   // Preserve excluded optional categories from local home if omitted from backup
@@ -244,7 +288,7 @@ function applyPendingHomeRestore(homeDir, warn = () => {}) {
 
   try {
     if (existsSync(homeAbs)) {
-      preserveLocalFilesIntoStaged(homeAbs, stagedDir, marker.included || {});
+      preserveLocalFilesIntoStaged(homeAbs, stagedDir, marker);
       if (existsSync(localModels)) {
         if (existsSync(stagedModels)) rmSync(stagedModels, { recursive: true, force: true });
         renameWithRetry(localModels, stagedModels);

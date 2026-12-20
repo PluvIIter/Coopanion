@@ -85,6 +85,25 @@ export {
 } from './contracts.ts';
 
 export {
+  RESTORE_MARKER_SUFFIX,
+  type HostAudioChunk,
+  type HostAudioPlayer,
+  type HostGuardrails,
+  type HostNetworkProxy,
+  type HostRecorderConfig,
+  type HostRecorderStateEvent,
+  type HostResponsePostProcessor,
+  type HostRollingClipResult,
+  type HostScreenCapture,
+  type HostScreenshotResult,
+  type HostStartupRestoreBridge,
+  type HostTemporaryDndEndedEvent,
+  type HostTemporaryDndSnapshot,
+  type StartupRestoreEnvKeyRule,
+  type StartupRestoreMarker,
+} from './host-capabilities.ts';
+
+export {
   CJK_SEQ_RE,
   CJK_STOP_CHARS,
   scoreBm25,

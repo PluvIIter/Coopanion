@@ -12,7 +12,7 @@ import { join } from 'node:path';
 import type { Language } from 'cortico/core/language.ts';
 import type { ToolDef, World, WorldHost, WorldWebUiDecl } from 'cortico/core/types.ts';
 import { describeTools, type WorldContext, type WorldDefinition, type WorldDescribe, type WorldSection } from 'cortico/world.ts';
-import { FileWriteQueue, readFileSafe } from 'companion-runtime';
+import { FileWriteQueue, readFileSafe, type HostGuardrails } from 'companion-runtime';
 
 export const POMODORO_WORLD_ID = 'pomodoro';
 
@@ -51,15 +51,12 @@ export interface PomodoroStatusView {
   };
 }
 
-/** Structural focus-lock sink (satisfied by `FocusSignalBus` in `companion-proactive`). */
-export interface PomodoroFocusSink {
-  setFocusLock(ownerId: string, locked: boolean, detail?: { label?: string; expiresAtMs?: number }): void;
-  notifyBreakStarted(ownerId: string, label?: string): void;
-}
+/** Minimal host temporary-DND capability used by Pomodoro (zero cross-plugin dependency). */
+export type PomodoroGuardrailsSink = Pick<HostGuardrails, 'setTemporaryDnd' | 'notifyTemporaryDndEnded'>;
 
 export interface PomodoroWorldAssembly {
   deployDir?: string;
-  focusBus?: PomodoroFocusSink;
+  guardrails?: PomodoroGuardrailsSink;
   reloadPrefix?: () => Promise<void>;
   language?: () => Language;
   now?: () => number;
@@ -150,7 +147,7 @@ export class PomodoroWorld implements World {
   readonly id = POMODORO_WORLD_ID;
   private readonly stateFile: string;
   private readonly writer = new FileWriteQueue();
-  private readonly focusBus: PomodoroFocusSink | null;
+  private readonly guardrails: PomodoroGuardrailsSink | null;
   private readonly reloadPrefix: () => Promise<void>;
   private readonly now: () => number;
   private host: WorldHost | null = null;
@@ -173,7 +170,7 @@ export class PomodoroWorld implements World {
     private readonly worldCtx?: Pick<WorldContext<WorldSection>, 'cfg' | 'persist' | 'restart'>
       & Partial<Pick<WorldContext<WorldSection>, 'botDir' | 'dataDir'>>,
   ) {
-    this.focusBus = assembly.focusBus ?? null;
+    this.guardrails = assembly.guardrails ?? null;
     this.reloadPrefix = assembly.reloadPrefix ?? (async () => {});
     this.now = assembly.now ?? Date.now;
     const deployDir = assembly.deployDir || worldCtx?.botDir || worldCtx?.dataDir || process.cwd();
@@ -278,9 +275,9 @@ export class PomodoroWorld implements World {
   private syncFocusLock(): void {
     if (this.isEnabled() && this.config.lockDeepWorkOnFocus && this.phase === 'focus') {
       const label = this.task ? `番茄专注中：${this.task}` : '番茄时钟专注中';
-      this.focusBus?.setFocusLock(POMODORO_WORLD_ID, true, { label, expiresAtMs: this.targetEndsAt + 60_000 });
+      this.guardrails?.setTemporaryDnd(POMODORO_WORLD_ID, true, { label, expiresAtMs: this.targetEndsAt + 60_000 });
     } else {
-      this.focusBus?.setFocusLock(POMODORO_WORLD_ID, false);
+      this.guardrails?.setTemporaryDnd(POMODORO_WORLD_ID, false);
     }
   }
 
@@ -343,7 +340,7 @@ export class PomodoroWorld implements World {
       this.syncFocusLock();
       this.persist();
       if (!skipped) {
-        this.focusBus?.notifyBreakStarted(POMODORO_WORLD_ID, `${isLong ? '长休息' : '短休息'}（${breakMins} 分钟）`);
+        this.guardrails?.notifyTemporaryDndEnded(POMODORO_WORLD_ID, `${isLong ? '长休息' : '短休息'}（${breakMins} 分钟）`);
         this.announce(
           `[番茄时钟] 一轮 ${mins} 分钟的专注${this.task ? `（「${this.task}」）` : ''}已经完成啦！今日已累计完成 ${this.today.completedFocus} 个番茄。现在进入 ${breakMins} 分钟${isLong ? '长休息' : '短休息'}，请用温暖轻松的语气夸夸对方并提醒起身喝口水、放松眼睛。`,
         );
@@ -617,7 +614,7 @@ export class PomodoroWorld implements World {
 
   async stop(): Promise<void> {
     this.clearTimer();
-    this.focusBus?.setFocusLock(POMODORO_WORLD_ID, false);
+    this.guardrails?.setTemporaryDnd(POMODORO_WORLD_ID, false);
     this.host = null;
     await this.writer.flush();
   }
