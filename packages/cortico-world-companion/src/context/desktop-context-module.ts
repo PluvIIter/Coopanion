@@ -199,16 +199,17 @@ export class DesktopContextWorld implements World {
     return null;
   }
 
-  formatTimelineBlock(maxEntries?: number, nowMs = Date.now()): string | null {
+  formatTimelineBlock(maxEntries?: number, nowMs?: number): string | null {
     const cfg = this.a.engine.policy.getConfig();
     if (!this.running || !cfg.enabled || this.isPrivacy() || !cfg.trackWindows) return null;
-    const raw = this.a.engine.getSnapshot(nowMs).timelineText;
+    const effectiveNow = nowMs ?? this.a.engine.nowMs();
+    const raw = this.a.engine.getSnapshot(effectiveNow).timelineText;
     if (!raw) return null;
     const timeline = maxEntries
       ? raw.split('\n').slice(-Math.max(1, Math.min(maxEntries, cfg.maxTimelineEntries))).join('\n')
       : raw;
     if (!timeline) return null;
-    return `[近期桌面轨迹（最近${cfg.timelineWindowMinutes}分钟，当前 ${formatClockHM(nowMs)}）]\n${timeline}`;
+    return `[近期桌面轨迹（最近${cfg.timelineWindowMinutes}分钟，当前 ${formatClockHM(effectiveNow)}）]\n${timeline}`;
   }
 
   private createService(): InternalDesktopContextService {

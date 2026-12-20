@@ -392,6 +392,11 @@ export class DesktopContextEngine {
     }
   }
 
+  /** Returns the current engine clock timestamp in milliseconds. */
+  nowMs(): number {
+    return this.now();
+  }
+
   getSnapshot(nowMs = this.now()): DesktopContextSnapshot {
     const cfg = this.policy.getConfig();
     const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(this.lastWindowInfo, cfg);
