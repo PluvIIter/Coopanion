@@ -75,6 +75,7 @@ import { askForKey, guideDone, runGuide, type GuideDeps } from './guide.ts';
 import { NOTICE_ID, noticeDefinition, type NoticeWorld } from './notice.ts';
 import {
   COMPANION_WORLD_ID,
+  PROACTIVE_EVENT_TYPE,
   companionWorldDefinition,
   type CompanionWorld,
 } from 'cortico-world-companion';
@@ -822,14 +823,21 @@ export async function main(): Promise<void> {
       });
       let proactiveTurnStartIndex: number | null = null;
       let proactiveTurnSpoke = false;
+      let proactiveTrimAllowed = false;
       persona.registerHook({
         id: COMPANION_WORLD_ID,
         priority: 20,
         isActive: () => Boolean(companionWorld?.isRunning && (!core || core.isWorldVisible(COMPANION_WORLD_ID))),
         onDelivery: (events, inject, ctx) => {
-          if (ctx.turnOrigin === 'user') {
+          const isSingleProactiveDelivery = ctx.turnOrigin !== 'user'
+            && events.length === 1
+            && events[0]?.type === PROACTIVE_EVENT_TYPE;
+          if (!isSingleProactiveDelivery) {
+            proactiveTrimAllowed = false;
             proactiveTurnStartIndex = null;
             proactiveTurnSpoke = true;
+          } else {
+            proactiveTrimAllowed = true;
           }
           return companionWorld?.handleDelivery(events, inject);
         },
@@ -841,6 +849,7 @@ export async function main(): Promise<void> {
           companionWorld?.onBatchOrTurnEnded();
           const startIdx = proactiveTurnStartIndex;
           const spoke = proactiveTurnSpoke;
+          proactiveTrimAllowed = false;
           proactiveTurnStartIndex = null;
           proactiveTurnSpoke = false;
           if (complete && startIdx !== null && !spoke && core) {
@@ -860,7 +869,7 @@ export async function main(): Promise<void> {
           proactiveTurnSpoke = true;
           return;
         }
-        if (isProactiveUserMessage(rec) && proactiveTurnStartIndex === null) {
+        if (proactiveTrimAllowed && isProactiveUserMessage(rec) && proactiveTurnStartIndex === null) {
           proactiveTurnStartIndex = idx;
           proactiveTurnSpoke = false;
         }
@@ -1004,6 +1013,9 @@ export async function main(): Promise<void> {
     if ((code === 'EADDRINUSE' || code === 'EACCES') && typeof last === 'number' && last >= from) await tell({ type: 'companion:ports-busy', from, to: last });
     throw err;
   });
+  if (lastSystemHash === null) {
+    lastSystemHash = hashSystemRecord(bot.core.session.records[0]);
+  }
   process.send?.({ type: 'companion:ready', port, dataDir: loaded.dataDir, keyMissing, language: language() });
   const guideDeps: GuideDeps = {
     pet: () => pet,
