@@ -193,10 +193,11 @@ function connect() {
   if (windowKey) params.set('key', windowKey);
   ws = new WebSocket(`ws://${location.host}/socket?${params}`);
   ws.binaryType = 'arraybuffer';
-  ws.onopen = () => { backoff = 500; watching = false; send({ t: 'hello', screen: { w: innerWidth, h: innerHeight }, host: host ? 'window' : 'tab' }); reportVisibility(); };
+  ws.onopen = () => { backoff = 500; watching = false; sentX = null; sentY = null; sentOnWindow = null; send({ t: 'hello', screen: { w: innerWidth, h: innerHeight }, host: host ? 'window' : 'tab' }); reportVisibility(); reportSurface(); };
   ws.onmessage = (e) => { try { onOrder(JSON.parse(e.data)); } catch (err) { console.error(err); } };
   ws.onclose = (e) => {
     ws = null;
+    sentOnWindow = null;
     stopMic();
     talkKeyDown = false;
     setExternalTtsSpeaking(false);
@@ -409,6 +410,7 @@ async function swapBody(s) {
   words = new Map(pack.vocab.map((w) => [w.id, w]));
   shownPack = pack;
   syncWindowWatch();
+  reportSurface();
   lightFor(s);
   sfx.usePack(pack.base, pack.sounds, pack.voice);
   reportFigure(s.figure, true, null, s.figure === 'coo' ? null : s.scheme, next.words);
@@ -432,7 +434,7 @@ function toSize(v) {
  * width, and `startY` of its height for a body that stood off the floor) from the first `init` only; after a reconnect it stays where it is. While `rememberPosition` is on it
  * reports where the pet stands each time the body changes mode, so the World holds the place of its last stop.
  */
-let restored = false, sentX = null, sentY = null;
+let restored = false, sentX = null, sentY = null, sentOnWindow = null;
 function restorePosition(startX, startY) {
   sentX = null;
   if (restored) return;
@@ -445,13 +447,22 @@ function restorePosition(startX, startY) {
     body?.place(firstX, firstX < innerWidth / 2 ? 1 : -1, firstY ?? undefined);
   }
 }
+function reportSurface() {
+  const l = at();
+  if (!l) return;
+  const onWindow = !!l.onWindow;
+  if (onWindow === sentOnWindow) return;
+  sentOnWindow = onWindow;
+  send({ t: 'surface', onWindow });
+}
 function reportPosition() {
+  reportSurface();
   const l = at();
   if (!host || !prefs.rememberPosition || !l) return;
   const x = l.x / innerWidth, y = typeof l.y === 'number' ? l.y / innerHeight : null;
   if (sentX !== null && Math.abs(x - sentX) * innerWidth < 1 && (y === null) === (sentY === null) && Math.abs((y ?? 0) - (sentY ?? 0)) * innerHeight < 1) return;
   sentX = x; sentY = y;
-  send({ t: 'position', x, ...(y !== null ? { y } : {}) });
+  send({ t: 'position', x, ...(y !== null ? { y } : {}), onWindow: !!l.onWindow });
 }
 
 /** The skin as the config has it while a dialog card dresses the body in another (`tryOn`); null otherwise. */
@@ -553,6 +564,7 @@ function onOrder(m) {
     case 'ask': dropAsks(); queue.push({ kind: 'ask', id: m.id, question: m.question, options: m.options || [], own: m.own !== false }); holdRoam(20); break;
     case 'confirm': dropAsks(); rushLines(); queue.push({ kind: 'ask', confirm: true, id: m.id, question: m.question, options: m.options, own: false }); holdRoam(20); break;
     case 'walk': walk(m); break;
+    case 'move-intent': moveIntent(m); break;
     case 'move': walk(m); break;
     case 'walk-stop': body?.stopWalk(m.id); break;
     case 'ask-close': closeAsk(m.id); break;
@@ -604,8 +616,37 @@ function walk(m) {
   if (!body) { send({ t: 'interrupted', walkId: m.id, x: .5, by: 'none' }); return; }
   walkTargets.set(m.id, true);
   if (m.t === 'move') { body.move(m.move, m.id); return; }
+  if (m.to === 'active-window' || m.to === 'floor') { body.moveIntent(m.to, !!m.run, m.id); return; }
   const x = m.to === 'cursor' ? (pointerSeen ? lastPointer.x : innerWidth / 2) : clamp(Number(m.to), 0, 1) * innerWidth;
   body.walk(x, !!m.run, m.id);
+}
+
+/** Semantic spatial reaction triggered by the Companion Decision Brain (`HostPetDirector`). */
+function moveIntent(m) {
+  holdRoam(20);
+  if (!body) { send({ t: 'interrupted', walkId: m.id, x: .5, by: 'none' }); return; }
+  const cur = at();
+  if (m.intent === 'stay') return;
+  walkTargets.set(m.id, true);
+  if (m.intent === 'jump_active_window') { body.moveIntent('active-window', false, m.id); return; }
+  if (m.intent === 'jump_down') { body.moveIntent('floor', false, m.id); return; }
+  if (m.intent === 'near_cursor') {
+    const px = pointerSeen ? lastPointer.x : innerWidth / 2;
+    const offset = px > innerWidth * 0.5 ? -120 : 120;
+    body.walk(clamp(px + offset, 48, Math.max(48, innerWidth - 48)), false, m.id);
+    return;
+  }
+  if (m.intent === 'step_aside') {
+    const curX = cur?.x ?? innerWidth / 2;
+    const x = curX < innerWidth / 2 ? innerWidth * 0.06 : innerWidth * 0.94;
+    body.walk(x, false, m.id);
+    return;
+  }
+  if (m.intent === 'pace_center') {
+    body.walk(innerWidth * 0.5, false, m.id);
+    return;
+  }
+  walkTargets.delete(m.id);
 }
 
 /* ---------- actions: words of the body's vocabulary, one after another ---------- */

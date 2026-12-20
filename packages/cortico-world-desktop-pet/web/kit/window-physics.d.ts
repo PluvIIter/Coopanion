@@ -115,6 +115,21 @@ export declare function findBlockingWall(args: {
   now: number;
   cooldowns?: Map<string, number>;
 }): WallHit | null;
+export interface ActiveWindowLedgeChoice {
+  plan?: JumpPlan;
+  fallbackX?: number;
+  alreadyOnTarget?: boolean;
+}
+
 export declare function planJumpToLedge(fromX: number, fromY: number, ledge: PlatformLedge | null | undefined, body: BodyDims, rng?: () => number): JumpPlan | null;
 export declare function pickJumpLedge(fromX: number, fromY: number, ledges: readonly PlatformLedge[], currentWindowId: string | null, body: BodyDims, rng?: () => number): JumpPlan | null;
+export declare function pickActiveWindowLedge(
+  fromX: number,
+  fromY: number,
+  ledges: readonly PlatformLedge[],
+  windowsById: ReadonlyMap<string, { id: string; active: boolean }> | null | undefined,
+  currentWindowId: string | null,
+  body: BodyDims,
+  rng?: () => number,
+): ActiveWindowLedgeChoice | null;
 export declare function planJumpOffLedge(fromX: number, surface: PlatformLedge | null | undefined, stage: StageBounds, body: BodyDims, rng?: () => number): JumpOffPlan | null;

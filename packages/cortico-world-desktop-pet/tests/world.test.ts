@@ -1268,5 +1268,38 @@ describe('external TTS suppression and lip-sync timing', () => {
     const plainSay = await page.next((m) => m.t === 'say');
     expect(plainSay.ttsSync).toBeUndefined();
   });
+
+  it('tracks onWindowSurface via surface messages independent of rememberPosition and resets on disconnect', async () => {
+    const { world } = await mounted((c) => { c.rememberPosition = false; });
+    const page = await windowPage(world);
+    expect(world.getDirectorState().onWindowSurface).toBe(false);
+
+    page.send({ t: 'surface', onWindow: true });
+    await vi.waitFor(() => expect(world.getDirectorState().onWindowSurface).toBe(true));
+
+    page.send({ t: 'surface', onWindow: false });
+    await vi.waitFor(() => expect(world.getDirectorState().onWindowSurface).toBe(false));
+
+    page.send({ t: 'surface', onWindow: true });
+    await vi.waitFor(() => expect(world.getDirectorState().onWindowSurface).toBe(true));
+    await page.close();
+    await vi.waitFor(() => expect(world.getDirectorState().onWindowSurface).toBe(false));
+  });
+
+  it('skips move-intent in performReaction when roam is off while keeping act expression', async () => {
+    const { world } = await mounted((c) => { c.roam = 'off'; });
+    const page = await windowPage(world);
+    const res = await world.performReaction({ move: 'near_cursor', vibe: 'curious' });
+    expect(res.ok).toBe(true);
+    const seen: string[] = [];
+    const timer = setTimeout(() => {}, 250);
+    const got = await page.next((m) => m.t === 'act' || m.t === 'move-intent');
+    seen.push(String(got.t));
+    // Give any stray move-intent a short window to arrive
+    await new Promise((r) => setTimeout(r, 80));
+    clearTimeout(timer);
+    expect(seen).toEqual(['act']);
+    expect(page.messages.some((m) => m.t === 'move-intent')).toBe(false);
+  });
 });
 

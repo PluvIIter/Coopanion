@@ -114,6 +114,11 @@ addEventListener('message', async (e) => {
       post({ t: 'scheme', seq: m.seq, z: body.z ?? null });
     } else if (m.t === 'do') body.do(m.word);
     else if (m.t === 'walk') { if (!body.walk?.(m.x, m.run, m.id)) events.push({ kind: 'interrupted', detail: { walkId: m.id, by: 'busy' } }); }
+    else if (m.t === 'move-intent') {
+      const fn = m.intent === 'active-window' ? body.jumpToActiveWindow : m.intent === 'floor' ? body.jumpToFloor : null;
+      const ok = typeof fn === 'function' ? fn(m.id) : (m.intent === 'floor' ? (events.push({ kind: 'arrived', detail: { walkId: m.id } }), true) : !!body.walk?.(host.bounds().W * 0.5, !!m.run, m.id));
+      if (!ok) events.push({ kind: 'interrupted', detail: { walkId: m.id, by: 'busy' } });
+    }
     else if (m.t === 'move') { if (!body.move?.(m.args, m.id)) events.push({ kind: 'interrupted', detail: { walkId: m.id, by: 'busy' } }); }
     else if (m.t === 'stop-walk') body.stopWalk?.(m.id);
     else if (m.t === 'pointer') body.pointer?.(m.type, m.p);

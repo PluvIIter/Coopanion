@@ -62,6 +62,18 @@ import { PackImporter } from './pack-import.ts';
 import { dressTable, planSettings, sayScale, type SettingChange } from './self.ts';
 import { MODEL_TEXT, type ModelLanguage, type ModelText, type NoPortrait } from './model-text.ts';
 
+export const PET_VIBE_ACTIONS: Readonly<Record<string, readonly string[]>> = {
+  curious: ['thinking', 'look'],
+  amused: ['happy', 'hop'],
+  shocked: ['surprised', 'jump'],
+  cheering: ['excited', 'flap'],
+  sympathy: ['worried', 'shake'],
+  vibe_music: ['happy', 'dance'],
+  chill_sit: ['sleepy', 'sit'],
+};
+
+const VALID_MOVE_INTENTS = new Set(['stay', 'jump_active_window', 'jump_down', 'near_cursor', 'step_aside', 'pace_center']);
+
 /** The console panels, titled in `language`. */
 function desktopPetPanelDecls(language: Language = 'zh'): WorldPanelDecl[] {
   const p = petText(language).console.panels;
@@ -453,6 +465,8 @@ export class DesktopPetWorld implements World {
   private audioSettleTimer: NodeJS.Timeout | null = null;
   private wasSpeaking = false;
   private screen: { w: number; h: number } | null = null;
+  /** Whether the pet body is currently standing on a desktop window ledge. */
+  private petOnWindow = false;
   /** The pet window said it is hidden (its menu's or the tray's 「隐藏」); reset when a page connects. */
   private petHidden = false;
   /** `onDesktop` as last told to `onDesktopChange`, null before the first time. */
@@ -1390,10 +1404,15 @@ export class DesktopPetWorld implements World {
         return;
       }
       case 'prefs': return this.savePrefs(msg);
+      case 'surface': {
+        if (typeof msg.onWindow === 'boolean') this.petOnWindow = msg.onWindow;
+        return;
+      }
       case 'position': {
         if (typeof msg.x !== 'number' || !Number.isFinite(msg.x)) return;
         this.standX = Math.min(1, Math.max(0, msg.x));
         this.standY = typeof msg.y === 'number' && Number.isFinite(msg.y) ? Math.min(1, Math.max(0, msg.y)) : null;
+        if (typeof msg.onWindow === 'boolean') this.petOnWindow = msg.onWindow;
         return;
       }
       case 'devices': {
@@ -1530,6 +1549,7 @@ export class DesktopPetWorld implements World {
 
   private onPageGone(): void {
     this.log?.info('桌宠页面断开');
+    this.petOnWindow = false;
     this.holdPreRoll.length = 0;
     this.tellDesktop();
     for (const [id, d] of this.dialogs) { d({ unavailable: true }); this.dialogs.delete(id); }
@@ -2768,6 +2788,41 @@ export class DesktopPetWorld implements World {
     if (this.engine() !== engine) this.opts.persist({ asr: { engine } });
     if (this.recognitionWanted()) await this.startVoiceBackend();
     else this.syncPrefs();
+  }
+
+  /** Returns a minimal host-agnostic snapshot for Companion's `HostPetDirector`. */
+  getDirectorState(): { connected: boolean; onDesktop: boolean; quietActive: boolean; onWindowSurface: boolean } {
+    return {
+      connected: this.server.petConnected,
+      onDesktop: this.server.petInWindow && !this.petHidden,
+      quietActive: this.quiet !== null,
+      onWindowSurface: this.petOnWindow,
+    };
+  }
+
+  /** Executes a non-verbal expression/motion/spatial micro-reaction without waking the main LLM. */
+  async performReaction(req: { move?: string; vibe?: string }): Promise<{ ok: boolean; reason?: string }> {
+    if (!this.server.petConnected) return { ok: false, reason: 'pet_disconnected' };
+    if (this.petHidden || !this.server.petInWindow) return { ok: false, reason: 'pet_hidden' };
+    if (this.quiet !== null) return { ok: false, reason: 'pet_quiet' };
+    const wantMove = typeof req.move === 'string' && VALID_MOVE_INTENTS.has(req.move) && req.move !== 'stay'
+      ? req.move
+      : null;
+    const vibeCandidates = typeof req.vibe === 'string' ? (PET_VIBE_ACTIONS[req.vibe] ?? []) : [];
+    let didAny = false;
+    if (vibeCandidates.length > 0) {
+      const { actions } = parseActions([...vibeCandidates], this.vocab());
+      if (actions.length > 0) {
+        if (this.server.sendPet({ t: 'act', id: nextId('r'), actions })) didAny = true;
+      }
+    }
+    if (wantMove && this.cfg.roam !== 'off') {
+      const pack = this.currentPack();
+      if (pack?.manifest.can.walk !== false) {
+        if (this.server.sendPet({ t: 'move-intent', id: nextId('m'), intent: wantMove })) didAny = true;
+      }
+    }
+    return didAny ? { ok: true } : { ok: false, reason: 'no_action_dispatched' };
   }
 
   petState(): Record<string, unknown> {

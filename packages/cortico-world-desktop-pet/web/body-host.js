@@ -213,6 +213,7 @@ export function loadBody({ layer, pack, start, theme, bounds, onEvent, onSound, 
       tick(dt, draw = true) { if (ready) post({ t: 'tick', dt, draw }); },
       do: (word) => post({ t: 'do', word }),
       walk: (x, run, id) => post({ t: 'walk', x, run, id }),
+      moveIntent: (intent, run, id) => post({ t: 'move-intent', intent, run, id }),
       /** One of the pack's own targets, `{ to, run, params }` as the World checked it. */
       move: (args, id) => post({ t: 'move', args, id }),
       /** Whether the pack asked for the windows (`setWindows`). */

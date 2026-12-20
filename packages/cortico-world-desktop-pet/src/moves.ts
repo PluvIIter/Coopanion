@@ -11,12 +11,19 @@
 import type { ModelLanguage } from './model-text.ts';
 import { nameIn, type MoveParam, type MoveTarget } from './packs.ts';
 
-/** Where the default targets are, as a share of the screen's width; `cursor` is the mouse pointer's x. */
-const NAMED: Record<string, number | 'cursor'> = { left: .05, center: .5, right: .95, cursor: 'cursor' };
+/** Where the default targets are, as a share of the screen's width, or semantic window/pointer targets. */
+const NAMED: Record<string, number | 'cursor' | 'active-window' | 'floor'> = {
+  left: .05,
+  center: .5,
+  right: .95,
+  cursor: 'cursor',
+  'active-window': 'active-window',
+  floor: 'floor',
+};
 
 export type MoveOrder =
-  /** A default target: the page walks the body there. */
-  | { kind: 'walk'; to: number | 'cursor'; run: boolean }
+  /** A default target: the page walks or jumps the body there. */
+  | { kind: 'walk'; to: number | 'cursor' | 'active-window' | 'floor'; run: boolean }
   /** One of the pack's targets: what the body gets, the params named by their ids. */
   | { kind: 'move'; target: MoveTarget; to: string; run: boolean; params: Record<string, number> }
   /** `noTarget`: no `to`; `badTarget`: neither a default target nor one of the pack's; `badParams`: params the target does not take. */

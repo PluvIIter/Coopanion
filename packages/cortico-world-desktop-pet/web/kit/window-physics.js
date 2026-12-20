@@ -333,6 +333,40 @@ export function pickJumpLedge(fromX, fromY, ledges, currentWindowId, body, rng =
   return candidates[Math.floor(rng() * candidates.length)];
 }
 
+/**
+ * Picks the best ledge to jump onto for the active foreground window (or nearest visible ledge).
+ * Returns `{ plan }` when directly jumpable, `{ fallbackX }` when a window is maximized/too high
+ * or too far to jump directly, or `null` when no ledge metadata exists.
+ */
+export function pickActiveWindowLedge(fromX, fromY, ledges, windowsById, currentWindowId, body, rng = Math.random) {
+  if (!Array.isArray(ledges) || !ledges.length) return null;
+  const activeLedges = [];
+  const otherLedges = [];
+  for (const l of ledges) {
+    const win = windowsById?.get?.(l.windowId);
+    if (win?.active) activeLedges.push(l);
+    else if (!currentWindowId || l.windowId !== currentWindowId) otherLedges.push(l);
+  }
+  const ordered = activeLedges.length ? activeLedges : otherLedges;
+  let nearestFallbackX = null;
+  let nearestDist = Infinity;
+  for (const l of ordered) {
+    if (currentWindowId && l.windowId === currentWindowId) {
+      return { alreadyOnTarget: true, fallbackX: clamp(fromX, l.safeX0, l.safeX1) };
+    }
+    const plan = planJumpToLedge(fromX, fromY, l, body, rng);
+    if (plan) return { plan };
+    const safeX = clamp(fromX, l.safeX0, l.safeX1);
+    const dist = Math.abs(safeX - fromX);
+    if (dist < nearestDist) {
+      nearestDist = dist;
+      nearestFallbackX = safeX;
+    }
+  }
+  if (nearestFallbackX !== null) return { fallbackX: nearestFallbackX };
+  return null;
+}
+
 /** Plans a playful hop down off `surface` toward the floor or a lower ledge. */
 export function planJumpOffLedge(fromX, surface, stage, body, rng = Math.random) {
   if (!surface) return null;

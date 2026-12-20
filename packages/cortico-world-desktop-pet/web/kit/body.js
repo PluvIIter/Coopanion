@@ -17,6 +17,7 @@ import {
   buildWindowWorld,
   findBlockingWall,
   findLandingLedge,
+  pickActiveWindowLedge,
   pickJumpLedge,
   planJumpOffLedge,
   planJumpToLedge,
@@ -370,8 +371,8 @@ export function createPet(els, opts) {
       onEvent('interrupted', { walkId: pet.walkId, ...at(), by: m });
       pet.walkId = 0;
     }
-    // a bot walk that hopped off a window stays alive while airborne/landing; any other mode change interrupts it
-    if (pendingWalk && m !== 'air' && m !== 'land') {
+    // a bot walk or jump intent stays alive while crouching/airborne/landing; any other mode change interrupts it
+    if (pendingWalk && m !== 'crouch' && m !== 'air' && m !== 'land') {
       const pw = pendingWalk;
       pendingWalk = null;
       onEvent('interrupted', { walkId: pw.walkId, ...at(), by: m });
@@ -541,11 +542,11 @@ export function createPet(els, opts) {
    * Walks (or runs) to stage x, and for a free body to ground line y (where it stands now when left out).
    * Resolves the walk through onEvent('arrived' | 'interrupted').
    */
-  function walkTo(x, run, walkId, y) {
+  function walkTo(x, run, walkId, y, keepExpr) {
     if (busy()) return false;
     if (pet.mode === 'sleep' || pet.mode === 'sit') setMode('wake', { startle: true });
     const targetY = freeGround && typeof y === 'number' && Number.isFinite(y) ? y : pet.gy;
-    pet.expr = null; autoExpr = false;
+    if (!keepExpr || autoExpr || T >= pet.exprUntil) { pet.expr = null; autoExpr = false; }
     if (Math.hypot(walkEnd(x) - pet.x, walkTarget(targetY) - pet.gy) < 2) { onEvent('arrived', { walkId, ...at() }); return true; }
     setMode(run ? 'run' : 'walk', { target: x, targetY, walkId });
     return true;
@@ -561,6 +562,50 @@ export function createPet(els, opts) {
       pendingWalk = null;
       onEvent('interrupted', { walkId: pw.walkId, ...at(), by: 'idle' });
     }
+  }
+
+  /**
+   * Jumps onto the active foreground window's top edge (or nearest non-maximized floating window),
+   * safely falling back to walking along the floor when fullscreen/maximized or unreachable.
+   */
+  function jumpToActiveWindow(walkId) {
+    if (busy()) return false;
+    if (pet.mode === 'sleep' || pet.mode === 'sit') setMode('wake', { startle: true });
+    if (autoExpr || T >= pet.exprUntil) { pet.expr = null; autoExpr = false; }
+    if (!freeGround) {
+      const world = windowWorld();
+      const pick = pickActiveWindowLedge(pet.x, groundY(), world.ledges, world.windowsById, surface?.windowId ?? null, bodyDims());
+      if (pick?.alreadyOnTarget) {
+        onEvent('arrived', { walkId, ...at() });
+        return true;
+      }
+      if (pick?.plan) {
+        startJumpTo(pick.plan);
+        pendingWalk = { walkId, target: pick.plan.targetX, targetY: pick.plan.ledge.y, run: false, finishOnLand: true };
+        return true;
+      }
+      if (pick && typeof pick.fallbackX === 'number') {
+        return walkTo(pick.fallbackX, false, walkId, undefined, true);
+      }
+    }
+    return walkTo(clamp(pet.x, W * 0.25, W * 0.75), false, walkId, undefined, true);
+  }
+
+  /** Jumps down from a window ledge back to the taskbar floor; resolves immediately if already on floor. */
+  function jumpToFloor(walkId) {
+    if (busy()) return false;
+    if (!surface || freeGround) {
+      onEvent('arrived', { walkId, ...at() });
+      return true;
+    }
+    if (pet.mode === 'sleep' || pet.mode === 'sit') setMode('wake', { startle: true });
+    if (autoExpr || T >= pet.exprUntil) { pet.expr = null; autoExpr = false; }
+    const fromWinId = surface.windowId ?? null;
+    const plan = planJumpOffLedge(pet.x, surface, { W, H, floorY }, bodyDims());
+    if (plan) startJumpTo(plan, fromWinId);
+    else dropFromSurface('jump', pet.facing * 140, -320, fromWinId);
+    pendingWalk = { walkId, target: pet.x, targetY: floorY, run: false, finishOnLand: true };
+    return true;
   }
 
   function faceName() {
@@ -1072,7 +1117,7 @@ export function createPet(els, opts) {
     if (pendingWalk) {
       const pw = pendingWalk;
       pendingWalk = null;
-      if (Math.hypot(walkEnd(pw.target) - pet.x, walkTarget(pw.targetY) - pet.gy) < 2) {
+      if (pw.finishOnLand || Math.hypot(walkEnd(pw.target) - pet.x, walkTarget(pw.targetY) - pet.gy) < 2) {
         setMode('land');
         onEvent('arrived', { walkId: pw.walkId, ...at() });
       } else {
@@ -1350,7 +1395,7 @@ export function createPet(els, opts) {
   resize();
   custom?.setSkin?.(skin);
   return {
-    pet, step, render, resize, act, setExpr, doWord, walkTo, stopWalk, toStage, hitPet, busy, layout,
+    pet, step, render, resize, act, setExpr, doWord, walkTo, stopWalk, jumpToActiveWindow, jumpToFloor, toStage, hitPet, busy, layout,
     pointerDown, pointerMove, pointerUp, pointerLeave, dropAt, shiftDrag,
     get pressing() { return !!press; },
     /** Pressed, carried, airborne, walking, running, dancing, turning round, or in a short gesture (nod, wave, bow…): motion that frames far apart show as jumps. */
@@ -1514,6 +1559,8 @@ export function createBody(host, opts) {
     do: ctl.doWord,
     words: [...KIT_EXPRESSIONS, ...KIT_MOTIONS, ...Object.keys(opts.words ?? {}).filter((w) => opts.words[w]?.expression || opts.words[w]?.motion)],
     walk: (x, run, id) => ctl.walkTo(x, run, id),
+    jumpToActiveWindow: (id) => ctl.jumpToActiveWindow(id),
+    jumpToFloor: (id) => ctl.jumpToFloor(id),
     stopWalk: (id) => ctl.stopWalk(id),
     move(args, id) {
       const to = opts.moves?.[args?.to];
