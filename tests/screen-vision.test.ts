@@ -623,12 +623,14 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     guardCfg.privacyMode = false;
 
     // 5. Independent ProactiveWorld runs cleanly via InternalCompanionBus and attaches direct visual on rule game companion
-    const pushedEvents: Array<{ type: string; blobs?: unknown[] }> = [];
+    const pushedEvents: Array<{ type: string; blobs?: unknown[]; outerHasBlobs: boolean }> = [];
     const proHost = {
       ...makeWorldHost((mime) => mime === 'image/jpeg'),
-      pushDeferred: (ev: { type: string; blobs?: unknown[]; render?: () => string | null }) => {
-        ev.render?.();
-        pushedEvents.push({ type: ev.type, blobs: ev.blobs });
+      pushDeferred: (ev: { type: string; blobs?: unknown[]; render?: () => string | { text: string; blobs?: unknown[] } | null }) => {
+        const outerHasBlobs = 'blobs' in ev && ev.blobs !== undefined;
+        const rendered = ev.render?.();
+        const blobs = rendered && typeof rendered === 'object' ? rendered.blobs : undefined;
+        pushedEvents.push({ type: ev.type, blobs, outerHasBlobs });
       },
     } as unknown as WorldHost;
     touchBus.auxClient = auxClient;
@@ -649,6 +651,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     expect(trig?.ok).toBe(true);
     expect(shotCount).toBe(2);
     expect(pushedEvents.at(-1)?.type).toBe(PROACTIVE_EVENT_TYPE);
+    expect(pushedEvents.at(-1)?.outerHasBlobs).toBe(false);
     expect(pushedEvents.at(-1)?.blobs?.length).toBeGreaterThan(0);
 
     // Turning rule visualMode off skips direct capture

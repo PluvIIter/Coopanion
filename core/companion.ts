@@ -62,6 +62,7 @@ import { deploymentRoot, providersRoot, repoRoot } from 'cortico/paths.ts';
 import { providerModules, registerProviderModules } from 'cortico/providers/registry.ts';
 import { withWorlds, type WorldDefinition, type WorldSection } from 'cortico/world.ts';
 import { InstanceLockedError } from 'cortico/core/instance-lock.ts';
+import { nowIso } from 'cortico/core/util.ts';
 import { CONSOLE } from 'cortico/worlds/console/definition.ts';
 import { desktopPetDefinition, figurePacks, type DesktopPetWorld } from 'cortico-world-desktop-pet';
 import COO, { CHATGPT_PROVIDER, protocolOf, signedIn, usageLimited } from 'cortico-provider-coo';
@@ -663,7 +664,7 @@ export async function main(): Promise<void> {
       try {
         const isZh = language() === 'zh' || language() === 'zh-Hant';
         core.usageLog.append({
-          ts: new Date().toISOString(),
+          ts: config ? nowIso(config.timezone) : new Date().toISOString(),
           sessionId: 'companion-decision',
           role: 'companion-decision',
           label: isZh ? `决策模型 (${u.source})` : `Decision Model (${u.source})`,

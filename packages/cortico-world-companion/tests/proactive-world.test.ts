@@ -82,12 +82,19 @@ describe('cortico-world-companion ProactiveWorld', () => {
       recordUserTurnAnchor: () => null,
     };
 
-    const delivered: Array<{ text: string; blobs?: unknown[] }> = [];
+    const delivered: Array<{ text: string; blobs?: unknown[]; outerHasBlobs: boolean }> = [];
     const world = new ProactiveWorld({ deployDir: dir, bus, canDeliver: () => true });
     await world.start({
-      pushDeferred: (ev: { render: () => string | null; blobs?: unknown[] }) => {
+      pushDeferred: (ev: { render: () => string | { text: string; blobs?: unknown[] } | null; blobs?: unknown[] }) => {
+        const outerHasBlobs = 'blobs' in ev && ev.blobs !== undefined;
         const rendered = ev.render();
-        if (rendered !== null) delivered.push({ text: rendered, blobs: ev.blobs });
+        if (rendered !== null) {
+          if (typeof rendered === 'string') {
+            delivered.push({ text: rendered, outerHasBlobs });
+          } else {
+            delivered.push({ text: rendered.text, blobs: rendered.blobs, outerHasBlobs });
+          }
+        }
       },
       modelFacts: { accepts: (m: string) => m.startsWith('image/') },
     } as unknown as WorldHost);
@@ -96,6 +103,7 @@ describe('cortico-world-companion ProactiveWorld', () => {
     const out = await world.engine.tick(Date.now() + 60_000);
     expect(out?.ok).toBe(true);
     expect(delivered).toHaveLength(1);
+    expect(delivered[0]!.outerHasBlobs).toBe(false);
     expect(delivered[0]!.blobs).toHaveLength(2);
     expect(delivered[0]!.text).toContain('IDE -> Game.exe');
     expect(delivered[0]!.text).not.toContain('Old ping');
@@ -146,12 +154,12 @@ describe('cortico-world-companion ProactiveWorld', () => {
       recordUserTurnAnchor: () => null,
     };
 
-    const pendingRenders: Array<() => string | null> = [];
-    const pushedBlobs: unknown[] = [];
+    const pendingRenders: Array<() => string | { text: string; blobs?: unknown[] } | null> = [];
+    let sawOuterBlobs = false;
     const world = new ProactiveWorld({ deployDir: dir, bus, canDeliver: () => true });
     await world.start({
-      pushDeferred: (ev: { blobs?: unknown[]; render?: () => string | null }) => {
-        pushedBlobs.push(...(ev.blobs ?? []));
+      pushDeferred: (ev: { blobs?: unknown[]; render?: () => string | { text: string; blobs?: unknown[] } | null }) => {
+        if ('blobs' in ev && ev.blobs !== undefined) sawOuterBlobs = true;
         if (ev.render) pendingRenders.push(ev.render);
       },
       modelFacts: { accepts: (m: string) => m.startsWith('image/') },
@@ -161,13 +169,20 @@ describe('cortico-world-companion ProactiveWorld', () => {
     const out = await world.engine.tick(Date.now() + 20_000);
     expect(out?.reasonCode).toBe('queued');
     expect(shotCalls).toBe(1);
-    expect(pushedBlobs.length).toBe(1);
+    expect(sawOuterBlobs).toBe(false);
     expect(world.engine.getStatus().unansweredStreak).toBe(0);
 
     // Flip privacy before render() runs -> drops cleanly without bumping unansweredStreak
     privacy = true;
     expect(pendingRenders[0]!()).toBeNull();
     expect(world.engine.getStatus().unansweredStreak).toBe(0);
+
+    // When privacy is off and render() runs, blobs are returned inside the rendered object (Cortico contract).
+    privacy = false;
+    const rendered = pendingRenders[0]!();
+    expect(rendered).toBeTruthy();
+    expect(typeof rendered).toBe('object');
+    expect((rendered as { text: string; blobs?: unknown[] }).blobs).toHaveLength(1);
 
     await world.stop();
     await modelPool.flush();

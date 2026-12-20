@@ -654,7 +654,7 @@ export class ScreenVisionWorld implements World {
           const text = `${captionPrefix}（锚定开口时刻）。`;
           return {
             text,
-            blobs: [{ bytes: f.bytes, mime: 'image/jpeg', name: 'screen_anchored.jpg', fallbackText: text }],
+            blobs: [{ bytes: f.bytes, mime: 'image/jpeg', name: 'screen_anchored.jpg', fallbackText: '开口时刻屏幕截图' }],
           };
         }
       } catch { /* fall back to live screenshot */ }
@@ -672,7 +672,7 @@ export class ScreenVisionWorld implements World {
       const text = `${captionPrefix}（${res.width ?? '?'}×${res.height ?? '?'}）。`;
       return {
         text,
-        blobs: [{ bytes: res.bytes, mime: 'image/jpeg', name: 'screen.jpg', fallbackText: text }],
+        blobs: [{ bytes: res.bytes, mime: 'image/jpeg', name: 'screen.jpg', fallbackText: `当前屏幕截图（${res.width ?? '?'}×${res.height ?? '?'}）` }],
       };
     } catch {
       return null;
@@ -706,10 +706,11 @@ export class ScreenVisionWorld implements World {
         return null;
       }
       if (clip.ok && clip.mode === 'video' && clip.videoBytes && acceptsVideo) {
-        const text = `${captionPrefix}（约 ${clip.durationSec ?? cfg.videoDurationSec} 秒屏幕录像片段）。`;
+        const dur = clip.durationSec ?? cfg.videoDurationSec;
+        const text = `${captionPrefix}（约 ${dur} 秒屏幕录像片段）。`;
         return {
           text,
-          blobs: [{ bytes: clip.videoBytes, mime: clip.videoMime ?? 'video/webm', name: 'recent_screen.webm', fallbackText: text }],
+          blobs: [{ bytes: clip.videoBytes, mime: clip.videoMime ?? 'video/webm', name: 'recent_screen.webm', fallbackText: `近期屏幕回放（约 ${Math.max(1, Math.round(dur))} 秒）` }],
         };
       }
       if (clip.ok && clip.frames && clip.frames.length > 0 && acceptsImage) {
@@ -914,7 +915,7 @@ export class ScreenVisionWorld implements World {
             : (winInfo.title ?? '');
           const fg = [safeTitle, winInfo.processName && safeTitle !== winInfo.processName ? `(${winInfo.processName})` : ''].filter(Boolean).join(' ');
           const text = `已截取当前屏幕（${res.width ?? '?'}×${res.height ?? '?'}）${fg ? `，前台窗口：${fg}` : ''}。`;
-          return { text, blobs: [{ bytes: res.bytes, mime: 'image/jpeg', name: 'screen.jpg', fallbackText: text }] };
+          return { text, blobs: [{ bytes: res.bytes, mime: 'image/jpeg', name: 'screen.jpg', fallbackText: `当前屏幕截图（${res.width ?? '?'}×${res.height ?? '?'}）` }] };
         },
       });
     }

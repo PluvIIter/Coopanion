@@ -372,7 +372,6 @@ export class ProactiveWorld implements World {
           expectedSeq,
           scene: scene.scene,
         },
-        ...(visualBlobs.length > 0 ? { blobs: visualBlobs } : {}),
         render: () => {
           if (
             !this.running
@@ -388,7 +387,7 @@ export class ProactiveWorld implements World {
             return null;
           }
           this.engine.commitDeferredProactive(candidate, Date.now());
-          return text;
+          return visualBlobs.length > 0 ? { text, blobs: visualBlobs } : text;
         },
       }, { trigger: 'flush' });
       return { ok: true, reasonCode: 'queued', topicKey: candidate.topicKey, scene: scene.scene };
