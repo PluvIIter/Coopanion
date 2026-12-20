@@ -1,13 +1,9 @@
 /**
- * Composable Plugin SDK (`ContextBlockRegistry`, `TriggerRecipe`, `CompanionServiceBus`).
+ * Composable context block & trigger recipe primitives (`ContextBlockRegistry`, `TriggerRecipe`).
  *
- * Allows standalone `cortico-world-*` plugins (information providers and trigger plugins)
- * to discover each other at runtime without direct cross-plugin imports.
- * Every service getter returns `null` when the owning plugin is absent or disabled.
+ * Strictly generic building blocks with zero cross-plugin global service bus singleton.
  */
 import type { CompanionGuardrailsReader } from './contracts.ts';
-import type { AuxiliaryModelClient } from './client.ts';
-import type { ModelPoolStore } from './model-pool.ts';
 
 export type ContextBlockKind = 'text' | 'visual';
 
@@ -61,7 +57,7 @@ export interface CollectedContextBlocks {
   includedIds: string[];
 }
 
-/** Registry of composable context blocks provided by active sensor/vision plugins. */
+/** Registry of composable context blocks provided by active sensor/vision modules. */
 export class ContextBlockRegistry {
   private readonly providers = new Map<string, ContextBlockProvider>();
   private readonly listeners = new Set<() => void>();
@@ -209,176 +205,4 @@ export function sanitizeTriggerRecipe(
     visualMode,
     ...(promptKey ? { promptKey } : {}),
   };
-}
-
-/** Pure shape of sanitized foreground window info shared across plugins on the service bus. */
-export interface SharedForegroundWindowInfo {
-  title: string | null;
-  processName: string | null;
-  processPath: string | null;
-  fullscreen: boolean;
-  fullscreenKind: 'd3d_game' | 'presentation' | 'borderless' | 'none';
-}
-
-export interface SharedInputActivitySnapshot {
-  idleMs: number | null;
-  keyboardMouseIdleMs: number | null;
-  gamepadIdleMs: number | null;
-  gamepadActive: boolean;
-  intensity: 'idle' | 'low' | 'medium' | 'intense';
-  activeTicksInWindow: number;
-  windowSec: number;
-}
-
-export interface SharedVisualPulseFrame {
-  at: number;
-  jpegBase64: string;
-  width: number;
-  height: number;
-}
-
-export interface SharedTurnAnchor {
-  anchorAt: number;
-  bookmarkId: string;
-}
-
-export interface SharedSceneAppRule {
-  id: string;
-  pattern: string;
-  mode: 'entertainment_game' | 'deep_work' | 'casual' | 'ignore';
-  note?: string;
-}
-
-export interface SharedDesktopTransitionEvent {
-  kind: 'long_focus_ended' | 'game_session_ended' | 'returned_from_away' | 'late_night_active';
-  at: number;
-  summary: string;
-  durationMinutes: number;
-  fromScene: 'entertainment_game' | 'deep_work' | 'casual' | 'away';
-  toScene: 'entertainment_game' | 'deep_work' | 'casual' | 'away';
-  processName: string | null;
-  title: string | null;
-}
-
-/** Read-only facade registered by `cortico-world-desktop-context` on `CompanionServiceBus`. */
-export interface SharedDesktopContextService {
-  isAvailable(): boolean;
-  getAfkPolicy(): { afkDeferEnabled: boolean; afkMinutes: number };
-  getSceneRules(): SharedSceneAppRule[];
-  getSensitivePatterns?(): readonly string[];
-  readSanitizedForegroundWindow(includeTitle: boolean): SharedForegroundWindowInfo;
-  readSanitizedActivitySummary(): string | null;
-  readSanitizedTimelineSummary(maxEntries?: number): string | null;
-  readInputActivity(windowSec: number, intenseThresholdPct?: number): SharedInputActivitySnapshot;
-  isFullscreenActive(): boolean;
-  getSystemIdleMs(): number | null;
-  isSensitiveForeground(): boolean;
-  isTrackWindowsEnabled(): boolean;
-  isTrackBrowserTitlesEnabled?(): boolean;
-  getCurrentScene?(): 'deep_work' | 'entertainment_game' | 'casual' | 'away';
-  isGamepadActive(): boolean;
-  onTransition(listener: (ev: SharedDesktopTransitionEvent) => void): () => void;
-}
-
-/** Facade registered by `cortico-world-screen-vision` on `CompanionServiceBus`. */
-export interface SharedVisualPulseService {
-  isScreenshotAvailable(): boolean;
-  isAnyVisualAvailable(): boolean;
-  isRollingVideoEnabled(): boolean;
-  sampleVisualPulse(nowMs: number, opts?: { dryRun?: boolean }): Promise<{ frames: SharedVisualPulseFrame[]; visualDelta: number } | null>;
-  clearVisualPulse(): void;
-  captureScreenshot(captionPrefix?: string, opts?: { anchorAt?: number; bookmarkId?: string }): Promise<{ text: string; blobs: ContextBlockBlob[] } | null>;
-  captureRecentReplay(captionPrefix?: string, opts?: { anchorAt?: number; bookmarkId?: string; maxFrames?: number; acceptsVideo?: boolean; acceptsImage?: boolean }): Promise<{ text: string; blobs: ContextBlockBlob[] } | null>;
-  captureDirectProactiveVisual(opts?: { acceptsVideo?: boolean; acceptsImage?: boolean }): Promise<{ text: string; blobs: ContextBlockBlob[] } | null>;
-  getTurnAnchor(): SharedTurnAnchor | null;
-  recordUserTurnAnchor(anchorAt: number): SharedTurnAnchor | null;
-}
-
-export interface SharedFocusLockSnapshot {
-  locked: boolean;
-  source?: string;
-  label?: string;
-  endsAtMs?: number;
-}
-
-/** Lightweight focus signal bus interface (matches `FocusSignalBus` in `companion-proactive`). */
-export interface SharedFocusSignalBus {
-  getActiveLock(nowMs?: number): SharedFocusLockSnapshot | null;
-  onChange?(listener: () => void): () => void;
-}
-
-/**
- * Process-scoped service bus connecting standalone `cortico-world-*` plugins
- * without compile-time cross-World imports.
- */
-export interface CompanionServiceBus {
-  readonly blocks: ContextBlockRegistry;
-  guardrails: CompanionGuardrailsReader | null;
-  modelPool: ModelPoolStore | null;
-  auxClient: AuxiliaryModelClient | null;
-  desktopContext: SharedDesktopContextService | null;
-  visualPulse: SharedVisualPulseService | null;
-  focusBus: SharedFocusSignalBus | null;
-  readRecentDialogue: ((limit: number) => string[]) | null;
-  isVoiceActive: (() => boolean) | null;
-  isUserBusy: (() => boolean) | null;
-  canDeliverProactive: (() => boolean) | null;
-  isFullscreenActive: (() => boolean) | null;
-  getSystemIdleMs: (() => number | null) | null;
-  reloadPrefix: (() => Promise<void>) | null;
-  onGuardrailsChange(listener: () => void): () => void;
-  emitGuardrailsChanged(): void;
-  onServiceChange(listener: () => void): () => void;
-  notifyServicesChanged(): void;
-}
-
-export function createCompanionServiceBus(opts: { guardrails?: CompanionGuardrailsReader | null } = {}): CompanionServiceBus {
-  const guardrailListeners = new Set<() => void>();
-  const serviceListeners = new Set<() => void>();
-  const bus: CompanionServiceBus = {
-    blocks: new ContextBlockRegistry(() => bus.guardrails),
-    guardrails: opts.guardrails ?? null,
-    modelPool: null,
-    auxClient: null,
-    desktopContext: null,
-    visualPulse: null,
-    focusBus: null,
-    readRecentDialogue: null,
-    isVoiceActive: null,
-    isUserBusy: null,
-    canDeliverProactive: null,
-    isFullscreenActive: null,
-    getSystemIdleMs: null,
-    reloadPrefix: null,
-    onGuardrailsChange(listener) {
-      guardrailListeners.add(listener);
-      return () => { guardrailListeners.delete(listener); };
-    },
-    emitGuardrailsChanged() {
-      for (const fn of guardrailListeners) {
-        try { fn(); } catch { /* isolate listener failure */ }
-      }
-    },
-    onServiceChange(listener) {
-      serviceListeners.add(listener);
-      return () => { serviceListeners.delete(listener); };
-    },
-    notifyServicesChanged() {
-      for (const fn of serviceListeners) {
-        try { fn(); } catch { /* isolate listener failure */ }
-      }
-    },
-  };
-  return bus;
-}
-
-const SHARED_BUS_SYMBOL = Symbol.for('coopanion.companion.serviceBus');
-
-/** Returns the shared process-scoped `CompanionServiceBus` singleton used by bundled Worlds. */
-export function getSharedCompanionServiceBus(): CompanionServiceBus {
-  const g = globalThis as Record<symbol, CompanionServiceBus | undefined>;
-  if (!g[SHARED_BUS_SYMBOL]) {
-    g[SHARED_BUS_SYMBOL] = createCompanionServiceBus();
-  }
-  return g[SHARED_BUS_SYMBOL]!;
 }

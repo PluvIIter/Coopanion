@@ -1,0 +1,146 @@
+/**
+ * Private internal service bus strictly scoped to `cortico-world-companion`.
+ * Never exported from `companion-runtime` and never shared with unrelated World plugins.
+ */
+import {
+  ContextBlockRegistry,
+  type AuxiliaryModelClient,
+  type CompanionGuardrailsReader,
+  type ContextBlockBlob,
+  type HostGuardrails,
+  type ModelPoolStore,
+} from 'companion-runtime';
+
+export type InternalGuardrailsReader = CompanionGuardrailsReader & Partial<Pick<HostGuardrails, 'getTemporaryDnd' | 'onChange' | 'onTemporaryDndEnded'>>;
+
+export interface InternalForegroundWindowInfo {
+  title: string | null;
+  processName: string | null;
+  processPath: string | null;
+  fullscreen: boolean;
+  fullscreenKind: 'd3d_game' | 'presentation' | 'borderless' | 'none';
+}
+
+export interface InternalInputActivitySnapshot {
+  idleMs: number | null;
+  keyboardMouseIdleMs: number | null;
+  gamepadIdleMs: number | null;
+  gamepadActive: boolean;
+  intensity: 'idle' | 'low' | 'medium' | 'intense';
+  activeTicksInWindow: number;
+  windowSec: number;
+}
+
+export interface InternalVisualPulseFrame {
+  at: number;
+  jpegBase64: string;
+  width: number;
+  height: number;
+}
+
+export interface InternalTurnAnchor {
+  anchorAt: number;
+  bookmarkId: string;
+}
+
+export interface InternalSceneAppRule {
+  id: string;
+  pattern: string;
+  mode: 'entertainment_game' | 'deep_work' | 'casual' | 'ignore';
+  note?: string;
+}
+
+export interface InternalDesktopTransitionEvent {
+  kind: 'long_focus_ended' | 'game_session_ended' | 'returned_from_away' | 'late_night_active';
+  at: number;
+  summary: string;
+  durationMinutes: number;
+  fromScene: 'entertainment_game' | 'deep_work' | 'casual' | 'away';
+  toScene: 'entertainment_game' | 'deep_work' | 'casual' | 'away';
+  processName: string | null;
+  title: string | null;
+}
+
+export interface InternalDesktopContextService {
+  isAvailable(): boolean;
+  getAfkPolicy(): { afkDeferEnabled: boolean; afkMinutes: number };
+  getSceneRules(): InternalSceneAppRule[];
+  getSensitivePatterns?(): readonly string[];
+  readSanitizedForegroundWindow(includeTitle: boolean): InternalForegroundWindowInfo;
+  readSanitizedActivitySummary(): string | null;
+  readSanitizedTimelineSummary(maxEntries?: number): string | null;
+  readInputActivity(windowSec: number, intenseThresholdPct?: number): InternalInputActivitySnapshot;
+  isFullscreenActive(): boolean;
+  getSystemIdleMs(): number | null;
+  isSensitiveForeground(): boolean;
+  isTrackWindowsEnabled(): boolean;
+  isTrackBrowserTitlesEnabled?(): boolean;
+  getCurrentScene?(): 'deep_work' | 'entertainment_game' | 'casual' | 'away';
+  isGamepadActive(): boolean;
+  onTransition(listener: (ev: InternalDesktopTransitionEvent) => void): () => void;
+}
+
+export interface InternalVisualPulseService {
+  isScreenshotAvailable(): boolean;
+  isAnyVisualAvailable(): boolean;
+  isRollingVideoEnabled(): boolean;
+  sampleVisualPulse(nowMs: number, opts?: { dryRun?: boolean }): Promise<{ frames: InternalVisualPulseFrame[]; visualDelta: number } | null>;
+  clearVisualPulse(): void;
+  captureScreenshot(captionPrefix?: string, opts?: { anchorAt?: number; bookmarkId?: string }): Promise<{ text: string; blobs: ContextBlockBlob[] } | null>;
+  captureRecentReplay(captionPrefix?: string, opts?: { anchorAt?: number; bookmarkId?: string; maxFrames?: number; acceptsVideo?: boolean; acceptsImage?: boolean }): Promise<{ text: string; blobs: ContextBlockBlob[] } | null>;
+  captureDirectProactiveVisual(opts?: { acceptsVideo?: boolean; acceptsImage?: boolean }): Promise<{ text: string; blobs: ContextBlockBlob[] } | null>;
+  getTurnAnchor(): InternalTurnAnchor | null;
+  recordUserTurnAnchor(anchorAt: number): InternalTurnAnchor | null;
+}
+
+export interface InternalCompanionBus {
+  readonly blocks: ContextBlockRegistry;
+  guardrails: InternalGuardrailsReader | null;
+  modelPool: ModelPoolStore | null;
+  auxClient: AuxiliaryModelClient | null;
+  desktopContext: InternalDesktopContextService | null;
+  visualPulse: InternalVisualPulseService | null;
+  readRecentDialogue?: (limit: number) => string[];
+  isVoiceActive?: () => boolean;
+  isUserBusy?: () => boolean;
+  canDeliverProactive?: () => boolean;
+  isFullscreenActive?: () => boolean;
+  getSystemIdleMs?: () => number | null;
+  reloadPrefix?: () => Promise<void>;
+  onGuardrailsChange(listener: () => void): () => void;
+  emitGuardrailsChanged(): void;
+  onServiceChange(listener: () => void): () => void;
+  notifyServicesChanged(): void;
+}
+
+export function createInternalCompanionBus(init: { guardrails?: InternalGuardrailsReader | null } = {}): InternalCompanionBus {
+  const guardrailListeners = new Set<() => void>();
+  const serviceListeners = new Set<() => void>();
+  const bus: InternalCompanionBus = {
+    blocks: new ContextBlockRegistry(() => bus.guardrails),
+    guardrails: init.guardrails ?? null,
+    modelPool: null,
+    auxClient: null,
+    desktopContext: null,
+    visualPulse: null,
+    onGuardrailsChange(listener) {
+      guardrailListeners.add(listener);
+      return () => { guardrailListeners.delete(listener); };
+    },
+    emitGuardrailsChanged() {
+      for (const fn of guardrailListeners) {
+        try { fn(); } catch { /* isolate listener failure */ }
+      }
+    },
+    onServiceChange(listener) {
+      serviceListeners.add(listener);
+      return () => { serviceListeners.delete(listener); };
+    },
+    notifyServicesChanged() {
+      for (const fn of serviceListeners) {
+        try { fn(); } catch { /* isolate listener failure */ }
+      }
+    },
+  };
+  return bus;
+}

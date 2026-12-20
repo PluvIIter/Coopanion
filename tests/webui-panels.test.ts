@@ -3,11 +3,11 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { LANGUAGES, type Language } from 'cortico/core/language.ts';
 import { panelText } from '../core/webui/strings.ts';
 import { COMPANION_STRINGS } from '../packages/cortico-world-expression/src/webui/strings.ts';
-import { TIERS_STRINGS } from '../packages/cortico-world-aux-models/src/webui/tiers-strings.ts';
+import { TIERS_STRINGS } from '../packages/cortico-world-companion/src/webui/models/tiers-strings.ts';
 import { POMODORO_TEXT } from '../packages/cortico-world-pomodoro/src/webui/strings.ts';
-import { DESKTOP_CONTEXT_TEXT } from '../packages/cortico-world-desktop-context/src/webui/strings.ts';
-import { SCREEN_VISION_TEXT } from '../packages/cortico-world-screen-vision/src/webui/strings.ts';
-import { CONTEXT_ATTACH_TEXT } from '../packages/cortico-world-context-attach/src/webui/strings.ts';
+import { DESKTOP_CONTEXT_TEXT } from '../packages/cortico-world-companion/src/webui/desktop-context/strings.ts';
+import { SCREEN_VISION_TEXT } from '../packages/cortico-world-companion/src/webui/screen-vision/strings.ts';
+import { CONTEXT_ATTACH_TEXT } from '../packages/cortico-world-companion/src/webui/context-attach/strings.ts';
 import { TTS_TEXT } from '../packages/cortico-world-tts/src/webui/strings.ts';
 import { WEBDAV_SYNC_TEXT } from '../packages/cortico-world-webdav-sync/src/webui/strings.ts';
 import { WEB_SEARCH_TEXT } from '../packages/cortico-world-web-search/src/webui/strings.ts';
@@ -56,12 +56,12 @@ beforeAll(async () => {
   const uiMod = await loadBrowserModule<{ createConsoleUi: typeof createConsoleUi }>('../console/base/ui/index.ts');
   createConsoleUi = uiMod.createConsoleUi;
   coopanionBundle = (await loadBrowserModule<{ default: BundleLike }>('../core/webui/client.ts')).default;
-  auxModelsBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-aux-models/src/webui/client.ts')).default;
+  auxModelsBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/models/client.ts')).default;
   expressionBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-expression/src/webui/client.ts')).default;
-  desktopContextBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-desktop-context/src/webui/client.ts')).default;
-  screenVisionBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-screen-vision/src/webui/client.ts')).default;
-  contextAttachBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-context-attach/src/webui/client.ts')).default;
-  proactiveBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-proactive/src/webui/client.ts')).default;
+  desktopContextBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/desktop-context/client.ts')).default;
+  screenVisionBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/screen-vision/client.ts')).default;
+  contextAttachBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/context-attach/client.ts')).default;
+  proactiveBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-companion/src/webui/proactive/client.ts')).default;
   pomodoroBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-pomodoro/src/webui/client.ts')).default;
   ttsBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-tts/src/webui/client.ts')).default;
   webdavBundle = (await loadBrowserModule<{ default: BundleLike }>('../packages/cortico-world-webdav-sync/src/webui/client.ts')).default;
@@ -437,6 +437,7 @@ function sampleContextAttachStatus(overrides: Record<string, unknown> = {}) {
       enabled: true,
       userMessage: { enabled: true, contextBlocks: ['desktop.foreground'], visualMode: 'off' },
       petTouch: { enabled: true, contextBlocks: ['desktop.foreground'], visualMode: 'off' },
+      desktopWatch: { enabled: true, contextBlocks: [], visualMode: 'screenshot' },
     },
     blocks: [
       { id: 'desktop.foreground', label: '当前前台窗口', kind: 'text', pluginId: 'desktop-context', available: true },

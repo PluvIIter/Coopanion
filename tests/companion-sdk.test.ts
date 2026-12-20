@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   ContextBlockRegistry,
-  createCompanionServiceBus,
   sanitizeTriggerRecipe,
   type ContextBlockCollectRequest,
 } from 'companion-runtime';
@@ -16,14 +15,11 @@ const baseReq: ContextBlockCollectRequest = {
 describe('companion-sdk ContextBlockRegistry & TriggerRecipe', () => {
   it('supports register/unregister lifecycle, deduplication, error isolation, and privacy gating', async () => {
     let privacy = false;
-    const bus = createCompanionServiceBus({
-      guardrails: {
-        isPrivacyMode: () => privacy,
-        isQuietHours: () => false,
-        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
-      },
-    });
-    const registry: ContextBlockRegistry = bus.blocks;
+    const registry = new ContextBlockRegistry(() => ({
+      isPrivacyMode: () => privacy,
+      isQuietHours: () => false,
+      getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+    }));
     let changes = 0;
     const unsub = registry.onChange(() => { changes += 1; });
 

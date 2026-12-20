@@ -172,6 +172,28 @@ function migrateAtomicWorldsAndGuardrails(deploy: string, file: string): void {
       delete config.worlds['companion-brain'];
       changed = true;
     }
+
+    const oldCompanionIds = ['aux-models', 'desktop-context', 'screen-vision', 'context-attach', 'os-sensors', 'proactive'] as const;
+    const foundOldCompanion = oldCompanionIds.filter((id) => config.worlds![id] !== undefined);
+    if (foundOldCompanion.length > 0) {
+      if (config.worlds.companion === undefined) {
+        const allDisabled = foundOldCompanion.every((id) => {
+          const entry = config.worlds![id];
+          return entry && typeof entry === 'object' && entry.enabled === false;
+        });
+        if (allDisabled) config.worlds.companion = { enabled: false };
+      }
+      for (const id of foundOldCompanion) {
+        delete config.worlds[id];
+      }
+      changed = true;
+    }
+  }
+
+  const oldProPrompts = join(deploy, 'worlds', 'proactive');
+  const newCompPrompts = join(deploy, 'worlds', 'companion');
+  if (existsSync(oldProPrompts) && !existsSync(newCompPrompts)) {
+    try { renameSync(oldProPrompts, newCompPrompts); } catch { /* leave untouched if locked */ }
   }
 
   const ctxFile = readOptionalJsonObject(join(deploy, 'context', 'context_config.json'));

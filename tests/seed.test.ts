@@ -170,14 +170,12 @@ describe('first-run seed', () => {
       companion: { proxyUrl: '', privacyMode: true, quietStartHour: 22, quietEndHour: 7 },
       worlds: {
         'desktop-pet': pet,
-        'desktop-context': { enabled: true },
-        'screen-vision': { enabled: true },
         expression: { enabled: false },
       },
     });
   });
 
-  it('keeps desktop-context and screen-vision disabled when legacy environment was disabled', () => {
+  it('keeps companion disabled when legacy environment was disabled', () => {
     const home = mkdtempSync(join(tmpdir(), 'cc-seed-'));
     seed(home, 'zh');
     const cfg = join(home, DEPLOYMENT, 'config.json');
@@ -192,8 +190,7 @@ describe('first-run seed', () => {
     expect(read(cfg)).toEqual({
       worlds: {
         'desktop-pet': pet,
-        'desktop-context': { enabled: false },
-        'screen-vision': { enabled: false },
+        companion: { enabled: false },
       },
     });
   });

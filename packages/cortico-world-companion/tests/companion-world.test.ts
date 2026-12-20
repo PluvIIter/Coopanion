@@ -1,0 +1,158 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { EventEnvelope, WorldHost } from 'cortico/core/types.ts';
+import { CompanionEnvStore, type CompanionGuardrailsSnapshot, type HostGuardrails } from 'companion-runtime';
+import type { DesktopSensorProvider, ForegroundWindowInfo } from 'companion-context';
+import { CompanionWorld, DESKTOP_WATCH_EVENT_TYPE } from '../src/index.ts';
+
+function makeHostGuardrails() {
+  let privacy = false;
+  let dnd: { active: boolean; ownerId?: string; label?: string; expiresAtMs?: number } = { active: false };
+  const changeListeners = new Set<(snap: CompanionGuardrailsSnapshot) => void>();
+  const dndEndedListeners = new Set<(ev: { ownerId: string; label?: string }) => void>();
+  const snap = (): CompanionGuardrailsSnapshot => ({
+    privacyMode: privacy,
+    quietHoursEnabled: false,
+    quietStartHour: 0,
+    quietEndHour: 0,
+  });
+  const guardrails: HostGuardrails = {
+    isPrivacyMode: () => privacy,
+    isQuietHours: () => false,
+    getSnapshot: snap,
+    setTemporaryDnd(ownerId, active, detail) {
+      dnd = active ? { active: true, ownerId, ...(detail?.label ? { label: detail.label } : {}), ...(detail?.expiresAtMs !== undefined ? { expiresAtMs: detail.expiresAtMs } : {}) } : { active: false };
+      for (const fn of changeListeners) fn(snap());
+    },
+    notifyTemporaryDndEnded(ownerId, label) {
+      dnd = { active: false };
+      for (const fn of changeListeners) fn(snap());
+      for (const fn of dndEndedListeners) fn({ ownerId, ...(label ? { label } : {}) });
+    },
+    getTemporaryDnd: () => dnd,
+    onChange(fn) {
+      changeListeners.add(fn);
+      return () => { changeListeners.delete(fn); };
+    },
+    onTemporaryDndEnded(fn) {
+      dndEndedListeners.add(fn);
+      return () => { dndEndedListeners.delete(fn); };
+    },
+  };
+  return {
+    guardrails,
+    setPrivacy(next: boolean) {
+      privacy = next;
+      for (const fn of changeListeners) fn(snap());
+    },
+  };
+}
+
+function makeFakeSensors(): DesktopSensorProvider {
+  const fg: ForegroundWindowInfo = { title: 'VS Code', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+  return {
+    start: () => {},
+    stop: () => {},
+    readForegroundWindow: () => fg,
+    readForegroundWindowFresh: async () => fg,
+    readVisibleWindows: () => [fg],
+    getSystemIdleMs: () => 1_000,
+    isFullscreenActive: () => false,
+    readInputActivity: (windowSec = 30) => ({
+      idleMs: 1_000,
+      keyboardMouseIdleMs: 1_000,
+      gamepadIdleMs: null,
+      gamepadActive: false,
+      intensity: 'low',
+      activeTicksInWindow: 2,
+      windowSec,
+    }),
+  };
+}
+
+const fakeHost = {
+  pushDeferred: () => {},
+  modelFacts: { model: () => 'test-model', accepts: (m: string) => m.startsWith('image/'), contextWindow: () => 128_000 },
+} as unknown as WorldHost;
+
+describe('cortico-world-companion unified World', () => {
+  const dirs: string[] = [];
+  afterEach(() => {
+    for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+  });
+
+  it('exposes matching envPromptVars, reacts to HostGuardrails privacy & temporary DND, and attaches watch screenshots via attach/', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-companion-suite-'));
+    dirs.push(dir);
+    const { guardrails, setPrivacy } = makeHostGuardrails();
+    let shots = 0;
+
+    const world = new CompanionWorld({
+      deployDir: dir,
+      envStore: new CompanionEnvStore(dir),
+      guardrails,
+      sensors: makeFakeSensors(),
+      readPrimaryProvider: () => null,
+      screenCapture: {
+        captureScreenshot: async () => {
+          shots += 1;
+          return { ok: true, jpegBase64: Buffer.from('img').toString('base64'), width: 100, height: 100 };
+        },
+        configureRecorder: () => {},
+        captureClip: async () => ({ ok: false }),
+        dispose: () => {},
+      },
+      reloadPrefix: async () => {},
+    });
+
+    await world.start(fakeHost);
+
+    // envPromptVars covers every placeholder in companion-env.md
+    const envTemplate = readFileSync(fileURLToPath(new URL('../src/companion-env.md', import.meta.url)), 'utf8');
+    const vars = world.envPromptVars()!;
+    expect(vars).not.toBeNull();
+    for (const match of envTemplate.matchAll(/\{\{([^}]+)\}\}/g)) {
+      expect(Object.prototype.hasOwnProperty.call(vars, match[1]!.trim())).toBe(true);
+    }
+
+    // HostGuardrails temporary DND flows into overview status, desktop foreground block, and proactive focus lock
+    guardrails.setTemporaryDnd('pomodoro', true, { label: '番茄专注中' });
+    const overview = await world.webUi('zh').invoke!('companion', 'overview:status', []) as {
+      temporaryDnd: { active: boolean; label?: string };
+    };
+    expect(overview.temporaryDnd).toMatchObject({ active: true, label: '番茄专注中' });
+    expect(world.desktop.formatForegroundBlock()).toContain('番茄专注中');
+    expect(world.proactive.proactive.focusBus.getActiveLock()?.locked).toBe(true);
+
+    guardrails.notifyTemporaryDndEnded('pomodoro', '短休息');
+    expect(world.proactive.proactive.focusBus.getActiveLock()).toBeNull();
+
+    // desktop-context.watch visual attachment is handled one-way by attach/ (no desktop -> vision cycle)
+    await world.vision.webUi('zh').invoke!('screen-vision', 'save', [{ screenVisionEnabled: true }]);
+    const injected: Array<{ kind?: string; blobCount: number }> = [];
+    const watchEv: EventEnvelope = {
+      cursor: 1,
+      source: 'companion',
+      type: DESKTOP_WATCH_EVENT_TYPE,
+      origin: 'internal',
+      ts: new Date().toISOString(),
+      text: 'watch fired',
+      meta: { attachScreenshot: true },
+      contextDelivery: 'deliver',
+    };
+    await world.handleDelivery([watchEv], (_text, kind, blobs) => {
+      injected.push({ kind, blobCount: blobs?.length ?? 0 });
+    });
+    expect(shots).toBe(1);
+    expect(injected).toContainEqual({ kind: 'watch_visual', blobCount: 1 });
+
+    // Privacy mode suppresses envPromptVars immediately
+    setPrivacy(true);
+    expect(world.envPromptVars()).toBeNull();
+
+    await world.stop();
+  });
+});

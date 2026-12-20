@@ -11,16 +11,18 @@ import {
   type InputActivitySnapshot,
 } from 'companion-context';
 import { ProactiveEngine } from 'companion-proactive';
-import { createCompanionServiceBus, type AuxiliaryModelClient, type CompanionGuardrailsReader } from 'companion-runtime';
+import { type AuxiliaryModelClient, type CompanionGuardrailsReader } from 'companion-runtime';
 import {
   DESKTOP_WATCH_EVENT_TYPE,
   DesktopContextWorld,
-} from 'cortico-world-desktop-context';
-import { ScreenVisionWorld } from 'cortico-world-screen-vision';
-import { ContextAttachWorld } from 'cortico-world-context-attach';
+  ScreenVisionWorld,
+  ContextAttachWorld,
+  ScreenVisionController,
+  ScreenSnapshotArchive,
+  createInternalCompanionBus,
+  type ScreenVisionTransport,
+} from 'cortico-world-companion';
 import { CompanionGuardrails } from '../core/guardrails.ts';
-import { ScreenVisionController, type ScreenVisionTransport } from '../core/screen-vision.ts';
-import { ScreenSnapshotArchive } from '../core/screen-snapshot-archive.ts';
 
 function makeTempDir(prefix = 'coo-dc-test-'): string {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -90,7 +92,7 @@ function makeTestGuardrails(opts: { privacyMode?: boolean; quietStartHour?: numb
   return { guardrails, cfg };
 }
 
-/** Test rig mounting all 3 standalone context/vision Worlds over a shared `CompanionServiceBus`. */
+/** Test rig mounting all 3 standalone context/vision Worlds over a shared `InternalCompanionBus`. */
 function makeEnvRig(opts: {
   deployDir?: string;
   engine: DesktopContextEngine;
@@ -104,7 +106,7 @@ function makeEnvRig(opts: {
   client?: AuxiliaryModelClient;
   readRecentDialogue?: (limit: number) => string[];
 }) {
-  const bus = createCompanionServiceBus({ guardrails: opts.guardrails });
+  const bus = createInternalCompanionBus({ guardrails: opts.guardrails });
   if (opts.client) bus.auxClient = opts.client;
   if (opts.isVoiceActive) bus.isVoiceActive = opts.isVoiceActive;
   if (opts.readRecentDialogue) bus.readRecentDialogue = opts.readRecentDialogue;

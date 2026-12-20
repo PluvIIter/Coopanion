@@ -8,12 +8,12 @@ import { Lifecycle } from '../console/base/lifecycle.ts';
 import { unknownTemplateVars } from '../console/advanced/features/prompts/variables.ts';
 import { createConsoleUi } from '../console/base/ui/index.ts';
 import expressionBundle from '../packages/cortico-world-expression/src/webui/client.ts';
-import proactiveBundle from '../packages/cortico-world-proactive/src/webui/client.ts';
+import proactiveBundle from '../packages/cortico-world-companion/src/webui/proactive/client.ts';
 import coopanionBundle from '../core/webui/client.ts';
-import auxModelsBundle from '../packages/cortico-world-aux-models/src/webui/client.ts';
-import type { ProactiveStatusView } from '../packages/cortico-world-proactive/src/webui/proactive-panel.ts';
+import auxModelsBundle from '../packages/cortico-world-companion/src/webui/models/client.ts';
+import type { ProactiveStatusView } from '../packages/cortico-world-companion/src/webui/proactive/proactive-panel.ts';
 import { COMPANION_STRINGS, companionText } from '../packages/cortico-world-expression/src/webui/strings.ts';
-import { TIERS_STRINGS, tiersText } from '../packages/cortico-world-aux-models/src/webui/tiers-strings.ts';
+import { TIERS_STRINGS, tiersText } from '../packages/cortico-world-companion/src/webui/models/tiers-strings.ts';
 
 const ALL_LANGUAGES: readonly Language[] = [
   'zh', 'en', 'zh-Hant', 'ja', 'ko', 'fr', 'de', 'es-419', 'pt-BR', 'it', 'ru',

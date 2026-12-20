@@ -4,19 +4,19 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import vm from 'node:vm';
 import type { ToolDef, WorldHost } from 'cortico/core/types.ts';
-import { AuxiliaryModelClient, CompanionEnvStore, createCompanionServiceBus, FileWriteQueue, ModelPoolStore } from 'companion-runtime';
+import { AuxiliaryModelClient, CompanionEnvStore, FileWriteQueue, ModelPoolStore } from 'companion-runtime';
+import { createInternalCompanionBus } from 'cortico-world-companion';
 import { ExpressionGuard } from 'companion-expression';
 import { DesktopContextEngine, type DesktopSensorProvider, type ForegroundWindowInfo } from 'companion-context';
 import { FocusSignalBus, ProactiveEngine } from 'companion-proactive';
-import { DesktopContextWorld } from 'cortico-world-desktop-context';
-import { ScreenVisionWorld, screenVisionWorldDefinition } from 'cortico-world-screen-vision';
+import { DesktopContextWorld } from 'cortico-world-companion';
+import { ScreenVisionWorld, screenVisionWorldDefinition } from 'cortico-world-companion';
 import { CompanionGuardrails } from '../core/guardrails.ts';
 import { ExpressionWorld } from 'cortico-world-expression';
-import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from 'cortico-world-proactive';
+import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from 'cortico-world-companion';
 import { TtsEngine, TtsWorld, ttsWorldDefinition, type TtsPlaybackTransport } from 'cortico-world-tts';
 import {
   computeLumaDelta,
-  createElectronVisionTransport,
   isSensitiveWindow,
   ScreenVisionController,
   VIDEO_FPS_MAX,
@@ -24,7 +24,8 @@ import {
   VIDEO_RETENTION_MAX,
   VIDEO_RETENTION_MIN,
   type ScreenVisionTransport,
-} from '../core/screen-vision.ts';
+} from 'cortico-world-companion';
+import { createElectronScreenCapture as createElectronVisionTransport } from '../core/host-capabilities.ts';
 import { createRequire } from 'node:module';
 import { EventEmitter } from 'node:events';
 
@@ -183,7 +184,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       reloadPrefix: async () => {},
     });
 
-    const bus = createCompanionServiceBus({ guardrails });
+    const bus = createInternalCompanionBus({ guardrails });
     const dcWorld = new DesktopContextWorld({ engine, sensors, bus, reloadPrefix: async () => {} });
     const visWorld = new ScreenVisionWorld({
       vision,
@@ -309,7 +310,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     const { guardrails: privG } = makeTestGuardrails();
     const privSensors = makeSensors(() => sensitiveWin);
     const privEngine = new DesktopContextEngine({ dir: join(dir, 'ctx-priv'), sensors: privSensors, isPrivacyMode: () => privG.isPrivacyMode() });
-    const privBus = createCompanionServiceBus({ guardrails: privG });
+    const privBus = createInternalCompanionBus({ guardrails: privG });
     const privDc = new DesktopContextWorld({ engine: privEngine, sensors: privSensors, bus: privBus, reloadPrefix: async () => {} });
     const privVis = new ScreenVisionWorld({
       vision: privVision,
@@ -384,7 +385,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
 
     const { guardrails: defG } = makeTestGuardrails();
     const defSensors = makeSensors(() => ({ title: '', processName: '', processPath: null, fullscreen: false, fullscreenKind: 'none' }));
-    const defBus = createCompanionServiceBus({ guardrails: defG });
+    const defBus = createInternalCompanionBus({ guardrails: defG });
     const envDef = screenVisionWorldDefinition({
       vision,
       readVisibleWindows: (i) => defSensors.readVisibleWindows?.(i) ?? [],
@@ -512,7 +513,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       readForegroundWindowFresh: async () => { freshCalls += 1; return safeWin; },
     };
     const eng2 = new DesktopContextEngine({ dir: join(dir, 'ctx-priv2'), sensors: sensors2, isPrivacyMode: () => g2.isPrivacyMode() });
-    const bus2 = createCompanionServiceBus({ guardrails: g2 });
+    const bus2 = createInternalCompanionBus({ guardrails: g2 });
     const dc2 = new DesktopContextWorld({ engine: eng2, sensors: sensors2, bus: bus2, reloadPrefix: async () => {} });
     const envWorld = new ScreenVisionWorld({
       vision,
@@ -603,7 +604,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     const envSensors = makeSensors(() => gameWin, () => visibleList);
     const envEngine = new DesktopContextEngine({ dir: join(dir, 'ctx-touch'), sensors: envSensors, isPrivacyMode: () => guardrails.isPrivacyMode() });
 
-    const touchBus = createCompanionServiceBus({ guardrails });
+    const touchBus = createInternalCompanionBus({ guardrails });
     const touchDc = new DesktopContextWorld({ engine: envEngine, sensors: envSensors, bus: touchBus, reloadPrefix: async () => {} });
     const envWorld = new ScreenVisionWorld({
       vision,

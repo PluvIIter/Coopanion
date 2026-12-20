@@ -9,8 +9,8 @@ import { ExpressionGuard } from 'companion-expression';
 import { AuxiliaryModelClient, ModelPoolStore } from 'companion-runtime';
 import { CompanionGuardrails } from '../core/guardrails.ts';
 import { ExpressionWorld, wrapResponseClientForSlop } from 'cortico-world-expression';
-import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from 'cortico-world-proactive';
-import { createDesktopSensors } from '../core/desktop-sensors.ts';
+import { ProactiveWorld, PROACTIVE_EVENT_TYPE } from 'cortico-world-companion';
+import { createDesktopSensors } from 'cortico-world-companion';
 import type { PersonaSpeechContext } from '../core/persona.ts';
 
 function makeSpeechCtx(turnOrigin: 'user' | 'autonomous'): PersonaSpeechContext {
@@ -216,7 +216,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
       expect(d.deploymentPath).toBeTruthy();
     }
 
-    expect(proactiveWorld.envPromptVars()).toEqual({});
+    expect(proactiveWorld.envPromptVars()?.['proactive.section']).toContain('Proactive Companion');
     const proRendered = await renderWorldEnvPrompt(proactiveWorld);
     expect(proRendered.text).toContain('Proactive Companion');
     expect(proRendered.text).not.toContain('startup greetings');
@@ -230,7 +230,7 @@ describe('Atomic Worlds (Memory, Expression, Proactive) & Native Cortico integra
     rawGuardrails.privacyMode = false;
     proactiveWorld.onGuardrailsChanged();
     expect(proactiveReloads).toBe(2);
-    expect(proactiveWorld.envPromptVars()).toEqual({});
+    expect(proactiveWorld.envPromptVars()?.['proactive.section']).toContain('Proactive Companion');
 
     await proactiveWorld.webUi().invoke!('proactive', 'save', [{ enabled: false }]);
     expect(proactiveReloads).toBe(3);

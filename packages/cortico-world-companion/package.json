@@ -1,0 +1,29 @@
+{
+  "name": "cortico-world-companion",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Cortico World: Unified emotional companion suite (desktop context, OS sensors, screen vision, context attach, proactive outreach, and Decisions model pool) with zero cross-plugin dependencies",
+  "author": "Pal AI Lab",
+  "license": "AGPL-3.0-or-later",
+  "keywords": ["cortico-world", "cortico", "companion", "proactive", "vision", "desktop-context"],
+  "engines": { "node": ">=22" },
+  "main": "./src/index.ts",
+  "exports": { ".": "./src/index.ts" },
+  "cortico": {
+    "kind": "world",
+    "api": 6,
+    "webUiClient": "dist/webui.js",
+    "webUiStyle": "dist/webui.css"
+  },
+  "files": ["src", "scripts", "dist"],
+  "scripts": {
+    "build": "node scripts/build-webui.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "companion-context": "workspace:*",
+    "companion-proactive": "workspace:*",
+    "companion-runtime": "workspace:*",
+    "koffi": "3.3.1"
+  }
+}

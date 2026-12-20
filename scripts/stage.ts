@@ -74,17 +74,12 @@ rmSync(entry);
 
 const WORLD_PACKAGES = [
   'cortico-world-desktop-pet',
-  'cortico-world-web-search',
-  'cortico-world-pomodoro',
-  'cortico-world-desktop-context',
-  'cortico-world-screen-vision',
-  'cortico-world-context-attach',
-  'cortico-world-os-sensors',
-  'cortico-world-aux-models',
-  'cortico-world-proactive',
+  'cortico-world-companion',
   'cortico-world-expression',
   'cortico-world-tts',
   'cortico-world-webdav-sync',
+  'cortico-world-web-search',
+  'cortico-world-pomodoro',
 ];
 const pet = join(ROOT, 'packages', 'cortico-world-desktop-pet');
 for (const pkgName of WORLD_PACKAGES) {

@@ -70,29 +70,10 @@ import { followPetLook, refreshFigureSchemes } from './console-theme.ts';
 import { askForKey, guideDone, runGuide, type GuideDeps } from './guide.ts';
 import { NOTICE_ID, noticeDefinition, type NoticeWorld } from './notice.ts';
 import {
-  AUX_MODELS_WORLD_ID,
-  auxModelsWorldDefinition,
-} from 'cortico-world-aux-models';
-import {
-  CONTEXT_ATTACH_WORLD_ID,
-  contextAttachWorldDefinition,
-  type ContextAttachWorld,
-} from 'cortico-world-context-attach';
-import {
-  OS_SENSORS_WORLD_ID,
-  osSensorsWorldDefinition,
-  type OsSensorsWorld,
-} from 'cortico-world-os-sensors';
-import {
-  DESKTOP_CONTEXT_WORLD_ID,
-  desktopContextWorldDefinition,
-  type DesktopContextWorld,
-} from 'cortico-world-desktop-context';
-import {
-  SCREEN_VISION_WORLD_ID,
-  screenVisionWorldDefinition,
-  type ScreenVisionWorld,
-} from 'cortico-world-screen-vision';
+  COMPANION_WORLD_ID,
+  companionWorldDefinition,
+  type CompanionWorld,
+} from 'cortico-world-companion';
 import {
   EXPRESSION_WORLD_ID,
   expressionWorldDefinition,
@@ -119,30 +100,22 @@ import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts'
 import type { contextStageConfigGroup } from '../vendor/cortico/bots/cormini/persona/config.ts';
 import type { CorminiConfig } from '../vendor/cortico/bots/cormini/index.ts';
 import {
-  AuxiliaryModelClient,
   CompanionEnvStore,
   FlushRegistry,
-  getSharedCompanionServiceBus,
-  isModelSlotId,
-  ModelPoolStore,
-  type ModelProfileUpsertInput,
   type PrimaryChatProviderSnapshot,
   type PrimaryLlmInvoker,
 } from 'companion-runtime';
-import { DesktopContextEngine, FocusSignalBus, type DesktopContextConfig, type SceneAppRule } from 'companion-context';
+import type { DesktopContextConfig, SceneAppRule } from 'companion-context';
 import { lookupSystemProxy, setManualProxy } from './system-proxy.ts';
 import { normalizeProxyUrl, redactProxyUrl } from './socks5.ts';
-import { createDesktopSensors } from './desktop-sensors.ts';
-import { createElectronVisionTransport, ScreenVisionController } from './screen-vision.ts';
-import { ScreenSnapshotArchive } from './screen-snapshot-archive.ts';
 import {
   createElectronAudioPlayer,
+  createElectronScreenCapture,
   createHostNetworkProxy,
 } from './host-capabilities.ts';
 import { TtsEngine, TTS_WORLD_ID, ttsWorldDefinition } from 'cortico-world-tts';
 import { WebdavSyncEngine, WEBDAV_SYNC_WORLD_ID, webdavSyncWorldDefinition, type WebdavSyncWorld } from 'cortico-world-webdav-sync';
 import { POMODORO_WORLD_ID, pomodoroWorldDefinition } from 'cortico-world-pomodoro';
-import { PROACTIVE_WORLD_ID, proactiveWorldDefinition, type ProactiveWorld } from 'cortico-world-proactive';
 import { WEB_SEARCH_WORLD_ID, webSearchWorldDefinition, type ProviderCredentialSnapshot } from 'cortico-world-web-search';
 
 /** The active endpoint's key is set in the process environment or the endpoint's `.env`; a ChatGPT plan's endpoint is signed in. */
@@ -521,12 +494,8 @@ export async function main(): Promise<void> {
   let guide: GuideDeps | null = null;
   let config: CoreConfig | null = null;
   let notice: NoticeWorld | null = null;
-  let desktopContextWorld: DesktopContextWorld | null = null;
-  let screenVisionWorld: ScreenVisionWorld | null = null;
-  let contextAttachWorld: ContextAttachWorld | null = null;
-  let osSensorsWorld: OsSensorsWorld | null = null;
+  let companionWorld: CompanionWorld | null = null;
   let expressionWorld: ExpressionWorld | null = null;
-  let proactiveWorld: ProactiveWorld | null = null;
   let webdavWorld: WebdavSyncWorld | null = null;
   let requestRestartFn: (() => boolean) | null = null;
   let coo: CoopanionPersona | null = null;
@@ -589,93 +558,7 @@ export async function main(): Promise<void> {
   seed(home, isLanguage(system) ? system : 'zh');
   let resolvedMemoryDir: string | null = null;
   const envStore = new CompanionEnvStore(deployDir);
-  const modelPool = new ModelPoolStore(
-    deployDir,
-    () => readPrimaryProvider(config),
-    envStore,
-    () => {
-      const creds = readSearchProviderCreds(config, 'gemini');
-      return creds ? { baseUrl: creds.baseUrl, apiKey: creds.apiKey } : null;
-    },
-  );
-  const auxClient = new AuxiliaryModelClient({
-    store: modelPool,
-    primaryInvoker: createPrimaryLlmInvoker(() => core),
-    onUsage: (u) => {
-      if (u.diagnostic || !core) return;
-      try {
-        core.usageLog.append({
-          ts: new Date().toISOString(),
-          sessionId: 'companion-aux',
-          role: 'companion-aux',
-          label: `辅助模型 (${u.slot})`,
-          model: u.model,
-          promptTokens: u.promptTokens,
-          completionTokens: u.completionTokens,
-          cacheHitTokens: 0,
-          cacheMissTokens: u.promptTokens,
-          reasoningTokens: 0,
-        });
-      } catch { /* non-fatal usage ledger failure */ }
-    },
-  });
-  const tiersRpc = {
-    get: () => modelPool.getPublicView(),
-    savePrimaryThinking: async (thinking: unknown) => {
-      const marks = modelPool.markSeq();
-      const view = modelPool.setPrimaryThinking(Boolean(thinking));
-      await modelPool.flushStrictSince(marks);
-      return view;
-    },
-    upsertProfile: async (input: unknown) => {
-      if (!input || typeof input !== 'object') throw new Error('无效的模型档案参数');
-      const marks = modelPool.markSeq();
-      const { view, profile } = modelPool.upsertProfile(input as ModelProfileUpsertInput);
-      await modelPool.flushStrictSince(marks);
-      return { view, profile };
-    },
-    deleteProfile: async (id: unknown) => {
-      if (typeof id !== 'string' || !id.trim()) throw new Error('无效的模型档案 ID');
-      const marks = modelPool.markSeq();
-      const view = modelPool.deleteProfile(id);
-      await modelPool.flushStrictSince(marks);
-      return view;
-    },
-    bindSlot: async (slot: unknown, profileId: unknown) => {
-      if (!isModelSlotId(slot)) throw new Error(`未知的模型槽位: ${String(slot)}`);
-      const marks = modelPool.markSeq();
-      const view = modelPool.bindSlot(slot, typeof profileId === 'string' ? profileId : null);
-      await modelPool.flushStrictSince(marks);
-      return view;
-    },
-    testProfile: (target: unknown) => {
-      if (typeof target === 'string') return auxClient.testProfile(target);
-      if (target && typeof target === 'object') return auxClient.testProfile(target as ModelProfileUpsertInput);
-      throw new Error('无效的测试目标');
-    },
-  };
   const guardrails = new CompanionGuardrails();
-  const companionBus = getSharedCompanionServiceBus();
-  companionBus.guardrails = guardrails;
-  companionBus.modelPool = modelPool;
-  companionBus.auxClient = auxClient;
-  const desktopSensors = createDesktopSensors();
-  const focusBus = new FocusSignalBus();
-  companionBus.focusBus = focusBus;
-  companionBus.isFullscreenActive = () => desktopSensors.isFullscreenActive();
-  companionBus.getSystemIdleMs = () => desktopSensors.getSystemIdleMs();
-  companionBus.reloadPrefix = async () => { await core?.loop.reloadSystemPrefix(); };
-  const desktopContextEngine = new DesktopContextEngine({
-    dir: contextDir,
-    sensors: desktopSensors,
-    focusBus,
-    isPrivacyMode: () => guardrails.isPrivacyMode(),
-    ...(existsSync(join(contextDir, 'context_config.json')) ? {} : { legacySeed: legacyContext.seed }),
-  });
-  const screenVision = new ScreenVisionController(join(deployDir, 'vision'), createElectronVisionTransport(), {
-    getSensitivePatterns: () => desktopContextEngine.policy.getConfig().sensitivePatterns,
-  });
-  const screenSnapshots = new ScreenSnapshotArchive(join(contextDir, 'snapshots'));
   const ttsEngine = new TtsEngine({ deployDir, envStore, transport: createElectronAudioPlayer(), proxy: createHostNetworkProxy() });
   type SayCue = { sayId: string; beatTexts: string[] };
   type SaySlot = { cue: SayCue | null };
@@ -740,7 +623,7 @@ export async function main(): Promise<void> {
     onBubbleSkipped: () => ttsEngine.interrupt(),
     onTalkKeyDown: () => {
       ttsEngine.interrupt();
-      screenVisionWorld?.onSpeechStart();
+      companionWorld?.onSpeechStart();
     },
   });
   const isVoiceActive = () => {
@@ -750,86 +633,53 @@ export async function main(): Promise<void> {
     } | undefined;
     return voice?.enabled === true && (voice.input?.talking === true || (voice.input?.mode !== 'always' && voice.input?.open === true));
   };
-  companionBus.isVoiceActive = isVoiceActive;
-  companionBus.isUserBusy = () => {
-    if (isVoiceActive()) return true;
-    const idleMs = desktopSensors.getSystemIdleMs();
-    return idleMs !== null && idleMs < 5_000;
-  };
-  companionBus.canDeliverProactive = () => {
-    const petSt = (pet as DesktopPetWorld | null)?.petState();
-    return !(bus?.isPaused() ?? true)
-      && (core ? core.isWorldVisible(PROACTIVE_WORLD_ID) : true)
-      && petSt?.connected === true
-      && petSt?.onDesktop === true;
-  };
-  guardrails.onChange(() => {
-    companionBus.emitGuardrailsChanged();
-  });
-  desktopContextEngine.policy.onChange(() => {
-    screenVisionWorld?.syncRecorder();
-  });
-
-  const recentDialogue: Array<{ role: 'user' | 'assistant'; text: string }> = [];
-  const pushDialogueLine = (role: 'user' | 'assistant', raw: string) => {
-    if (guardrails.isPrivacyMode()) return;
-    const clean = raw.replace(/【[^】]*】|<[^>]*>|＜[^＞]*＞/g, ' ').replace(/\s+/g, ' ').trim();
-    if (!clean) return;
-    recentDialogue.push({ role, text: clean.slice(0, 200) });
-    if (recentDialogue.length > 6) recentDialogue.splice(0, recentDialogue.length - 6);
-  };
-  const readRecentDialogue = (limit: number): string[] => (
-    guardrails.isPrivacyMode()
-      ? []
-      : recentDialogue.slice(-Math.max(1, limit)).map((e) => `${e.role === 'user' ? 'User' : 'Bot'}: ${e.text}`)
-  );
-  companionBus.readRecentDialogue = readRecentDialogue;
-  guardrails.onChange(() => {
-    if (guardrails.isPrivacyMode()) recentDialogue.length = 0;
-  });
-
-  const DESKTOP_CONTEXT = desktopContextWorldDefinition({
-    engine: desktopContextEngine,
-    sensors: desktopSensors,
-    bus: companionBus,
+  const COMPANION = companionWorldDefinition({
+    deployDir,
+    envStore,
+    guardrails,
+    screenCapture: createElectronScreenCapture(),
+    readPrimaryProvider: () => readPrimaryProvider(config),
+    readGeminiCreds: () => {
+      const creds = readSearchProviderCreds(config, 'gemini');
+      return creds ? { baseUrl: creds.baseUrl, apiKey: creds.apiKey } : null;
+    },
+    primaryInvoker: createPrimaryLlmInvoker(() => core),
+    onUsage: (u) => {
+      if (u.diagnostic || !core) return;
+      try {
+        core.usageLog.append({
+          ts: new Date().toISOString(),
+          sessionId: 'companion-aux',
+          role: 'companion-aux',
+          label: `辅助模型 (${u.slot})`,
+          model: u.model,
+          promptTokens: u.promptTokens,
+          completionTokens: u.completionTokens,
+          cacheHitTokens: 0,
+          cacheMissTokens: u.promptTokens,
+          reasoningTokens: 0,
+        });
+      } catch { /* non-fatal usage ledger failure */ }
+    },
+    legacyContext,
+    isVoiceActive,
+    canDeliverProactive: () => {
+      const petSt = (pet as DesktopPetWorld | null)?.petState();
+      return !(bus?.isPaused() ?? true)
+        && (core ? core.isWorldVisible(COMPANION_WORLD_ID) : true)
+        && petSt?.connected === true
+        && petSt?.onDesktop === true;
+    },
     canDeliverWatch: () => {
       const petSt = (pet as DesktopPetWorld | null)?.petState();
       return !(bus?.isPaused() ?? true)
-        && (core ? core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID) : true)
+        && (core ? core.isWorldVisible(COMPANION_WORLD_ID) : true)
         && petSt?.connected === true
         && petSt?.onDesktop === true;
     },
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
     language,
-    onActiveChange: (world) => { desktopContextWorld = world; },
-  });
-  const SCREEN_VISION = screenVisionWorldDefinition({
-    vision: screenVision,
-    snapshots: screenSnapshots,
-    readVisibleWindows: (includeTitle) => desktopSensors.readVisibleWindows?.(includeTitle) ?? [],
-    readForegroundWindowFresh: (includeTitle) => (
-      desktopSensors.readForegroundWindowFresh
-        ? desktopSensors.readForegroundWindowFresh(includeTitle)
-        : Promise.resolve(desktopSensors.readForegroundWindow(includeTitle))
-    ),
-    bus: companionBus,
-    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
-    language,
-    onActiveChange: (world) => { screenVisionWorld = world; },
-  });
-  const CONTEXT_ATTACH = contextAttachWorldDefinition({
-    deployDir,
-    bus: companionBus,
-    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
-    language,
-    onActiveChange: (world) => { contextAttachWorld = world; },
-  });
-  const OS_SENSORS = osSensorsWorldDefinition({
-    deployDir,
-    bus: companionBus,
-    reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
-    language,
-    onActiveChange: (world) => { osSensorsWorld = world; },
+    onActiveChange: (world) => { companionWorld = world; },
   });
   const EXPRESSION = expressionWorldDefinition({
     deployDir,
@@ -839,20 +689,6 @@ export async function main(): Promise<void> {
     language,
     onActiveChange: (world) => { expressionWorld = world; },
   });
-  const PROACTIVE = proactiveWorldDefinition({
-    deployDir,
-    bus: companionBus,
-    legacyAttachVisual: legacyContext.legacyProactiveAttachVisual,
-    language,
-    onActiveChange: (world) => { proactiveWorld = world; },
-  });
-  const AUX_MODELS = auxModelsWorldDefinition({
-    rpc: tiersRpc,
-    bus: companionBus,
-    modelPool,
-    auxClient,
-    language,
-  });
   const TTS = ttsWorldDefinition({
     tts: ttsEngine,
     language,
@@ -861,15 +697,9 @@ export async function main(): Promise<void> {
     onConfigChange: () => (pet as DesktopPetWorld | null)?.refresh(),
   });
   const flushRegistry = new FlushRegistry();
-  flushRegistry.register('tiers', () => modelPool.flush());
-  flushRegistry.register('environment-context', () => desktopContextEngine.flush());
-  flushRegistry.register('environment-vision', () => screenVision.flush());
-  flushRegistry.register('environment-snapshots', () => screenSnapshots.flush());
-  flushRegistry.register('context-attach', () => contextAttachWorld?.flush());
-  flushRegistry.register('os-sensors', () => osSensorsWorld?.flush());
+  flushRegistry.register('companion', () => companionWorld?.flush());
   flushRegistry.register('env', () => envStore.flush());
   flushRegistry.register('expression', () => expressionWorld?.expression.flush());
-  flushRegistry.register('proactive', () => proactiveWorld?.proactive.flush());
   flushRegistry.register('workspace-git', () => coo?.flushCommits(3_000));
   const webdavEngine = new WebdavSyncEngine({
     homeDir: home,
@@ -907,7 +737,7 @@ export async function main(): Promise<void> {
   const base = await cormini();
   const definitionBase: BotDefinition<CorminiConfig & { companion: CompanionAppConfig }> = {
     ...base.definition,
-    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, AUX_MODELS_WORLD_ID, DESKTOP_CONTEXT_WORLD_ID, SCREEN_VISION_WORLD_ID, CONTEXT_ATTACH_WORLD_ID, OS_SENSORS_WORLD_ID, EXPRESSION_WORLD_ID, PROACTIVE_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
+    declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_WORLD_ID, EXPRESSION_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
     // Cormini's tools under the same names; the memory differs by PARTNER.md and the version history
     describe: {
       tools: base.definition.describe?.tools ?? [],
@@ -987,47 +817,15 @@ export async function main(): Promise<void> {
         },
       });
       persona.registerHook({
-        id: 'dialogue-tracker',
-        priority: 15,
-        onDelivery: (events) => {
-          for (const ev of events) {
-            if (ev.type === 'desktop-pet.message' || ev.type === 'desktop-pet.speech' || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true)) {
-              if (typeof ev.text === 'string') pushDialogueLine('user', ev.text);
-            }
-          }
-        },
-        onAfterSpeak: (ctx) => {
-          if (ctx.displayText.trim()) pushDialogueLine('assistant', ctx.displayText);
-        },
-      });
-      persona.registerHook({
-        id: SCREEN_VISION_WORLD_ID,
-        priority: 18,
-        isActive: () => Boolean(screenVisionWorld?.isRunning && (!core || core.isWorldVisible(SCREEN_VISION_WORLD_ID))),
-        onDelivery: (events) => { screenVisionWorld?.handleDelivery(events); },
-      });
-      persona.registerHook({
-        id: CONTEXT_ATTACH_WORLD_ID,
+        id: COMPANION_WORLD_ID,
         priority: 20,
-        isActive: () => Boolean(contextAttachWorld?.isRunning && (!core || core.isWorldVisible(CONTEXT_ATTACH_WORLD_ID))),
-        onDelivery: (events, inject) => contextAttachWorld?.handleDelivery(events, inject),
-      });
-      persona.registerHook({
-        id: DESKTOP_CONTEXT_WORLD_ID,
-        priority: 22,
-        isActive: () => Boolean(desktopContextWorld?.isRunning && (!core || core.isWorldVisible(DESKTOP_CONTEXT_WORLD_ID))),
-        onDelivery: (events, inject) => desktopContextWorld?.handleDelivery(events, inject),
-      });
-      persona.registerHook({
-        id: PROACTIVE_WORLD_ID,
-        priority: 30,
-        isActive: () => Boolean(proactiveWorld?.isRunning && (!core || core.isWorldVisible(PROACTIVE_WORLD_ID))),
-        onDelivery: (events, inject) => proactiveWorld?.handleDelivery(events, inject),
-        validateSpeech: (text) => proactiveWorld?.validateProactiveSpeech(text) ?? null,
+        isActive: () => Boolean(companionWorld?.isRunning && (!core || core.isWorldVisible(COMPANION_WORLD_ID))),
+        onDelivery: (events, inject) => companionWorld?.handleDelivery(events, inject),
+        validateSpeech: (text) => companionWorld?.validateSpeech(text) ?? null,
         onAfterSpeak: (ctx) => {
-          if (ctx.displayText.trim()) proactiveWorld?.onAssistantSpeechDelivered(ctx.displayText);
+          if (ctx.displayText.trim()) companionWorld?.onAfterSpeak(ctx.displayText);
         },
-        onBatchOrTurnEnd: () => proactiveWorld?.onBatchOrTurnEnded(),
+        onBatchOrTurnEnd: () => companionWorld?.onBatchOrTurnEnded(),
       });
       persona.registerHook({
         id: EXPRESSION_WORLD_ID,
@@ -1076,7 +874,7 @@ export async function main(): Promise<void> {
     language,
     reloadPrefix: async () => { await core?.loop.reloadSystemPrefix(); },
   });
-  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, AUX_MODELS, DESKTOP_CONTEXT, SCREEN_VISION, CONTEXT_ATTACH, OS_SENSORS, EXPRESSION, PROACTIVE, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
+  const bundled = [CONSOLE, DESKTOP_PET, NOTICE, COMPANION, EXPRESSION, TTS, WEB_SEARCH, POMODORO, WEBDAV_SYNC] as WorldDefinition<WorldSection>[];
 
   // extension providers must be registered before endpoints are resolved
   const extensions = await loadExtensions(repoRoot(), {
@@ -1086,12 +884,7 @@ export async function main(): Promise<void> {
   registerProviderModules([COO, CHATGPT_PROVIDER, ...extensions.providers]);
   extensions.webUiAssets.push(...bundledWebUiAssets([
     { id: DESKTOP_PET.id, packageName: 'cortico-world-desktop-pet' },
-    { id: AUX_MODELS_WORLD_ID, packageName: 'cortico-world-aux-models' },
-    { id: DESKTOP_CONTEXT_WORLD_ID, packageName: 'cortico-world-desktop-context' },
-    { id: SCREEN_VISION_WORLD_ID, packageName: 'cortico-world-screen-vision' },
-    { id: CONTEXT_ATTACH_WORLD_ID, packageName: 'cortico-world-context-attach' },
-    { id: OS_SENSORS_WORLD_ID, packageName: 'cortico-world-os-sensors' },
-    { id: PROACTIVE_WORLD_ID, packageName: 'cortico-world-proactive' },
+    { id: COMPANION_WORLD_ID, packageName: 'cortico-world-companion' },
     { id: EXPRESSION_WORLD_ID, packageName: 'cortico-world-expression' },
     { id: TTS_WORLD_ID, packageName: 'cortico-world-tts' },
     { id: WEBDAV_SYNC_WORLD_ID, packageName: 'cortico-world-webdav-sync' },
@@ -1144,7 +937,6 @@ export async function main(): Promise<void> {
     if ((code === 'EADDRINUSE' || code === 'EACCES') && typeof last === 'number' && last >= from) await tell({ type: 'companion:ports-busy', from, to: last });
     throw err;
   });
-  desktopSensors.start();
   process.send?.({ type: 'companion:ready', port, dataDir: loaded.dataDir, keyMissing, language: language() });
   const guideDeps: GuideDeps = {
     pet: () => pet,
@@ -1173,9 +965,6 @@ export async function main(): Promise<void> {
       }
       // Stop all Worlds & their timers FIRST so 1 Hz vision sync can never respawn the hidden recorder mid-shutdown
       const report = await bot.shutdown(reason);
-      desktopContextEngine.stop();
-      desktopSensors.stop();
-      screenVision.stop();
       await ttsEngine.stop();
       await flushRegistry.flushAll(5_000);
       await webdavEngine.flush();
