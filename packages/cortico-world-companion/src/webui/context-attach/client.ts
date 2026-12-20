@@ -204,14 +204,14 @@ export const attachPanel: WebUiPanel = {
         enabledSw.input.disabled = false;
       }
       privacyNote.hidden = !st.privacyMode;
-      enabledSw.setChecked(st.config.enabled);
-      userCard.el.hidden = !st.config.enabled;
-      touchCard.el.hidden = !st.config.enabled;
-      watchCard.el.hidden = !st.config.enabled;
-      userCard.render(st.config.userMessage, st.blocks);
-      touchCard.render(st.config.petTouch, st.blocks);
-      watchCard.render(st.config.desktopWatch, st.blocks);
-      renderSlots(st.modelSlots, computeNeedsDecision(st.config));
+      enabledSw.setChecked(latest.config.enabled);
+      userCard.el.hidden = !latest.config.enabled;
+      touchCard.el.hidden = !latest.config.enabled;
+      watchCard.el.hidden = !latest.config.enabled;
+      userCard.render(latest.config.userMessage, st.blocks);
+      touchCard.render(latest.config.petTouch, st.blocks);
+      watchCard.render(latest.config.desktopWatch, st.blocks);
+      renderSlots(st.modelSlots, computeNeedsDecision(latest.config));
     };
 
     const savePatch = (

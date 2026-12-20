@@ -192,8 +192,16 @@ function migrateAtomicWorldsAndGuardrails(deploy: string, file: string): void {
 
   const oldProPrompts = join(deploy, 'worlds', 'proactive');
   const newCompPrompts = join(deploy, 'worlds', 'companion');
-  if (existsSync(oldProPrompts) && !existsSync(newCompPrompts)) {
-    try { renameSync(oldProPrompts, newCompPrompts); } catch { /* leave untouched if locked */ }
+  if (existsSync(oldProPrompts)) {
+    if (existsSync(newCompPrompts)) {
+      console.warn('[seed] both worlds/proactive and worlds/companion exist; keeping worlds/companion and leaving worlds/proactive untouched');
+    } else {
+      try {
+        renameSync(oldProPrompts, newCompPrompts);
+      } catch (err) {
+        console.warn('[seed] failed to migrate worlds/proactive to worlds/companion:', err instanceof Error ? err.message : String(err));
+      }
+    }
   }
 
   const ctxFile = readOptionalJsonObject(join(deploy, 'context', 'context_config.json'));

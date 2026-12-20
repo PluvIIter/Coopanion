@@ -9,8 +9,8 @@
  * - Local `figures/` or chat history when excluded from the backup
  * - Up to 2 local rollback copies (`home.pre-restore-<timestamp>`) beside `homeDir`
  */
-const { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } = require('node:fs');
-const { basename, dirname, join, resolve } = require('node:path');
+const { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } = require('node:fs');
+const { dirname, isAbsolute, join, relative, resolve } = require('node:path');
 
 const MARKER_SUFFIX = '.restore-pending.json';
 const STAGED_NAME_RE = /^home\.pending-restore-[A-Za-z0-9._-]+$/;
@@ -100,7 +100,41 @@ function removeEnvKey(file, key) {
   chmodSecret(file);
 }
 
-function copyIfMissing(src, dst) {
+function isContainedWithin(rootReal, targetReal) {
+  const lhs = process.platform === 'win32' ? rootReal.toLowerCase() : rootReal;
+  const rhs = process.platform === 'win32' ? targetReal.toLowerCase() : targetReal;
+  const rel = relative(lhs, rhs);
+  return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+}
+
+function hasUnsafePathSegment(rootDir, relPosix) {
+  if (isSymlinkPath(rootDir)) return true;
+  let rootReal = null;
+  try {
+    if (existsSync(rootDir)) rootReal = realpathSync(rootDir);
+  } catch {
+    return true;
+  }
+  const parts = relPosix.split('/');
+  let cur = rootDir;
+  for (const part of parts) {
+    cur = join(cur, part);
+    if (isSymlinkPath(cur)) return true;
+    if (rootReal && existsSync(cur)) {
+      try {
+        if (!isContainedWithin(rootReal, realpathSync(cur))) return true;
+      } catch {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function copyIfMissing(homeDir, stagedDir, relPosix) {
+  if (hasUnsafePathSegment(homeDir, relPosix) || hasUnsafePathSegment(stagedDir, relPosix)) return;
+  const src = join(homeDir, ...relPosix.split('/'));
+  const dst = join(stagedDir, ...relPosix.split('/'));
   if (!existsSync(src) || existsSync(dst)) return;
   mkdirSync(dirname(dst), { recursive: true });
   cpSync(src, dst, { recursive: true });
@@ -115,10 +149,12 @@ function isSymlinkPath(filePath) {
 
 function normalizeRelativePosix(raw) {
   if (typeof raw !== 'string') return null;
-  const cleaned = raw.replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').trim();
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes('\0')) return null;
+  if (trimmed.startsWith('/') || trimmed.startsWith('\\') || /^[A-Za-z]:/.test(trimmed)) return null;
+  const cleaned = trimmed.replace(/\\/g, '/').replace(/\/+$/g, '');
   if (!cleaned) return null;
   const parts = cleaned.split('/');
-  if (/^[A-Za-z]:/.test(parts[0] || '')) return null;
   if (parts.some((p) => !p || p === '.' || p === '..')) return null;
   return parts.join('/');
 }
@@ -200,9 +236,10 @@ function preserveLocalFilesIntoStaged(homeDir, stagedDir, marker) {
   // Preserve marker-declared local directories/files verbatim across restore (e.g. plugin config/state)
   for (const rel of preservePaths) {
     if (rel.toLowerCase() === 'models') continue;
+    if (hasUnsafePathSegment(homeDir, rel) || hasUnsafePathSegment(stagedDir, rel)) continue;
     const localTarget = join(homeDir, ...rel.split('/'));
     const stagedTarget = join(stagedDir, ...rel.split('/'));
-    if (existsSync(localTarget) && !isSymlinkPath(localTarget)) {
+    if (existsSync(localTarget)) {
       rmSync(stagedTarget, { recursive: true, force: true });
       mkdirSync(dirname(stagedTarget), { recursive: true });
       cpSync(localTarget, stagedTarget, { recursive: true });
@@ -216,9 +253,9 @@ function preserveLocalFilesIntoStaged(homeDir, stagedDir, marker) {
 
   // Always preserve marker-declared device-local env keys (never adopt them from a remote archive)
   for (const rule of preserveEnvKeys) {
+    if (hasUnsafePathSegment(homeDir, rule.file) || hasUnsafePathSegment(stagedDir, rule.file)) continue;
     const localEnv = join(homeDir, ...rule.file.split('/'));
     const stagedEnv = join(stagedDir, ...rule.file.split('/'));
-    if (isSymlinkPath(localEnv) || isSymlinkPath(stagedEnv)) continue;
     const localVal = readEnvValue(localEnv, rule.key);
     if (localVal) {
       upsertEnvKey(stagedEnv, rule.key, localVal);
@@ -229,13 +266,13 @@ function preserveLocalFilesIntoStaged(homeDir, stagedDir, marker) {
 
   // Preserve excluded optional categories from local home if omitted from backup
   if (included?.figures === false) {
-    copyIfMissing(join(homeDir, 'companion', 'data', 'figures'), join(stagedDir, 'companion', 'data', 'figures'));
+    copyIfMissing(homeDir, stagedDir, 'companion/data/figures');
   }
   if (included?.chatHistory === false) {
-    copyIfMissing(join(homeDir, 'companion', 'data', 'session-main.jsonl'), join(stagedDir, 'companion', 'data', 'session-main.jsonl'));
-    copyIfMissing(join(homeDir, 'companion', 'data', 'usage.jsonl'), join(stagedDir, 'companion', 'data', 'usage.jsonl'));
-    copyIfMissing(join(homeDir, 'companion', 'data', 'runs'), join(stagedDir, 'companion', 'data', 'runs'));
-    copyIfMissing(join(homeDir, 'companion', 'data', 'media'), join(stagedDir, 'companion', 'data', 'media'));
+    copyIfMissing(homeDir, stagedDir, 'companion/data/session-main.jsonl');
+    copyIfMissing(homeDir, stagedDir, 'companion/data/usage.jsonl');
+    copyIfMissing(homeDir, stagedDir, 'companion/data/runs');
+    copyIfMissing(homeDir, stagedDir, 'companion/data/media');
   }
 }
 
@@ -272,15 +309,15 @@ function applyPendingHomeRestore(homeDir, warn = () => {}) {
     return { applied: false, error: 'unreadable marker' };
   }
 
-  const stagedName = typeof marker?.stagedName === 'string' ? basename(marker.stagedName) : '';
+  const stagedName = typeof marker?.stagedName === 'string' ? marker.stagedName : '';
   if (!STAGED_NAME_RE.test(stagedName)) {
     warn(`webdav-sync: invalid staged restore directory name "${stagedName}", skipping`);
     try { rmSync(markerFile, { force: true }); } catch { /* ignore */ }
     return { applied: false, error: 'invalid staged name' };
   }
   const stagedDir = join(parentDir, stagedName);
-  if (!existsSync(stagedDir)) {
-    warn(`webdav-sync: staged restore directory missing (${stagedName}), clearing marker`);
+  if (!existsSync(stagedDir) || isSymlinkPath(stagedDir)) {
+    warn(`webdav-sync: staged restore directory missing or symlinked (${stagedName}), clearing marker`);
     try { rmSync(markerFile, { force: true }); } catch { /* ignore */ }
     return { applied: false, error: 'staged dir missing' };
   }

@@ -296,6 +296,7 @@ export class CompanionWorld implements World {
   onRunPhase(phase: RunPhase): void {
     if (!this.running) return;
     this.desktop.onRunPhase(phase);
+    this.vision.onRunPhase(phase);
     this.proactive.onRunPhase(phase);
   }
 
@@ -345,7 +346,7 @@ export class CompanionWorld implements World {
       helperRunning?: boolean;
     } | undefined;
     const vsStatus = await this.vision.webUi(lang).invoke?.('screen-vision', 'status', []) as {
-      vision?: { config?: { screenVisionEnabled?: boolean; rollingVideoEnabled?: boolean } };
+      vision?: { config?: { screenVisionEnabled?: boolean; rollingVideoEnabled?: boolean; snapshotArchiveEnabled?: boolean } };
     } | undefined;
     const caStatus = await this.attach.webUi(lang).invoke?.('context-attach', 'status', []) as {
       config?: { enabled?: boolean };
@@ -366,7 +367,11 @@ export class CompanionWorld implements World {
         desktop: { enabled: dcStatus?.policy?.enabled !== false, scene: dcStatus?.scene ?? null },
         os: { enabled: osStatus?.config?.enabled === true, helperRunning: osStatus?.helperRunning === true },
         vision: {
-          enabled: Boolean(vsStatus?.vision?.config?.screenVisionEnabled || vsStatus?.vision?.config?.rollingVideoEnabled),
+          enabled: Boolean(
+            vsStatus?.vision?.config?.screenVisionEnabled
+            || vsStatus?.vision?.config?.rollingVideoEnabled
+            || vsStatus?.vision?.config?.snapshotArchiveEnabled,
+          ),
           screenshotAvailable: this.vision.isScreenshotAvailable(),
           rollingVideo: vsStatus?.vision?.config?.rollingVideoEnabled === true,
         },

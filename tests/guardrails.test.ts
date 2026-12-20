@@ -91,30 +91,52 @@ describe('CompanionGuardrails', () => {
   });
 
   it('tracks temporary DND locks, auto-expires them, and notifies when ended', () => {
-    const guardrails = new CompanionGuardrails();
-    const ended: Array<{ ownerId: string; label?: string }> = [];
-    const changes: number[] = [];
-    guardrails.onChange(() => changes.push(Date.now()));
-    guardrails.onTemporaryDndEnded((ev) => ended.push(ev));
+    vi.useFakeTimers();
+    vi.setSystemTime(1000);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const guardrails = new CompanionGuardrails();
+      const ended: Array<{ ownerId: string; label?: string }> = [];
+      const changes: number[] = [];
+      guardrails.onChange(() => changes.push(Date.now()));
+      guardrails.onTemporaryDndEnded((ev) => ended.push(ev));
 
-    expect(guardrails.getTemporaryDnd(1000)).toEqual({ active: false });
+      expect(guardrails.getTemporaryDnd(1000)).toEqual({ active: false });
 
-    guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: 5000 });
-    expect(guardrails.getTemporaryDnd(2000)).toEqual({ active: true, ownerId: 'pomodoro', label: '专注中', expiresAtMs: 5000 });
-    expect(changes).toHaveLength(1);
+      guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: 5000 });
+      expect(guardrails.getTemporaryDnd(2000)).toEqual({ active: true, ownerId: 'pomodoro', label: '专注中', expiresAtMs: 5000 });
+      expect(changes).toHaveLength(1);
 
-    // Expired lock reports inactive automatically.
-    expect(guardrails.getTemporaryDnd(5000)).toEqual({ active: false });
+      // Non-finite and already-expired timestamps are rejected without creating unbounded or stale locks.
+      guardrails.setTemporaryDnd('bad-nan', true, { label: '无效', expiresAtMs: Number.NaN });
+      guardrails.setTemporaryDnd('bad-inf', true, { label: '无效', expiresAtMs: Number.POSITIVE_INFINITY });
+      guardrails.setTemporaryDnd('already-past', true, { label: '过期', expiresAtMs: 500 });
+      expect(guardrails.getTemporaryDnd(2000)).toEqual({ active: true, ownerId: 'pomodoro', label: '专注中', expiresAtMs: 5000 });
+      expect(changes).toHaveLength(1);
 
-    // Extending expiresAtMs notifies listeners so downstream DND consumers stay in sync.
-    guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: Date.now() + 60_000 });
-    const countAfterStart = changes.length;
-    guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: Date.now() + 120_000 });
-    expect(changes.length).toBe(countAfterStart + 1);
+      // Expired lock reports inactive automatically.
+      expect(guardrails.getTemporaryDnd(5000)).toEqual({ active: false });
 
-    guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: 9000 });
-    guardrails.notifyTemporaryDndEnded('pomodoro', '短休息');
-    expect(guardrails.getTemporaryDnd(6000)).toEqual({ active: false });
-    expect(ended).toEqual([{ ownerId: 'pomodoro', label: '短休息' }]);
+      // Extending expiresAtMs notifies listeners so downstream DND consumers stay in sync.
+      vi.setSystemTime(6000);
+      guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: 66_000 });
+      const countAfterStart = changes.length;
+      guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: 126_000 });
+      expect(changes.length).toBe(countAfterStart + 1);
+
+      // Removing a different key after the front lock expires still notifies listeners.
+      vi.setSystemTime(130_000);
+      guardrails.setTemporaryDnd('other', false);
+      expect(changes.length).toBe(countAfterStart + 2);
+
+      guardrails.setTemporaryDnd('pomodoro', true, { label: '专注中', expiresAtMs: 140_000 });
+      guardrails.notifyTemporaryDndEnded('pomodoro', '短休息');
+      expect(guardrails.getTemporaryDnd(135_000)).toEqual({ active: false });
+      expect(ended).toEqual([{ ownerId: 'pomodoro', label: '短休息' }]);
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      warnSpy.mockRestore();
+      vi.useRealTimers();
+    }
   });
 });

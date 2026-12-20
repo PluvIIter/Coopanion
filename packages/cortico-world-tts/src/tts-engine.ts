@@ -157,45 +157,54 @@ const EDGE_PROXY_ORIGIN = 'https://speech.platform.bing.com';
 const EDGE_SEC_MS_GEC_VERSION = '1-130.0.2849.68';
 const WIN_EPOCH_SEC = 11644473600;
 
-let cachedEdgeProxyUrl = '';
-let cachedEdgeProxyAgent: https.Agent | null = null;
+interface CachedEdgeProxy {
+  url: string;
+  agent: https.Agent | null;
+  seq: number;
+}
+
+const edgeProxyCache = new WeakMap<HostNetworkProxy, CachedEdgeProxy>();
+
+function destroyFreeSockets(agent: https.Agent | null): void {
+  if (!agent) return;
+  try {
+    for (const list of Object.values(agent.freeSockets ?? {})) {
+      for (const sock of list ?? []) {
+        try { sock.destroy(); } catch { /* ignore */ }
+      }
+    }
+  } catch { /* ignore */ }
+}
 
 async function resolveEdgeAgent(proxy?: HostNetworkProxy): Promise<https.Agent> {
   if (!proxy) return https.globalAgent;
+  let state = edgeProxyCache.get(proxy);
+  if (!state) {
+    state = { url: '', agent: null, seq: 0 };
+    edgeProxyCache.set(proxy, state);
+  }
+  const mySeq = ++state.seq;
   const proxyUrl = await proxy.lookupProxy(EDGE_PROXY_ORIGIN);
+  if (mySeq !== state.seq) {
+    return state.agent ?? https.globalAgent;
+  }
   if (!proxyUrl) {
-    if (cachedEdgeProxyAgent) {
-      const prev = cachedEdgeProxyAgent;
-      cachedEdgeProxyAgent = null;
-      cachedEdgeProxyUrl = '';
-      try {
-        for (const list of Object.values(prev.freeSockets ?? {})) {
-          for (const sock of list ?? []) {
-            try { sock.destroy(); } catch { /* ignore */ }
-          }
-        }
-      } catch { /* ignore */ }
-    }
+    const prev = state.agent;
+    state.agent = null;
+    state.url = '';
+    destroyFreeSockets(prev);
     return https.globalAgent;
   }
-  if (proxyUrl === cachedEdgeProxyUrl && cachedEdgeProxyAgent) {
-    return cachedEdgeProxyAgent;
+  if (proxyUrl === state.url && state.agent) {
+    return state.agent;
   }
-  const prev = cachedEdgeProxyAgent;
-  cachedEdgeProxyUrl = proxyUrl;
-  cachedEdgeProxyAgent = proxy.isSocks5ProxyUrl(proxyUrl)
+  const prev = state.agent;
+  state.url = proxyUrl;
+  state.agent = proxy.isSocks5ProxyUrl(proxyUrl)
     ? (proxy.createSocks5NodeAgents(proxyUrl).httpsAgent as https.Agent)
     : new https.Agent({ keepAlive: true, proxyEnv: { HTTPS_PROXY: proxyUrl } } as https.AgentOptions);
-  if (prev) {
-    try {
-      for (const list of Object.values(prev.freeSockets ?? {})) {
-        for (const sock of list ?? []) {
-          try { sock.destroy(); } catch { /* ignore */ }
-        }
-      }
-    } catch { /* ignore */ }
-  }
-  return cachedEdgeProxyAgent;
+  destroyFreeSockets(prev);
+  return state.agent;
 }
 
 export function defaultTtsConfig(): TtsConfig {

@@ -109,17 +109,33 @@ export class CompanionGuardrails implements HostGuardrails {
   setTemporaryDnd(ownerId: string, active: boolean, detail?: { label?: string; expiresAtMs?: number }): void {
     const key = typeof ownerId === 'string' ? ownerId.trim() : '';
     if (!key) return;
-    // Prune expired entries only when comparing against an active future lock; when inserting a
-    // synthetic past timestamp in deterministic tests, keep the newly written entry intact.
-    const isFutureOrUnbounded = detail?.expiresAtMs === undefined || detail.expiresAtMs > Date.now();
-    if (isFutureOrUnbounded) this.pruneExpiredDnd();
+    const nowMs = Date.now();
     const prev = this.readFirstRawDnd();
+    this.pruneExpiredDnd(nowMs);
     if (!active) {
       this.dndLocks.delete(key);
     } else {
-      const expiresAtMs = typeof detail?.expiresAtMs === 'number' && Number.isFinite(detail.expiresAtMs)
-        ? detail.expiresAtMs
-        : undefined;
+      let expiresAtMs: number | undefined;
+      if (detail?.expiresAtMs !== undefined) {
+        if (typeof detail.expiresAtMs !== 'number' || !Number.isFinite(detail.expiresAtMs)) {
+          console.warn(`[guardrails] ignoring temporary DND lock "${key}" with non-finite expiresAtMs`);
+          return;
+        }
+        if (detail.expiresAtMs <= nowMs) {
+          this.dndLocks.delete(key);
+          const nextAfterDrop = this.readFirstRawDnd();
+          if (
+            prev.active !== nextAfterDrop.active
+            || prev.ownerId !== nextAfterDrop.ownerId
+            || prev.label !== nextAfterDrop.label
+            || prev.expiresAtMs !== nextAfterDrop.expiresAtMs
+          ) {
+            this.notifyListeners();
+          }
+          return;
+        }
+        expiresAtMs = detail.expiresAtMs;
+      }
       const label = typeof detail?.label === 'string' && detail.label.trim()
         ? detail.label.trim().slice(0, 120)
         : undefined;

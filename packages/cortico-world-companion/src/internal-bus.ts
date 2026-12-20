@@ -129,7 +129,9 @@ export function createInternalCompanionBus(init: { guardrails?: InternalGuardrai
     },
     emitGuardrailsChanged() {
       for (const fn of guardrailListeners) {
-        try { fn(); } catch { /* isolate listener failure */ }
+        try { fn(); } catch (err) {
+          console.warn('[companion-bus] guardrails listener failed:', err instanceof Error ? err.message : String(err));
+        }
       }
     },
     onServiceChange(listener) {
@@ -138,7 +140,9 @@ export function createInternalCompanionBus(init: { guardrails?: InternalGuardrai
     },
     notifyServicesChanged() {
       for (const fn of serviceListeners) {
-        try { fn(); } catch { /* isolate listener failure */ }
+        try { fn(); } catch (err) {
+          console.warn('[companion-bus] service listener failed:', err instanceof Error ? err.message : String(err));
+        }
       }
     },
   };

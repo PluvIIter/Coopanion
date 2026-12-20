@@ -60,6 +60,7 @@ export const companionPanel: WebUiPanel = {
     const tabButtons = new Map<CompanionTabId, HTMLButtonElement>();
     const mounted = new Set<CompanionTabId>();
     let activeTab: CompanionTabId = 'overview';
+    let refreshOverview: (() => void) | null = null;
 
     const mountTab = (id: CompanionTabId) => {
       if (mounted.has(id)) return;
@@ -116,6 +117,7 @@ export const companionPanel: WebUiPanel = {
         if (pane) pane.hidden = !isOn;
       }
       mountTab(id);
+      if (id === 'overview' && refreshOverview) refreshOverview();
     };
 
     const unregNav = registerCompanionTabNavigator(shell, selectTab);
@@ -207,7 +209,12 @@ export const companionPanel: WebUiPanel = {
           const sceneTxt = sceneEntry ? (isZh ? sceneEntry.zh : sceneEntry.en) : (isZh ? '未知' : '—');
           setState(cardDesktop, st.modules.desktop.enabled, isZh ? `当前场景：${sceneTxt}` : `Scene: ${sceneTxt}`);
           setState(cardOs, st.modules.os.enabled, st.modules.os.helperRunning ? (isZh ? '采集进程运行中' : 'Helper active') : (isZh ? '采集进程未运行' : 'Helper idle'));
-          setState(cardVision, st.modules.vision.enabled, st.modules.vision.rollingVideo ? (isZh ? '滚动回放已启用' : 'Rolling video on') : (isZh ? '仅按需截图' : 'On-demand shot'));
+          const visionMeta = !st.modules.vision.enabled
+            ? (isZh ? '视觉功能已关闭' : 'Vision disabled')
+            : st.modules.vision.rollingVideo
+              ? (isZh ? '滚动回放已启用' : 'Rolling video on')
+              : (isZh ? '仅按需截图' : 'On-demand shot');
+          setState(cardVision, st.modules.vision.enabled, visionMeta);
           setState(cardAttach, st.modules.attach.enabled, st.modules.attach.decisionSlotBound ? (isZh ? '已绑定决策模型' : 'Decision bound') : (isZh ? '未绑定决策模型' : 'No decision slot'));
           setState(cardPro, st.modules.proactive.enabled, st.modules.proactive.enabled ? (isZh ? '节奏巡检运行中' : 'Scheduler active') : (isZh ? '未启用主动搭话' : 'Paused'));
           setState(cardModels, st.modules.models.profileCount > 0, isZh ? `${st.modules.models.profileCount} 个档案 · ${st.modules.models.boundSlots} 个槽位已绑` : `${st.modules.models.profileCount} profiles · ${st.modules.models.boundSlots} bound`);
@@ -217,11 +224,20 @@ export const companionPanel: WebUiPanel = {
             ? `读取失败：${err instanceof Error ? err.message : String(err)}`
             : `Load failed: ${err instanceof Error ? err.message : String(err)}`;
           privacyPill.className = 'pill bad';
+          quietPill.textContent = '—';
+          quietPill.className = 'pill off';
+          dndPill.textContent = '—';
+          dndPill.className = 'pill off';
+          for (const card of [cardDesktop, cardOs, cardVision, cardAttach, cardPro, cardModels]) {
+            card.pill.textContent = '—';
+            card.pill.className = 'pill off';
+            card.meta.textContent = '—';
+          }
         });
       };
+      refreshOverview = syncOverview;
 
       pane.append(guardSheet.el, modSheet.el);
-      syncOverview();
       ctx.interval(() => {
         if (!doc.hidden && activeTab === 'overview') syncOverview();
       }, 5_000);
