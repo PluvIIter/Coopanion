@@ -1216,7 +1216,19 @@ export class ProactiveEngine {
   /** Comprehensive live state & timers snapshot for the Debug tab. */
   getDebugSnapshot(nowMs = this.now()) {
     const cfg = this.cfgStore.get();
-    const scene = this.assessScene(nowMs);
+    const scene: SceneAssessment = this.isPrivacyActive()
+      ? {
+        scene: 'away',
+        reason: 'privacy_mode',
+        source: 'fallback',
+        processName: null,
+        title: null,
+        fullscreen: false,
+        gamepadActive: false,
+        intensity: 'idle',
+        idleMs: null,
+      }
+      : this.assessScene(nowMs);
     const countdown = this.computeCountdown(nowMs, scene);
     const sinceLastMs = Math.max(0, nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt));
     const minSilenceMs = cfg.decision.minSilenceSeconds * 1000;

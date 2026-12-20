@@ -466,7 +466,7 @@ export class ScreenVisionController {
     visibleWindows?: readonly ForegroundWindowInfo[];
     nowMs?: number;
     dryRun?: boolean;
-  }): Promise<{ ok: true; frames: VisualPulseFrame[]; visualDelta: number } | { ok: false; error: string }> {
+  }): Promise<{ ok: true; frames: VisualPulseFrame[]; visualDelta: number; hasBaseline: boolean } | { ok: false; error: string }> {
     const dryRun = opts.dryRun === true;
     if (!this.worldEnabled) { this.clearVisualPulse(); return { ok: false, error: WORLD_DISABLED_REASON }; }
     if (!this.config.screenVisionEnabled) { this.clearVisualPulse(); return { ok: false, error: '屏幕视觉感知开关未开启' }; }
@@ -493,6 +493,7 @@ export class ScreenVisionController {
     if (!res.ok || !res.jpegBase64) {
       return { ok: false, error: res.error ?? '采样截屏失败' };
     }
+    const hasBaseline = Boolean(this.lastPulseLuma && res.lumaGridBase64);
     const delta = computeLumaDelta(this.lastPulseLuma, res.lumaGridBase64);
     const frame: VisualPulseFrame = {
       at: opts.nowMs ?? Date.now(),
@@ -505,10 +506,11 @@ export class ScreenVisionController {
         ok: true,
         frames: [...this.pulseRing.map((f) => ({ ...f })), frame].slice(-PULSE_RING_MAX_FRAMES),
         visualDelta: delta,
+        hasBaseline,
       };
     }
     this.lastPulseLuma = res.lumaGridBase64;
-    this.lastVisualDelta = delta;
+    this.lastVisualDelta = hasBaseline ? delta : 0;
     this.lastPulseAt = frame.at;
     this.pulseRing.push(frame);
     if (this.pulseRing.length > PULSE_RING_MAX_FRAMES) {
@@ -525,6 +527,7 @@ export class ScreenVisionController {
       ok: true,
       frames: this.pulseRing.map((f) => ({ ...f })),
       visualDelta: delta,
+      hasBaseline,
     };
   }
 
@@ -550,6 +553,11 @@ export class ScreenVisionController {
     return this.pulseClearEpoch;
   }
 
+  /** Returns true when a previous luma baseline exists in RAM. */
+  hasVisualBaseline(): boolean {
+    return this.lastPulseLuma !== undefined;
+  }
+
   /**
    * Computes normalized luma delta from an external rolling-video keyframe and optionally appends
    * a downscaled thumbnail to `macroRing` without triggering duplicate `desktopCapturer` captures.
@@ -560,11 +568,12 @@ export class ScreenVisionController {
     dryRun?: boolean;
     epochBefore?: number;
   }): number {
+    const hasBaseline = Boolean(this.lastPulseLuma && opts.lumaGridBase64);
     const delta = computeLumaDelta(this.lastPulseLuma, opts.lumaGridBase64);
     if (!opts.dryRun && (opts.epochBefore === undefined || this.pulseClearEpoch === opts.epochBefore)) {
       if (opts.lumaGridBase64) {
         this.lastPulseLuma = opts.lumaGridBase64;
-        this.lastVisualDelta = delta;
+        this.lastVisualDelta = hasBaseline ? delta : 0;
         this.lastPulseAt = Date.now();
       }
       if (opts.macroFrame) {

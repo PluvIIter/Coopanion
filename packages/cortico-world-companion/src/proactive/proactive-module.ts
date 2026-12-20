@@ -462,7 +462,7 @@ export class ProactiveWorld implements World {
         || this.bus.guardrails?.isQuietHours(new Date().getHours())
         || this.bus.guardrails?.getTemporaryDnd?.(Date.now())?.active
       ) return;
-      if (sampled.visualDelta >= cfg.decision.visualDeltaThreshold) {
+      if (sampled.hasBaseline !== false && sampled.visualDelta >= cfg.decision.visualDeltaThreshold) {
         this.bus.emitCompanionEvent({
           kind: 'visual_spike',
           at: nowMs,

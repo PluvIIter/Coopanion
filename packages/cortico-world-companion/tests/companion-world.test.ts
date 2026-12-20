@@ -198,13 +198,21 @@ describe('cortico-world-companion unified 3-panel World', () => {
     expect(world.envPromptVars()).toBeNull();
     expect(world.readRecentDialogue(18)).toEqual([]);
     const privSnap = await webUi.invoke!('debug', 'snapshot', []) as {
-      proactive: { recentOutreach: unknown[]; recentReactions: unknown[] };
-      desktop: { rawForeground: unknown; input: { idleMs: number | null } };
+      proactive: {
+        recentOutreach: unknown[];
+        recentReactions: unknown[];
+        flags: { pendingTransition: unknown };
+        triggerBus: { pending: unknown };
+      };
+      desktop: { rawForeground: unknown; todayStats: unknown; input: { idleMs: number | null } };
       recentDialogue: unknown[];
     };
     expect(privSnap.proactive.recentOutreach).toEqual([]);
     expect(privSnap.proactive.recentReactions).toEqual([]);
+    expect(privSnap.proactive.flags.pendingTransition).toBeNull();
+    expect(privSnap.proactive.triggerBus.pending).toBeNull();
     expect(privSnap.desktop.rawForeground).toBeNull();
+    expect(privSnap.desktop.todayStats).toBeNull();
     expect(privSnap.desktop.input.idleMs).toBeNull();
     expect(privSnap.recentDialogue).toEqual([]);
 

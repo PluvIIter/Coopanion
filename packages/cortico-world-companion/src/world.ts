@@ -489,9 +489,19 @@ export class CompanionWorld implements World {
       proactive: (() => {
         const snap = this.proactive.getDebugSnapshot(nowMs);
         if (!guardrails.privacyMode) return snap;
-        return { ...snap, recentOutreach: [], recentReactions: [] };
+        return {
+          ...snap,
+          flags: { ...snap.flags, pendingTransition: null },
+          triggerBus: { ...snap.triggerBus, pending: null },
+          recentOutreach: [],
+          recentReactions: [],
+        };
       })(),
-      desktop: this.desktop.getDebugSnapshot(nowMs),
+      desktop: (() => {
+        const snap = this.desktop.getDebugSnapshot(nowMs);
+        if (!guardrails.privacyMode) return snap;
+        return { ...snap, todayStats: null };
+      })(),
       vision: this.vision.getDebugSnapshot(),
       os: this.os.getDebugSnapshot(),
       routerConfig: this.router.getConfig(),

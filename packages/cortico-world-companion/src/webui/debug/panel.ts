@@ -185,6 +185,7 @@ export const debugPanel: WebUiPanel = {
 
     let autoRefresh = true;
     let snapSeq = 0;
+    let snapMutations = 0;
     let logSeq = 0;
     let logFilter: DecisionLogOutcome | 'all' = 'all';
     let sourceFilter: DecisionCallSource | 'all' = 'all';
@@ -218,6 +219,7 @@ export const debugPanel: WebUiPanel = {
     const previewBtn = outlineButton(ui, t.previewBtn, () => void runPreview(false));
     const triggerNowBtn = outlineButton(ui, t.triggerNowBtn, () => void runPreview(true));
     const resetBreakerBtn = outlineButton(ui, t.resetBreakerBtn, () => {
+      snapMutations += 1;
       const mySeq = ++snapSeq;
       void runLocked(ui, [resetBreakerBtn], () => ctx.invoke<DebugSnapshot>('resetBreaker', []))
         .then((s) => {
@@ -227,7 +229,8 @@ export const debugPanel: WebUiPanel = {
           msgLine.textContent = '';
           renderSnapshot(s);
         })
-        .catch((e) => { if (!signal.aborted && mySeq === snapSeq) { msgLine.classList.add('bad'); msgLine.textContent = errText(e); } });
+        .catch((e) => { if (!signal.aborted && mySeq === snapSeq) { msgLine.classList.add('bad'); msgLine.textContent = errText(e); } })
+        .finally(() => { snapMutations = Math.max(0, snapMutations - 1); });
     });
     resetBreakerBtn.hidden = true;
 
@@ -312,10 +315,10 @@ export const debugPanel: WebUiPanel = {
     });
     const logMsg = ui.msgline('');
     const clearBtn = outlineButton(ui, t.clearLogsBtn, () => {
-      logSeq += 1;
+      const mySeq = ++logSeq;
       void runLocked(ui, [clearBtn], () => ctx.invoke<DecisionLogEntry[]>('clearDecisionLogs', []))
         .then(() => {
-          if (signal.aborted) return;
+          if (signal.aborted || mySeq !== logSeq) return;
           logSeq += 1;
           logMsg.classList.remove('bad');
           logMsg.textContent = '';
@@ -324,7 +327,7 @@ export const debugPanel: WebUiPanel = {
           renderLogs([]);
         })
         .catch((e) => {
-          if (!signal.aborted) {
+          if (!signal.aborted && mySeq === logSeq) {
             logMsg.classList.add('bad');
             logMsg.textContent = t.logsClearFail(errText(e));
           }
@@ -519,6 +522,7 @@ export const debugPanel: WebUiPanel = {
             if (pendingCancelWatchIds.has(w.id)) return;
             pendingCancelWatchIds.add(w.id);
             cancelBtn.disabled = true;
+            snapMutations += 1;
             const mySeq = ++snapSeq;
             void ctx.invoke<DebugSnapshot>('cancelWatch', [w.id])
               .then((next) => {
@@ -531,12 +535,18 @@ export const debugPanel: WebUiPanel = {
               })
               .catch((e) => {
                 pendingCancelWatchIds.delete(w.id);
-                if (!signal.aborted) {
-                  cancelBtn.disabled = false;
+                if (signal.aborted) return;
+                if (mySeq === snapSeq) {
                   msgLine.classList.add('bad');
                   msgLine.textContent = errText(e);
                 }
-              });
+                if (cancelBtn.isConnected) {
+                  cancelBtn.disabled = false;
+                } else {
+                  syncSnapshot();
+                }
+              })
+              .finally(() => { snapMutations = Math.max(0, snapMutations - 1); });
           });
           if (pendingCancelWatchIds.has(w.id)) cancelBtn.disabled = true;
           bar.append(
@@ -690,7 +700,7 @@ export const debugPanel: WebUiPanel = {
     syncLogs();
     ctx.interval(() => {
       if (!doc.hidden && autoRefresh) {
-        syncSnapshot();
+        if (snapMutations === 0) syncSnapshot();
         syncLogs();
       }
     }, 3_000);

@@ -133,7 +133,7 @@ export interface InternalVisualPulseService {
   isAnyVisualAvailable(): boolean;
   isRollingVideoEnabled(): boolean;
   isSnapshotArchiveEnabled(): boolean;
-  sampleVisualPulse(nowMs: number, opts?: { dryRun?: boolean }): Promise<{ frames: InternalVisualPulseFrame[]; visualDelta: number } | null>;
+  sampleVisualPulse(nowMs: number, opts?: { dryRun?: boolean }): Promise<{ frames: InternalVisualPulseFrame[]; visualDelta: number; hasBaseline?: boolean } | null>;
   readDualScaleFrames(opts: {
     nowMs: number;
     longCount: number;

@@ -97,9 +97,10 @@ export interface ScreenVisionBackend {
     privacyMode: boolean;
     nowMs?: number;
     dryRun?: boolean;
-  }): Promise<{ ok: true; frames: SharedVisualPulseFrame[]; visualDelta: number } | { ok: false; error: string }>;
+  }): Promise<{ ok: true; frames: SharedVisualPulseFrame[]; visualDelta: number; hasBaseline?: boolean } | { ok: false; error: string }>;
   getMacroFrames?(maxCount: number, nowMs: number, maxSpanMs: number): SharedVisualPulseFrame[];
   needsMacroFrame?(nowMs?: number): boolean;
+  hasVisualBaseline?(): boolean;
   getPulseClearEpoch?(): number;
   recordExternalVisualPulse?(opts: {
     lumaGridBase64?: string;
@@ -743,7 +744,7 @@ export class ScreenVisionWorld implements World {
   async sampleVisualPulse(
     nowMs = Date.now(),
     opts?: { dryRun?: boolean },
-  ): Promise<{ frames: SharedVisualPulseFrame[]; visualDelta: number } | null> {
+  ): Promise<{ frames: SharedVisualPulseFrame[]; visualDelta: number; hasBaseline?: boolean } | null> {
     if (!this.running || !this.a.vision.isWorldEnabled()) return null;
     const cfg = this.a.vision.getConfig();
     if (this.isPrivacy() || (!cfg.screenVisionEnabled && !cfg.rollingVideoEnabled)) {
@@ -790,6 +791,7 @@ export class ScreenVisionWorld implements World {
                 height: Math.min(360, cfg.maxHeight),
               }
               : undefined;
+            const hasBaseline = Boolean(this.a.vision.hasVisualBaseline?.() && latest.lumaGridBase64);
             const visualDelta = this.a.vision.recordExternalVisualPulse?.({
               lumaGridBase64: latest.lumaGridBase64,
               macroFrame,
@@ -799,6 +801,7 @@ export class ScreenVisionWorld implements World {
             return {
               frames: macroFrame ? [macroFrame] : [],
               visualDelta,
+              hasBaseline,
             };
           }
         }
@@ -825,7 +828,11 @@ export class ScreenVisionWorld implements World {
         this.a.vision.clearVisualPulse();
         return null;
       }
-      return { frames: res.frames, visualDelta: res.visualDelta };
+      return {
+        frames: res.frames,
+        visualDelta: res.visualDelta,
+        hasBaseline: res.hasBaseline ?? res.frames.length >= 2,
+      };
     } catch {
       return null;
     }

@@ -465,8 +465,8 @@ export class OsSensorsWorld implements World {
   private getStatus(): OsSensorsStatusView {
     const cfg = this.getConfig();
     const privacy = this.isPrivacy();
-    const latest = privacy ? { media: null, audio: null } : this.helper.getLatest();
-    const clip = privacy || !cfg.enabled || !cfg.clipboardEnabled || this.bus.desktopContext?.isSensitiveForeground?.()
+    const latest = !this.running || privacy ? { media: null, audio: null } : this.helper.getLatest();
+    const clip = !this.running || privacy || !cfg.enabled || !cfg.clipboardEnabled || this.bus.desktopContext?.isSensitiveForeground?.()
       ? null
       : this.clipboard.getLatest();
     const helperNeeded = this.running && cfg.enabled && !privacy && (cfg.mediaEnabled || cfg.hardwareEnabled);

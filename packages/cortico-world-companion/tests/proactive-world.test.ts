@@ -144,12 +144,13 @@ describe('cortico-world-companion ProactiveWorld', () => {
     bus.modelPool = modelPool;
     bus.decisionLog = decisionLog;
     bus.auxClient = auxClient;
+    let sampleRes = { frames: [] as Array<{ at: number; jpegBase64: string; width: number; height: number }>, visualDelta: 1, hasBaseline: false };
     bus.visualPulse = {
       isScreenshotAvailable: () => true,
       isAnyVisualAvailable: () => true,
       isRollingVideoEnabled: () => true,
       isSnapshotArchiveEnabled: () => false,
-      sampleVisualPulse: async () => ({ frames: [], visualDelta: 0.25 }),
+      sampleVisualPulse: async () => sampleRes,
       readDualScaleFrames: async () => null,
       clearVisualPulse: () => {},
       captureScreenshot: async () => null,
@@ -165,6 +166,14 @@ describe('cortico-world-companion ProactiveWorld', () => {
       modelFacts: { accepts: () => true },
     } as unknown as WorldHost);
     await world.saveConfig({ decision: { visualDeltaThreshold: 0.06 } });
+
+    // Baseline frame (hasBaseline=false) with visualDelta=1 must NOT emit a false visual_spike
+    await (world as unknown as { maybeProbeVisualSpike: () => Promise<void> }).maybeProbeVisualSpike();
+    expect(seen).toHaveLength(0);
+
+    // Subsequent frame with real baseline (hasBaseline=true) and delta>=threshold emits visual_spike
+    sampleRes = { frames: [], visualDelta: 0.25, hasBaseline: true };
+    (world as unknown as { lastVisualProbeAt: number }).lastVisualProbeAt = 0;
     await (world as unknown as { maybeProbeVisualSpike: () => Promise<void> }).maybeProbeVisualSpike();
     expect(seen).toContain('visual_spike');
     expect(seenHours.length).toBeGreaterThan(0);
