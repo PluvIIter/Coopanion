@@ -413,14 +413,20 @@ export class DesktopContextWorld implements World {
   getDebugSnapshot(nowMs = Date.now()) {
     const privacy = this.isPrivacy();
     const cfg = this.a.engine.policy.getConfig();
-    const active = this.running && cfg.enabled && !privacy;
-    const rawFg = active ? this.a.sensors.readForegroundWindow(true) : null;
-    const sensitiveHit = rawFg ? isSensitiveWindow(rawFg, cfg.sensitivePatterns) : null;
-    const sanitizedFg = active
+    const sensorsActive = this.running && cfg.enabled && !privacy;
+    const windowActive = sensorsActive && cfg.trackWindows;
+    const rawFgRaw = windowActive ? this.a.sensors.readForegroundWindow(true) : null;
+    const sensitiveHit = rawFgRaw ? isSensitiveWindow(rawFgRaw, cfg.sensitivePatterns) : null;
+    const rawFg = !rawFgRaw || sensitiveHit
+      ? null
+      : (!cfg.trackBrowserTitles && parseBrowserTitle(rawFgRaw.processName, rawFgRaw.title).isBrowser
+        ? { ...rawFgRaw, title: null }
+        : rawFgRaw);
+    const sanitizedFg = windowActive
       ? this.a.engine.readSanitizedForegroundWindow(true)
       : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
     const snap = this.a.engine.getSnapshot(nowMs);
-    const input = active
+    const input = sensorsActive
       ? this.a.sensors.readInputActivity(cfg.intensityWindowSeconds, cfg.intenseThresholdPct)
       : {
         idleMs: null,

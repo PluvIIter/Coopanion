@@ -2,9 +2,9 @@
  * Read-only Screen Vision & Memory Rolling Video Buffer controller (Phase 2B).
  *
  * Strictly decoupled from CUA mouse/keyboard control:
- * - `screenVisionEnabled` (default false): exposes read-only `look_screen` tool so the model can see
+ * - `screenVisionEnabled` (default true): exposes read-only `look_screen` tool so the model can see
  *   the current screen on demand (with sensitive-window auto-skip).
- * - `rollingVideoEnabled` (default false): maintains a RAM-only rolling video + keyframe ring buffer
+ * - `rollingVideoEnabled` (default true): maintains a RAM-only rolling video + keyframe ring buffer
  *   in Electron (`app/vision-capture.cjs`), auto-paused when AFK or on sensitive windows.
  *   Exposes `look_recent_video` tool: delivers native `video/webm` to video-capable models (Gemini),
  *   and automatically degrades to 4–6 evenly spaced JPEG keyframes for image-only models (OpenAI/Claude/DeepSeek).

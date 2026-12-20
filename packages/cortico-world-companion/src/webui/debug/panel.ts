@@ -664,10 +664,14 @@ export const debugPanel: WebUiPanel = {
         if (signal.aborted) return;
         if (res.reason === 'no_decision_model') {
           previewBox.textContent = t.previewNoModel;
+          if (logMutations === 0) syncLogs();
+          else logNeedResync = true;
           return;
         }
         if (res.reason === 'circuit_open') {
           previewBox.textContent = t.previewCircuitOpen;
+          if (logMutations === 0) syncLogs();
+          else logNeedResync = true;
           return;
         }
         const lines = [

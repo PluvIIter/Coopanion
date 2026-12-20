@@ -805,4 +805,59 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.flush();
     await pool.flush();
   });
+
+  it('aborts previewDecisionNow and keeps lastDecisionEval clean if privacy flips ON mid-flight', async () => {
+    const dir = makeDir();
+    const pool = new ModelPoolStore(dir);
+    await pool.upsertProfile({
+      id: 'dec-priv',
+      capability: 'decision',
+      baseUrl: 'https://example.com/v1beta',
+      model: 'decision-test',
+      apiKey: 'k',
+      activate: true,
+    });
+    const log = new DecisionLogStore();
+    let privacy = false;
+    const client = new AuxiliaryModelClient({
+      store: pool,
+      decisionLog: log,
+      fetchImpl: (async () => {
+        privacy = true;
+        return new Response(JSON.stringify({
+          answers: {
+            moment_value: { type: 'score', score: 3, confidence: 0.9 },
+            interrupt_cost: { type: 'score', score: 1, confidence: 0.9 },
+            action_mode: { type: 'choice', choice: 'speak', confidence: 0.9 },
+          },
+          usage: { inputTokens: 15 },
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client,
+      guardrails: {
+        isPrivacyMode: () => privacy,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+      readAuthorizedContext: async () => ({
+        foreground: '[Foreground] Editor',
+        timeline: null,
+        media: null,
+        hardware: null,
+        notifications: null,
+        clipboard: null,
+      }),
+      deliverCandidate: async () => ({ ok: true, reasonCode: 'queued' }),
+    });
+    const prev = await engine.previewDecisionNow();
+    expect(prev.reason).toBe('privacy_mode');
+    expect(engine.readRecentOutreachSummary(6)).toEqual([]);
+    privacy = false;
+    expect(engine.getStatus().lastDecisionEval).toBeNull();
+    await engine.flush();
+    await pool.flush();
+  });
 });

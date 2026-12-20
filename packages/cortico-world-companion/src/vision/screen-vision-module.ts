@@ -775,9 +775,11 @@ export class ScreenVisionWorld implements World {
           const latest = clip.frames[clip.frames.length - 1]!;
           if (latest.lumaGridBase64) {
             const afterRoll = await this.readCaptureWindows(this.isPrivacy());
+            if (epochBefore !== undefined && this.a.vision.getPulseClearEpoch?.() !== epochBefore) {
+              return null;
+            }
             if (
               this.captureBlockedReason()
-              || (epochBefore !== undefined && this.a.vision.getPulseClearEpoch?.() !== epochBefore)
               || findSensitiveWindow(afterRoll.winInfo, this.readSensitivePatterns(), afterRoll.visibleWindows)
             ) {
               this.a.vision.clearVisualPulse();

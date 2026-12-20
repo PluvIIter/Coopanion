@@ -481,13 +481,13 @@ export class OsSensorsWorld implements World {
       audio: cfg.enabled && cfg.hardwareEnabled ? latest.audio : null,
       battery: !this.running || privacy || !cfg.enabled || !cfg.hardwareEnabled ? null : this.readBatteryFn(),
       clipboardPreview: clip?.text ?? null,
-      notificationCount: privacy || !cfg.enabled || !cfg.notificationsEnabled ? 0 : this.cachedNotifications.length,
+      notificationCount: !this.running || privacy || !cfg.enabled || !cfg.notificationsEnabled ? 0 : this.cachedNotifications.length,
     };
   }
 
   getDebugSnapshot() {
     const st = this.getStatus();
-    const recentNotifications = st.privacyMode || !st.config.enabled || !st.config.notificationsEnabled
+    const recentNotifications = !st.worldRunning || st.privacyMode || !st.config.enabled || !st.config.notificationsEnabled
       ? []
       : this.cachedNotifications.slice(-10).map((n) => ({
         at: n.arrivalMs,

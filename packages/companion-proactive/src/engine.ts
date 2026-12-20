@@ -475,6 +475,7 @@ export class ProactiveEngine {
   }
 
   readRecentOutreachSummary(limit = 6): string[] {
+    if (this.isPrivacyActive()) return [];
     const nowMs = this.now();
     const items: Array<{ ms: number; line: string }> = [];
     for (const r of this.antiRepeat.getRecent(limit)) {
@@ -775,6 +776,10 @@ export class ProactiveEngine {
       notifications: null,
       clipboard: null,
     }));
+    if (this.engagementSeq !== expectedSeq || this.isPrivacyActive() || this.isQuietHoursNow(this.now())) {
+      this.logLocalGate(due.reason, 'preempted_or_blocked');
+      return { evalSnap: null, outcome: { ok: false, reasonCode: 'preempted_by_user' } };
+    }
     const dialogue = this.deps.readRecentDialogue?.(18, 1800) ?? [];
     const outreach = this.readRecentOutreachSummary(6);
     const director = this.deps.petDirector?.() ?? null;
@@ -814,14 +819,13 @@ export class ProactiveEngine {
     if (evalSnap.logId) {
       this.decisionCallTimestamps.push(this.now());
     }
-    this.lastDecisionEval = evalSnap;
-
     if (this.engagementSeq !== expectedSeq || this.isPrivacyActive() || this.isQuietHoursNow(this.now())) {
       if (evalSnap.logId) {
         this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: 'preempted_by_user' });
       }
-      return { evalSnap, outcome: { ok: false, reasonCode: 'preempted_by_user' } };
+      return { evalSnap: null, outcome: { ok: false, reasonCode: 'preempted_by_user' } };
     }
+    this.lastDecisionEval = evalSnap;
 
     if (evalSnap.action === 'react_only') {
       const reactCdMs = cfg.decision.microReactionCooldownSeconds * 1000;
@@ -1097,6 +1101,16 @@ export class ProactiveEngine {
         dryRun: true,
       };
     }
+    const blockedPreview = (reason: string): DecisionEvalSnapshot => ({
+      at: new Date(nowMs).toISOString(),
+      triggerReason: 'manual_preview',
+      action: 'silent',
+      reason,
+      longFrameCount: 0,
+      shortFrameCount: 0,
+      visualDelta: 0,
+      dryRun: true,
+    });
     const frames = this.deps.readDualScaleFrames
       ? await this.deps.readDualScaleFrames({
         nowMs,
@@ -1106,6 +1120,7 @@ export class ProactiveEngine {
         dryRun: true,
       })
       : null;
+    if (this.isPrivacyActive()) return blockedPreview('privacy_mode');
     const ctx = await (this.deps.readAuthorizedContext?.(nowMs) ?? Promise.resolve<AuthorizedContextSnapshotInput>({
       foreground: null,
       timeline: null,
@@ -1114,6 +1129,7 @@ export class ProactiveEngine {
       notifications: null,
       clipboard: null,
     }));
+    if (this.isPrivacyActive()) return blockedPreview('privacy_mode');
     const petState = this.deps.petDirector?.()?.getState();
     const snap = await runProactiveDecision({
       client: this.deps.client,
@@ -1142,6 +1158,12 @@ export class ProactiveEngine {
       dryRun: true,
       signal,
     });
+    if (this.isPrivacyActive()) {
+      if (snap.logId) {
+        this.deps.client.decisionLog.patch(snap.logId, { outcome: 'blocked', reason: 'privacy_mode' });
+      }
+      return blockedPreview('privacy_mode');
+    }
     this.lastDecisionEval = snap;
     return snap;
   }
