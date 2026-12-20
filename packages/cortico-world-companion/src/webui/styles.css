@@ -238,3 +238,6 @@
 :where(:root[data-motion="low"]) .companion-suite-scope .companion-log-summary {
   transition: none;
 }
+.companion-suite-scope .companion-rangebox[hidden] {
+  display: none;
+}

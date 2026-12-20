@@ -690,6 +690,22 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect(seenTriggers).toHaveLength(1);
     expect(seenTriggers[0]).toContain('window_switch');
 
+    // triggerDecisionNow() blocks while pendingProactiveTurn is active, and tick() safety expiry logs pending_turn_timeout with explicit nowMs
+    const latestLogId = log.list({ source: 'proactive' })[0]?.id;
+    engine.commitDeferredProactive({
+      kind: 'decision_companion',
+      topicKey: 'decision:active:test',
+      topicCooldownMs: 600_000,
+      contextHint: 'in-flight turn',
+      visualChoice: 'none',
+      logId: latestLogId,
+    }, now);
+    const blockedNow = await engine.triggerDecisionNow();
+    expect(blockedNow.reason).toBe('in_flight');
+    const expiredAt = now + 185_000;
+    expect(await engine.tick(expiredAt)).toBeNull();
+    expect(log.list({ source: 'proactive' }).find((e) => e.id === latestLogId)?.reason).toBe('pending_turn_timeout');
+
     await engine.flush();
     await pool.flush();
   });

@@ -566,22 +566,21 @@ export class ProactiveEngine {
   }
 
   /** Clears pending proactive turn state at end of batch/turn and settles cooldowns on silent LLM exits. */
-  clearPendingProactive(): void {
+  clearPendingProactive(nowMs = this.now(), reason = 'llm_chose_silence'): void {
     const turn = this.pendingProactiveTurn;
     if (turn && !turn.spoke) {
-      const settledAt = this.now();
       if (turn.candidate.logId) {
-        this.deps.client.decisionLog.patch(turn.candidate.logId, { outcome: 'silent', reason: 'llm_chose_silence' });
+        this.deps.client.decisionLog.patch(turn.candidate.logId, { outcome: 'silent', reason });
       }
       if (turn.candidate.kind === 'startup_greeting') {
         this.startupGreeted = true;
         this.startupGreetingAttempted = true;
       }
-      if (turn.candidate.kind === 'break_reminder') this.lastBreakAttemptAt = settledAt;
+      if (turn.candidate.kind === 'break_reminder') this.lastBreakAttemptAt = nowMs;
       if (turn.candidate.isTransition) this.pendingTransition = null;
-      this.lastProactiveAt = settledAt;
+      this.lastProactiveAt = nowMs;
       this.rollJitter();
-      this.triggerBus.markDispatched(settledAt);
+      this.triggerBus.markDispatched(nowMs);
     }
     this.pendingProactiveTopic = null;
     this.pendingProactiveTurn = null;
@@ -666,7 +665,7 @@ export class ProactiveEngine {
       this.pendingQueued = false;
     }
     if (this.pendingProactiveTurn && nowMs - this.pendingProactiveTurn.deliveredAt > PENDING_TURN_SAFETY_MS) {
-      this.clearPendingProactive();
+      this.clearPendingProactive(nowMs, 'pending_turn_timeout');
     }
     if (this.inFlight || this.pendingQueued || this.pendingProactiveTurn) return null;
     if (this.isPrivacyActive() || this.isQuietHoursNow(nowMs)) {
@@ -1177,6 +1176,13 @@ export class ProactiveEngine {
     if (this.isQuietHoursNow(nowMs)) return blocked('quiet_hours');
     if (this.inFlight) return blocked('in_flight');
     if (this.pendingQueued && nowMs - this.pendingQueuedSetAt < PENDING_QUEUED_SAFETY_MS) return blocked('pending_turn_queued');
+    if (this.pendingProactiveTurn) {
+      if (nowMs - this.pendingProactiveTurn.deliveredAt > PENDING_TURN_SAFETY_MS) {
+        this.clearPendingProactive(nowMs, 'pending_turn_timeout');
+      } else {
+        return blocked('in_flight');
+      }
+    }
     if (!this.isDecisionConfigured()) return blocked('no_decision_model');
     if (this.isDecisionCircuitOpen()) return blocked('circuit_open');
     if (this.deps.canDeliver && !this.deps.canDeliver()) return blocked('delivery_unavailable');
