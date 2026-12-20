@@ -25,7 +25,7 @@
 | 包名 | 职责 |
 | --- | --- |
 | `packages/cortico-world-companion` | 统一的情感陪伴 World，提供「陪伴方式」「感知与隐私」「决策大脑与日志」三个设置标签页 |
-| `packages/companion-runtime` | 决策 API 客户端、单模型池存储、持久化决策日志存储、串行写入队列与宿主能力接口 |
+| `packages/companion-runtime` | 决策 API 客户端、单模型池存储、内存环形决策日志（最近 100 条）、串行写入队列与宿主能力接口 |
 | `packages/companion-context` | 隐私策略单一来源、场景分类、专注信号、活动轨迹与事件订阅 |
 | `packages/companion-proactive` | 主动陪伴引擎（`DecisionRouter`、`RuleFallback`、`TriggerBus`、配置结构与活跃度预设） |
 | `packages/companion-expression` | 去模板化提示词改写、口头禅监测、用户指令约束与行为复盘 |
@@ -68,7 +68,7 @@
 ### 3. 决策大脑与日志（`brain`）
 
 - 维护单一活跃决策模型配置（兼容 Decisions API，支持复用主模型 Gemini 密钥）。
-- 展示 `DecisionLogStore` 持久化的实时调用日志，包含触发来源、所选上下文块、附带帧数、评分与概率分布、门控结果及耗时。
+- 展示 `DecisionLogStore` 内存环形缓冲（最近 100 条）中的实时调用日志，包含触发来源、所选上下文块、附带帧数、评分与概率分布、门控结果及耗时。
 
 情感陪伴套件全部界面文案已同步至应用支持的 11 种语言。
 
@@ -89,7 +89,7 @@
 已有数据目录在加载时自动迁移：
 
 - `companion-tiers.json`：v3 迁移至 v4（单一活跃决策模型）。
-- `proactive/config.json`：规范化为 v1 单驱动配置结构。
+- `proactive/config.json`：规范化为 v2 单驱动配置结构（兼容旧版扁平 v1 单向迁移）。
 - `context-attach/config.json`：旧值 `contextOverride: "foreground_only"` 单向迁移为 `"manual"` 且 `manualBlocks: ["desktop.foreground"]`。
 
 ## 开发与验证

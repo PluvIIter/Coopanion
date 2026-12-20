@@ -25,7 +25,7 @@ This repository is a secondary-development fork of [Pal-AI-Lab/Coopanion](https:
 | Package | Role |
 | --- | --- |
 | `packages/cortico-world-companion` | Unified Emotional Companion World (`companion`, `perception`, and `brain` WebUI tabs) |
-| `packages/companion-runtime` | Decision API client, single-model pool store, persistent decision log store, write queue, and host capability interfaces |
+| `packages/companion-runtime` | Decision API client, single-model pool store, in-memory ring decision log (last 100 entries), write queue, and host capability interfaces |
 | `packages/companion-context` | Privacy policy single source of truth, scene classification, focus signals, activity timeline, and watch subscriptions |
 | `packages/companion-proactive` | Proactive engine (`DecisionRouter`, `RuleFallback`, `TriggerBus`, config schema, and activity presets) |
 | `packages/companion-expression` | Anti-slop prompt rewriting, habitual phrase radar, user directives, and behavior reviews |
@@ -68,7 +68,7 @@ Replaces multi-tier auxiliary model slots and static checkbox matrices with a si
 ### 3. Decision Brain & Logs (`brain`)
 
 - Manages the single active Decision Model profile (Decisions API compatible, optional primary Gemini API key reuse).
-- Displays live persisted call logs from `DecisionLogStore`, including trigger source, selected context blocks, visual frames sent, scores/probabilities, gate outcomes, and latency.
+- Displays live call logs from the `DecisionLogStore` in-memory ring buffer (last 100 entries), including trigger source, selected context blocks, visual frames sent, scores/probabilities, gate outcomes, and latency.
 
 All UI copy for the companion suite is localized across the app's 11 languages.
 
@@ -89,7 +89,7 @@ All UI copy for the companion suite is localized across the app's 11 languages.
 Existing data directories migrate automatically on load:
 
 - `companion-tiers.json`: v3 → v4 (single active Decision Model).
-- `proactive/config.json`: normalized to the v1 single-driver schema.
+- `proactive/config.json`: normalized from flat legacy v1 to structured v2 single-driver schema.
 - `context-attach/config.json`: legacy `contextOverride: "foreground_only"` migrates to `"manual"` with `manualBlocks: ["desktop.foreground"]`.
 
 ## Development
