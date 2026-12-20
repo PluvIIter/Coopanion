@@ -336,7 +336,7 @@ export function createPet(els, opts) {
     pet.x = clamp(pet.x, minX(), maxX());
     pet.gy = freeGround ? clampY(pet.gy) : (surface ? clamp(surface.y, minY(), floorY) : floorY);
     if (pet.mode !== 'air' && pet.mode !== 'drag') {
-      if (wasPlaced && !freeGround && !surface && floorY - prevFloorY > 12 && !opts.isLowMotion?.()) {
+      if (wasPlaced && pet.mode !== 'crouch' && !freeGround && !surface && floorY - prevFloorY > 12 && !opts.isLowMotion?.()) {
         pet.fy = prevFloorY;
         pet.vy = 0;
         pet.vx = 0;

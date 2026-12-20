@@ -183,5 +183,34 @@ describe('window-physics pickActiveWindowLedge', () => {
     expect(ctlLow.pet.fy).toBe(1075);
     expect(ctlLow.pet.gy).toBe(1075);
     expect(ctlLow.pet.mode).toBe('idle');
+
+    // Moving floorY down during jumpToActiveWindow crouch must NOT override crouch into a drop
+    let bJump = {
+      W: 1920,
+      H: 1080,
+      floorY: 1030,
+      S: 0.42,
+      windows: [{ id: 'w1', x0: 400, y0: 820, x1: 900, y1: 1020, active: true }],
+      ledges: [{ x0: 400, x1: 900, y: 820 }],
+    };
+    const ctlJump = createPet(
+      { petG: fakeEl(), shadowEl: fakeEl(), fxG: fakeEl() },
+      {
+        figure: { draw() {}, gestures: [] },
+        bounds: () => bJump,
+        sfx: { play() {} },
+        roam: 'off',
+        windowPlay: true,
+        startX: 650,
+        isLowMotion: () => false,
+      },
+    );
+    ctlJump.resize();
+    expect(ctlJump.jumpToActiveWindow('w-crouch')).toBe(true);
+    expect(ctlJump.pet.mode).toBe('crouch');
+    bJump = { ...bJump, floorY: 1075 };
+    ctlJump.resize();
+    expect(ctlJump.pet.mode).toBe('crouch');
+    expect(ctlJump.pet.gy).toBe(1075);
   });
 });

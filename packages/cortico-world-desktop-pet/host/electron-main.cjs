@@ -504,7 +504,7 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
     const foregroundTimer = foreground && setInterval(() => {
       if (!win) return;
       const own = hwndOf(win), cur = foreground.current();
-      const covered = !!fullscreen?.(cur, own);
+      const covered = cur === own ? fullscreenCovered : !!fullscreen?.(cur, own);
       if (covered !== fullscreenCovered) {
         fullscreenCovered = covered;
         if (!overTaskbar) place();
