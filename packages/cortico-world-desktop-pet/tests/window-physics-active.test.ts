@@ -116,4 +116,72 @@ describe('window-physics pickActiveWindowLedge', () => {
     expect(arrived).toBeDefined();
     expect(ctl.pet.fy).toBe(760);
   });
+
+  it('drops under gravity when floorY moves down (fullscreen hides taskbar), snaps under low motion, and rises cleanly', () => {
+    const fakeEl = () => ({
+      textContent: '',
+      innerHTML: '',
+      children: [] as unknown[],
+      setAttribute() {},
+      getAttribute: () => null,
+      removeAttribute() {},
+      replaceChildren() {},
+      appendChild(c: unknown) { return c; },
+    });
+
+    // Normal motion: floor drops 1030 -> 1075 triggers gravity drop
+    let b = { W: 1920, H: 1080, floorY: 1030, S: 0.42 };
+    const ctl = createPet(
+      { petG: fakeEl(), shadowEl: fakeEl(), fxG: fakeEl() },
+      {
+        figure: { draw() {}, gestures: [] },
+        bounds: () => b,
+        sfx: { play() {} },
+        roam: 'off',
+        isLowMotion: () => false,
+      },
+    );
+    ctl.resize();
+    expect(ctl.pet.fy).toBe(1030);
+    expect(ctl.pet.gy).toBe(1030);
+    expect(ctl.pet.mode).toBe('idle');
+
+    b = { W: 1920, H: 1080, floorY: 1075, S: 0.42 };
+    ctl.resize();
+    expect(ctl.pet.mode).toBe('air');
+    expect(ctl.pet.airKind).toBe('drop');
+    expect(ctl.pet.fy).toBe(1030);
+    expect(ctl.pet.gy).toBe(1075);
+
+    for (let i = 0; i < 40; i++) ctl.step(0.05);
+    expect(ctl.pet.fy).toBe(1075);
+    expect(ctl.pet.gy).toBe(1075);
+    expect(ctl.pet.mode).not.toBe('air');
+
+    // Exiting fullscreen: floor rises back 1075 -> 1030 snaps cleanly without entering air
+    b = { W: 1920, H: 1080, floorY: 1030, S: 0.42 };
+    ctl.resize();
+    expect(ctl.pet.fy).toBe(1030);
+    expect(ctl.pet.gy).toBe(1030);
+    expect(ctl.pet.mode).not.toBe('air');
+
+    // Low motion: floor drop snaps directly without airborne animation
+    let bLow = { W: 1920, H: 1080, floorY: 1030, S: 0.42 };
+    const ctlLow = createPet(
+      { petG: fakeEl(), shadowEl: fakeEl(), fxG: fakeEl() },
+      {
+        figure: { draw() {}, gestures: [] },
+        bounds: () => bLow,
+        sfx: { play() {} },
+        roam: 'off',
+        isLowMotion: () => true,
+      },
+    );
+    ctlLow.resize();
+    bLow = { W: 1920, H: 1080, floorY: 1075, S: 0.42 };
+    ctlLow.resize();
+    expect(ctlLow.pet.fy).toBe(1075);
+    expect(ctlLow.pet.gy).toBe(1075);
+    expect(ctlLow.pet.mode).toBe('idle');
+  });
 });

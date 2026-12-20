@@ -37,6 +37,7 @@ export interface PetState {
   fy: number;
   gy: number;
   vy?: number;
+  airKind?: string;
   mode: string;
   modeT: number;
   facing: number;
@@ -92,5 +93,6 @@ export declare function createPet(
     onEvent?: (kind: string, detail?: unknown) => void;
     dialogOpen?: () => boolean;
     still?: () => boolean;
+    isLowMotion?: () => boolean;
   },
 ): PetController;

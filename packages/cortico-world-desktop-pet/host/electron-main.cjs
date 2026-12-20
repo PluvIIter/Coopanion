@@ -298,6 +298,8 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
   let hideWhenFullscreen = false, autoHidden = false, passWhenFullscreen = false;
   /** The setting that fades the pet during full screen, and whether it holds now, as last told to the page. */
   let fadeWhenFullscreen = false, fullscreenFaded = false;
+  /** Whether a fullscreen window currently covers the pet's display (drops floor to screen bottom). */
+  let fullscreenCovered = false;
   /** The setting: the window reaches down over a taskbar at the bottom (see coverArea). */
   let overTaskbar = true;
   /** The bars that hide at the display's edges; null on Linux. Read when app is ready (`screen` needs it). */
@@ -309,8 +311,10 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
    * bar comes out or the bar is out (`barNear`): the Dock comes out when the pointer reaches its edge, and rarely otherwise (⌃F3).
    */
   let area = null, rise = 0, riseTimer = null;
+  const effectiveBelow = () => (fullscreenCovered ? 0 : (area?.below ?? 0));
+  const effectiveRise = () => (fullscreenCovered ? 0 : rise);
   /** Where the page's floor is: `below` and `rise` DIP above the window's bottom (and 2 more, web/pet-app.js floorGap); `clip`: the page draws nothing over the bar. */
-  const sendFloor = () => win?.webContents.send('pet:floor', { below: area?.below ?? 0, rise, clip: !overTaskbar });
+  const sendFloor = () => win?.webContents.send('pet:floor', { below: effectiveBelow(), rise: effectiveRise(), clip: !overTaskbar && !fullscreenCovered });
   const readBar = () => {
     if (!win?.isVisible() || !area?.rise) return;
     const now = area.rise();
@@ -338,7 +342,7 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
     const rects = windows.list(hwndOf(win));
     const b = win.getBounds();
     // the page's floor (web/pet-app.js floorGap)
-    const origin = { x: b.x, y: b.y }, view = { width: b.width, floor: b.height - 2 - (area?.below ?? 0) - rise };
+    const origin = { x: b.x, y: b.y }, view = { width: b.width, floor: b.height - 2 - effectiveBelow() - effectiveRise() };
     const desk = rects && { ledges: ledgesFrom(rects, origin, view), windows: windowsFrom(rects, origin, view) };
     const json = JSON.stringify(desk);
     if (json === sentWindows) return;
@@ -368,7 +372,7 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
   const cover = (d, reset = false) => {
     const from = screen.getDisplayMatching(win.getBounds());
     displayId = d.id;
-    area = coverArea(d, overTaskbar, bars);
+    area = coverArea(d, overTaskbar || fullscreenCovered, bars);
     const rect = { x: area.x, y: area.y, width: area.width, height: area.height };
     // Windows: setBounds converts the rect with the scale of the display the window is on. Onto a
     // display with another scale the window comes out sized for the old one, can reach back over it
@@ -420,7 +424,7 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
   const releaseAutoHidden = () => { autoHidden = false; };
 
   const create = () => {
-    const d = display(), wa = coverArea(d, overTaskbar, bars);
+    const d = display(), wa = coverArea(d, overTaskbar || fullscreenCovered, bars);
     win = new BrowserWindow({
       x: wa.x, y: wa.y, width: wa.width, height: wa.height,
       transparent: true, frame: false, resizable: false, movable: false, minimizable: false, maximizable: false,
@@ -500,7 +504,15 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
     const foregroundTimer = foreground && setInterval(() => {
       if (!win) return;
       const own = hwndOf(win), cur = foreground.current();
-      const covered = (hideWhenFullscreen || passWhenFullscreen || fadeWhenFullscreen) && !!fullscreen?.(cur, own);
+      const covered = !!fullscreen?.(cur, own);
+      if (covered !== fullscreenCovered) {
+        fullscreenCovered = covered;
+        if (!overTaskbar) place();
+        else {
+          sendFloor();
+          if (watchingWindows && windows.available) { sentWindows = ''; readWindows(); }
+        }
+      }
       if (covered && hideWhenFullscreen && !autoHidden && win.isVisible()) { autoHidden = true; win.hide(); }
       else if (!(covered && hideWhenFullscreen) && autoHidden) { autoHidden = false; show(); }
       const through = covered && passWhenFullscreen;
@@ -512,7 +524,7 @@ function runPetHost({ url, parentPid = 0, tray: withTray = true }) {
       lastForeground = cur;
       if (cur !== own) win.setAlwaysOnTop(true, level);
     }, FOREGROUND_EVERY_MS);
-    win.on('closed', () => { appStore?.stop(); clearInterval(cursorTimer); clearInterval(foregroundTimer); fastRise(false); watchWindows(false); win = null; });
+    win.on('closed', () => { fullscreenCovered = false; appStore?.stop(); clearInterval(cursorTimer); clearInterval(foregroundTimer); fastRise(false); watchWindows(false); win = null; });
     // page console lines reach the World's log through stdout
     win.webContents.on('console-message', (e) => { if (e.level !== 'debug') console.log(`[page:${e.level}] ${e.message}`); });
     win.webContents.on('did-fail-load', (_e, code, desc, failedUrl) => console.log(`[page:error] 加载失败 ${code} ${desc} ${failedUrl}`));

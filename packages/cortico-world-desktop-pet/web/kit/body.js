@@ -324,6 +324,8 @@ export function createPet(els, opts) {
 
   function resize() {
     const b = opts.bounds();
+    const prevFloorY = floorY;
+    const wasPlaced = pet.placed;
     W = b.W; H = b.H; floorY = b.floorY; S = b.S;
     cachedDesk = null;
     if (!pet.placed && W > 0) {
@@ -333,7 +335,17 @@ export function createPet(els, opts) {
     }
     pet.x = clamp(pet.x, minX(), maxX());
     pet.gy = freeGround ? clampY(pet.gy) : (surface ? clamp(surface.y, minY(), floorY) : floorY);
-    if (pet.mode !== 'air' && pet.mode !== 'drag') pet.fy = pet.gy;
+    if (pet.mode !== 'air' && pet.mode !== 'drag') {
+      if (wasPlaced && !freeGround && !surface && floorY - prevFloorY > 12 && !opts.isLowMotion?.()) {
+        pet.fy = prevFloorY;
+        pet.vy = 0;
+        pet.vx = 0;
+        pet.airKind = 'drop';
+        setMode('air');
+      } else {
+        pet.fy = pet.gy;
+      }
+    }
   }
 
   function toStage(lx, ly) {
@@ -1542,7 +1554,7 @@ export function createBody(host, opts) {
   doc.head.appendChild(skinStyle);
   const start = host.start ?? {};
   if (opts.skinCss && start.skin) skinStyle.textContent = opts.skinCss(start.skin);
-  let dialogOpen = false, still = false;
+  let dialogOpen = false, still = false, motionLevel = 'system';
   let lastScheme = start.skin?.scheme ?? null;
   const ctl = createPet({ petG, shadowEl, fxG }, {
     ...opts,
@@ -1552,6 +1564,7 @@ export function createBody(host, opts) {
     sfx: { play: host.sound },
     dialogOpen: () => dialogOpen,
     still: () => still,
+    isLowMotion: () => motionLevel === 'low' || (motionLevel === 'system' && typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches),
   });
   return {
     step(dt, draw = true) { ctl.step(dt); ctl.render(draw); },
@@ -1595,6 +1608,7 @@ export function createBody(host, opts) {
       if (typeof s.hold === 'number') ctl.holdRoam(s.hold);
       if (typeof s.dialogOpen === 'boolean') dialogOpen = s.dialogOpen;
       if (typeof s.still === 'boolean') still = s.still;
+      if (typeof s.motion === 'string') motionLevel = s.motion;
       if (typeof s.listening === 'boolean') ctl.setListening(s.listening);
       if (typeof s.thinking === 'boolean') ctl.setThinking(s.thinking);
       if (typeof s.thoughtShown === 'boolean') ctl.setThoughtShown(s.thoughtShown);
