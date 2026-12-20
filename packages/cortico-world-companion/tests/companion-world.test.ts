@@ -173,9 +173,8 @@ describe('cortico-world-companion unified 3-panel World', () => {
     }
     expect(world.readRecentDialogue(18, 5000).length).toBe(18);
     expect(world.readRecentDialogue(18, 5000)[0]).toMatch(/^\[.+ago\] Coo:/);
-    // User-origin replies must NOT mutate proactive outreach history or unansweredStreak
+    // User-origin replies must NOT mutate proactive outreach history
     expect(world.proactive.engine.antiRepeat.getRecent(5)).toHaveLength(0);
-    expect(world.proactive.engine.getStatus().unansweredStreak).toBe(0);
 
     // Changing unrelated desktop policy must NOT wipe pulse cache; changing sensitivePatterns MUST wipe it
     let clearCalls = 0;

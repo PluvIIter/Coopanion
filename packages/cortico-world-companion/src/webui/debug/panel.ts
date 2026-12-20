@@ -45,7 +45,6 @@ interface DebugSnapshot {
       pendingTransition: { kind: string; summary: string; at: number; ageMs: number } | null;
       startupGreeted: boolean;
       startupGreetingAttempted: boolean;
-      unansweredStreak: number;
       inHotChatWindow: boolean;
     };
     timers: {
@@ -62,7 +61,6 @@ interface DebugSnapshot {
       continuousActiveMs: number;
       breakTargetMs: number;
       awayAccumMs: number;
-      recoveryRemainingMs: number;
       backoffRemainingMs: number;
     };
     triggerBus: {
@@ -402,7 +400,7 @@ export const debugPanel: WebUiPanel = {
       makeCard(stateGrid, t.kScene, p.currentScene.scene, `${p.currentScene.reason} (${p.currentScene.source})`);
       makeCard(stateGrid, t.kDriver, `${p.activeDriver} / ${p.activityPreset}`, `mode=${p.driverMode} · enabled=${p.enabled ? t.yesLabel : t.noLabel}`);
       makeCard(stateGrid, t.kBudget, p.budget.limit > 0 ? `${p.budget.usedLastHour} / ${p.budget.limit}` : `${p.budget.usedLastHour} / ∞`);
-      makeCard(stateGrid, t.kStreak, `${p.flags.unansweredStreak}`, `hotChat=${p.flags.inHotChatWindow ? t.yesLabel : t.noLabel}`);
+      makeCard(stateGrid, t.kHotChat, p.flags.inHotChatWindow ? t.yesLabel : t.noLabel);
       makeCard(
         stateGrid,
         t.kFlags,
@@ -435,7 +433,7 @@ export const debugPanel: WebUiPanel = {
       makeCard(stateGrid, t.kGameHb, fmtDur(tm.nextGameHeartbeatInMs, t.disabledLabel));
       makeCard(stateGrid, t.kNormHb, fmtDur(tm.nextNormalHeartbeatInMs, t.disabledLabel));
       makeCard(stateGrid, t.kBreakProgress, `${fmtDur(tm.continuousActiveMs)} / ${fmtDur(tm.breakTargetMs)}`);
-      makeCard(stateGrid, t.kAwayRecovery, `${fmtDur(tm.awayAccumMs)} / ${fmtDur(tm.recoveryRemainingMs)}`);
+      makeCard(stateGrid, t.kAwayAccum, fmtDur(tm.awayAccumMs));
       makeCard(stateGrid, t.kBackoff, fmtDur(tm.backoffRemainingMs));
       makeCard(
         stateGrid,
@@ -687,7 +685,7 @@ export const debugPanel: WebUiPanel = {
         }
         const lines = [
           `${t.pvAction}: ${res.action} (${res.reason})`,
-          res.momentValue !== undefined ? `${t.pvScore}: ${res.momentValue}/5 · -${res.interruptCost}/5 · ${res.netScore} / ${res.threshold}` : '',
+          res.momentValue !== undefined ? `${t.pvScore}: ${res.momentValue}/5 · ${res.netScore} / ${res.threshold}` : '',
           `${t.pvFrames}: ${res.longFrameCount} (${res.visualSources?.long ?? t.pvNone}) + ${res.shortFrameCount} (${res.visualSources?.short ?? t.pvNone}) · Δ${res.visualDelta.toFixed(3)}`,
           res.petMove || res.petVibe ? `${t.pvPet}: ${res.petMove ?? 'stay'} · ${res.petVibe ?? '—'}` : '',
           res.visualForMain ? `${t.pvVisual}: ${res.visualForMain}` : '',

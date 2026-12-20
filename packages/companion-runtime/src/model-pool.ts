@@ -180,7 +180,7 @@ function sanitizeProfileId(raw: unknown): string {
   return cleaned;
 }
 
-function sanitizeImageResolution(raw: unknown, fallback: DecisionImageResolution = 'low'): DecisionImageResolution {
+function sanitizeImageResolution(raw: unknown, fallback: DecisionImageResolution = 'medium'): DecisionImageResolution {
   return raw === 'medium' ? 'medium' : raw === 'low' ? 'low' : fallback;
 }
 
@@ -204,7 +204,7 @@ function sanitizeProfile(raw: unknown): ModelProfile | null {
     enabled: rec.enabled !== false,
     baseUrl,
     model,
-    imageResolution: sanitizeImageResolution(rec.imageResolution, 'low'),
+    imageResolution: sanitizeImageResolution(rec.imageResolution, 'medium'),
     reusePrimaryGeminiKey: Boolean(rec.reusePrimaryGeminiKey),
   };
 }
@@ -491,7 +491,7 @@ export class ModelPoolStore {
       enabled,
       baseUrl,
       model,
-      imageResolution: sanitizeImageResolution(input.imageResolution, existing?.imageResolution ?? 'low'),
+      imageResolution: sanitizeImageResolution(input.imageResolution, existing?.imageResolution ?? 'medium'),
       reusePrimaryGeminiKey: typeof input.reusePrimaryGeminiKey === 'boolean'
         ? input.reusePrimaryGeminiKey
         : Boolean(existing?.reusePrimaryGeminiKey),
@@ -735,7 +735,7 @@ export class ModelPoolStore {
         enabled: true,
         baseUrl,
         model,
-        imageResolution: sanitizeImageResolution(target.imageResolution, existingRaw?.imageResolution ?? 'low'),
+        imageResolution: sanitizeImageResolution(target.imageResolution, existingRaw?.imageResolution ?? 'medium'),
         reusePrimaryGeminiKey: typeof target.reusePrimaryGeminiKey === 'boolean'
           ? target.reusePrimaryGeminiKey
           : Boolean(existingRaw?.reusePrimaryGeminiKey),

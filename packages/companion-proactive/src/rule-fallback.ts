@@ -3,8 +3,8 @@
  *
  * Completely isolated from the Decision Brain: runs ONLY when no Decision Model is
  * configured or when the operator explicitly selects `driverMode: 'rule'`. Preserves
- * every customizable rule parameter (interval, natural rhythm jitter, recovery buffer,
- * break reminder, startup greeting, game companion pacing, deep-work quiet, transitions).
+ * customizable rule parameters (interval, natural rhythm jitter, break reminder,
+ * startup greeting, game companion pacing, transitions).
  */
 import type { DesktopTransitionEvent } from 'companion-context';
 import type { ProactiveConfig, ProactiveRuleConfig } from './config.ts';
@@ -25,15 +25,13 @@ export interface RuleCandidate {
 export function computeEffectiveCooldownMinutes(params: {
   rule: ProactiveRuleConfig;
   scene: ActivityScene;
-  unansweredStreak: number;
   cycleJitterFactor: number;
 }): number {
-  const { rule, scene, unansweredStreak, cycleJitterFactor } = params;
-  const streakMult = Math.min(4, 1 + unansweredStreak * 0.5);
-  let base = rule.intervalMinutes * streakMult;
+  const { rule, scene, cycleJitterFactor } = params;
+  let base = rule.intervalMinutes;
   if (rule.gameCompanionEnabled && scene === 'entertainment_game') {
     const floor = Math.max(1, rule.gameMinIntervalMinutes);
-    base = Math.max(floor, rule.intervalMinutes * rule.gameCooldownMultiplier) * Math.min(2, 1 + unansweredStreak * 0.35);
+    base = Math.max(floor, rule.intervalMinutes * rule.gameCooldownMultiplier);
   }
   const jitter = rule.naturalRhythm ? cycleJitterFactor : 1;
   return Math.max(1, Math.round(base * jitter * 10) / 10);
@@ -48,7 +46,6 @@ export function pickRuleCandidate(params: {
   continuousActiveMs: number;
   lastUserActivityAt: number;
   lastProactiveAt: number;
-  unansweredStreak: number;
   cycleJitterFactor: number;
   pendingTransition: DesktopTransitionEvent | null;
   lastBreakAttemptAt?: number;
@@ -111,7 +108,6 @@ export function pickRuleCandidate(params: {
   const cooldownMin = computeEffectiveCooldownMinutes({
     rule,
     scene: scene.scene,
-    unansweredStreak: params.unansweredStreak,
     cycleJitterFactor: params.cycleJitterFactor,
   });
   const lastRef = Math.max(params.lastUserActivityAt, params.lastProactiveAt);

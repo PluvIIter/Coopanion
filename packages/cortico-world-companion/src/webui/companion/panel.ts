@@ -42,7 +42,6 @@ interface CompanionPanelStatus {
   proactive: {
     config: ProactiveConfig;
     activeDriver: ProactiveDriverActive;
-    unansweredStreak: number;
     effectiveCooldownMinutes: number;
     budget: { usedLastHour: number; limit: number; modelReady: boolean; visualAvailable: boolean; activeDriver: ProactiveDriverActive };
   };
@@ -244,28 +243,23 @@ export const companionPanel: WebUiPanel = {
     const normHb = makeNumberUnit(ui, signal, { min: 30, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.normalHbLabel, onCommit: (v) => void saveProactive({ decision: { normalHeartbeatSeconds: v } }), onInvalid: showErr });
     const normHbRow = ui.rowbar();
     normHbRow.append(normHbSw.el, normHb.box);
-    const deltaNum = makeNumberUnit(ui, signal, { min: 0.01, max: 0.3, step: '0.01', ariaLabel: t.deltaLabel, onCommit: (v) => void saveProactive({ decision: { visualDeltaThreshold: v } }), onInvalid: showErr });
+    const deltaNum = makeNumberUnit(ui, signal, { min: 0.01, max: 0.5, step: '0.01', ariaLabel: t.deltaLabel, onCommit: (v) => void saveProactive({ decision: { visualDeltaThreshold: v } }), onInvalid: showErr });
     const silenceNum = makeNumberUnit(ui, signal, { min: 5, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.minSilenceLabel, onCommit: (v) => void saveProactive({ decision: { minSilenceSeconds: v } }), onInvalid: showErr });
     const microCdNum = makeNumberUnit(ui, signal, { min: 10, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.microCdLabel, onCommit: (v) => void saveProactive({ decision: { microReactionCooldownSeconds: v } }), onInvalid: showErr });
     const budgetNum = makeNumberUnit(ui, signal, { min: 0, max: 1000, step: '1', unit: t.unitPerHour, ariaLabel: t.budgetLabel, onCommit: (v) => void saveProactive({ decision: { hourlyBudget: v } }), onInvalid: showErr });
     const longFramesNum = makeNumberUnit(ui, signal, { min: 0, max: 4, step: '1', ariaLabel: t.longFramesLabel, onCommit: (v) => void saveProactive({ decision: { longFrameCount: v } }), onInvalid: showErr });
     const longSpanNum = makeNumberUnit(ui, signal, { min: 2, max: 15, step: '1', unit: t.unitMin, ariaLabel: t.longSpanLabel, onCommit: (v) => void saveProactive({ decision: { longSpanMinutes: v } }), onInvalid: showErr });
     const shortFramesNum = makeNumberUnit(ui, signal, { min: 1, max: 4, step: '1', ariaLabel: t.shortFramesLabel, onCommit: (v) => void saveProactive({ decision: { shortFrameCount: v } }), onInvalid: showErr });
-    const speakThreshNum = makeNumberUnit(ui, signal, { min: 0.1, max: 1.35, step: '0.02', ariaLabel: t.speakThreshLabel, onCommit: (v) => void saveProactive({ decision: { speakThreshold: v } }), onInvalid: showErr });
-    const maxIntNum = makeNumberUnit(ui, signal, { min: 1, max: 5, step: '0.1', ariaLabel: t.maxInterruptLabel, onCommit: (v) => void saveProactive({ decision: { maxInterruptCost: v } }), onInvalid: showErr });
+    const speakThreshNum = makeNumberUnit(ui, signal, { min: 0.1, max: 0.95, step: '0.02', ariaLabel: t.speakThreshLabel, onCommit: (v) => void saveProactive({ decision: { speakThreshold: v } }), onInvalid: showErr });
 
     // Rule engine parameters
     const ruleInterval = makeNumberUnit(ui, signal, { min: 5, max: 240, step: '1', unit: t.unitMin, ariaLabel: t.ruleIntervalLabel, onCommit: (v) => void saveProactive({ rule: { intervalMinutes: v } }), onInvalid: showErr });
     const ruleRhythmSw = ui.checkbox(t.ruleRhythmCheck, { onChange: (on) => void saveProactive({ rule: { naturalRhythm: on } }) });
     const ruleRhythmMin = makeNumberUnit(ui, signal, { min: 0.3, max: 2.5, step: '0.05', ariaLabel: t.ruleRhythmMinLabel, onCommit: (v) => void saveProactive({ rule: { naturalRhythmMinMultiplier: v } }), onInvalid: showErr });
     const ruleRhythmMax = makeNumberUnit(ui, signal, { min: 0.3, max: 2.5, step: '0.05', ariaLabel: t.ruleRhythmMaxLabel, onCommit: (v) => void saveProactive({ rule: { naturalRhythmMaxMultiplier: v } }), onInvalid: showErr });
-    const ruleRecSw = ui.checkbox(t.ruleRecoveryCheck, { onChange: (on) => void saveProactive({ rule: { recoveryBufferEnabled: on } }) });
-    const ruleRecMin = makeNumberUnit(ui, signal, { min: 0, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.ruleRecoveryMinLabel, onCommit: (v) => void saveProactive({ rule: { recoveryBufferMinSeconds: v } }), onInvalid: showErr });
-    const ruleRecMax = makeNumberUnit(ui, signal, { min: 0, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.ruleRecoveryMaxLabel, onCommit: (v) => void saveProactive({ rule: { recoveryBufferMaxSeconds: v } }), onInvalid: showErr });
     const ruleGameSw = ui.checkbox(t.ruleGameCheck, { onChange: (on) => void saveProactive({ rule: { gameCompanionEnabled: on } }) });
     const ruleGameMult = makeNumberUnit(ui, signal, { min: 0.15, max: 1, step: '0.05', ariaLabel: t.ruleGameMultLabel, onCommit: (v) => void saveProactive({ rule: { gameCooldownMultiplier: v } }), onInvalid: showErr });
     const ruleGameFloor = makeNumberUnit(ui, signal, { min: 1, max: 60, step: '1', unit: t.unitMin, ariaLabel: t.ruleGameFloorLabel, onCommit: (v) => void saveProactive({ rule: { gameMinIntervalMinutes: v } }), onInvalid: showErr });
-    const ruleWorkSw = ui.checkbox(t.ruleWorkQuietCheck, { onChange: (on) => void saveProactive({ rule: { workQuietEnabled: on } }) });
     const transSw = ui.checkbox(t.ruleTransCheck, { onChange: (on) => void saveProactive({ transitionTriggersEnabled: on }) });
     const ruleVisSel = ui.select({
       value: 'recent_video',
@@ -297,19 +291,14 @@ export const companionPanel: WebUiPanel = {
       row(t.longSpanLabel, longSpanNum.box),
       row(t.shortFramesLabel, shortFramesNum.box),
       row(t.speakThreshLabel, speakThreshNum.box),
-      row(t.maxInterruptLabel, maxIntNum.box),
       ruleHead,
       row(t.ruleIntervalLabel, ruleInterval.box),
       row(t.ruleRhythmLabel, ruleRhythmSw.el),
       row(t.ruleRhythmMinLabel, ruleRhythmMin.box),
       row(t.ruleRhythmMaxLabel, ruleRhythmMax.box),
-      row(t.ruleRecoveryLabel, ruleRecSw.el),
-      row(t.ruleRecoveryMinLabel, ruleRecMin.box),
-      row(t.ruleRecoveryMaxLabel, ruleRecMax.box),
       row(t.ruleGameLabel, ruleGameSw.el),
       row(t.ruleGameMultLabel, ruleGameMult.box),
       row(t.ruleGameFloorLabel, ruleGameFloor.box),
-      row(t.ruleWorkQuietLabel, ruleWorkSw.el),
       row(t.ruleVisLabel, ruleVisSel),
     );
 
@@ -471,19 +460,14 @@ export const companionPanel: WebUiPanel = {
       longSpanNum.setValue(p.decision.longSpanMinutes);
       shortFramesNum.setValue(p.decision.shortFrameCount);
       speakThreshNum.setValue(p.decision.speakThreshold);
-      maxIntNum.setValue(p.decision.maxInterruptCost);
 
       ruleInterval.setValue(p.rule.intervalMinutes);
       ruleRhythmSw.setChecked(p.rule.naturalRhythm);
       ruleRhythmMin.setValue(p.rule.naturalRhythmMinMultiplier);
       ruleRhythmMax.setValue(p.rule.naturalRhythmMaxMultiplier);
-      ruleRecSw.setChecked(p.rule.recoveryBufferEnabled);
-      ruleRecMin.setValue(p.rule.recoveryBufferMinSeconds);
-      ruleRecMax.setValue(p.rule.recoveryBufferMaxSeconds);
       ruleGameSw.setChecked(p.rule.gameCompanionEnabled);
       ruleGameMult.setValue(p.rule.gameCooldownMultiplier);
       ruleGameFloor.setValue(p.rule.gameMinIntervalMinutes);
-      ruleWorkSw.setChecked(p.rule.workQuietEnabled);
       ruleVisSel.value = p.rule.visualMode;
 
       if (!rulesDirty) {

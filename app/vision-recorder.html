@@ -115,15 +115,15 @@
   let thumbCanvasEl = null;
   function captureThumbBase64() {
     try {
-      if (!videoEl || videoEl.videoWidth <= 640 && videoEl.videoHeight <= 360) return undefined;
+      if (!videoEl || (videoEl.videoWidth <= 960 && videoEl.videoHeight <= 540)) return undefined;
       if (!thumbCanvasEl) thumbCanvasEl = document.createElement('canvas');
-      const scale = Math.min(1, 640 / videoEl.videoWidth, 360 / videoEl.videoHeight);
+      const scale = Math.min(1, 960 / videoEl.videoWidth, 540 / videoEl.videoHeight);
       thumbCanvasEl.width = Math.max(160, Math.round(videoEl.videoWidth * scale));
       thumbCanvasEl.height = Math.max(90, Math.round(videoEl.videoHeight * scale));
       const tctx = thumbCanvasEl.getContext('2d');
       if (!tctx) return undefined;
       tctx.drawImage(videoEl, 0, 0, thumbCanvasEl.width, thumbCanvasEl.height);
-      const dataUrl = thumbCanvasEl.toDataURL('image/jpeg', 0.65);
+      const dataUrl = thumbCanvasEl.toDataURL('image/jpeg', 0.72);
       const idx = dataUrl.indexOf(',');
       return idx > 0 ? dataUrl.slice(idx + 1) : undefined;
     } catch {
@@ -739,7 +739,18 @@
         let chosenFrames = [];
         if (liveEdge) {
           if (req.latestOnly) {
-            chosenFrames = framePool.slice(-maxFrames);
+            const inWin = framePool.filter((f) => f.capturedAt >= now - cfg.durationSec * 1000 - 2_000);
+            const candidates = inWin.length > 0 ? inWin : framePool;
+            const deduped = [];
+            for (const f of candidates) {
+              if (deduped.length > 0 && f.capturedAt - deduped[deduped.length - 1].capturedAt < 1_500) {
+                deduped[deduped.length - 1] = f;
+              } else {
+                deduped.push(f);
+              }
+            }
+            const poolForLatest = deduped.length > 0 ? deduped : candidates;
+            chosenFrames = sampleEvenly(poolForLatest, maxFrames);
           } else {
             const inWin = framePool.filter((f) => f.capturedAt >= now - cfg.durationSec * 1000 - 2_000);
             chosenFrames = sampleEvenly(inWin.length > 0 ? inWin : framePool.slice(-maxFrames), maxFrames);

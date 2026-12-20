@@ -1,1 +1,1 @@
-Offer a brief, natural check-in grounded in verifiable context or memory; if nothing feels worth saying right now, call `end_turn` silently.
+Offer 1–2 brief, natural lines grounded in verifiable context or current activity; call `end_turn` silently only if there is nothing new to react to or it would repeat a recent remark.

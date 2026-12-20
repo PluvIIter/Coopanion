@@ -233,12 +233,12 @@ describe('cortico-world-companion ProactiveWorld', () => {
     expect(out?.reasonCode).toBe('queued');
     expect(shotCalls).toBe(1);
     expect(sawOuterBlobs).toBe(false);
-    expect(world.engine.getStatus().unansweredStreak).toBe(0);
+    expect(world.engine.antiRepeat.getRecent(5)).toHaveLength(0);
 
-    // Flip privacy before render() runs -> drops cleanly without bumping unansweredStreak
+    // Flip privacy before render() runs -> drops cleanly without recording outreach
     privacy = true;
     expect(pendingRenders[0]!()).toBeNull();
-    expect(world.engine.getStatus().unansweredStreak).toBe(0);
+    expect(world.engine.antiRepeat.getRecent(5)).toHaveLength(0);
 
     // When privacy is off and render() runs, blobs are returned inside the rendered object (Cortico contract).
     privacy = false;

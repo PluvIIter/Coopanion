@@ -37,7 +37,7 @@ export interface DebugStrings {
   kScene: string;
   kDriver: string;
   kBudget: string;
-  kStreak: string;
+  kHotChat: string;
   kFlags: string;
   kPendingTurn: string;
   kPendingTransition: string;
@@ -48,7 +48,7 @@ export interface DebugStrings {
   kGameHb: string;
   kNormHb: string;
   kBreakProgress: string;
-  kAwayRecovery: string;
+  kAwayAccum: string;
   kBackoff: string;
   kLastActivity: string;
   kLastEval: string;
@@ -144,7 +144,7 @@ const zh: DebugStrings = {
   kScene: '当前场景',
   kDriver: '驱动与预设',
   kBudget: '近 1 小时预算',
-  kStreak: '未回复 / 热聊',
+  kHotChat: '热聊窗口',
   kFlags: '运行标记',
   kPendingTurn: '待结束主动轮次',
   kPendingTransition: '待处理转折',
@@ -155,7 +155,7 @@ const zh: DebugStrings = {
   kGameHb: '游戏心跳倒计时',
   kNormHb: '日常心跳倒计时',
   kBreakProgress: '久坐累计',
-  kAwayRecovery: '离席 / 返回缓冲',
+  kAwayAccum: '离席累计',
   kBackoff: '失败退避剩余',
   kLastActivity: '最近互动时间',
   kLastEval: '最近一次评估',
@@ -251,7 +251,7 @@ const en: DebugStrings = {
   kScene: 'Scene',
   kDriver: 'Driver & preset',
   kBudget: 'Hourly budget',
-  kStreak: 'Unanswered / hot chat',
+  kHotChat: 'Hot chat window',
   kFlags: 'Runtime flags',
   kPendingTurn: 'Pending proactive turn',
   kPendingTransition: 'Pending transition',
@@ -262,7 +262,7 @@ const en: DebugStrings = {
   kGameHb: 'Game heartbeat',
   kNormHb: 'Normal heartbeat',
   kBreakProgress: 'Continuous active',
-  kAwayRecovery: 'Away / return buffer',
+  kAwayAccum: 'Away elapsed',
   kBackoff: 'Backoff left',
   kLastActivity: 'Last timestamps',
   kLastEval: 'Last decision eval',

@@ -21,7 +21,7 @@ export interface ProactiveDecisionConfig {
   normalHeartbeatEnabled: boolean;
   /** Adaptive heartbeat interval (seconds) during regular desktop states (30–600). */
   normalHeartbeatSeconds: number;
-  /** Minimum normalized 16x9 luma delta (0.01–0.30) treated as a `visual_spike`. */
+  /** Minimum normalized 16x9 luma delta (0.01–0.50) treated as a `visual_spike`. */
   visualDeltaThreshold: number;
   /** Minimum silent window (seconds) after last chat/outreach before calling Decisions (5–600). */
   minSilenceSeconds: number;
@@ -35,10 +35,8 @@ export interface ProactiveDecisionConfig {
   longSpanMinutes: number;
   /** Short-horizon high-frequency frames fed to Decisions (1–4). */
   shortFrameCount: number;
-  /** Threshold applied to Decision `netScore` before speaking (0.10–1.35). */
+  /** Threshold applied to Decision `netScore` before speaking (0.10–0.95). */
   speakThreshold: number;
-  /** Maximum tolerable `interrupt_cost` (1.0–5.0) for unprompted speaking. */
-  maxInterruptCost: number;
   /** Minimum probability threshold (0.20–0.95) for each multi-select `noul` context block. */
   contextBlockThreshold: number;
 }
@@ -50,16 +48,10 @@ export interface ProactiveRuleConfig {
   naturalRhythm: boolean;
   naturalRhythmMinMultiplier: number;
   naturalRhythmMaxMultiplier: number;
-  /** Wait a random buffer after returning from `away` or `deep_work`. */
-  recoveryBufferEnabled: boolean;
-  recoveryBufferMinSeconds: number;
-  recoveryBufferMaxSeconds: number;
   /** Allow speaking during games/entertainment with accelerated pacing. */
   gameCompanionEnabled: boolean;
   gameCooldownMultiplier: number;
   gameMinIntervalMinutes: number;
-  /** Suppress proactive outreach during `deep_work`. */
-  workQuietEnabled: boolean;
   /** Default visual attachment in rule-only mode. */
   visualMode: ProactiveRuleVisualMode;
 }
@@ -94,19 +86,18 @@ export interface ProactiveConfig {
 export function presetDefaults(preset: CompanionActivityPreset): {
   decision: Pick<
     ProactiveDecisionConfig,
-    'gameHeartbeatSeconds' | 'normalHeartbeatSeconds' | 'minSilenceSeconds' | 'microReactionCooldownSeconds' | 'speakThreshold' | 'maxInterruptCost'
+    'gameHeartbeatSeconds' | 'normalHeartbeatSeconds' | 'minSilenceSeconds' | 'microReactionCooldownSeconds' | 'speakThreshold'
   >;
   rule: Pick<ProactiveRuleConfig, 'intervalMinutes' | 'gameCooldownMultiplier' | 'gameMinIntervalMinutes'>;
 } {
   if (preset === 'quiet') {
     return {
       decision: {
-        gameHeartbeatSeconds: 60,
+        gameHeartbeatSeconds: 55,
         normalHeartbeatSeconds: 120,
         minSilenceSeconds: 60,
         microReactionCooldownSeconds: 90,
-        speakThreshold: 0.72,
-        maxInterruptCost: 3.3,
+        speakThreshold: 0.68,
       },
       rule: {
         intervalMinutes: 75,
@@ -118,12 +109,11 @@ export function presetDefaults(preset: CompanionActivityPreset): {
   if (preset === 'lively') {
     return {
       decision: {
-        gameHeartbeatSeconds: 30,
+        gameHeartbeatSeconds: 20,
         normalHeartbeatSeconds: 45,
         minSilenceSeconds: 15,
         microReactionCooldownSeconds: 25,
-        speakThreshold: 0.36,
-        maxInterruptCost: 4.3,
+        speakThreshold: 0.38,
       },
       rule: {
         intervalMinutes: 25,
@@ -134,12 +124,11 @@ export function presetDefaults(preset: CompanionActivityPreset): {
   }
   return {
     decision: {
-      gameHeartbeatSeconds: 45,
+      gameHeartbeatSeconds: 35,
       normalHeartbeatSeconds: 75,
       minSilenceSeconds: 30,
       microReactionCooldownSeconds: 45,
-      speakThreshold: 0.54,
-      maxInterruptCost: 3.8,
+      speakThreshold: 0.52,
     },
     rule: {
       intervalMinutes: 45,
@@ -166,7 +155,7 @@ export function defaultProactiveConfig(): ProactiveConfig {
       ...p.decision,
       gameHeartbeatEnabled: true,
       normalHeartbeatEnabled: false,
-      visualDeltaThreshold: 0.06,
+      visualDeltaThreshold: 0.15,
       hourlyBudget: 240,
       longFrameCount: 3,
       longSpanMinutes: 4,
@@ -178,11 +167,7 @@ export function defaultProactiveConfig(): ProactiveConfig {
       naturalRhythm: true,
       naturalRhythmMinMultiplier: 0.75,
       naturalRhythmMaxMultiplier: 1.3,
-      recoveryBufferEnabled: true,
-      recoveryBufferMinSeconds: 30,
-      recoveryBufferMaxSeconds: 150,
       gameCompanionEnabled: true,
-      workQuietEnabled: true,
       visualMode: 'recent_video',
     },
   };
@@ -269,8 +254,6 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
       : (rec.attachVisual === false ? 'off' : fallback.rule.visualMode);
     const minMult = clampNum(rec.naturalRhythmMinMultiplier, 0.3, 2.5, fallback.rule.naturalRhythmMinMultiplier);
     const maxMult = Math.max(minMult, clampNum(rec.naturalRhythmMaxMultiplier, 0.3, 2.5, fallback.rule.naturalRhythmMaxMultiplier));
-    const recMin = clampNum(rec.recoveryBufferMinSeconds, 0, 600, fallback.rule.recoveryBufferMinSeconds, true);
-    const recMax = Math.max(recMin, clampNum(rec.recoveryBufferMaxSeconds, 0, 600, fallback.rule.recoveryBufferMaxSeconds, true));
 
     return {
       enabled: typeof rec.enabled === 'boolean' ? rec.enabled : fallback.enabled,
@@ -286,7 +269,7 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
       decision: {
         ...fallback.decision,
         ...p.decision,
-        visualDeltaThreshold: clampNum(rec.decisionVisualDeltaThreshold, 0.01, 0.3, fallback.decision.visualDeltaThreshold),
+        visualDeltaThreshold: clampNum(rec.decisionVisualDeltaThreshold, 0.01, 0.5, fallback.decision.visualDeltaThreshold),
         minSilenceSeconds: clampNum(rec.decisionMinSilenceSeconds, 5, 600, p.decision.minSilenceSeconds, true),
         hourlyBudget: clampNum(rec.decisionHourlyBudget, 0, 1000, fallback.decision.hourlyBudget, true),
       },
@@ -296,13 +279,9 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
         naturalRhythm: typeof rec.naturalRhythm === 'boolean' ? rec.naturalRhythm : fallback.rule.naturalRhythm,
         naturalRhythmMinMultiplier: minMult,
         naturalRhythmMaxMultiplier: maxMult,
-        recoveryBufferEnabled: typeof rec.recoveryBufferEnabled === 'boolean' ? rec.recoveryBufferEnabled : fallback.rule.recoveryBufferEnabled,
-        recoveryBufferMinSeconds: recMin,
-        recoveryBufferMaxSeconds: recMax,
         gameCompanionEnabled: typeof rec.gameCompanionEnabled === 'boolean' ? rec.gameCompanionEnabled : fallback.rule.gameCompanionEnabled,
         gameCooldownMultiplier: clampNum(rec.gameCooldownMultiplier, 0.15, 1, fallback.rule.gameCooldownMultiplier),
         gameMinIntervalMinutes: clampNum(rec.gameMinIntervalMinutes, 1, 60, fallback.rule.gameMinIntervalMinutes, true),
-        workQuietEnabled: typeof rec.workQuietEnabled === 'boolean' ? rec.workQuietEnabled : fallback.rule.workQuietEnabled,
         visualMode: ruleVis,
       },
     };
@@ -313,8 +292,6 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
 
   const minMult = clampNum(ruleRaw.naturalRhythmMinMultiplier, 0.3, 2.5, fallback.rule.naturalRhythmMinMultiplier);
   const maxMult = Math.max(minMult, clampNum(ruleRaw.naturalRhythmMaxMultiplier, 0.3, 2.5, fallback.rule.naturalRhythmMaxMultiplier));
-  const recMin = clampNum(ruleRaw.recoveryBufferMinSeconds, 0, 600, fallback.rule.recoveryBufferMinSeconds, true);
-  const recMax = Math.max(recMin, clampNum(ruleRaw.recoveryBufferMaxSeconds, 0, 600, fallback.rule.recoveryBufferMaxSeconds, true));
 
   return {
     enabled: typeof rec.enabled === 'boolean' ? rec.enabled : fallback.enabled,
@@ -334,15 +311,14 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
       gameHeartbeatSeconds: clampNum(decRaw.gameHeartbeatSeconds, 10, 300, fallback.decision.gameHeartbeatSeconds, true),
       normalHeartbeatEnabled: typeof decRaw.normalHeartbeatEnabled === 'boolean' ? decRaw.normalHeartbeatEnabled : fallback.decision.normalHeartbeatEnabled,
       normalHeartbeatSeconds: clampNum(decRaw.normalHeartbeatSeconds, 30, 600, fallback.decision.normalHeartbeatSeconds, true),
-      visualDeltaThreshold: clampNum(decRaw.visualDeltaThreshold, 0.01, 0.3, fallback.decision.visualDeltaThreshold),
+      visualDeltaThreshold: clampNum(decRaw.visualDeltaThreshold, 0.01, 0.5, fallback.decision.visualDeltaThreshold),
       minSilenceSeconds: clampNum(decRaw.minSilenceSeconds, 5, 600, fallback.decision.minSilenceSeconds, true),
       microReactionCooldownSeconds: clampNum(decRaw.microReactionCooldownSeconds, 10, 600, fallback.decision.microReactionCooldownSeconds, true),
       hourlyBudget: clampNum(decRaw.hourlyBudget, 0, 1000, fallback.decision.hourlyBudget, true),
       longFrameCount: clampNum(decRaw.longFrameCount, 0, 4, fallback.decision.longFrameCount, true),
       longSpanMinutes: clampNum(decRaw.longSpanMinutes, 2, 15, fallback.decision.longSpanMinutes, true),
       shortFrameCount: clampNum(decRaw.shortFrameCount, 1, 4, fallback.decision.shortFrameCount, true),
-      speakThreshold: clampNum(decRaw.speakThreshold, 0.1, 1.35, fallback.decision.speakThreshold),
-      maxInterruptCost: clampNum(decRaw.maxInterruptCost, 1, 5, fallback.decision.maxInterruptCost),
+      speakThreshold: clampNum(decRaw.speakThreshold, 0.1, 0.95, fallback.decision.speakThreshold),
       contextBlockThreshold: clampNum(decRaw.contextBlockThreshold, 0.2, 0.95, fallback.decision.contextBlockThreshold),
     },
     rule: {
@@ -350,13 +326,9 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
       naturalRhythm: typeof ruleRaw.naturalRhythm === 'boolean' ? ruleRaw.naturalRhythm : fallback.rule.naturalRhythm,
       naturalRhythmMinMultiplier: minMult,
       naturalRhythmMaxMultiplier: maxMult,
-      recoveryBufferEnabled: typeof ruleRaw.recoveryBufferEnabled === 'boolean' ? ruleRaw.recoveryBufferEnabled : fallback.rule.recoveryBufferEnabled,
-      recoveryBufferMinSeconds: recMin,
-      recoveryBufferMaxSeconds: recMax,
       gameCompanionEnabled: typeof ruleRaw.gameCompanionEnabled === 'boolean' ? ruleRaw.gameCompanionEnabled : fallback.rule.gameCompanionEnabled,
       gameCooldownMultiplier: clampNum(ruleRaw.gameCooldownMultiplier, 0.15, 1, fallback.rule.gameCooldownMultiplier),
       gameMinIntervalMinutes: clampNum(ruleRaw.gameMinIntervalMinutes, 1, 60, fallback.rule.gameMinIntervalMinutes, true),
-      workQuietEnabled: typeof ruleRaw.workQuietEnabled === 'boolean' ? ruleRaw.workQuietEnabled : fallback.rule.workQuietEnabled,
       visualMode: isRuleVisualMode(ruleRaw.visualMode) ? ruleRaw.visualMode : fallback.rule.visualMode,
     },
   };

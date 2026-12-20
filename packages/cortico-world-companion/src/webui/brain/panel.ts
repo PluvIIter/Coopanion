@@ -127,7 +127,7 @@ export const brainPanel: WebUiPanel = {
       const showClearKey = Boolean(existing?.hasApiKey && !existing.reusePrimaryGeminiKey);
       clearKeyRow.hidden = !showClearKey;
       const resSel = ui.select({
-        value: existing?.imageResolution ?? 'low',
+        value: existing?.imageResolution ?? 'medium',
         options: [
           { value: 'low', label: t.resLow },
           { value: 'medium', label: t.resMedium },

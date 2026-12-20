@@ -268,7 +268,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       decisionLog: log,
       fetchImpl: (async () => new Response(JSON.stringify({
         answers: {
-          moment_value: { type: 'score', score: 1.5, probabilities: { 0: 0.1, 1: 0.4, 2: 0.5, 3: 0, 4: 0 }, confidence: 0.7 },
+          moment_value: { type: 'score', score: 2.0, probabilities: { 0: 0.05, 1: 0.25, 2: 0.5, 3: 0.2, 4: 0 }, confidence: 0.7 },
           interrupt_cost: { type: 'score', score: 1, probabilities: { 0: 0.3, 1: 0.5, 2: 0.2, 3: 0, 4: 0 }, confidence: 0.7 },
           action_mode: { type: 'choice', choice: 'speak', probabilities: { silent: 0.3, speak: 0.45, react_only: 0.25 }, confidence: 0.45 },
           pet_move: { type: 'choice', choice: 'stay', confidence: 0.9 },
@@ -301,7 +301,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await pool.flush();
   });
 
-  it('expires stale pending events in TriggerBus, blocks react_only on high interruptCost, and defers streak commit until LLM speaks', async () => {
+  it('expires stale pending events in TriggerBus, omits interrupt_cost, allows speak when probSplit is moderate, and never inflates lastProactiveAt on silent decision exits', async () => {
     const bus = new ProactiveTriggerBus();
     const dec = { ...defaultProactiveConfig().decision, normalHeartbeatEnabled: true };
     bus.enqueue('visual_spike', 'stale flash', 1_000);
@@ -320,30 +320,33 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       activate: true,
     });
     const log = new DecisionLogStore();
-    let mode: 'high_interrupt' | 'speak' = 'high_interrupt';
+    let mode: 'prob_speak' | 'speak' = 'prob_speak';
+    const seenQuestionKeys: string[][] = [];
     const client = new AuxiliaryModelClient({
       store: pool,
       decisionLog: log,
-      fetchImpl: (async () => new Response(JSON.stringify({
-        answers: mode === 'high_interrupt'
-          ? {
-            moment_value: { type: 'score', score: 3, confidence: 0.9 },
-            interrupt_cost: { type: 'score', score: 5, confidence: 0.9 },
-            action_mode: { type: 'choice', choice: 'speak', probabilities: { speak: 0.7, react_only: 0.2, silent: 0.1 }, confidence: 0.7 },
-            pet_move: { type: 'choice', choice: 'jump_active_window', confidence: 0.9 },
-            pet_vibe: { type: 'choice', choice: 'curious', confidence: 0.9 },
-            visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
-          }
-          : {
-            moment_value: { type: 'score', score: 4.5, confidence: 0.95 },
-            interrupt_cost: { type: 'score', score: 1, confidence: 0.95 },
-            action_mode: { type: 'choice', choice: 'speak', probabilities: { speak: 0.9, react_only: 0.05, silent: 0.05 }, confidence: 0.9 },
-            pet_move: { type: 'choice', choice: 'stay', confidence: 0.9 },
-            pet_vibe: { type: 'choice', choice: 'amused', confidence: 0.9 },
-            visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
-          },
-        usage: { total_input_tokens: 55 },
-      }), { status: 200 })) as typeof fetch,
+      fetchImpl: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { questions?: Record<string, unknown> };
+        seenQuestionKeys.push(Object.keys(body.questions ?? {}));
+        return new Response(JSON.stringify({
+          answers: mode === 'prob_speak'
+            ? {
+              moment_value: { type: 'score', score: 3.5, confidence: 0.9 },
+              action_mode: { type: 'choice', choice: 'react_only', probabilities: { speak: 0.4, react_only: 0.45, silent: 0.15 }, confidence: 0.45 },
+              pet_move: { type: 'choice', choice: 'jump_active_window', confidence: 0.9 },
+              pet_vibe: { type: 'choice', choice: 'curious', confidence: 0.9 },
+              visual_for_main: { type: 'choice', choice: 'recent_video', confidence: 0.9 },
+            }
+            : {
+              moment_value: { type: 'score', score: 4.5, confidence: 0.95 },
+              action_mode: { type: 'choice', choice: 'speak', probabilities: { speak: 0.9, react_only: 0.05, silent: 0.05 }, confidence: 0.9 },
+              pet_move: { type: 'choice', choice: 'stay', confidence: 0.9 },
+              pet_vibe: { type: 'choice', choice: 'amused', confidence: 0.9 },
+              visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
+            },
+          usage: { total_input_tokens: 55 },
+        }), { status: 200 });
+      }) as typeof fetch,
     });
 
     let now = 5_000_000;
@@ -361,31 +364,27 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.applyPreset('lively');
     await engine.saveConfig({ decision: { normalHeartbeatEnabled: true, minSilenceSeconds: 10 }, startupGreeting: false });
 
-    // High interrupt_cost (5) must return silent/high_interrupt_cost, NEVER downgrade to react_only
-    now += 60_000;
-    expect(await engine.tick(now)).toMatchObject({ ok: false, reasonCode: 'no_candidate' });
-    expect(log.list({ outcome: 'silent' })[0]?.reason).toBe('high_interrupt_cost');
-
-    // Queued proactive turn where main LLM stays silent must NOT increment unansweredStreak
-    mode = 'speak';
+    // No interrupt_cost question sent; react_only slightly ahead of speak still speaks when speakProb >= 0.35 & netScore >= threshold
     now += 60_000;
     expect(await engine.tick(now)).toMatchObject({ ok: true, reasonCode: 'queued' });
+    expect(seenQuestionKeys[0]).not.toContain('interrupt_cost');
     expect(queued).toHaveLength(1);
+    const prevLastProactive = engine.getDebugSnapshot(now).timers.lastProactiveAt;
     engine.commitDeferredProactive(queued[0]!, now);
-    expect(engine.getStatus().unansweredStreak).toBe(0);
-    // LLM finishes turn silently -> log patched to llm_chose_silence and streak remains 0
-    engine.clearPendingProactive();
-    expect(engine.getStatus().unansweredStreak).toBe(0);
+    // Silent exit in decision mode does NOT inflate lastProactiveAt
+    engine.clearPendingProactive(now);
+    expect(engine.getDebugSnapshot(now).timers.lastProactiveAt).toBe(prevLastProactive);
     expect(log.list({ outcome: 'silent' })[0]?.reason).toBe('llm_chose_silence');
 
-    // If LLM actually speaks, outreach is recorded without blocking repeats and unansweredStreak increments once.
+    // When LLM speaks, outreach is recorded and lastProactiveAt advances
+    mode = 'speak';
     now += 60_000;
     expect(await engine.tick(now)).toMatchObject({ ok: true, reasonCode: 'queued' });
     engine.commitDeferredProactive(queued[1]!, now);
     engine.commitProactiveSpeech('first line about this build', now + 100);
     engine.commitProactiveSpeech('first line about this build', now + 200);
     expect(engine.antiRepeat.getRecent(5).some((e) => e.text === 'first line about this build')).toBe(true);
-    expect(engine.getStatus().unansweredStreak).toBe(1);
+    expect(engine.getDebugSnapshot(now + 200).timers.lastProactiveAt).toBe(now + 100);
     engine.clearPendingProactive();
 
     // startup_greeting evaluated as silent must NOT spam Decision API on subsequent ticks
@@ -404,7 +403,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await pool.flush();
   });
 
-  it('clears pending proactive state on notifyUserActivity, omits react_only during cooldown, and honors speakThreshold=1.35', async () => {
+  it('clears pending proactive state on notifyUserActivity, omits react_only during cooldown, and honors speakThreshold=0.95', async () => {
     const dir = makeDir();
     const pool = new ModelPoolStore(dir);
     await pool.upsertProfile({
@@ -464,7 +463,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.saveConfig({
       startupGreeting: false,
       allowMicroReactions: true,
-      decision: { normalHeartbeatEnabled: true, minSilenceSeconds: 5, microReactionCooldownSeconds: 120, speakThreshold: 1.35 },
+      decision: { normalHeartbeatEnabled: true, minSilenceSeconds: 5, microReactionCooldownSeconds: 120, speakThreshold: 0.95 },
     });
 
     // First micro-reaction includes react_only and starts cooldown
@@ -478,11 +477,10 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.tick(now);
     expect(seenActionCriteria[1]).not.toContain('react_only');
 
-    // speakThreshold = 1.35 is preserved (not silently clamped to 1.25)
-    // netScore = (5-1)*0.22 - (1-1)*0.12 + 0.8*0.55 = 0.88 + 0.44 = 1.32 < 1.35
+    // speakThreshold = 0.95 blocks netScore = (5-1)*0.15 + 0.8*0.40 = 0.92 < 0.95
     replyAction = 'speak';
     const evalHigh = await engine.previewDecisionNow();
-    expect(evalHigh.threshold).toBeCloseTo(1.35, 2);
+    expect(evalHigh.threshold).toBeCloseTo(0.95, 2);
     expect(evalHigh.action).not.toBe('speak');
 
     // manual_trigger still exposes react_only even during cooldown
@@ -501,7 +499,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     engine.commitDeferredProactive(fakeCand, now);
     engine.notifyUserActivity(now + 100, true);
     engine.commitProactiveSpeech('user reply text', now + 300);
-    expect(engine.getStatus().unansweredStreak).toBe(0);
+    expect(engine.antiRepeat.getRecent(5).some((e) => e.text === 'user reply text')).toBe(false);
 
     await engine.flush();
     await pool.flush();
@@ -531,7 +529,6 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       rule: {
         intervalMinutes: 30,
         naturalRhythm: false,
-        workQuietEnabled: false,
       },
     });
     expect(engine.getActiveDriver()).toBe('rule');
@@ -544,7 +541,6 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     engine.commitDeferredProactive(queued[0]!, now);
     expect(await engine.tick(now + 3_000)).toBeNull();
     engine.clearPendingProactive();
-    expect(engine.getStatus().unansweredStreak).toBe(0);
     for (const delta of [3_000, 30_000, 60_000]) {
       now += delta;
       expect(await engine.tick(now)).toBeNull();
@@ -568,7 +564,6 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect(queued[1]!.contextHint).toBe('Finished 50m focus');
     engine.commitDeferredProactive(queued[1]!, now);
     engine.clearPendingProactive();
-    expect(engine.getStatus().unansweredStreak).toBe(0);
     now += 3_000;
     expect(await engine.tick(now)).toBeNull();
     expect(queued).toHaveLength(2);
@@ -586,7 +581,6 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect(queued[2]!.kind).toBe('break_reminder');
     engine.commitDeferredProactive(queued[2]!, now);
     engine.clearPendingProactive();
-    expect(engine.getStatus().unansweredStreak).toBe(0);
     now += 3_000;
     expect(await engine.tick(now)).toBeNull();
     now += 60_000;
@@ -600,8 +594,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect(queued).toHaveLength(4);
     expect(queued[3]!.kind).toBe('gentle_checkin');
     engine.commitDeferredProactive(queued[3]!, now);
-    engine.clearPendingProactive();
-    expect(engine.getStatus().unansweredStreak).toBe(0);
+    engine.clearPendingProactive(now);
     now += 3_000;
     expect(await engine.tick(now)).toBeNull();
     expect(queued).toHaveLength(4);
@@ -707,22 +700,31 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await pool.flush();
   });
 
-  it('passes local hour (0..23) to isQuietHours, applies recoveryBuffer after deep_work, honors transitionTriggersEnabled in Decision mode, and uses updated defaults', async () => {
+  it('passes local hour (0..23) to isQuietHours, honors transitionTriggersEnabled in Decision mode, ignores legacy anti-interruption keys, and uses updated defaults', async () => {
     const def = defaultProactiveConfig();
     expect(def.uiAdvancedMode).toBe(false);
     expect(def.activityPreset).toBe('lively');
     expect(def.transitionTriggersEnabled).toBe(true);
     expect(def.decision.normalHeartbeatEnabled).toBe(false);
     expect(def.decision.gameHeartbeatEnabled).toBe(true);
-    expect(def.decision.gameHeartbeatSeconds).toBe(30);
+    expect(def.decision.gameHeartbeatSeconds).toBe(20);
+    expect(def.decision.visualDeltaThreshold).toBe(0.15);
     expect(def.decision.hourlyBudget).toBe(240);
+    expect('maxInterruptCost' in def.decision).toBe(false);
+    expect('workQuietEnabled' in def.rule).toBe(false);
+    expect('recoveryBufferEnabled' in def.rule).toBe(false);
     expect('sceneAwareEnabled' in def.rule).toBe(false);
     expect('intensityWindowSeconds' in def.rule).toBe(false);
     expect('intenseThresholdPct' in def.rule).toBe(false);
 
-    // Legacy rule.transitionTriggersEnabled migrates cleanly to top-level
-    const legacy = sanitizeProactiveConfig({ rule: { transitionTriggersEnabled: false } } as unknown as Record<string, unknown>, def);
+    // Legacy keys are silently ignored / migrated cleanly
+    const legacy = sanitizeProactiveConfig({
+      decision: { maxInterruptCost: 2 },
+      rule: { transitionTriggersEnabled: false, workQuietEnabled: true, recoveryBufferEnabled: true },
+    } as unknown as Record<string, unknown>, def);
     expect(legacy.transitionTriggersEnabled).toBe(false);
+    expect('maxInterruptCost' in legacy.decision).toBe(false);
+    expect('workQuietEnabled' in legacy.rule).toBe(false);
 
     // Preset gameHeartbeatSeconds stays monotonic: quiet > balanced > lively
     const quietDef = presetDefaults('quiet');
@@ -793,14 +795,11 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect(seenHours.length).toBeGreaterThan(0);
     expect(seenHours.every((h) => h === 14)).toBe(true);
 
-    // Recovery buffer activates on returning from deep_work to casual
-    await engine.saveConfig({ driverMode: 'rule', rule: { recoveryBufferEnabled: true, recoveryBufferMinSeconds: 60, recoveryBufferMaxSeconds: 60 } });
+    // Verify deep_work does NOT block rule mode now that heuristic anti-interruption is removed
+    await engine.saveConfig({ driverMode: 'rule', startupGreeting: true });
     now += 20_000;
-    await engine.tick(now); // records deep_work
-    fg = { title: 'Home', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
-    now += 5_000;
-    await engine.tick(now); // transitions deep_work -> casual
-    expect(engine.getDebugSnapshot(now).timers.recoveryRemainingMs).toBeGreaterThan(0);
+    const ruleOut = await engine.tick(now);
+    expect(ruleOut?.reasonCode).toBe('queued');
 
     await engine.flush();
     await pool.flush();

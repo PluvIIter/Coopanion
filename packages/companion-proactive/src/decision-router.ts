@@ -8,7 +8,6 @@
  *
  * Asks in ONE zero-output-token Decisions request:
  * - `moment_value` (score 1..5)
- * - `interrupt_cost` (score 1..5)
  * - `action_mode` (choice: `silent | react_only | speak`)
  * - `pet_move` (choice: `stay | jump_active_window | near_cursor | step_aside | jump_down | pace_center`)
  * - `pet_vibe` (choice: `curious | amused | shocked | cheering | sympathy | vibe_music | chill_sit`)
@@ -69,7 +68,6 @@ export interface DecisionEvalSnapshot {
   action: DecisionActionMode;
   reason: string;
   momentValue?: number;
-  interruptCost?: number;
   netScore?: number;
   threshold?: number;
   confidence?: number;
@@ -107,7 +105,6 @@ function buildInputSummary(opts: {
   triggerSummary: string;
   ctx: AuthorizedContextSnapshotInput;
   sinceLastSec: number;
-  unansweredStreak: number;
   dialogueCount: number;
   frames: DualScaleFramesInput | null;
 }): string {
@@ -115,7 +112,7 @@ function buildInputSummary(opts: {
     `触发：${opts.triggerReason}${opts.triggerSummary ? `（${opts.triggerSummary}）` : ''}`,
     opts.ctx.foreground ? `前台：${opts.ctx.foreground.replace(/^\[当前前台\]\s*/, '').slice(0, 120)}` : '',
     opts.ctx.media ? `媒体：${opts.ctx.media.text.replace(/^\[当前媒体\]\s*/, '').slice(0, 80)}` : '',
-    `沉默 ${opts.sinceLastSec}s · 未回 ${opts.unansweredStreak} · 对话 ${opts.dialogueCount} 条`,
+    `沉默 ${opts.sinceLastSec}s · 对话 ${opts.dialogueCount} 条`,
     opts.frames ? `帧：长${opts.frames.longFrames.length}(${opts.frames.sources.long})/短${opts.frames.shortFrames.length}(${opts.frames.sources.short}) Δ${opts.frames.visualDelta.toFixed(3)}` : '帧：无',
   ].filter(Boolean);
   return parts.join(' | ');
@@ -130,9 +127,9 @@ export async function runProactiveDecision(params: {
   ctx: AuthorizedContextSnapshotInput;
   recentDialogue: string[];
   recentOutreach: string[];
+  activePromises?: string[];
   frames: DualScaleFramesInput | null;
   sinceLastSec: number;
-  unansweredStreak: number;
   inHotChatWindow: boolean;
   canScreenshot: boolean;
   canRecentVideo: boolean;
@@ -160,7 +157,6 @@ export async function runProactiveDecision(params: {
       ? [`Continuous active computer session: ~${params.continuousActiveMin} min`]
       : []),
     `Seconds since last chat or proactive speech: ${params.sinceLastSec}s`,
-    `Consecutive unanswered proactive messages: ${params.unansweredStreak}`,
     `Recent warm-chat window active: ${params.inHotChatWindow ? 'yes' : 'no'}`,
     `Pet currently standing on a window ledge: ${params.petOnWindow ? 'yes' : 'no'}`,
   ];
@@ -170,6 +166,9 @@ export async function runProactiveDecision(params: {
   if (params.ctx.hardware) briefLines.push(params.ctx.hardware.text);
   if (params.ctx.notifications) briefLines.push(`${params.ctx.notifications.text.slice(0, 400)}${params.ctx.notifications.fresh ? ' [FRESH]' : ''}`);
   if (params.ctx.clipboard) briefLines.push(`${params.ctx.clipboard.text.slice(0, 300)}${params.ctx.clipboard.fresh ? ' [FRESH]' : ''}`);
+  if (params.activePromises && params.activePromises.length > 0) {
+    briefLines.push(`Active user promises (check if any condition looks met):\n${params.activePromises.join('\n')}`);
+  }
   if (params.recentOutreach.length > 0) {
     briefLines.push(`Recent companion remarks/reactions:\n${params.recentOutreach.join('\n')}`);
   }
@@ -195,24 +194,24 @@ export async function runProactiveDecision(params: {
     none: 'Text context alone is enough; no image needed for the main companion LLM.',
   };
   if (params.canScreenshot && acceptsImage) {
-    visualCriteria.screenshot = 'One fresh full-resolution screenshot of the current screen is best (code, error, article, webpage, static UI).';
+    visualCriteria.screenshot = 'Prefer one fresh full-resolution screenshot whenever UI text, weapon/item/loot tooltips, boss bars, errors, articles, or webpages need to be read clearly.';
   }
   if (shortCount > 0 && acceptsImage) {
-    visualCriteria.short_burst = 'Pass the attached recent short-horizon sequence showing what just happened over the last few seconds.';
+    visualCriteria.short_burst = 'Pass the attached recent short-horizon sequence only when a quick multi-frame glance is sufficient without fine UI text.';
   }
   if (longCount > 0 && shortCount > 0 && acceptsImage) {
     visualCriteria.timeline_and_burst = 'Pass BOTH the long-horizon monitor frames and short-horizon burst frames to highlight multi-minute progression or change.';
   }
   if (params.canRecentVideo && (acceptsVideo || acceptsImage)) {
-    visualCriteria.recent_video = `Fetch the rolling RAM video replay covering the last ~${params.videoDurationSec ?? 15} seconds (ideal for fast gameplay highlights, deaths, animations).`;
+    visualCriteria.recent_video = `Prefer the rolling RAM video replay covering the last ~${params.videoDurationSec ?? 15} seconds for gameplay highlights, boss fights, combat, deaths, loot drops, or animations.`;
   }
 
   const actionCriteria: Record<string, string> = {
-    silent: 'Do nothing right now; stay quiet.',
-    speak: 'Wake the main companion LLM to make a short natural comment, joke, or check-in.',
+    silent: 'Do nothing right now; stay quiet (only for genuinely static/empty moments or exact repeats).',
+    speak: 'Wake the main companion LLM to make a short natural comment, reaction, joke, or promise check-in.',
   };
   if (params.allowMicroReactions) {
-    actionCriteria.react_only = 'Do a subtle non-verbal desktop pet reaction/move (expression/hop/window perch/step aside) without speaking.';
+    actionCriteria.react_only = 'Do a subtle non-verbal desktop pet reaction/move (expression/hop/window perch) instead of speaking when the moment is only mildly notable.';
   }
 
   const moveCriteria: Record<string, string> = {
@@ -227,24 +226,19 @@ export async function runProactiveDecision(params: {
       moveCriteria.jump_down = 'Hop down from a window ledge back to the taskbar floor.';
     }
     moveCriteria.near_cursor = 'Walk near the cursor (offset aside) to inspect what the user is pointing at.';
-    moveCriteria.step_aside = 'Politely step aside to a screen corner during busy work or intense focus.';
+    moveCriteria.step_aside = 'Move aside to a screen corner to leave more view space.';
     moveCriteria.pace_center = 'Walk to the bottom center of the screen to get mild attention.';
   }
 
   const questions: Record<string, DecisionQuestionSpec> = {
     moment_value: {
       type: 'score',
-      instructions: 'How interesting or worth reacting to is what is happening right now (1=routine/static, 3=mildly interesting, 5=highlight/fail/funny/notable switch)?',
-      criteria: ['1 - Routine or static', '2 - Slight activity', '3 - Mildly interesting', '4 - Notable moment', '5 - Exciting highlight or surprise'],
-    },
-    interrupt_cost: {
-      type: 'score',
-      instructions: 'How intrusive would a short remark from a friend sitting beside the user be right now (1=great moment/pause/lobby/music, 5=intense combat/rapid typing/meeting)?',
-      criteria: ['1 - Great moment', '2 - Low interruption', '3 - Moderate', '4 - Busy', '5 - Do not interrupt'],
+      instructions: 'How interesting or worth reacting to is what is happening right now (1=routine/static, 3=mildly interesting/active gameplay, 4=notable event/new gear/boss/task done/switch, 5=exciting highlight/milestone/death/achievement/fulfilled promise)?',
+      criteria: ['1 - Routine or static', '2 - Slight activity', '3 - Mildly interesting', '4 - Notable event or switch', '5 - Exciting highlight, milestone, or promise met'],
     },
     action_mode: {
       type: 'choice',
-      instructions: 'As a warm, observant desktop friend watching the screen, what is the best action right now?',
+      instructions: 'As a warm, observant desktop friend sitting beside the screen (your bubble never steals focus or interrupts controls), what is the best action right now?',
       criteria: actionCriteria,
     },
     pet_move: {
@@ -302,7 +296,6 @@ export async function runProactiveDecision(params: {
     triggerSummary: params.triggerSummary,
     ctx: params.ctx,
     sinceLastSec: params.sinceLastSec,
-    unansweredStreak: params.unansweredStreak,
     dialogueCount: params.recentDialogue.length,
     frames: params.frames,
   });
@@ -334,14 +327,12 @@ export async function runProactiveDecision(params: {
   }
 
   const mvAns = decided.answers.moment_value;
-  const icAns = decided.answers.interrupt_cost;
   const modeAns = decided.answers.action_mode;
   const moveAns = decided.answers.pet_move;
   const vibeAns = decided.answers.pet_vibe;
   const visAns = decided.answers.visual_for_main;
 
   const momentValue = mvAns?.type === 'score' ? mvAns.score : 1;
-  const interruptCost = icAns?.type === 'score' ? icAns.score : 3;
   const rawMode: DecisionActionMode = modeAns?.type === 'choice'
     && (modeAns.choice === 'speak' || modeAns.choice === 'react_only' || modeAns.choice === 'silent')
     ? modeAns.choice
@@ -373,22 +364,19 @@ export async function runProactiveDecision(params: {
   checkNoul('need_clipboard', 'os.clipboard');
   checkNoul('need_hardware', 'os.hardware');
 
-  const netScore = (momentValue - 1) * 0.22 - (interruptCost - 1) * 0.12 + speakProb * 0.55;
-  const earlyDecay = params.inHotChatWindow ? 0 : 0.12 * Math.exp(-params.sinceLastSec / 180);
-  const streakPenalty = Math.min(0.32, params.unansweredStreak * 0.10);
-  const warmBonus = params.inHotChatWindow ? -0.14 : 0;
-  const threshold = Math.min(1.35, Math.max(0.1, params.cfg.speakThreshold + earlyDecay + streakPenalty + warmBonus));
+  const netScore = (momentValue - 1) * 0.15 + speakProb * 0.40;
+  const earlyDecay = params.inHotChatWindow ? 0 : 0.10 * Math.exp(-params.sinceLastSec / 180);
+  const warmBonus = params.inHotChatWindow ? -0.10 : 0;
+  const threshold = Math.min(0.95, Math.max(0.10, params.cfg.speakThreshold + earlyDecay + warmBonus));
 
-  const highInterrupt = interruptCost > params.cfg.maxInterruptCost && momentValue < 4.5;
   let action: DecisionActionMode = 'silent';
   let reason = 'below_threshold';
 
-  if (rawMode === 'speak' && !highInterrupt && netScore >= threshold && confidence >= 0.36) {
+  const directSpeak = rawMode === 'speak' && netScore >= threshold && confidence >= 0.35;
+  const probSpeak = speakProb >= 0.35 && netScore >= threshold && momentValue >= 3.0;
+  if (directSpeak || probSpeak) {
     action = 'speak';
-    reason = 'speak_passed';
-  } else if (highInterrupt) {
-    action = 'silent';
-    reason = 'high_interrupt_cost';
+    reason = directSpeak ? 'speak_passed' : 'speak_prob_passed';
   } else if (
     params.allowMicroReactions
     && (
@@ -416,7 +404,6 @@ export async function runProactiveDecision(params: {
     action,
     reason,
     momentValue: Math.round(momentValue * 100) / 100,
-    interruptCost: Math.round(interruptCost * 100) / 100,
     netScore: Math.round(netScore * 100) / 100,
     threshold: Math.round(threshold * 100) / 100,
     confidence: Math.round(confidence * 100) / 100,

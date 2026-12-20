@@ -64,7 +64,6 @@ export type ProactiveReasonCode =
   | 'disabled'
   | 'quiet_hours'
   | 'user_away'
-  | 'deep_work_quiet'
   | 'fullscreen_active'
   | 'user_busy'
   | 'cooldown_active'
@@ -76,14 +75,13 @@ export type ProactiveReasonCode =
 
 export type ProactiveCountdownKind =
   | 'disabled'
+  | 'paused'
   | 'in_flight'
   | 'away'
   | 'quiet_hours'
   | 'delivery_unavailable'
-  | 'deep_work_quiet'
   | 'fullscreen_active'
   | 'user_busy'
-  | 'recovery_buffer'
   | 'backoff'
   | 'cooldown'
   | 'startup_warmup'
@@ -94,7 +92,6 @@ export interface ProactiveCountdownSnapshot {
   remainingMs: number;
   cooldownRemainingMs: number;
   effectiveCooldownMinutes: number;
-  recoveryRemainingMs: number;
   backoffRemainingMs: number;
   computedAtMs: number;
 }
@@ -211,15 +208,12 @@ export class ProactiveEngine {
   private lastRealChatAt = 0;
   private lastProactiveAt = 0;
   private lastMicroReactionAt = 0;
-  private unansweredStreak = 0;
   private inFlight = false;
   private nextAttemptAt = 0;
-  private recoveryUntil = 0;
   private cycleJitterFactor = 1;
   private continuousActiveMs = 0;
   private awayAccumMs = 0;
   private lastTickAt: number;
-  private prevScene: ActivityScene = 'casual';
   private engagementSeq = 0;
   private decisionCallTimestamps: number[] = [];
   private recentReactions: MicroReactionRecord[] = [];
@@ -340,7 +334,6 @@ export class ProactiveEngine {
   notifyUserActivity(at = this.now(), isRealChat = true): void {
     this.lastUserActivityAt = at;
     if (isRealChat) this.lastRealChatAt = at;
-    this.unansweredStreak = 0;
     this.engagementSeq += 1;
     this.nextAttemptAt = 0;
     this.lastLocalGateKey = '';
@@ -538,7 +531,6 @@ export class ProactiveEngine {
       if (turn.candidate.kind === 'break_reminder') this.lastBreakAttemptAt = nowMs;
       if (turn.candidate.isTransition) this.pendingTransition = null;
       this.lastProactiveAt = nowMs;
-      this.unansweredStreak += 1;
       this.rollJitter();
       this.triggerBus.markDispatched(nowMs);
       const director = this.deps.petDirector?.() ?? null;
@@ -570,7 +562,9 @@ export class ProactiveEngine {
       }
       if (turn.candidate.kind === 'break_reminder') this.lastBreakAttemptAt = nowMs;
       if (turn.candidate.isTransition) this.pendingTransition = null;
-      this.lastProactiveAt = nowMs;
+      // Only advance lastProactiveAt for rule-mode gentle_checkin so it waits intervalMinutes without spinning;
+      // Decision-mode silent exits must NOT inflate earlyDecay for 3 minutes.
+      if (turn.candidate.kind === 'gentle_checkin') this.lastProactiveAt = nowMs;
       this.rollJitter();
       this.triggerBus.markDispatched(nowMs);
     }
@@ -595,16 +589,13 @@ export class ProactiveEngine {
     const effMin = computeEffectiveCooldownMinutes({
       rule: cfg.rule,
       scene: scene.scene,
-      unansweredStreak: this.unansweredStreak,
       cycleJitterFactor: this.cycleJitterFactor,
     });
     const cooldownRem = Math.max(0, effMin * 60_000 - (nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt)));
-    const recRem = Math.max(0, this.recoveryUntil - nowMs);
     const backoffRem = Math.max(0, this.nextAttemptAt - nowMs);
     const base = {
       cooldownRemainingMs: cooldownRem,
       effectiveCooldownMinutes: effMin,
-      recoveryRemainingMs: recRem,
       backoffRemainingMs: backoffRem,
       computedAtMs: nowMs,
     };
@@ -619,8 +610,6 @@ export class ProactiveEngine {
       const hb = this.triggerBus.nextHeartbeatInMs(nowMs, highActivity, cfg.decision);
       return { ...base, kind: hb !== null && hb > 0 ? 'cooldown' : 'ready', remainingMs: hb ?? 0 };
     }
-    if (cfg.rule.workQuietEnabled && scene.scene === 'deep_work') return { ...base, kind: 'deep_work_quiet', remainingMs: 0 };
-    if (recRem > 0) return { ...base, kind: 'recovery_buffer', remainingMs: recRem };
     if (backoffRem > 0) return { ...base, kind: 'backoff', remainingMs: backoffRem };
     if (cfg.startupGreeting && !this.startupGreeted) {
       const warm = Math.max(0, 15_000 - (nowMs - this.launchedAt));
@@ -642,15 +631,9 @@ export class ProactiveEngine {
         this.continuousActiveMs = 0;
       }
     } else {
-      if ((this.prevScene === 'away' || this.prevScene === 'deep_work') && scene.scene !== 'deep_work' && cfg.rule.recoveryBufferEnabled) {
-        const lo = cfg.rule.recoveryBufferMinSeconds * 1000;
-        const hi = Math.max(lo, cfg.rule.recoveryBufferMaxSeconds * 1000);
-        this.recoveryUntil = nowMs + lo + this.rng() * (hi - lo);
-      }
       this.awayAccumMs = 0;
       this.continuousActiveMs += dtMs;
     }
-    this.prevScene = scene.scene;
 
     if (!cfg.enabled) return null;
     if (this.pendingQueued && nowMs - this.pendingQueuedSetAt > PENDING_QUEUED_SAFETY_MS) {
@@ -804,7 +787,6 @@ export class ProactiveEngine {
       recentOutreach: outreach,
       frames,
       sinceLastSec: Math.max(0, Math.round(sinceLastMs / 1000)),
-      unansweredStreak: this.unansweredStreak,
       inHotChatWindow,
       canScreenshot: this.deps.isScreenshotAvailable?.() === true,
       canRecentVideo: this.deps.isRollingVideoEnabled?.() === true,
@@ -945,7 +927,6 @@ export class ProactiveEngine {
         if (kind === 'break_reminder') this.lastBreakAttemptAt = this.now();
         if (isTransition) this.pendingTransition = null;
         this.lastProactiveAt = this.now();
-        this.unansweredStreak += 1;
         this.rollJitter();
         this.triggerBus.markDispatched(this.lastProactiveAt);
         if (outcome.text) {
@@ -981,9 +962,6 @@ export class ProactiveEngine {
     scene: SceneAssessment,
     nowMs: number,
   ): Promise<ProactiveOutcome | null> {
-    if (cfg.rule.workQuietEnabled && scene.scene === 'deep_work') return null;
-    if (nowMs < this.recoveryUntil) return null;
-
     const cand = pickRuleCandidate({
       cfg,
       scene,
@@ -993,7 +971,6 @@ export class ProactiveEngine {
       continuousActiveMs: this.continuousActiveMs,
       lastUserActivityAt: this.lastUserActivityAt,
       lastProactiveAt: this.lastProactiveAt,
-      unansweredStreak: this.unansweredStreak,
       cycleJitterFactor: this.cycleJitterFactor,
       pendingTransition: this.pendingTransition,
       lastBreakAttemptAt: this.lastBreakAttemptAt,
@@ -1034,7 +1011,6 @@ export class ProactiveEngine {
           if (cand.kind === 'break_reminder') this.lastBreakAttemptAt = this.now();
           if (cand.isTransition) this.pendingTransition = null;
           this.lastProactiveAt = this.now();
-          this.unansweredStreak += 1;
           this.rollJitter();
           this.triggerBus.markDispatched(this.lastProactiveAt);
           if (outcome.text) {
@@ -1149,7 +1125,6 @@ export class ProactiveEngine {
       recentOutreach: this.readRecentOutreachSummary(6),
       frames,
       sinceLastSec: Math.max(0, Math.round((nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt)) / 1000)),
-      unansweredStreak: this.unansweredStreak,
       inHotChatWindow: false,
       canScreenshot: this.deps.isScreenshotAvailable?.() === true,
       canRecentVideo: this.deps.isRollingVideoEnabled?.() === true,
@@ -1256,7 +1231,6 @@ export class ProactiveEngine {
     return {
       config: this.getConfig(),
       activeDriver: this.getActiveDriver(),
-      unansweredStreak: this.unansweredStreak,
       effectiveCooldownMinutes: countdown.effectiveCooldownMinutes,
       countdown,
       currentScene: scene,
@@ -1308,7 +1282,6 @@ export class ProactiveEngine {
           },
         startupGreeted: this.startupGreeted,
         startupGreetingAttempted: this.startupGreetingAttempted,
-        unansweredStreak: this.unansweredStreak,
         inHotChatWindow: this.lastRealChatAt > 0 && nowMs - this.lastRealChatAt <= HOT_CHAT_WINDOW_MS,
       },
       timers: {
@@ -1325,7 +1298,6 @@ export class ProactiveEngine {
         continuousActiveMs: this.continuousActiveMs,
         breakTargetMs: cfg.breakMinutes * 60_000,
         awayAccumMs: this.awayAccumMs,
-        recoveryRemainingMs: Math.max(0, this.recoveryUntil - nowMs),
         backoffRemainingMs: Math.max(0, this.nextAttemptAt - nowMs),
       },
       triggerBus: privacy
