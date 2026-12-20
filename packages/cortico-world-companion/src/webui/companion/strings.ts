@@ -77,6 +77,7 @@ export interface CompanionStrings {
   blkClipboard: string;
   ctxThresholdLabel: string;
   decSectionTitle: string;
+  hbEnableCheck: string;
   gameHbLabel: string;
   normalHbLabel: string;
   deltaLabel: string;
@@ -207,6 +208,7 @@ const zh: CompanionStrings = {
   blkClipboard: '剪贴板摘录',
   ctxThresholdLabel: '多选阈值',
   decSectionTitle: '决策引擎配置',
+  hbEnableCheck: '启用',
   gameHbLabel: '游戏/高动态心跳',
   normalHbLabel: '常规桌面心跳',
   deltaLabel: '画面变化阈值',
@@ -337,6 +339,7 @@ const zhHant: CompanionStrings = {
   blkClipboard: '剪貼簿摘錄',
   ctxThresholdLabel: '多選閾值',
   decSectionTitle: '決策引擎設定',
+  hbEnableCheck: '啟用',
   gameHbLabel: '遊戲/高動態心跳',
   normalHbLabel: '常規桌面心跳',
   deltaLabel: '畫面變化閾值',
@@ -467,6 +470,7 @@ const en: CompanionStrings = {
   blkClipboard: 'Clipboard snippet',
   ctxThresholdLabel: 'Block threshold',
   decSectionTitle: 'Decision Engine Parameters',
+  hbEnableCheck: 'Enable',
   gameHbLabel: 'Game/active heartbeat',
   normalHbLabel: 'Normal heartbeat',
   deltaLabel: 'Visual delta threshold',
@@ -597,6 +601,7 @@ const ja: CompanionStrings = {
   blkClipboard: 'クリップボード',
   ctxThresholdLabel: '選択しきい値',
   decSectionTitle: '判断エンジン設定',
+  hbEnableCheck: '有効',
   gameHbLabel: 'ゲーム時チェック間隔',
   normalHbLabel: '通常チェック間隔',
   deltaLabel: '画面変化しきい値',
@@ -727,6 +732,7 @@ const ko: CompanionStrings = {
   blkClipboard: '클립보드',
   ctxThresholdLabel: '선택 임계값',
   decSectionTitle: '결정 엔진 설정',
+  hbEnableCheck: '사용',
   gameHbLabel: '게임 하트비트',
   normalHbLabel: '일반 하트비트',
   deltaLabel: '화면 변화 임계값',
@@ -857,6 +863,7 @@ const fr: CompanionStrings = {
   blkClipboard: 'Presse-papiers',
   ctxThresholdLabel: 'Seuil de bloc',
   decSectionTitle: 'Moteur de décision',
+  hbEnableCheck: 'Activer',
   gameHbLabel: 'Fréquence jeu',
   normalHbLabel: 'Fréquence normale',
   deltaLabel: 'Seuil variation écran',
@@ -987,6 +994,7 @@ const de: CompanionStrings = {
   blkClipboard: 'Zwischenablage',
   ctxThresholdLabel: 'Blockschwelle',
   decSectionTitle: 'Entscheidungs-Engine',
+  hbEnableCheck: 'Aktivieren',
   gameHbLabel: 'Spiel-Heartbeat',
   normalHbLabel: 'Normaler Heartbeat',
   deltaLabel: 'Bildänderungsschwelle',
@@ -1117,6 +1125,7 @@ const es: CompanionStrings = {
   blkClipboard: 'Portapapeles',
   ctxThresholdLabel: 'Umbral de bloque',
   decSectionTitle: 'Motor de decisión',
+  hbEnableCheck: 'Activar',
   gameHbLabel: 'Pulso en juego',
   normalHbLabel: 'Pulso normal',
   deltaLabel: 'Umbral de cambio visual',
@@ -1247,6 +1256,7 @@ const pt: CompanionStrings = {
   blkClipboard: 'Área de transferência',
   ctxThresholdLabel: 'Limiar de bloco',
   decSectionTitle: 'Motor de decisão',
+  hbEnableCheck: 'Ativar',
   gameHbLabel: 'Pulso em jogo',
   normalHbLabel: 'Pulso normal',
   deltaLabel: 'Limiar de mudança visual',
@@ -1377,6 +1387,7 @@ const it: CompanionStrings = {
   blkClipboard: 'Appunti',
   ctxThresholdLabel: 'Soglia blocco',
   decSectionTitle: 'Motore decisionale',
+  hbEnableCheck: 'Attiva',
   gameHbLabel: 'Battito gioco',
   normalHbLabel: 'Battito normale',
   deltaLabel: 'Soglia variazione',
@@ -1507,6 +1518,7 @@ const ru: CompanionStrings = {
   blkClipboard: 'Буфер обмена',
   ctxThresholdLabel: 'Порог блока',
   decSectionTitle: 'Движок решений',
+  hbEnableCheck: 'Включить',
   gameHbLabel: 'Интервал в играх',
   normalHbLabel: 'Обычный интервал',
   deltaLabel: 'Порог изменения экрана',

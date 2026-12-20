@@ -612,4 +612,85 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.flush();
     await pool.flush();
   });
+
+  it('supports independent game/normal heartbeat switches while preserving fast-track events and preset toggles', async () => {
+    const dir = makeDir();
+    const pool = new ModelPoolStore(dir);
+    await pool.upsertProfile({
+      id: 'dec-hb',
+      capability: 'decision',
+      baseUrl: 'https://example.com/v1beta',
+      model: 'gemini-decision-2',
+      apiKey: 'k',
+      activate: true,
+    });
+    const bus = new ProactiveTriggerBus();
+    const baseCfg = defaultProactiveConfig().decision;
+
+    // Disabling game heartbeat suppresses heartbeat_game while normal heartbeat and fast events keep firing
+    const noGame = { ...baseCfg, gameHeartbeatEnabled: false, normalHeartbeatEnabled: true };
+    expect(bus.nextHeartbeatInMs(10_000, true, noGame)).toBeNull();
+    expect(bus.peekDue({ nowMs: 10_000, highActivity: true, cfg: noGame })).toBeNull();
+    expect(bus.peekDue({ nowMs: 10_000, highActivity: false, cfg: noGame })?.event.reason).toBe('heartbeat_normal');
+    bus.enqueue('window_switch', 'switched app', 10_000);
+    expect(bus.peekDue({ nowMs: 10_000, highActivity: true, cfg: noGame })?.event.reason).toBe('window_switch');
+    bus.clearPending();
+
+    // Disabling both heartbeats returns null for both modes while fast-track events still fire
+    const noBoth = { ...baseCfg, gameHeartbeatEnabled: false, normalHeartbeatEnabled: false };
+    expect(bus.nextHeartbeatInMs(10_000, true, noBoth)).toBeNull();
+    expect(bus.nextHeartbeatInMs(10_000, false, noBoth)).toBeNull();
+    expect(bus.peekDue({ nowMs: 10_000, highActivity: true, cfg: noBoth })).toBeNull();
+    expect(bus.peekDue({ nowMs: 10_000, highActivity: false, cfg: noBoth })).toBeNull();
+    bus.enqueue('window_switch', 'still works', 12_000);
+    expect(bus.peekDue({ nowMs: 12_000, highActivity: false, cfg: noBoth })?.event.reason).toBe('window_switch');
+
+    // applyPreset preserves explicit heartbeat enable/disable toggles
+    const log = new DecisionLogStore();
+    const seenTriggers: string[] = [];
+    const client = new AuxiliaryModelClient({
+      store: pool,
+      decisionLog: log,
+      fetchImpl: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { input?: Array<{ text?: string }> };
+        seenTriggers.push(body.input?.[0]?.text ?? '');
+        return new Response(JSON.stringify({
+          answers: {
+            moment_value: { type: 'score', score: 1, confidence: 0.9 },
+            interrupt_cost: { type: 'score', score: 4, confidence: 0.9 },
+            action_mode: { type: 'choice', choice: 'silent', probabilities: { silent: 0.9 }, confidence: 0.9 },
+          },
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+    let now = 20_000_000;
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client,
+      now: () => now,
+      deliverCandidate: async () => ({ ok: true, reasonCode: 'queued' }),
+    });
+    await engine.saveConfig({
+      startupGreeting: false,
+      decision: { gameHeartbeatEnabled: false, normalHeartbeatEnabled: false, minSilenceSeconds: 5 },
+    });
+    await engine.applyPreset('lively');
+    expect(engine.getConfig().decision.gameHeartbeatEnabled).toBe(false);
+    expect(engine.getConfig().decision.normalHeartbeatEnabled).toBe(false);
+
+    // No heartbeat fires when idle
+    now += 120_000;
+    expect(await engine.tick(now)).toBeNull();
+    expect(seenTriggers).toHaveLength(0);
+
+    // Fast-track event still invokes Decision Brain
+    engine.notifyFastEvent('window_switch', 'opened editor', now);
+    now += 10_000;
+    await engine.tick(now);
+    expect(seenTriggers).toHaveLength(1);
+    expect(seenTriggers[0]).toContain('window_switch');
+
+    await engine.flush();
+    await pool.flush();
+  });
 });

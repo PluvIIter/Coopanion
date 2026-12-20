@@ -13,8 +13,12 @@ export type CompanionActivityPreset = 'quiet' | 'balanced' | 'lively';
 export type ProactiveRuleVisualMode = 'off' | 'screenshot' | 'recent_video';
 
 export interface ProactiveDecisionConfig {
+  /** Whether the adaptive high-activity game/video/fullscreen heartbeat is enabled. */
+  gameHeartbeatEnabled: boolean;
   /** Adaptive heartbeat interval (seconds) during high-activity game/video/fullscreen states (10–300). */
   gameHeartbeatSeconds: number;
+  /** Whether the adaptive regular desktop heartbeat is enabled. */
+  normalHeartbeatEnabled: boolean;
   /** Adaptive heartbeat interval (seconds) during regular desktop states (30–600). */
   normalHeartbeatSeconds: number;
   /** Minimum normalized 16x9 luma delta (0.01–0.30) treated as a `visual_spike`. */
@@ -163,6 +167,8 @@ export function defaultProactiveConfig(): ProactiveConfig {
     uiAdvancedMode: false,
     decision: {
       ...p.decision,
+      gameHeartbeatEnabled: true,
+      normalHeartbeatEnabled: true,
       visualDeltaThreshold: 0.06,
       hourlyBudget: 180,
       longFrameCount: 3,
@@ -329,7 +335,9 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
     breakResetAwayMinutes: clampNum(rec.breakResetAwayMinutes, 3, 120, fallback.breakResetAwayMinutes, true),
     uiAdvancedMode: typeof rec.uiAdvancedMode === 'boolean' ? rec.uiAdvancedMode : fallback.uiAdvancedMode,
     decision: {
+      gameHeartbeatEnabled: typeof decRaw.gameHeartbeatEnabled === 'boolean' ? decRaw.gameHeartbeatEnabled : fallback.decision.gameHeartbeatEnabled,
       gameHeartbeatSeconds: clampNum(decRaw.gameHeartbeatSeconds, 10, 300, fallback.decision.gameHeartbeatSeconds, true),
+      normalHeartbeatEnabled: typeof decRaw.normalHeartbeatEnabled === 'boolean' ? decRaw.normalHeartbeatEnabled : fallback.decision.normalHeartbeatEnabled,
       normalHeartbeatSeconds: clampNum(decRaw.normalHeartbeatSeconds, 30, 600, fallback.decision.normalHeartbeatSeconds, true),
       visualDeltaThreshold: clampNum(decRaw.visualDeltaThreshold, 0.01, 0.3, fallback.decision.visualDeltaThreshold),
       minSilenceSeconds: clampNum(decRaw.minSilenceSeconds, 5, 600, fallback.decision.minSilenceSeconds, true),

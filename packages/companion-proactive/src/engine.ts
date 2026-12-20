@@ -626,7 +626,7 @@ export class ProactiveEngine {
       if (backoffRem > 0) return { ...base, kind: 'backoff', remainingMs: backoffRem };
       const highActivity = scene.scene === 'entertainment_game' || this.deps.isFullscreenActive?.() === true;
       const hb = this.triggerBus.nextHeartbeatInMs(nowMs, highActivity, cfg.decision);
-      return { ...base, kind: hb > 0 ? 'cooldown' : 'ready', remainingMs: hb };
+      return { ...base, kind: hb !== null && hb > 0 ? 'cooldown' : 'ready', remainingMs: hb ?? 0 };
     }
     if (cfg.rule.workQuietEnabled && scene.scene === 'deep_work') return { ...base, kind: 'deep_work_quiet', remainingMs: 0 };
     if (recRem > 0) return { ...base, kind: 'recovery_buffer', remainingMs: recRem };

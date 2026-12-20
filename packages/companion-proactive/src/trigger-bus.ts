@@ -90,6 +90,8 @@ export class ProactiveTriggerBus {
     if (this.pending && nowMs - this.lastDispatchedAt >= FAST_EVENT_MIN_GAP_MS) {
       return { event: this.pending, fromPending: true, isHeartbeat: false };
     }
+    const hbEnabled = highActivity ? cfg.gameHeartbeatEnabled !== false : cfg.normalHeartbeatEnabled !== false;
+    if (!hbEnabled) return null;
     const hbSec = highActivity ? cfg.gameHeartbeatSeconds : cfg.normalHeartbeatSeconds;
     const hbMs = Math.max(10, hbSec) * 1000;
     if (this.lastHeartbeatAt === 0 || nowMs - this.lastHeartbeatAt >= hbMs) {
@@ -159,7 +161,9 @@ export class ProactiveTriggerBus {
     return this.pending !== null;
   }
 
-  nextHeartbeatInMs(nowMs: number, highActivity: boolean, cfg: ProactiveDecisionConfig): number {
+  nextHeartbeatInMs(nowMs: number, highActivity: boolean, cfg: ProactiveDecisionConfig): number | null {
+    const hbEnabled = highActivity ? cfg.gameHeartbeatEnabled !== false : cfg.normalHeartbeatEnabled !== false;
+    if (!hbEnabled) return null;
     const hbMs = Math.max(10, highActivity ? cfg.gameHeartbeatSeconds : cfg.normalHeartbeatSeconds) * 1000;
     if (this.lastHeartbeatAt === 0) return 0;
     return Math.max(0, hbMs - (nowMs - this.lastHeartbeatAt));

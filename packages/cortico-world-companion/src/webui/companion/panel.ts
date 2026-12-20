@@ -248,8 +248,14 @@ export const companionPanel: WebUiPanel = {
     });
 
     // Decision engine parameters
+    const gameHbSw = ui.checkbox(t.hbEnableCheck, { onChange: (on) => void saveProactive({ decision: { gameHeartbeatEnabled: on } }) });
     const gameHb = makeNumberUnit(ui, signal, { min: 10, max: 300, step: '1', unit: t.unitSec, ariaLabel: t.gameHbLabel, onCommit: (v) => void saveProactive({ decision: { gameHeartbeatSeconds: v } }), onInvalid: showErr });
+    const gameHbRow = ui.rowbar();
+    gameHbRow.append(gameHbSw.el, gameHb.box);
+    const normHbSw = ui.checkbox(t.hbEnableCheck, { onChange: (on) => void saveProactive({ decision: { normalHeartbeatEnabled: on } }) });
     const normHb = makeNumberUnit(ui, signal, { min: 30, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.normalHbLabel, onCommit: (v) => void saveProactive({ decision: { normalHeartbeatSeconds: v } }), onInvalid: showErr });
+    const normHbRow = ui.rowbar();
+    normHbRow.append(normHbSw.el, normHb.box);
     const deltaNum = makeNumberUnit(ui, signal, { min: 0.01, max: 0.3, step: '0.01', ariaLabel: t.deltaLabel, onCommit: (v) => void saveProactive({ decision: { visualDeltaThreshold: v } }), onInvalid: showErr });
     const silenceNum = makeNumberUnit(ui, signal, { min: 5, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.minSilenceLabel, onCommit: (v) => void saveProactive({ decision: { minSilenceSeconds: v } }), onInvalid: showErr });
     const microCdNum = makeNumberUnit(ui, signal, { min: 10, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.microCdLabel, onCommit: (v) => void saveProactive({ decision: { microReactionCooldownSeconds: v } }), onInvalid: showErr });
@@ -295,8 +301,8 @@ export const companionPanel: WebUiPanel = {
       row(t.driverModeLabel, driverSel),
       row(t.ctxThresholdLabel, ctxThreshNum.box),
       decHead,
-      row(t.gameHbLabel, gameHb.box),
-      row(t.normalHbLabel, normHb.box),
+      row(t.gameHbLabel, gameHbRow),
+      row(t.normalHbLabel, normHbRow),
       row(t.deltaLabel, deltaNum.box),
       row(t.minSilenceLabel, silenceNum.box),
       row(t.microCdLabel, microCdNum.box),
@@ -472,7 +478,13 @@ export const companionPanel: WebUiPanel = {
       for (const [id, sw] of manualChecks) sw.setChecked(manualSelected.has(id));
       ctxThreshNum.setValue(r.contextBlockThreshold);
 
+      const gameHbOn = p.decision.gameHeartbeatEnabled !== false;
+      const normHbOn = p.decision.normalHeartbeatEnabled !== false;
+      gameHbSw.setChecked(gameHbOn);
+      gameHb.box.hidden = !gameHbOn;
       gameHb.setValue(p.decision.gameHeartbeatSeconds);
+      normHbSw.setChecked(normHbOn);
+      normHb.box.hidden = !normHbOn;
       normHb.setValue(p.decision.normalHeartbeatSeconds);
       deltaNum.setValue(p.decision.visualDeltaThreshold);
       silenceNum.setValue(p.decision.minSilenceSeconds);
