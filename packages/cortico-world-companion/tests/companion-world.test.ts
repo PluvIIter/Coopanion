@@ -218,6 +218,12 @@ describe('cortico-world-companion unified 3-panel World', () => {
     expect(privSnap.desktop.watches).toEqual([]);
     expect(privSnap.desktop.input.idleMs).toBeNull();
     expect(privSnap.recentDialogue).toEqual([]);
+    const privCompStatus = await webUi.invoke!('companion', 'status', []) as {
+      proactive: { recentOutreach: unknown[]; recentReactions: unknown[]; lastDecisionEval: unknown };
+    };
+    expect(privCompStatus.proactive.recentOutreach).toEqual([]);
+    expect(privCompStatus.proactive.recentReactions).toEqual([]);
+    expect(privCompStatus.proactive.lastDecisionEval).toBeNull();
 
     await world.stop();
   });

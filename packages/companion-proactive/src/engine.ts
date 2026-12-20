@@ -1195,9 +1195,25 @@ export class ProactiveEngine {
     }
   }
 
+  private readSceneForStatus(nowMs: number, privacy: boolean): SceneAssessment {
+    if (!privacy) return this.assessScene(nowMs);
+    return {
+      scene: 'away',
+      reason: 'privacy_mode',
+      source: 'fallback',
+      processName: null,
+      title: null,
+      fullscreen: false,
+      gamepadActive: false,
+      intensity: 'idle',
+      idleMs: null,
+    };
+  }
+
   getStatus() {
     const nowMs = this.now();
-    const scene = this.assessScene(nowMs);
+    const privacy = this.isPrivacyActive();
+    const scene = this.readSceneForStatus(nowMs, privacy);
     const countdown = this.computeCountdown(nowMs, scene);
     return {
       config: this.getConfig(),
@@ -1206,10 +1222,10 @@ export class ProactiveEngine {
       effectiveCooldownMinutes: countdown.effectiveCooldownMinutes,
       countdown,
       currentScene: scene,
-      recentOutreach: this.antiRepeat.getRecent(20),
-      recentReactions: this.recentReactions.slice(-12),
+      recentOutreach: privacy ? [] : this.antiRepeat.getRecent(20),
+      recentReactions: privacy ? [] : this.recentReactions.slice(-12),
       budget: this.getBudgetStatus(nowMs),
-      lastDecisionEval: this.lastDecisionEval,
+      lastDecisionEval: privacy ? null : this.lastDecisionEval,
       loadBlocked: this.isLoadBlocked(),
     };
   }
@@ -1218,19 +1234,7 @@ export class ProactiveEngine {
   getDebugSnapshot(nowMs = this.now()) {
     const cfg = this.cfgStore.get();
     const privacy = this.isPrivacyActive();
-    const scene: SceneAssessment = privacy
-      ? {
-        scene: 'away',
-        reason: 'privacy_mode',
-        source: 'fallback',
-        processName: null,
-        title: null,
-        fullscreen: false,
-        gamepadActive: false,
-        intensity: 'idle',
-        idleMs: null,
-      }
-      : this.assessScene(nowMs);
+    const scene = this.readSceneForStatus(nowMs, privacy);
     const countdown = this.computeCountdown(nowMs, scene);
     const sinceLastMs = Math.max(0, nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt));
     const minSilenceMs = cfg.decision.minSilenceSeconds * 1000;
@@ -1289,7 +1293,7 @@ export class ProactiveEngine {
       triggerBus: privacy
         ? { ...this.triggerBus.getDebugState(nowMs), pending: null }
         : this.triggerBus.getDebugState(nowMs),
-      lastDecisionEval: this.lastDecisionEval,
+      lastDecisionEval: privacy ? null : this.lastDecisionEval,
       recentOutreach: privacy ? [] : this.antiRepeat.getRecent(20),
       recentReactions: privacy ? [] : this.recentReactions.slice(-MAX_RECENT_REACTIONS),
     };

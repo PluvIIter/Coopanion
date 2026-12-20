@@ -777,6 +777,7 @@ export class ScreenVisionWorld implements World {
             const afterRoll = await this.readCaptureWindows(this.isPrivacy());
             if (
               this.captureBlockedReason()
+              || (epochBefore !== undefined && this.a.vision.getPulseClearEpoch?.() !== epochBefore)
               || findSensitiveWindow(afterRoll.winInfo, this.readSensitivePatterns(), afterRoll.visibleWindows)
             ) {
               this.a.vision.clearVisualPulse();

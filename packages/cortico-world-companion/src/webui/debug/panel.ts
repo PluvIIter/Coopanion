@@ -189,6 +189,7 @@ export const debugPanel: WebUiPanel = {
     let snapNeedResync = false;
     let logSeq = 0;
     let logMutations = 0;
+    let logNeedResync = false;
     let logFilter: DecisionLogOutcome | 'all' = 'all';
     let sourceFilter: DecisionCallSource | 'all' = 'all';
     let lastLogsFingerprint = '';
@@ -211,8 +212,10 @@ export const debugPanel: WebUiPanel = {
 
     const refreshBtn = outlineButton(ui, t.refreshBtn, () => {
       lastLogsFingerprint = '';
-      syncSnapshot();
-      syncLogs();
+      if (snapMutations === 0) syncSnapshot();
+      else snapNeedResync = true;
+      if (logMutations === 0) syncLogs();
+      else logNeedResync = true;
     });
     const autoRefSw = ui.checkbox(t.autoRefreshCheck, {
       checked: true,
@@ -302,7 +305,8 @@ export const debugPanel: WebUiPanel = {
       onChange: (v) => {
         sourceFilter = v as DecisionCallSource | 'all';
         lastLogsFingerprint = '';
-        syncLogs();
+        if (logMutations === 0) syncLogs();
+        else logNeedResync = true;
       },
     });
     const filterSel = ui.select({
@@ -319,7 +323,8 @@ export const debugPanel: WebUiPanel = {
       onChange: (v) => {
         logFilter = v as DecisionLogOutcome | 'all';
         lastLogsFingerprint = '';
-        syncLogs();
+        if (logMutations === 0) syncLogs();
+        else logNeedResync = true;
       },
     });
     const logMsg = ui.msgline('');
@@ -328,7 +333,8 @@ export const debugPanel: WebUiPanel = {
       const mySeq = ++logSeq;
       void runLocked(ui, [clearBtn], () => ctx.invoke<DecisionLogEntry[]>('clearDecisionLogs', []))
         .then(() => {
-          if (signal.aborted || mySeq !== logSeq) return;
+          if (signal.aborted) return;
+          if (mySeq !== logSeq) { logNeedResync = true; return; }
           logSeq += 1;
           logMsg.classList.remove('bad');
           logMsg.textContent = '';
@@ -342,7 +348,13 @@ export const debugPanel: WebUiPanel = {
             logMsg.textContent = t.logsClearFail(errText(e));
           }
         })
-        .finally(() => { logMutations = Math.max(0, logMutations - 1); });
+        .finally(() => {
+          logMutations = Math.max(0, logMutations - 1);
+          if (!signal.aborted && logMutations === 0 && logNeedResync) {
+            logNeedResync = false;
+            syncLogs();
+          }
+        });
     });
     const logToolbar = ui.rowbar();
     logToolbar.append(sourceSel, filterSel, clearBtn, logMsg);
@@ -671,6 +683,7 @@ export const debugPanel: WebUiPanel = {
         if (snapMutations === 0) syncSnapshot();
         else snapNeedResync = true;
         if (logMutations === 0) syncLogs();
+        else logNeedResync = true;
       } catch (e) {
         if (!signal.aborted) previewBox.textContent = errText(e);
       }
