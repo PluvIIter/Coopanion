@@ -486,22 +486,8 @@ export class CompanionWorld implements World {
         activeProfileId: activeProfile?.id ?? null,
         breaker,
       },
-      proactive: (() => {
-        const snap = this.proactive.getDebugSnapshot(nowMs);
-        if (!guardrails.privacyMode) return snap;
-        return {
-          ...snap,
-          flags: { ...snap.flags, pendingTransition: null },
-          triggerBus: { ...snap.triggerBus, pending: null },
-          recentOutreach: [],
-          recentReactions: [],
-        };
-      })(),
-      desktop: (() => {
-        const snap = this.desktop.getDebugSnapshot(nowMs);
-        if (!guardrails.privacyMode) return snap;
-        return { ...snap, todayStats: null };
-      })(),
+      proactive: this.proactive.getDebugSnapshot(nowMs),
+      desktop: this.desktop.getDebugSnapshot(nowMs),
       vision: this.vision.getDebugSnapshot(),
       os: this.os.getDebugSnapshot(),
       routerConfig: this.router.getConfig(),
@@ -654,7 +640,7 @@ export class CompanionWorld implements World {
           if (method === 'snapshot') return this.buildDebugSnapshot();
           if (method === 'previewDecision') return this.proactive.previewDecisionNow();
           if (method === 'triggerDecision') return this.proactive.triggerDecisionNow();
-          if (method === 'getDecisionLogs') return this.models.invoke('getDecisionLogs', args);
+          if (method === 'getDecisionLogs') return this.isPrivacy() ? [] : this.models.invoke('getDecisionLogs', args);
           if (method === 'clearDecisionLogs') return this.models.invoke('clearDecisionLogs', args);
           if (method === 'resetBreaker') {
             await this.models.invoke('resetBreaker', args);

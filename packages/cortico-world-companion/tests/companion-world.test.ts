@@ -197,22 +197,25 @@ describe('cortico-world-companion unified 3-panel World', () => {
     setPrivacy(true);
     expect(world.envPromptVars()).toBeNull();
     expect(world.readRecentDialogue(18)).toEqual([]);
+    expect(await webUi.invoke!('debug', 'getDecisionLogs', [])).toEqual([]);
     const privSnap = await webUi.invoke!('debug', 'snapshot', []) as {
       proactive: {
         recentOutreach: unknown[];
         recentReactions: unknown[];
-        flags: { pendingTransition: unknown };
+        flags: { pendingTransition: unknown; pendingProactiveTurn: unknown };
         triggerBus: { pending: unknown };
       };
-      desktop: { rawForeground: unknown; todayStats: unknown; input: { idleMs: number | null } };
+      desktop: { rawForeground: unknown; todayStats: unknown; watches: unknown[]; input: { idleMs: number | null } };
       recentDialogue: unknown[];
     };
     expect(privSnap.proactive.recentOutreach).toEqual([]);
     expect(privSnap.proactive.recentReactions).toEqual([]);
     expect(privSnap.proactive.flags.pendingTransition).toBeNull();
+    expect(privSnap.proactive.flags.pendingProactiveTurn).toBeNull();
     expect(privSnap.proactive.triggerBus.pending).toBeNull();
     expect(privSnap.desktop.rawForeground).toBeNull();
     expect(privSnap.desktop.todayStats).toBeNull();
+    expect(privSnap.desktop.watches).toEqual([]);
     expect(privSnap.desktop.input.idleMs).toBeNull();
     expect(privSnap.recentDialogue).toEqual([]);
 

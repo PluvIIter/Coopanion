@@ -73,7 +73,6 @@ export const DESKTOP_WATCH_ADD_TOOL_DECL: Omit<ToolDef, 'handler'> = {
       permanent: { type: 'boolean' },
       delaySeconds: { type: 'integer', minimum: 0, maximum: 600 },
       ttlHours: { type: 'number', minimum: 0.1, maximum: 24 },
-      attachScreenshot: { type: 'boolean' },
       cooldownSec: { type: 'integer', minimum: 5, maximum: 86400 },
       reason: { type: 'string' },
     },
@@ -357,7 +356,7 @@ export class DesktopContextWorld implements World {
                 ...(typeof args.once === 'boolean' ? { once: args.once } : {}),
                 ...(args.permanent === true ? { permanent: true } : {}),
                 ...(typeof args.delaySeconds === 'number' && Number.isFinite(args.delaySeconds) ? { delaySeconds: args.delaySeconds } : {}),
-                attachScreenshot: args.attachScreenshot === true,
+                attachScreenshot: false,
                 ...(typeof args.ttlHours === 'number' && Number.isFinite(args.ttlHours) ? { ttlHours: args.ttlHours } : {}),
                 ...(typeof args.cooldownSec === 'number' && Number.isFinite(args.cooldownSec) ? { cooldownSec: args.cooldownSec } : {}),
               }, this.a.engine.policy.getConfig());
@@ -398,15 +397,16 @@ export class DesktopContextWorld implements World {
   }
 
   private buildStatus() {
+    const privacy = this.isPrivacy();
     const snap = this.a.engine.getSnapshot();
     return {
       worldRunning: this.running,
-      privacyMode: this.isPrivacy(),
+      privacyMode: privacy,
       policy: this.a.engine.policy.getConfig(),
-      watches: this.a.engine.watches.listWatches(),
+      watches: privacy ? [] : this.a.engine.watches.listWatches(),
       foreground: this.formatForegroundBlock(),
       scene: snap.scene.scene,
-      todayStats: snap.todayStats,
+      todayStats: privacy ? null : snap.todayStats,
     };
   }
 
@@ -451,8 +451,8 @@ export class DesktopContextWorld implements World {
         burstPauseFired: this.burstPauseFired,
       },
       timelineText: this.formatTimelineBlock(cfg.maxTimelineEntries),
-      watches: snap.watches,
-      todayStats: snap.todayStats,
+      watches: privacy ? [] : snap.watches,
+      todayStats: privacy ? null : snap.todayStats,
     };
   }
 

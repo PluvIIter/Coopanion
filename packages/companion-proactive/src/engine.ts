@@ -390,6 +390,7 @@ export class ProactiveEngine {
   resetTransientOnGuardrails(): void {
     if (this.isPrivacyActive() || this.isQuietHoursNow(this.now())) {
       this.triggerBus.clearPending();
+      if (this.isPrivacyActive()) this.pendingTransition = null;
       this.engagementSeq += 1;
       this.lastLocalGateKey = '';
       this.pendingQueued = false;
@@ -1216,7 +1217,8 @@ export class ProactiveEngine {
   /** Comprehensive live state & timers snapshot for the Debug tab. */
   getDebugSnapshot(nowMs = this.now()) {
     const cfg = this.cfgStore.get();
-    const scene: SceneAssessment = this.isPrivacyActive()
+    const privacy = this.isPrivacyActive();
+    const scene: SceneAssessment = privacy
       ? {
         scene: 'away',
         reason: 'privacy_mode',
@@ -1245,23 +1247,23 @@ export class ProactiveEngine {
       flags: {
         inFlight: this.inFlight,
         pendingQueued: this.pendingQueued,
-        pendingProactiveTurn: this.pendingProactiveTurn
-          ? {
+        pendingProactiveTurn: privacy || !this.pendingProactiveTurn
+          ? null
+          : {
             kind: this.pendingProactiveTurn.candidate.kind,
             topicKey: this.pendingProactiveTurn.candidate.topicKey,
             deliveredAt: this.pendingProactiveTurn.deliveredAt,
             ageMs: Math.max(0, nowMs - this.pendingProactiveTurn.deliveredAt),
             spoke: this.pendingProactiveTurn.spoke,
-          }
-          : null,
-        pendingTransition: this.pendingTransition
-          ? {
+          },
+        pendingTransition: privacy || !this.pendingTransition
+          ? null
+          : {
             kind: this.pendingTransition.kind,
             summary: this.pendingTransition.summary,
             at: this.pendingTransition.at,
             ageMs: Math.max(0, nowMs - this.pendingTransition.at),
-          }
-          : null,
+          },
         startupGreeted: this.startupGreeted,
         startupGreetingAttempted: this.startupGreetingAttempted,
         unansweredStreak: this.unansweredStreak,
@@ -1284,10 +1286,12 @@ export class ProactiveEngine {
         recoveryRemainingMs: Math.max(0, this.recoveryUntil - nowMs),
         backoffRemainingMs: Math.max(0, this.nextAttemptAt - nowMs),
       },
-      triggerBus: this.triggerBus.getDebugState(nowMs),
+      triggerBus: privacy
+        ? { ...this.triggerBus.getDebugState(nowMs), pending: null }
+        : this.triggerBus.getDebugState(nowMs),
       lastDecisionEval: this.lastDecisionEval,
-      recentOutreach: this.antiRepeat.getRecent(20),
-      recentReactions: this.recentReactions.slice(-MAX_RECENT_REACTIONS),
+      recentOutreach: privacy ? [] : this.antiRepeat.getRecent(20),
+      recentReactions: privacy ? [] : this.recentReactions.slice(-MAX_RECENT_REACTIONS),
     };
   }
 }

@@ -397,7 +397,7 @@ export class ScreenVisionWorld implements World {
     if (shortFrames.length === 0 && visCfg.screenVisionEnabled) {
       const sampled = await this.sampleVisualPulse(opts.nowMs, { dryRun: opts.dryRun });
       if (sampled && sampled.frames.length > 0) {
-        visualDelta = sampled.visualDelta;
+        visualDelta = sampled.hasBaseline !== false ? sampled.visualDelta : 0;
         shortFrames = sampled.frames.slice(-wantShort).map((f) => ({
           at: f.at,
           ageSec: Math.max(0, Math.round((opts.nowMs - f.at) / 1000)),

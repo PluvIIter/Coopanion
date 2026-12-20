@@ -186,7 +186,9 @@ export const debugPanel: WebUiPanel = {
     let autoRefresh = true;
     let snapSeq = 0;
     let snapMutations = 0;
+    let snapNeedResync = false;
     let logSeq = 0;
+    let logMutations = 0;
     let logFilter: DecisionLogOutcome | 'all' = 'all';
     let sourceFilter: DecisionCallSource | 'all' = 'all';
     let lastLogsFingerprint = '';
@@ -223,14 +225,21 @@ export const debugPanel: WebUiPanel = {
       const mySeq = ++snapSeq;
       void runLocked(ui, [resetBreakerBtn], () => ctx.invoke<DebugSnapshot>('resetBreaker', []))
         .then((s) => {
-          if (signal.aborted || mySeq !== snapSeq) return;
+          if (signal.aborted) return;
+          if (mySeq !== snapSeq) { snapNeedResync = true; return; }
           snapSeq += 1;
           msgLine.classList.remove('bad');
           msgLine.textContent = '';
           renderSnapshot(s);
         })
         .catch((e) => { if (!signal.aborted && mySeq === snapSeq) { msgLine.classList.add('bad'); msgLine.textContent = errText(e); } })
-        .finally(() => { snapMutations = Math.max(0, snapMutations - 1); });
+        .finally(() => {
+          snapMutations = Math.max(0, snapMutations - 1);
+          if (!signal.aborted && snapMutations === 0 && snapNeedResync) {
+            snapNeedResync = false;
+            syncSnapshot();
+          }
+        });
     });
     resetBreakerBtn.hidden = true;
 
@@ -315,6 +324,7 @@ export const debugPanel: WebUiPanel = {
     });
     const logMsg = ui.msgline('');
     const clearBtn = outlineButton(ui, t.clearLogsBtn, () => {
+      logMutations += 1;
       const mySeq = ++logSeq;
       void runLocked(ui, [clearBtn], () => ctx.invoke<DecisionLogEntry[]>('clearDecisionLogs', []))
         .then(() => {
@@ -331,7 +341,8 @@ export const debugPanel: WebUiPanel = {
             logMsg.classList.add('bad');
             logMsg.textContent = t.logsClearFail(errText(e));
           }
-        });
+        })
+        .finally(() => { logMutations = Math.max(0, logMutations - 1); });
     });
     const logToolbar = ui.rowbar();
     logToolbar.append(sourceSel, filterSel, clearBtn, logMsg);
@@ -419,7 +430,7 @@ export const debugPanel: WebUiPanel = {
         t.kLastEval,
         p.lastDecisionEval ? `${p.lastDecisionEval.action} (${p.lastDecisionEval.reason})` : t.noneLabel,
         p.lastDecisionEval && p.lastDecisionEval.netScore !== undefined
-          ? `score=${p.lastDecisionEval.netScore} / ${p.lastDecisionEval.threshold} · Δ${p.lastDecisionEval.visualDelta}`
+          ? `score=${p.lastDecisionEval.netScore} / ${p.lastDecisionEval.threshold} · Δ${p.lastDecisionEval.visualDelta.toFixed(3)}`
           : undefined,
       );
 
@@ -527,7 +538,8 @@ export const debugPanel: WebUiPanel = {
             void ctx.invoke<DebugSnapshot>('cancelWatch', [w.id])
               .then((next) => {
                 pendingCancelWatchIds.delete(w.id);
-                if (signal.aborted || mySeq !== snapSeq) return;
+                if (signal.aborted) return;
+                if (mySeq !== snapSeq) { snapNeedResync = true; return; }
                 snapSeq += 1;
                 msgLine.classList.remove('bad');
                 msgLine.textContent = '';
@@ -543,10 +555,16 @@ export const debugPanel: WebUiPanel = {
                 if (cancelBtn.isConnected) {
                   cancelBtn.disabled = false;
                 } else {
-                  syncSnapshot();
+                  snapNeedResync = true;
                 }
               })
-              .finally(() => { snapMutations = Math.max(0, snapMutations - 1); });
+              .finally(() => {
+                snapMutations = Math.max(0, snapMutations - 1);
+                if (!signal.aborted && snapMutations === 0 && snapNeedResync) {
+                  snapNeedResync = false;
+                  syncSnapshot();
+                }
+              });
           });
           if (pendingCancelWatchIds.has(w.id)) cancelBtn.disabled = true;
           bar.append(
@@ -643,15 +661,16 @@ export const debugPanel: WebUiPanel = {
         const lines = [
           `${t.pvAction}: ${res.action} (${res.reason})`,
           res.momentValue !== undefined ? `${t.pvScore}: ${res.momentValue}/5 · -${res.interruptCost}/5 · ${res.netScore} / ${res.threshold}` : '',
-          `${t.pvFrames}: ${res.longFrameCount} (${res.visualSources?.long ?? t.pvNone}) + ${res.shortFrameCount} (${res.visualSources?.short ?? t.pvNone}) · Δ${res.visualDelta}`,
+          `${t.pvFrames}: ${res.longFrameCount} (${res.visualSources?.long ?? t.pvNone}) + ${res.shortFrameCount} (${res.visualSources?.short ?? t.pvNone}) · Δ${res.visualDelta.toFixed(3)}`,
           res.petMove || res.petVibe ? `${t.pvPet}: ${res.petMove ?? 'stay'} · ${res.petVibe ?? '—'}` : '',
           res.visualForMain ? `${t.pvVisual}: ${res.visualForMain}` : '',
           `${t.pvBlocks}: ${res.selectedBlocks && res.selectedBlocks.length > 0 ? res.selectedBlocks.join(', ') : t.pvNone}`,
           res.latencyMs !== undefined ? `${t.pvLatency}: ${res.latencyMs}ms · ${res.model ?? '—'}` : '',
         ].filter(Boolean);
         previewBox.textContent = lines.join('\n');
-        syncSnapshot();
-        syncLogs();
+        if (snapMutations === 0) syncSnapshot();
+        else snapNeedResync = true;
+        if (logMutations === 0) syncLogs();
       } catch (e) {
         if (!signal.aborted) previewBox.textContent = errText(e);
       }
@@ -701,7 +720,7 @@ export const debugPanel: WebUiPanel = {
     ctx.interval(() => {
       if (!doc.hidden && autoRefresh) {
         if (snapMutations === 0) syncSnapshot();
-        syncLogs();
+        if (logMutations === 0) syncLogs();
       }
     }, 3_000);
   },
