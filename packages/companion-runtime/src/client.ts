@@ -203,11 +203,13 @@ function parseDecisionAnswers(
   for (const [key, spec] of Object.entries(specs)) {
     const ans = rec[key];
     if (!ans || typeof ans !== 'object') continue;
-    const confidence = Math.max(0, Math.min(1, finiteNumber(ans.confidence) ?? 0));
+    const rawConfidence = finiteNumber(ans.confidence);
     if (spec.type === 'noul') {
       const prob = finiteNumber(ans.noul) ?? finiteNumber(ans.noid) ?? finiteNumber(ans.probability) ?? finiteNumber(ans.value);
       if (prob === null) continue;
-      out[key] = { type: 'noul', probability: Math.max(0, Math.min(1, prob)), confidence };
+      const clampedProb = Math.max(0, Math.min(1, prob));
+      const confidence = Math.max(0, Math.min(1, rawConfidence ?? clampedProb));
+      out[key] = { type: 'noul', probability: clampedProb, confidence };
     } else if (spec.type === 'choice') {
       const choice = typeof ans.choice === 'string'
         ? ans.choice
@@ -215,10 +217,12 @@ function parseDecisionAnswers(
           ? ans.value
           : '';
       if (!choice) continue;
+      const probabilities = parseProbMap(ans.probabilities);
+      const confidence = Math.max(0, Math.min(1, rawConfidence ?? probabilities[choice] ?? 0));
       out[key] = {
         type: 'choice',
         choice,
-        probabilities: parseProbMap(ans.probabilities),
+        probabilities,
         confidence,
       };
     } else {
@@ -238,9 +242,11 @@ function parseDecisionAnswers(
           }),
         )
         : probabilities;
+      const score = Math.max(1, Math.min(maxScore, normalized));
+      const confidence = Math.max(0, Math.min(1, rawConfidence ?? normalizedProbs[String(Math.round(score))] ?? 0));
       out[key] = {
         type: 'score',
-        score: Math.max(1, Math.min(maxScore, normalized)),
+        score,
         probabilities: normalizedProbs,
         confidence,
       };

@@ -36,19 +36,11 @@ describe('cortico-world-desktop-context', () => {
     await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
 
     expect(bus.desktopContext?.isAvailable()).toBe(true);
-    expect(bus.blocks.listAvailable('text').map((b) => b.id)).toEqual(['desktop.foreground', 'desktop.timeline']);
-    const collected = await bus.blocks.collectBlocks(['desktop.foreground'], {
-      triggerId: 'test',
-      nowMs: Date.now(),
-      acceptsImage: true,
-      acceptsVideo: false,
-    });
-    expect(collected.text).toContain('main.ts');
+    expect(world.formatForegroundBlock()).toContain('main.ts');
     expect(world.tools().map((t) => t.name)).toContain('desktop_get_timeline');
 
     await world.stop();
     expect(bus.desktopContext).toBeNull();
-    expect(bus.blocks.list()).toEqual([]);
   });
 
   it('suppresses burst_pause and window_switch when raw foreground window matches sensitivePatterns', async () => {

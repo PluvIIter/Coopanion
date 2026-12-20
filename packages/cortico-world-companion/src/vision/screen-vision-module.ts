@@ -77,6 +77,9 @@ export interface ScreenVisionBackend {
     maxFrames?: number;
     targetEndAt?: number;
     bookmarkId?: string;
+    latestOnly?: boolean;
+    omitJpeg?: boolean;
+    thumb?: boolean;
   }): Promise<{
     ok: boolean;
     mode?: 'video' | 'keyframes';
@@ -97,6 +100,14 @@ export interface ScreenVisionBackend {
     dryRun?: boolean;
   }): Promise<{ ok: true; frames: SharedVisualPulseFrame[]; visualDelta: number } | { ok: false; error: string }>;
   getMacroFrames?(maxCount: number, nowMs: number, maxSpanMs: number): SharedVisualPulseFrame[];
+  needsMacroFrame?(nowMs?: number): boolean;
+  getPulseClearEpoch?(): number;
+  recordExternalVisualPulse?(opts: {
+    lumaGridBase64?: string;
+    macroFrame?: SharedVisualPulseFrame;
+    dryRun?: boolean;
+    epochBefore?: number;
+  }): number;
   clearVisualPulse(): void;
   pinBookmark(id: string, anchorAt: number, ttlMs?: number): void;
   clearBookmark(id?: string): void;
@@ -354,6 +365,8 @@ export class ScreenVisionWorld implements World {
         privacyMode: this.isPrivacy(),
         modelAcceptsVideo: false,
         maxFrames: wantShort,
+        latestOnly: true,
+        thumb: true,
       });
       if (clip.ok && clip.frames && clip.frames.length > 0) {
         const picked = clip.frames.slice(-wantShort);
@@ -735,17 +748,21 @@ export class ScreenVisionWorld implements World {
       }
       // Zero duplicate desktopCapturer polling: reuse live rolling video keyframes & 16x9 luma grids when available.
       if (cfg.rollingVideoEnabled) {
+        const needMacro = !opts?.dryRun && (this.a.vision.needsMacroFrame?.(nowMs) ?? false);
+        const epochBefore = this.a.vision.getPulseClearEpoch?.();
         const clip = await this.a.vision.captureRecentReplay({
           windowInfo: winInfo,
           visibleWindows,
           privacyMode: this.isPrivacy(),
           modelAcceptsVideo: false,
-          maxFrames: 2,
+          maxFrames: 1,
+          latestOnly: true,
+          omitJpeg: !needMacro,
+          thumb: needMacro,
         });
-        if (clip.ok && clip.frames && clip.frames.length >= 2) {
-          const prev = clip.frames[clip.frames.length - 2]!;
-          const next = clip.frames[clip.frames.length - 1]!;
-          if (prev.lumaGridBase64 && next.lumaGridBase64) {
+        if (clip.ok && clip.frames && clip.frames.length >= 1) {
+          const latest = clip.frames[clip.frames.length - 1]!;
+          if (latest.lumaGridBase64) {
             const afterRoll = await this.readCaptureWindows(this.isPrivacy());
             if (
               this.captureBlockedReason()
@@ -754,14 +771,23 @@ export class ScreenVisionWorld implements World {
               this.a.vision.clearVisualPulse();
               return null;
             }
-            const visualDelta = computeLumaDelta(prev.lumaGridBase64, next.lumaGridBase64);
+            const frameAt = nowMs - Math.max(0, Math.round(latest.offsetSec * 1000));
+            const macroFrame = needMacro && latest.bytes.length > 0
+              ? {
+                at: frameAt,
+                jpegBase64: latest.bytes.toString('base64'),
+                width: Math.min(640, cfg.maxWidth),
+                height: Math.min(360, cfg.maxHeight),
+              }
+              : undefined;
+            const visualDelta = this.a.vision.recordExternalVisualPulse?.({
+              lumaGridBase64: latest.lumaGridBase64,
+              macroFrame,
+              dryRun: opts?.dryRun,
+              epochBefore,
+            }) ?? 0;
             return {
-              frames: clip.frames.map((f) => ({
-                at: nowMs - Math.max(0, Math.round(f.offsetSec * 1000)),
-                jpegBase64: f.bytes.toString('base64'),
-                width: cfg.maxWidth,
-                height: cfg.maxHeight,
-              })),
+              frames: macroFrame ? [macroFrame] : [],
               visualDelta,
             };
           }
@@ -1075,49 +1101,6 @@ export class ScreenVisionWorld implements World {
     this.serviceInstance = this.createVisualService();
     this.bus.visualPulse = this.serviceInstance;
     this.disposers = [
-      this.bus.blocks.register({
-        id: 'vision.screenshot',
-        label: '屏幕截图',
-        description: '当前屏幕单帧（开启环形录屏时优先提取发言锚点帧）',
-        kind: 'visual',
-        pluginId: this.id,
-        isAvailable: () => this.isScreenshotAvailable(),
-        collect: (req) => this.captureScreenshot('[当前屏幕画面]', { anchorAt: req.anchorAt, bookmarkId: req.bookmarkId }),
-      }),
-      this.bus.blocks.register({
-        id: 'vision.recent_video',
-        label: '近期回放',
-        description: '内存环形录屏片段（锚定开口时刻）',
-        kind: 'visual',
-        pluginId: this.id,
-        isAvailable: () => this.isRollingVideoEnabled(),
-        collect: (req) => this.captureRecentReplay('[近期屏幕回放]', {
-          anchorAt: req.anchorAt,
-          bookmarkId: req.bookmarkId,
-          acceptsVideo: req.acceptsVideo,
-          acceptsImage: req.acceptsImage,
-        }),
-      }),
-      this.bus.blocks.register({
-        id: 'vision.pulse_frames',
-        label: '变化脉冲帧',
-        description: '低清内存帧差采样（供实时注视使用）',
-        kind: 'visual',
-        pluginId: this.id,
-        isAvailable: () => this.isScreenshotAvailable(),
-        collect: async (req) => {
-          const res = await this.sampleVisualPulse(req.nowMs);
-          if (!res || res.frames.length === 0) return null;
-          return {
-            blobs: res.frames.slice(-3).map((f, i) => ({
-              bytes: Buffer.from(f.jpegBase64, 'base64'),
-              mime: 'image/jpeg',
-              name: `watch_${i + 1}.jpg`,
-              fallbackText: `注视帧 ${i + 1}`,
-            })),
-          };
-        },
-      }),
       this.bus.onGuardrailsChange(() => this.onGuardrailsChanged()),
     ];
     this.syncRecorder();

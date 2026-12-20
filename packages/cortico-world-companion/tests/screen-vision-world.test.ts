@@ -49,18 +49,14 @@ describe('cortico-world-screen-vision', () => {
     const world = new ScreenVisionWorld({ vision: backend, bus });
     await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
 
-    expect(bus.blocks.listAvailable('visual').map((b) => b.id)).toEqual([
-      'vision.screenshot',
-      'vision.recent_video',
-      'vision.pulse_frames',
-    ]);
+    expect(bus.visualPulse?.isScreenshotAvailable()).toBe(true);
+    expect(bus.visualPulse?.isRollingVideoEnabled()).toBe(true);
     const shot = await world.captureScreenshot('[画面]', { anchorAt: 5555, bookmarkId: 'turn_9' });
     expect(shot?.blobs[0]?.name).toBe('screen_anchored.jpg');
     expect(replayCalls[0]).toEqual({ maxFrames: 1, targetEndAt: 5555, bookmarkId: 'turn_9' });
 
     await world.stop();
     expect(bus.visualPulse).toBeNull();
-    expect(bus.blocks.list()).toEqual([]);
   });
 
   it('redacts raw browser tab title in look_screen when trackBrowserTitles is false', async () => {

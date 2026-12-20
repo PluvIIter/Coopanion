@@ -129,23 +129,29 @@ describe('cortico-world-os-sensors', () => {
     await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
 
     // Default config: media & hardware ON, notifications & clipboard OFF
-    expect(bus.blocks.listAvailable('text').map((b) => b.id).sort()).toEqual(['os.hardware', 'os.media']);
+    const snap = await bus.osSensors!.readAuthorizedSnapshot(Date.now());
+    expect(snap.media?.text).toContain('Track A - Artist B');
+    expect(snap.hardware?.text).toContain('音量 42%');
+    expect(snap.notifications).toBeNull();
+    expect(snap.clipboard).toBeNull();
     const tool = world.tools().find((t) => t.name === 'os_get_status')!;
     const out = await tool.handler({}, {} as never) as string;
     expect(out).toContain('Track A - Artist B');
     expect(out).toContain('音量 42%');
     expect(out).not.toContain('电量');
 
-    // Privacy mode pauses helper and blocks tool/blocks
+    // Privacy mode pauses helper and blocks tool/snapshot
     privacy = true;
     bus.emitGuardrailsChanged();
     expect(syncSpy.mock.calls.at(-1)?.[0]).toMatchObject({ privacyMode: true, media: false, audio: false });
-    expect(bus.blocks.listAvailable('text')).toEqual([]);
+    const privSnap = await bus.osSensors!.readAuthorizedSnapshot(Date.now());
+    expect(privSnap.media).toBeNull();
+    expect(privSnap.hardware).toBeNull();
     expect(await tool.handler({}, {} as never)).toContain('privacy mode');
 
     await world.stop();
     expect(stopSpy).toHaveBeenCalledTimes(1);
-    expect(bus.blocks.list()).toEqual([]);
+    expect(bus.osSensors).toBeNull();
   });
 
   it('invalidates cached notifications immediately when notificationBlocklist changes', async () => {
@@ -172,10 +178,10 @@ describe('cortico-world-os-sensors', () => {
     await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
     await world.saveConfig({ notificationsEnabled: true });
     await world.pollOnce(Date.now() + 20_000);
-    expect(await bus.blocks.collectOne('os.notifications', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false })).not.toBeNull();
+    expect((await bus.osSensors!.readAuthorizedSnapshot(Date.now())).notifications).not.toBeNull();
 
     await world.saveConfig({ notificationBlocklist: ['spam'] });
-    expect(await bus.blocks.collectOne('os.notifications', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false })).toBeNull();
+    expect((await bus.osSensors!.readAuthorizedSnapshot(Date.now())).notifications).toBeNull();
     await world.stop();
   });
 
@@ -205,7 +211,7 @@ describe('cortico-world-os-sensors', () => {
     });
     await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
     await world.saveConfig({ clipboardEnabled: true });
-    expect((await bus.blocks.collectOne('os.clipboard', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false }))?.text).toContain('before privacy');
+    expect((await bus.osSensors!.readAuthorizedSnapshot(Date.now())).clipboard?.text).toContain('before privacy');
 
     // Copy secret while privacy mode is ON, then turn privacy OFF without any intermediate poll.
     privacy = true;
@@ -214,7 +220,7 @@ describe('cortico-world-os-sensors', () => {
     text = 'bare-password-copied-during-privacy';
     privacy = false;
     bus.emitGuardrailsChanged();
-    expect(await bus.blocks.collectOne('os.clipboard', { triggerId: 't', nowMs: Date.now(), acceptsImage: false, acceptsVideo: false })).toBeNull();
+    expect((await bus.osSensors!.readAuthorizedSnapshot(Date.now())).clipboard).toBeNull();
     await world.stop();
   });
 

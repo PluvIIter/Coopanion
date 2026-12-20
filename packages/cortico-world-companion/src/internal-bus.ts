@@ -3,7 +3,6 @@
  * Never exported from `companion-runtime` and never shared with unrelated World plugins.
  */
 import {
-  ContextBlockRegistry,
   type AuxiliaryModelClient,
   type CompanionGuardrailsReader,
   type ContextBlockBlob,
@@ -159,7 +158,6 @@ export interface InternalOsSensorsReader {
 }
 
 export interface InternalCompanionBus {
-  readonly blocks: ContextBlockRegistry;
   guardrails: InternalGuardrailsReader | null;
   modelPool: ModelPoolStore | null;
   decisionLog: DecisionLogStore | null;
@@ -187,7 +185,6 @@ export function createInternalCompanionBus(init: { guardrails?: InternalGuardrai
   const guardrailListeners = new Set<() => void>();
   const companionEventListeners = new Set<(ev: InternalCompanionEvent) => void>();
   const bus: InternalCompanionBus = {
-    blocks: new ContextBlockRegistry(() => bus.guardrails),
     guardrails: init.guardrails ?? null,
     modelPool: null,
     decisionLog: null,

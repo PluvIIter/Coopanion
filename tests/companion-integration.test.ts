@@ -15,6 +15,8 @@ import {
   ProactiveWorld,
 } from 'cortico-world-companion';
 import { CompanionEnvStore } from 'companion-runtime';
+import { VALID_MOVES, VALID_VIBES } from 'companion-proactive';
+import { PET_VIBE_ACTIONS, VALID_MOVE_INTENTS } from '../packages/cortico-world-desktop-pet/src/world.ts';
 
 describe('Companion end-to-end integration (v4 Decision Brain + AntiRepeatLedger + PetDirector)', () => {
   const dirs: string[] = [];
@@ -96,5 +98,10 @@ describe('Companion end-to-end integration (v4 Decision Brain + AntiRepeatLedger
     expect(world.proactive.engine.getActiveDriver()).toBe('decision');
     expect(world.webUi('zh').panels?.map((p) => p.id)).toEqual(['companion', 'perception', 'brain']);
     await world.stop();
+  });
+
+  it('keeps PetMoveIntent and PetReactionVibe contracts aligned between companion-proactive and desktop-pet', () => {
+    expect([...VALID_MOVES].sort()).toEqual([...VALID_MOVE_INTENTS].sort());
+    expect([...VALID_VIBES].sort()).toEqual(Object.keys(PET_VIBE_ACTIONS).sort());
   });
 });

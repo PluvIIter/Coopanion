@@ -87,10 +87,10 @@ export interface DecisionEvalSnapshot {
   logId?: string;
 }
 
-const VALID_MOVES = new Set<PetMoveIntent>([
+export const VALID_MOVES = new Set<PetMoveIntent>([
   'stay', 'jump_active_window', 'jump_down', 'near_cursor', 'step_aside', 'pace_center',
 ]);
-const VALID_VIBES = new Set<PetReactionVibe>([
+export const VALID_VIBES = new Set<PetReactionVibe>([
   'curious', 'amused', 'shocked', 'cheering', 'sympathy', 'vibe_music', 'chill_sit',
 ]);
 
@@ -376,7 +376,7 @@ export async function runProactiveDecision(params: {
   const earlyDecay = params.inHotChatWindow ? 0 : 0.12 * Math.exp(-params.sinceLastSec / 180);
   const streakPenalty = Math.min(0.32, params.unansweredStreak * 0.10);
   const warmBonus = params.inHotChatWindow ? -0.14 : 0;
-  const threshold = Math.min(1.25, Math.max(0.1, params.cfg.speakThreshold + earlyDecay + streakPenalty + warmBonus));
+  const threshold = Math.min(1.35, Math.max(0.1, params.cfg.speakThreshold + earlyDecay + streakPenalty + warmBonus));
 
   const highInterrupt = interruptCost > params.cfg.maxInterruptCost && momentValue < 4.5;
   let action: DecisionActionMode = 'silent';

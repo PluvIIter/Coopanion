@@ -1288,4 +1288,139 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       await vision.flush();
     }
   });
+
+  it('reuses rolling-video latest luma grid for 12s delta, populates macroRing, and survives audio track onended', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'companion-roll-luma-'));
+    dirs.push(dir);
+    let seq = 0;
+    const makeFakeJpeg = (val: number) => Buffer.from(`JPEG_${val}`).toString('base64');
+    const makeGrid = (val: number) => Buffer.alloc(16 * 9, val).toString('base64');
+    let gridValues = [10, 10, 200];
+    const clipReqs: Array<{ latestOnly?: boolean; omitJpeg?: boolean; thumb?: boolean }> = [];
+    const vision = new ScreenVisionController(
+      dir,
+      {
+        captureScreenshot: async () => ({ ok: true, jpegBase64: makeFakeJpeg(10), width: 640, height: 360 }),
+        configureRecorder: () => {},
+        captureClip: async (opts) => {
+          clipReqs.push({ latestOnly: opts.latestOnly, omitJpeg: opts.omitJpeg, thumb: opts.thumb });
+          const val = gridValues[Math.min(seq++, gridValues.length - 1)]!;
+          return {
+            ok: true,
+            frames: [{
+              jpegBase64: opts.omitJpeg ? '' : makeFakeJpeg(val),
+              offsetSec: 0,
+              lumaGridBase64: makeGrid(val),
+            }],
+          };
+        },
+        dispose: () => {},
+      },
+      { getSensitivePatterns: () => [] },
+    );
+    vision.setWorldEnabled(true);
+    await vision.saveConfig({ screenVisionEnabled: true, rollingVideoEnabled: true, snapshotArchiveEnabled: false });
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    const world = new ScreenVisionWorld({ vision, bus });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    try {
+      const t0 = 1_000_000;
+      const p1 = await world.sampleVisualPulse(t0);
+      expect(p1?.visualDelta).toBe(1);
+      expect(clipReqs[0]).toEqual({ latestOnly: true, omitJpeg: undefined, thumb: true });
+      // Second probe 12s later compares against previous 12s probe (both val 10 -> delta 0) and omits JPEG
+      const p2 = await world.sampleVisualPulse(t0 + 12_000);
+      expect(p2?.visualDelta).toBe(0);
+      expect(clipReqs[1]).toEqual({ latestOnly: true, omitJpeg: true, thumb: undefined });
+      expect(p2?.frames).toHaveLength(0);
+      // Third probe sees real jump 10 -> 200
+      const p3 = await world.sampleVisualPulse(t0 + 24_000);
+      expect(p3?.visualDelta).toBeGreaterThan(0.5);
+      // macroRing was populated by probe 1, so readDualScaleFrames returns sources.long === 'memory'
+      const dual = await world.readDualScaleFrames({
+        nowMs: t0 + 30_000,
+        longCount: 2,
+        shortCount: 1,
+        longSpanMinutes: 15,
+      });
+      expect(dual?.sources.long).toBe('memory');
+      expect(dual?.sources.short).toBe('rolling_video');
+    } finally {
+      await world.stop();
+      vision.stop();
+      await vision.flush();
+    }
+
+    // Verify vision-recorder.html degrades cleanly to video-only when audio track ends
+    const html = readFileSync(join(process.cwd(), 'app', 'vision-recorder.html'), 'utf8');
+    const scriptMatch = /<script>([\s\S]*?)<\/script>/.exec(html);
+    expect(scriptMatch).not.toBeNull();
+    let onConfigCb: ((cfg: Record<string, unknown>) => void) | null = null;
+    const states: Array<Record<string, unknown>> = [];
+    const videoTrack = { readyState: 'live', onended: null as (() => void) | null, stop: () => { videoTrack.readyState = 'ended'; } };
+    const audioTrack = { readyState: 'live', onended: null as (() => void) | null, stop: () => { audioTrack.readyState = 'ended'; } };
+    let audioList = [audioTrack];
+    const fakeStream = {
+      getTracks: () => [videoTrack, ...audioList],
+      getVideoTracks: () => [videoTrack],
+      getAudioTracks: () => audioList.slice(),
+      removeTrack: (t: unknown) => { audioList = audioList.filter((x) => x !== t); },
+    };
+    class FakeBlob {
+      size = 4;
+      type = 'video/webm';
+      async arrayBuffer() { return new ArrayBuffer(4); }
+    }
+    class FakeRec {
+      static isTypeSupported = () => true;
+      state = 'inactive';
+      mimeType = 'video/webm';
+      ondataavailable: ((ev: { data: FakeBlob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      onerror: ((ev: unknown) => void) | null = null;
+      start() { this.state = 'recording'; }
+      stop() { this.state = 'inactive'; this.onstop?.(); }
+    }
+    const sandbox = {
+      Date,
+      Blob: FakeBlob,
+      MediaRecorder: FakeRec,
+      Uint8Array,
+      btoa: (s: string) => Buffer.from(s, 'binary').toString('base64'),
+      setTimeout: (fn: () => void) => { void fn; return {}; },
+      clearTimeout: () => {},
+      setInterval: () => ({}),
+      clearInterval: () => {},
+      document: {
+        body: { appendChild: () => {} },
+        createElement: (tag: string) => (tag === 'canvas'
+          ? { width: 0, height: 0, getContext: () => ({ drawImage: () => {} }), toDataURL: () => 'data:image/jpeg;base64,AA==' }
+          : { muted: false, playsInline: false, autoplay: false, style: {}, readyState: 4, videoWidth: 1280, videoHeight: 720, srcObject: null, play: async () => {}, remove: () => {} }),
+      },
+      navigator: { mediaDevices: { getUserMedia: async () => fakeStream } },
+      window: {
+        visionRecorder: {
+          onConfig: (cb: (cfg: Record<string, unknown>) => void) => { onConfigCb = cb; },
+          onCaptureClip: () => {},
+          reportState: (st: Record<string, unknown>) => { states.push(st); },
+        },
+      },
+    };
+    vm.runInNewContext(scriptMatch![1]!, sandbox);
+    onConfigCb!({ enabled: true, sourceId: 'screen:1', durationSec: 15, retentionSec: 60, fps: 2, maxWidth: 1280, maxHeight: 720, jpegQuality: 75, recordVideo: true, captureSystemAudio: true, hostSeq: 1 });
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+    expect(states.at(-1)).toMatchObject({ running: true });
+    audioTrack.readyState = 'ended';
+    audioTrack.onended?.();
+    for (let i = 0; i < 30; i++) await Promise.resolve();
+    expect(audioList).toHaveLength(0);
+    expect(states.some((s) => Boolean(s.error))).toBe(false);
+    expect(videoTrack.readyState).toBe('live');
+  });
 });

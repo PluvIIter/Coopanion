@@ -344,6 +344,14 @@ export class ProactiveEngine {
     this.nextAttemptAt = 0;
     this.lastLocalGateKey = '';
     this.pendingQueued = false;
+    if (this.pendingProactiveTurn && !this.pendingProactiveTurn.spoke && this.pendingProactiveTurn.candidate.logId) {
+      this.deps.client.decisionLog.patch(this.pendingProactiveTurn.candidate.logId, {
+        outcome: 'blocked',
+        reason: 'preempted_by_user',
+      });
+    }
+    this.pendingProactiveTopic = null;
+    this.pendingProactiveTurn = null;
     this.triggerBus.markDispatched(at);
   }
 
@@ -767,11 +775,13 @@ export class ProactiveEngine {
     const director = this.deps.petDirector?.() ?? null;
     const petState = director?.getState();
     const inHotChatWindow = this.lastRealChatAt > 0 && nowMs - this.lastRealChatAt <= HOT_CHAT_WINDOW_MS;
+    const inMicroCooldown = due.reason !== 'manual_trigger'
+      && nowMs - this.lastMicroReactionAt < cfg.decision.microReactionCooldownSeconds * 1000;
 
     const evalSnap = await runProactiveDecision({
       client: this.deps.client,
       cfg: cfg.decision,
-      allowMicroReactions: cfg.allowMicroReactions,
+      allowMicroReactions: cfg.allowMicroReactions && !inMicroCooldown,
       triggerReason: due.reason,
       triggerSummary: due.summary,
       ctx,

@@ -456,30 +456,6 @@ export class DesktopContextWorld implements World {
     this.serviceInstance = this.createService();
     this.bus.desktopContext = this.serviceInstance;
     this.disposers = [
-      this.bus.blocks.register({
-        id: 'desktop.foreground',
-        label: '当前前台窗口',
-        description: '当前前台应用、网页标题、场景分类与手柄/专注状态',
-        kind: 'text',
-        pluginId: this.id,
-        isAvailable: () => this.running && this.a.engine.policy.getConfig().enabled,
-        collect: () => {
-          const text = this.formatForegroundBlock();
-          return text ? { text } : null;
-        },
-      }),
-      this.bus.blocks.register({
-        id: 'desktop.timeline',
-        label: '近期桌面轨迹',
-        description: '最近数十分钟内的应用与网页停留记录',
-        kind: 'text',
-        pluginId: this.id,
-        isAvailable: () => this.running && this.a.engine.policy.getConfig().enabled && this.a.engine.policy.getConfig().trackWindows,
-        collect: () => {
-          const text = this.formatTimelineBlock();
-          return text ? { text } : null;
-        },
-      }),
       this.bus.onGuardrailsChange(() => {
         if (this.isPrivacy()) {
           this.lastStableWinKey = '';

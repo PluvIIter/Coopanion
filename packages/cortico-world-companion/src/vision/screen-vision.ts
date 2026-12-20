@@ -550,6 +550,43 @@ export class ScreenVisionController {
       .map((f) => ({ ...f }));
   }
 
+  /** Returns true when `macroRing` has no frame or its newest frame is older than `MACRO_FRAME_INTERVAL_MS`. */
+  needsMacroFrame(nowMs = Date.now()): boolean {
+    const lastMacro = this.macroRing.at(-1);
+    return !lastMacro || nowMs - lastMacro.at >= MACRO_FRAME_INTERVAL_MS;
+  }
+
+  /** Returns the current clear epoch so async external pulse samples cannot resurrect wiped buffers. */
+  getPulseClearEpoch(): number {
+    return this.pulseClearEpoch;
+  }
+
+  /**
+   * Computes normalized luma delta from an external rolling-video keyframe and optionally appends
+   * a downscaled thumbnail to `macroRing` without triggering duplicate `desktopCapturer` captures.
+   */
+  recordExternalVisualPulse(opts: {
+    lumaGridBase64?: string;
+    macroFrame?: VisualPulseFrame;
+    dryRun?: boolean;
+    epochBefore?: number;
+  }): number {
+    const delta = computeLumaDelta(this.lastPulseLuma, opts.lumaGridBase64);
+    if (!opts.dryRun && (opts.epochBefore === undefined || this.pulseClearEpoch === opts.epochBefore)) {
+      if (opts.lumaGridBase64) this.lastPulseLuma = opts.lumaGridBase64;
+      if (opts.macroFrame) {
+        const lastMacro = this.macroRing.at(-1);
+        if (!lastMacro || opts.macroFrame.at - lastMacro.at >= MACRO_FRAME_INTERVAL_MS) {
+          this.macroRing.push({ ...opts.macroFrame });
+          if (this.macroRing.length > MACRO_RING_MAX_FRAMES) {
+            this.macroRing = this.macroRing.slice(-MACRO_RING_MAX_FRAMES);
+          }
+        }
+      }
+    }
+    return delta;
+  }
+
   /** Clears both RAM-only visual pulse and macro thumbnail rings (e.g. on privacy toggle, sensitive window, or stop). */
   clearVisualPulse(): void {
     this.pulseClearEpoch += 1;
@@ -575,6 +612,9 @@ export class ScreenVisionController {
     targetEndAt?: number;
     bookmarkId?: string;
     visibleWindows?: readonly ForegroundWindowInfo[];
+    latestOnly?: boolean;
+    omitJpeg?: boolean;
+    thumb?: boolean;
   }): Promise<{
     ok: boolean;
     mode?: 'video' | 'keyframes';
@@ -605,6 +645,9 @@ export class ScreenVisionController {
       maxFrames: opts.maxFrames ?? 5,
       ...(typeof opts.targetEndAt === 'number' && Number.isFinite(opts.targetEndAt) ? { targetEndAt: opts.targetEndAt } : {}),
       ...(opts.bookmarkId ? { bookmarkId: opts.bookmarkId } : {}),
+      ...(opts.latestOnly ? { latestOnly: true } : {}),
+      ...(opts.omitJpeg ? { omitJpeg: true } : {}),
+      ...(opts.thumb ? { thumb: true } : {}),
     });
     if (!res.ok) {
       return { ok: false, error: res.error ?? '读取环形录屏失败' };
@@ -622,7 +665,7 @@ export class ScreenVisionController {
       };
     }
     const frames = (res.frames ?? []).map((f) => ({
-      bytes: Buffer.from(f.jpegBase64, 'base64'),
+      bytes: f.jpegBase64 ? Buffer.from(f.jpegBase64, 'base64') : Buffer.alloc(0),
       offsetSec: f.offsetSec,
       ...(f.lumaGridBase64 ? { lumaGridBase64: f.lumaGridBase64 } : {}),
     }));

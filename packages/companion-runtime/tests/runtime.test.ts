@@ -278,6 +278,25 @@ describe('Gemini Decisions API usage, legend normalization, empty key guard & br
     });
     expect(res?.inputTokens).toBe(432);
     expect(res?.answers.mv?.type === 'score' ? res.answers.mv.score : null).toBe(3);
+
+    // Omitted confidence on choice falls back to probabilities[choice] instead of 0
+    const choiceClient = new AuxiliaryModelClient({
+      store,
+      fetchImpl: (async () => new Response(JSON.stringify({
+        answers: {
+          mode: { type: 'choice', choice: 'speak', probabilities: { speak: 0.72, silent: 0.28 } },
+        },
+      }), { status: 200 })) as typeof fetch,
+    });
+    const choiceRes = await choiceClient.decide({
+      source: 'proactive',
+      triggerReason: 'test',
+      timeoutMs: 3_000,
+      input: [{ type: 'text', text: 'hi' }],
+      questions: { mode: { type: 'choice', instructions: 'pick', criteria: { speak: 's', silent: 'q' } } },
+    });
+    expect(choiceRes?.answers.mode?.type === 'choice' ? choiceRes.answers.mode.confidence : -1).toBeCloseTo(0.72, 4);
+
     await store.flush();
     await envStore.flush();
   });

@@ -515,54 +515,6 @@ export class OsSensorsWorld implements World {
     this.running = true;
     this.helper.resetForStart();
     this.disposers = [
-      this.bus.blocks.register({
-        id: 'os.media',
-        label: '正在播放媒体',
-        description: 'SMTC 媒体标题、歌手与播放状态',
-        kind: 'text',
-        pluginId: this.id,
-        isAvailable: () => this.running && this.store.get().enabled && this.store.get().mediaEnabled && !this.isPrivacy(),
-        collect: () => {
-          const text = this.collectMedia();
-          return text ? { text } : null;
-        },
-      }),
-      this.bus.blocks.register({
-        id: 'os.hardware',
-        label: '音量与电量',
-        description: '默认输出设备、系统音量/静音与笔记本电量',
-        kind: 'text',
-        pluginId: this.id,
-        isAvailable: () => this.running && this.store.get().enabled && this.store.get().hardwareEnabled && !this.isPrivacy(),
-        collect: () => {
-          const text = this.collectHardware();
-          return text ? { text } : null;
-        },
-      }),
-      this.bus.blocks.register({
-        id: 'os.notifications',
-        label: '近期系统通知',
-        description: '只读读取系统通知摘要（自动过滤验证码）',
-        kind: 'text',
-        pluginId: this.id,
-        isAvailable: () => this.running && this.store.get().enabled && this.store.get().notificationsEnabled && !this.isPrivacy(),
-        collect: async () => {
-          const text = await this.collectNotifications();
-          return text ? { text } : null;
-        },
-      }),
-      this.bus.blocks.register({
-        id: 'os.clipboard',
-        label: '剪贴板摘录',
-        description: '仅内存保存的最近文本摘录（跳过敏感窗口与密钥）',
-        kind: 'text',
-        pluginId: this.id,
-        isAvailable: () => this.running && this.store.get().enabled && this.store.get().clipboardEnabled && !this.isPrivacy(),
-        collect: () => {
-          const text = this.collectClipboard();
-          return text ? { text } : null;
-        },
-      }),
       this.bus.onGuardrailsChange(() => {
         this.syncHelperAndCaches();
         void this.a.reloadPrefix?.().catch(() => {});

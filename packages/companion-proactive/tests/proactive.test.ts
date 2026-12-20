@@ -351,6 +351,10 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       dir,
       client,
       now: () => now,
+      petDirector: () => ({
+        getState: () => ({ connected: true, onDesktop: true, quietActive: false }),
+        performReaction: async () => ({ ok: true }),
+      }),
       deliverCandidate: async (c) => { queued.push(c); return { ok: true, reasonCode: 'queued' }; },
     });
     await engine.applyPreset('lively');
@@ -397,6 +401,110 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.tick(now);
     expect(log.list({}).length).toBe(callsAfterFirst);
     expect(callsAfterFirst).toBeGreaterThanOrEqual(callsBefore);
+
+    await engine.flush();
+    await pool.flush();
+  });
+
+  it('clears pending proactive state on notifyUserActivity, omits react_only during cooldown, and honors speakThreshold=1.35', async () => {
+    const dir = makeDir();
+    const pool = new ModelPoolStore(dir);
+    await pool.upsertProfile({
+      id: 'dec-c',
+      capability: 'decision',
+      baseUrl: 'https://example.com/v1beta',
+      model: 'gemini-decision-2',
+      apiKey: 'k',
+      activate: true,
+    });
+    const log = new DecisionLogStore();
+    const seenActionCriteria: string[][] = [];
+    let replyAction: 'react_only' | 'speak' = 'react_only';
+    const client = new AuxiliaryModelClient({
+      store: pool,
+      decisionLog: log,
+      fetchImpl: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { questions?: { action_mode?: { criteria?: Record<string, string> } } };
+        if (body.questions?.action_mode?.criteria) {
+          seenActionCriteria.push(Object.keys(body.questions.action_mode.criteria));
+        }
+        return new Response(JSON.stringify({
+          answers: replyAction === 'react_only'
+            ? {
+              moment_value: { type: 'score', score: 3, confidence: 0.9 },
+              interrupt_cost: { type: 'score', score: 1, confidence: 0.9 },
+              action_mode: { type: 'choice', choice: 'react_only', probabilities: { speak: 0.1, react_only: 0.85, silent: 0.05 }, confidence: 0.85 },
+              pet_move: { type: 'choice', choice: 'stay', confidence: 0.9 },
+              pet_vibe: { type: 'choice', choice: 'amused', confidence: 0.9 },
+              visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
+            }
+            : {
+              moment_value: { type: 'score', score: 5, confidence: 0.95 },
+              interrupt_cost: { type: 'score', score: 1, confidence: 0.95 },
+              action_mode: { type: 'choice', choice: 'speak', probabilities: { speak: 0.8, react_only: 0.1, silent: 0.1 }, confidence: 0.8 },
+              pet_move: { type: 'choice', choice: 'stay', confidence: 0.9 },
+              pet_vibe: { type: 'choice', choice: 'amused', confidence: 0.9 },
+              visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
+            },
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    let now = 8_000_000;
+    const queued: ProactiveCandidate[] = [];
+    const engine = new ProactiveEngine({
+      dir,
+      client,
+      now: () => now,
+      petDirector: () => ({
+        getState: () => ({ connected: true, onDesktop: true, quietActive: false }),
+        performReaction: async () => ({ ok: true }),
+      }),
+      deliverCandidate: async (c) => { queued.push(c); return { ok: true, reasonCode: 'queued' }; },
+    });
+    await engine.applyPreset('lively');
+    await engine.saveConfig({
+      startupGreeting: false,
+      allowMicroReactions: true,
+      decision: { minSilenceSeconds: 5, microReactionCooldownSeconds: 120, speakThreshold: 1.35 },
+    });
+
+    // First micro-reaction includes react_only and starts cooldown
+    now += 60_000;
+    await engine.tick(now);
+    expect(seenActionCriteria[0]).toContain('react_only');
+
+    // During micro-reaction cooldown, react_only is omitted from criteria
+    now += 30_000;
+    engine.notifyFastEvent('window_switch', 'switched window', now);
+    await engine.tick(now);
+    expect(seenActionCriteria[1]).not.toContain('react_only');
+
+    // speakThreshold = 1.35 is preserved (not silently clamped to 1.25)
+    // netScore = (5-1)*0.22 - (1-1)*0.12 + 0.8*0.55 = 0.88 + 0.44 = 1.32 < 1.35
+    replyAction = 'speak';
+    const evalHigh = await engine.previewDecisionNow();
+    expect(evalHigh.threshold).toBeCloseTo(1.35, 2);
+    expect(evalHigh.action).not.toBe('speak');
+
+    // manual_trigger still exposes react_only even during cooldown
+    replyAction = 'react_only';
+    await engine.triggerDecisionNow();
+    expect(seenActionCriteria.at(-1)).toContain('react_only');
+
+    // notifyUserActivity clears pendingProactiveTopic & pendingProactiveTurn so user reply isn't blocked or counted
+    const fakeCand: ProactiveCandidate = {
+      kind: 'decision_companion',
+      topicKey: 'decision:window_switch:code',
+      topicCooldownMs: 600_000,
+      contextHint: 'test',
+      visualChoice: 'none',
+    };
+    engine.commitDeferredProactive(fakeCand, now);
+    engine.notifyUserActivity(now + 100, true);
+    expect(engine.validateProactiveSpeech('repeated text', now + 200)).toBeNull();
+    engine.commitProactiveSpeech('user reply text', now + 300);
+    expect(engine.getStatus().unansweredStreak).toBe(0);
 
     await engine.flush();
     await pool.flush();

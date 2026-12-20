@@ -836,9 +836,9 @@ export async function main(): Promise<void> {
         priority: 20,
         isActive: () => Boolean(companionWorld?.isRunning && (!core || core.isWorldVisible(COMPANION_WORLD_ID))),
         onDelivery: (events, inject) => companionWorld?.handleDelivery(events, inject),
-        validateSpeech: (text) => companionWorld?.validateSpeech(text) ?? null,
+        validateSpeech: (text, ctx) => (ctx.turnOrigin === 'user' ? null : (companionWorld?.validateSpeech(text) ?? null)),
         onAfterSpeak: (ctx) => {
-          if (ctx.displayText.trim()) companionWorld?.onAfterSpeak(ctx.displayText);
+          if (ctx.turnOrigin !== 'user' && ctx.displayText.trim()) companionWorld?.onAfterSpeak(ctx.displayText);
         },
         onBatchOrTurnEnd: () => companionWorld?.onBatchOrTurnEnded(),
       });

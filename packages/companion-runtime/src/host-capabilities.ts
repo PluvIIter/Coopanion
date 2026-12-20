@@ -101,7 +101,15 @@ export interface HostRecorderStateEvent {
 export interface HostScreenCapture {
   captureScreenshot(opts: { maxWidth: number; maxHeight: number; quality: number; includeLumaGrid?: boolean }): Promise<HostScreenshotResult>;
   configureRecorder(cfg: HostRecorderConfig): void;
-  captureClip(opts: { wantVideo: boolean; maxFrames: number; targetEndAt?: number; bookmarkId?: string }): Promise<HostRollingClipResult>;
+  captureClip(opts: {
+    wantVideo: boolean;
+    maxFrames: number;
+    targetEndAt?: number;
+    bookmarkId?: string;
+    latestOnly?: boolean;
+    omitJpeg?: boolean;
+    thumb?: boolean;
+  }): Promise<HostRollingClipResult>;
   pinBookmark?(opts: { id: string; anchorAt: number; ttlMs?: number }): void;
   clearBookmark?(id?: string): void;
   onStateChange?(listener: (state: HostRecorderStateEvent) => void): () => void;

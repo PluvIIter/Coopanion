@@ -19,6 +19,8 @@ export {
 
 export {
   runProactiveDecision,
+  VALID_MOVES,
+  VALID_VIBES,
   type AuthorizedContextBlockInput,
   type AuthorizedContextSnapshotInput,
   type DecisionActionMode,
