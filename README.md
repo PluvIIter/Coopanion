@@ -22,6 +22,7 @@
 
 <p align="center">
   <a href="https://coo.palailab.org">Website</a> ｜
+  <a href="#about-this-fork">About this fork</a> ｜
   <a href="#install">Install</a> ｜
   <a href="#getting-started">Getting Started</a> ｜
   <a href="#everyday-use">Everyday Use</a> ｜
@@ -37,6 +38,32 @@ Coopanion is a desktop pet named Coo that lives on the bottom edge of your scree
 The interface comes in 11 languages: 简体中文, 繁體中文, English, 日本語, 한국어, Français, Deutsch, Español (Latinoamérica), Português (Brasil), Italiano and Русский. On first start it follows the system language, falling back to English, and you can change it later under **Language** on the Habits page. Coo talks to you in the same language. Translations other than Simplified Chinese and English are machine-made; PRs that fix them are welcome.
 
 <p align="center"><img src="image/README/start-en.png" alt="Coopanion settings: model connections and the Coo preview" width="960"></p>
+
+## About this fork
+
+This repository is a fork of [Pal-AI-Lab/Coopanion](https://github.com/Pal-AI-Lab/Coopanion) (built on [Cortico](https://github.com/Pal-AI-Lab/Cortico)) focused on real-time desktop companionship, standalone bundled Worlds, window physics, and telemetry removal. The prebuilt installers under [Install](#install) point to upstream Coopanion releases; to run the additions listed below, build from source following [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) (`pnpm run dev` or `pnpm run build:installer`).
+
+### Key additions and changes
+
+- **Emotional Companion suite (`cortico-world-companion`)**: Replaces multi-tier auxiliary model slots with a single global Decision Model (Decisions API compatible, optional primary Gemini API key reuse) and persistent white-box call logs. Its WebUI is organized into three tabs:
+  - **Companion**: Unified Decision-first proactive engine with a Rule fallback mode, Normal/Advanced parameter toggle, active/game heartbeat intervals, dual-scale visual sampling (short-interval rolling frames plus longer-range archive frames), and chat context routing (`decision_auto`, `all_authorized`, `manual` across 6 selectable blocks, or `none`).
+  - **Perception & Privacy**: Global privacy switch, sensitive-window blacklist, desktop activity timeline and app-transition events, OS sensors (media playback, volume/battery, recent notifications, clipboard excerpt), rolling video ring buffer, and disk snapshot archive.
+  - **Decision Brain & Logs**: Single active Decision Model configuration and live call log viewer with local-gate deduplication and threshold controls.
+- **Window physics & targeted micro-reactions (`cortico-world-desktop-pet`)**: Adds ledge/wall collision and active-window surface tracking (`web/kit/window-physics.js`) so the pet can stand on, follow, and jump between desktop windows. Decision reactions support targeted `walk_to`, `jump_to_window`, `jump_to_floor`, and in-place expressions, skipping displacement when roaming is set to `off`.
+- **Additional bundled Worlds**:
+  - `cortico-world-tts`: Streaming TTS (OpenAI-compatible and Edge-TTS) with Electron host playback and instant interruption.
+  - `cortico-world-web-search`: Live search (Gemini Google Search, DeepSeek/compatible search, Tavily, Bocha, SearXNG) and SSRF-protected webpage reading.
+  - `cortico-world-pomodoro`: Pomodoro focus timer with focus-lock signaling and daily/weekly statistics.
+  - `cortico-world-webdav-sync`: Tiered atomic WebDAV backup and pre-boot restore.
+  - `cortico-world-expression`: Anti-slop prompt-side rewriting, habitual phrase radar, user directives, and behavior reviews.
+- **Shared companion libraries & isolation checks**: Extracts `companion-runtime`, `companion-context`, `companion-proactive`, and `companion-expression` as workspace packages, enforced by `tests/plugin-isolation.test.ts` so World packages stay free of cross-world imports.
+- **Privacy & proxy**: Removes telemetry reporting and automatic GitHub self-updates (guarded by `tests/no-telemetry.test.ts`). Adds hot-reloadable manual proxy overrides (`http://`, `https://`, `socks5://`, `socks5h://`) alongside automatic system proxy following (`core/socks5.ts`, `core/system-proxy.ts`), plus global privacy mode and quiet-hours guardrails (`core/guardrails.ts`).
+
+### Configuration migrations
+
+- `companion-tiers.json` migrates from v3 to v4 (single active Decision Model).
+- `proactive/config.json` normalizes to the v1 single-driver schema.
+- `context-attach/config.json` migrates legacy `foreground_only` to `manual` with `['desktop.foreground']`.
 
 ## Features
 
