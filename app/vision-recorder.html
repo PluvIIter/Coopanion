@@ -742,9 +742,11 @@
             const inWin = framePool.filter((f) => f.capturedAt >= now - cfg.durationSec * 1000 - 2_000);
             const candidates = inWin.length > 0 ? inWin : framePool;
             const deduped = [];
-            for (const f of candidates) {
+            for (let i = 0; i < candidates.length; i++) {
+              const f = candidates[i];
+              const isLast = i === candidates.length - 1;
               if (deduped.length > 0 && f.capturedAt - deduped[deduped.length - 1].capturedAt < 1_500) {
-                deduped[deduped.length - 1] = f;
+                if (isLast) deduped[deduped.length - 1] = f;
               } else {
                 deduped.push(f);
               }
