@@ -22,10 +22,12 @@
 import { execFile, execFileSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
-import type { BlobInput, EventEnvelope, IncompleteTurnContext, SessionOpeningReason, ToolDef, ToolTag, WorldLifecycleEvent } from 'cortico/core/types.ts';
+import type { BlobInput, ContextHandoffResult, EventEnvelope, IncompleteTurnContext, SessionOpeningReason, ToolDef, ToolTag, WorldLifecycleEvent } from 'cortico/core/types.ts';
+import type { ContextRecord } from 'cortico/protocol/open-responses/context.ts';
 import { readTextFile } from 'cortico/core/util.ts';
 import type { Cormini } from '../vendor/cortico/bots/cormini/persona/persona.ts';
 import type { CommitInfo, GitAuthor, WorkspaceGit } from '../vendor/cortico/bots/cormini/persona/workspaceGit.ts';
+import { scrubStaleSessionMedia } from './session-media-hygiene.ts';
 
 /** Origin classification for the current delivery batch (`user` iff any real user interaction event arrived). */
 export type PersonaTurnOrigin = 'user' | 'autonomous';
@@ -542,6 +544,13 @@ ${super.partnerDoc() || `(${PARTNER_FILE} is empty.)`}`;
         hook.onBatchOrTurnEnd?.(true);
       }
       this.batchTurnOrigin = null;
+    }
+
+    override async onHandoff(snapshot: ContextRecord[], ctx: { hardTokens: number | null }): Promise<ContextHandoffResult> {
+      const res = await super.onHandoff(snapshot, ctx);
+      if (!res.tail || res.tail.length === 0) return res;
+      const scrubbed = scrubStaleSessionMedia(res.tail, { keepLastMediaTurns: 2 });
+      return scrubbed.scrubbedCount > 0 ? { ...res, tail: scrubbed.records } : res;
     }
 
     onTurnEnded(_context?: IncompleteTurnContext): void {

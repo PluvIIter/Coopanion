@@ -41,12 +41,15 @@
  * `{ type: 'companion:locked', pid, file }` when another process holds the data directory, and
  * `{ type: 'companion:ports-busy', from, to }` when every console port Cortico tried could not be listened on.
  */
+import { createHash } from 'node:crypto';
 import { existsSync, readFileSync } from 'node:fs';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { BotDefinition } from 'cortico/bot.ts';
 import { createBot } from 'cortico/bot.ts';
 import { announceDataDir, consumeBootFlags } from 'cortico/boot.ts';
+import type { ContextRecord } from 'cortico/protocol/open-responses/context.ts';
+import { isProactiveUserMessage, scrubStaleSessionMedia, trimSilentProactiveTail } from './session-media-hygiene.ts';
 import type { WakeBus } from 'cortico/core/bus.ts';
 import { getByPath, type ConfigGroup } from 'cortico/core/config-schema.ts';
 import { LANGUAGES, LANGUAGE_NAMES, isLanguage, type Language } from 'cortico/core/language.ts';
@@ -735,6 +738,7 @@ export async function main(): Promise<void> {
   /** Coopanion's config group; the console reads this object, retitled in place when the app language changes. */
   const settingsGroup = companionGroup('zh');
   const base = await cormini();
+  let noteProactiveAppend: ((rec: ContextRecord, idx: number) => void) | null = null;
   const definitionBase: BotDefinition<CorminiConfig & { companion: CompanionAppConfig }> = {
     ...base.definition,
     declares: [CONSOLE.id, DESKTOP_PET.id, NOTICE.id, COMPANION_WORLD_ID, EXPRESSION_WORLD_ID, TTS_WORLD_ID, WEB_SEARCH_WORLD_ID, POMODORO_WORLD_ID, WEBDAV_SYNC_WORLD_ID],
@@ -816,16 +820,51 @@ export async function main(): Promise<void> {
           }
         },
       });
+      let proactiveTurnStartIndex: number | null = null;
+      let proactiveTurnSpoke = false;
       persona.registerHook({
         id: COMPANION_WORLD_ID,
         priority: 20,
         isActive: () => Boolean(companionWorld?.isRunning && (!core || core.isWorldVisible(COMPANION_WORLD_ID))),
-        onDelivery: (events, inject) => companionWorld?.handleDelivery(events, inject),
+        onDelivery: (events, inject, ctx) => {
+          if (ctx.turnOrigin === 'user') {
+            proactiveTurnStartIndex = null;
+            proactiveTurnSpoke = true;
+          }
+          return companionWorld?.handleDelivery(events, inject);
+        },
         onAfterSpeak: (ctx) => {
+          proactiveTurnSpoke = true;
           if (ctx.displayText.trim()) companionWorld?.onAfterSpeak(ctx.displayText, ctx.turnOrigin === 'user');
         },
-        onBatchOrTurnEnd: () => companionWorld?.onBatchOrTurnEnded(),
+        onBatchOrTurnEnd: (complete) => {
+          companionWorld?.onBatchOrTurnEnded();
+          const startIdx = proactiveTurnStartIndex;
+          const spoke = proactiveTurnSpoke;
+          proactiveTurnStartIndex = null;
+          proactiveTurnSpoke = false;
+          if (complete && startIdx !== null && !spoke && core) {
+            const trimmed = trimSilentProactiveTail(core.session.records, { minIndex: startIdx, spoke: false });
+            if (trimmed) {
+              core.session.reset(trimmed);
+            }
+          }
+        },
       });
+      noteProactiveAppend = (rec: ContextRecord, idx: number) => {
+        if (rec.context.frame?.events && rec.context.frame.events.length > 0) {
+          proactiveTurnSpoke = true;
+          return;
+        }
+        if (rec.item.type === 'function_call' && rec.item.name !== 'end_turn') {
+          proactiveTurnSpoke = true;
+          return;
+        }
+        if (isProactiveUserMessage(rec) && proactiveTurnStartIndex === null) {
+          proactiveTurnStartIndex = idx;
+          proactiveTurnSpoke = false;
+        }
+      };
       persona.registerHook({
         id: EXPRESSION_WORLD_ID,
         priority: 40,
@@ -914,12 +953,38 @@ export async function main(): Promise<void> {
   const bot = createBot(loaded, definition, { extensions });
   bus = bot.core.bus;
   core = bot.core;
-  bot.core.session.onAppend((rec) => {
+  const hashSystemRecord = (rec: ContextRecord | undefined): string | null => {
+    if (!rec || rec.item.type !== 'message' || rec.item.role !== 'system') return null;
+    return createHash('sha256').update(itemText(rec.item)).digest('hex');
+  };
+  let lastSystemHash = hashSystemRecord(bot.core.session.records[0]);
+  let scrubbingReset = false;
+  bot.core.session.onAppend((rec, idx) => {
+    noteProactiveAppend?.(rec, idx);
     const hasExternalEvent = Boolean(rec.context.frame?.events?.length);
     const isAssistantTurnActivity = (rec.item.type === 'message' && rec.item.role === 'assistant')
       || (rec.item.type === 'function_call' && rec.item.name !== 'external_event_frame' && rec.item.name !== 'end_turn');
     if (hasExternalEvent || isAssistantTurnActivity) {
       webdavWorld?.notifySessionMessage();
+    }
+  });
+  bot.core.session.onReset((messages) => {
+    if (scrubbingReset) return;
+    const nextHash = hashSystemRecord(messages[0]);
+    if (!nextHash) return;
+    if (lastSystemHash === null) {
+      lastSystemHash = nextHash;
+      return;
+    }
+    if (nextHash === lastSystemHash) return;
+    lastSystemHash = nextHash;
+    const scrubbed = scrubStaleSessionMedia(messages, { keepLastMediaTurns: 2 });
+    if (scrubbed.scrubbedCount === 0) return;
+    scrubbingReset = true;
+    try {
+      bot.core.session.reset(scrubbed.records);
+    } finally {
+      scrubbingReset = false;
     }
   });
   hintFailures(bot.core, loaded.config, () => pet);

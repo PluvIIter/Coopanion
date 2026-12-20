@@ -320,7 +320,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       activate: true,
     });
     const log = new DecisionLogStore();
-    let mode: 'prob_speak' | 'speak' = 'prob_speak';
+    let mode: 'prob_speak' | 'speak' | 'silent' = 'prob_speak';
     const seenQuestionKeys: string[][] = [];
     const client = new AuxiliaryModelClient({
       store: pool,
@@ -329,7 +329,15 @@ describe('ProactiveEngine unified single-driver behavior', () => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { questions?: Record<string, unknown> };
         seenQuestionKeys.push(Object.keys(body.questions ?? {}));
         return new Response(JSON.stringify({
-          answers: mode === 'prob_speak'
+          answers: mode === 'silent'
+            ? {
+              moment_value: { type: 'score', score: 1, confidence: 0.9 },
+              action_mode: { type: 'choice', choice: 'silent', probabilities: { speak: 0.05, react_only: 0.05, silent: 0.9 }, confidence: 0.9 },
+              pet_move: { type: 'choice', choice: 'stay', confidence: 0.9 },
+              pet_vibe: { type: 'choice', choice: 'chill_sit', confidence: 0.9 },
+              visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
+            }
+            : mode === 'prob_speak'
             ? {
               moment_value: { type: 'score', score: 3.5, confidence: 0.9 },
               action_mode: { type: 'choice', choice: 'react_only', probabilities: { speak: 0.4, react_only: 0.45, silent: 0.15 }, confidence: 0.45 },
@@ -389,7 +397,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
 
     // startup_greeting evaluated as silent must NOT spam Decision API on subsequent ticks
     await engine.saveConfig({ startupGreeting: true });
-    mode = 'high_interrupt';
+    mode = 'silent';
     const callsBefore = log.list({}).length;
     now += 60_000;
     await engine.tick(now);
