@@ -197,12 +197,13 @@ async function resolveEdgeAgent(proxy?: HostNetworkProxy): Promise<https.Agent> 
       return state.agent;
     }
     const prev = state.agent;
-    state.url = proxyUrl;
-    state.agent = proxy.isSocks5ProxyUrl(proxyUrl)
+    const nextAgent = proxy.isSocks5ProxyUrl(proxyUrl)
       ? (proxy.createSocks5NodeAgents(proxyUrl).httpsAgent as https.Agent)
       : new https.Agent({ keepAlive: true, proxyEnv: { HTTPS_PROXY: proxyUrl } } as https.AgentOptions);
+    state.url = proxyUrl;
+    state.agent = nextAgent;
     destroyFreeSockets(prev);
-    return state.agent;
+    return nextAgent;
   })();
   state.pending = run;
   try {

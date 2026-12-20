@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -105,57 +105,64 @@ describe('Phase 2C: world:web-search & world:pomodoro plugins', () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-pomo-2c-'));
     dirs.push(dir);
     let now = new Date(2026, 11, 17, 15, 0, 0).getTime();
-    const guardrails = new CompanionGuardrails();
-    const events: string[] = [];
-    const pushed: string[] = [];
-    guardrails.onTemporaryDndEnded((ev) => events.push(`${ev.ownerId}:break_started`));
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    try {
+      const guardrails = new CompanionGuardrails();
+      const events: string[] = [];
+      const pushed: string[] = [];
+      guardrails.onTemporaryDndEnded((ev) => events.push(`${ev.ownerId}:break_started`));
 
-    const pomo = new PomodoroWorld({
-      deployDir: dir,
-      guardrails,
-      reloadPrefix: async () => {},
-      now: () => now,
-    });
-    const host: WorldHost = {
-      push: () => {},
-      pushDeferred: (ev) => {
-        const rendered = ev.render();
-        if (typeof rendered === 'string') pushed.push(rendered);
-        else if (rendered && typeof rendered === 'object' && 'text' in rendered && typeof rendered.text === 'string') pushed.push(rendered.text);
-      },
-    } as Partial<WorldHost> as WorldHost;
-    await pomo.start(host);
+      const pomo = new PomodoroWorld({
+        deployDir: dir,
+        guardrails,
+        reloadPrefix: async () => {},
+        now: () => now,
+      });
+      const host: WorldHost = {
+        push: () => {},
+        pushDeferred: (ev) => {
+          const rendered = ev.render();
+          if (typeof rendered === 'string') pushed.push(rendered);
+          else if (rendered && typeof rendered === 'object' && 'text' in rendered && typeof rendered.text === 'string') pushed.push(rendered.text);
+        },
+      } as Partial<WorldHost> as WorldHost;
+      await pomo.start(host);
 
-    expect(pomo.tools().map((t) => t.name)).toContain('pomodoro_start');
+      expect(pomo.tools().map((t) => t.name)).toContain('pomodoro_start');
 
-    // Start 25m focus -> locks temporary DND on HostGuardrails
-    pomo.startFocus(25, '写设计文档');
-    expect(guardrails.getTemporaryDnd(now).active).toBe(true);
-    expect(guardrails.getTemporaryDnd(now).label).toContain('写设计文档');
+      // Start 25m focus -> locks temporary DND on HostGuardrails
+      pomo.startFocus(25, '写设计文档');
+      expect(guardrails.getTemporaryDnd(now).active).toBe(true);
+      expect(guardrails.getTemporaryDnd(now).label).toContain('写设计文档');
 
-    // Pause -> releases lock temporarily; resume -> re-locks
-    pomo.pause();
-    expect(guardrails.getTemporaryDnd(now).active).toBe(false);
-    pomo.resume();
-    expect(guardrails.getTemporaryDnd(now).active).toBe(true);
+      // Pause -> releases lock temporarily; resume -> re-locks
+      pomo.pause();
+      expect(guardrails.getTemporaryDnd(now).active).toBe(false);
+      pomo.resume();
+      expect(guardrails.getTemporaryDnd(now).active).toBe(true);
 
-    // Complete 25m focus -> releases lock, enters short_break, increments daily stats, notifies break
-    now += 26 * 60_000;
-    pomo.tick();
-    const st = pomo.getStatus();
-    expect(st.phase).toBe('short_break');
-    expect(st.today.completedFocus).toBe(1);
-    expect(st.today.focusedMinutes).toBe(25);
-    expect(guardrails.getTemporaryDnd(now).active).toBe(false);
-    expect(events).toContain('pomodoro:break_started');
-    expect(pushed.some((t) => t.includes('写设计文档'))).toBe(true);
+      // Complete 25m focus -> releases lock, enters short_break, increments daily stats, notifies break
+      now += 26 * 60_000;
+      vi.setSystemTime(now);
+      pomo.tick();
+      const st = pomo.getStatus();
+      expect(st.phase).toBe('short_break');
+      expect(st.today.completedFocus).toBe(1);
+      expect(st.today.focusedMinutes).toBe(25);
+      expect(guardrails.getTemporaryDnd(now).active).toBe(false);
+      expect(events).toContain('pomodoro:break_started');
+      expect(pushed.some((t) => t.includes('写设计文档'))).toBe(true);
 
-    // Disabling plugin stops timer & unloads all tools
-    pomo.updateConfig({ enabled: false });
-    expect(pomo.tools()).toEqual([]);
-    expect(pomo.getStatus().phase).toBe('idle');
+      // Disabling plugin stops timer & unloads all tools
+      pomo.updateConfig({ enabled: false });
+      expect(pomo.tools()).toEqual([]);
+      expect(pomo.getStatus().phase).toBe('idle');
 
-    await pomo.stop();
+      await pomo.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('blocks SSRF redirects on web_fetch, preserves Tavily default URL on empty string, and prevents skipped Pomodoro focus from crediting stats', async () => {

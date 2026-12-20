@@ -209,13 +209,17 @@ export const companionPanel: WebUiPanel = {
           const sceneTxt = sceneEntry ? (isZh ? sceneEntry.zh : sceneEntry.en) : (isZh ? '未知' : '—');
           setState(cardDesktop, st.modules.desktop.enabled, isZh ? `当前场景：${sceneTxt}` : `Scene: ${sceneTxt}`);
           setState(cardOs, st.modules.os.enabled, st.modules.os.helperRunning ? (isZh ? '采集进程运行中' : 'Helper active') : (isZh ? '采集进程未运行' : 'Helper idle'));
-          const visionMeta = !st.modules.vision.enabled
-            ? (isZh ? '视觉功能已关闭' : 'Vision disabled')
-            : st.modules.vision.rollingVideo
-              ? (isZh ? '滚动回放已启用' : 'Rolling video on')
-              : !st.modules.vision.screenshotAvailable && st.modules.vision.snapshotArchive
-                ? (isZh ? '仅定时留档' : 'Archive only')
-                : (isZh ? '仅按需截图' : 'On-demand shot');
+          const visionMeta = !st.worldRunning
+            ? (isZh ? '模块未运行' : 'Stopped')
+            : !st.modules.vision.enabled
+              ? (isZh ? '视觉功能已关闭' : 'Vision disabled')
+              : st.modules.vision.rollingVideo
+                ? (isZh ? '滚动回放已启用' : 'Rolling video on')
+                : st.modules.vision.screenshotAvailable && st.modules.vision.snapshotArchive
+                  ? (isZh ? '按需截图 + 定时留档' : 'On-demand + archive')
+                  : !st.modules.vision.screenshotAvailable && st.modules.vision.snapshotArchive
+                    ? (isZh ? '仅定时留档' : 'Archive only')
+                    : (isZh ? '仅按需截图' : 'On-demand shot');
           setState(cardVision, st.modules.vision.enabled, visionMeta);
           setState(cardAttach, st.modules.attach.enabled, st.modules.attach.decisionSlotBound ? (isZh ? '已绑定决策模型' : 'Decision bound') : (isZh ? '未绑定决策模型' : 'No decision slot'));
           setState(cardPro, st.modules.proactive.enabled, st.modules.proactive.enabled ? (isZh ? '节奏巡检运行中' : 'Scheduler active') : (isZh ? '未启用主动搭话' : 'Paused'));
