@@ -297,6 +297,15 @@ describe('cortico-world-companion ProactiveWorld', () => {
     expect(await donePromise.handler({ id: prId }, {} as never)).toContain('Removed');
     expect(world.listPromises()).toHaveLength(0);
 
+    // Wait rejects non-finite / out-of-range seconds before mutating chain count
+    const nanWait = await waitTool.handler({ seconds: 'bad', reason: 'invalid' }, {} as never);
+    expect(typeof nanWait === 'object' && nanWait && 'failed' in nanWait && nanWait.failed).toBe(true);
+    expect(world.getWaitState().active).toBe(false);
+    expect(world.getWaitState().chainCount).toBe(0);
+    const lowWait = await waitTool.handler({ seconds: 5, reason: 'too short' }, {} as never);
+    expect(typeof lowWait === 'object' && lowWait && 'failed' in lowWait && lowWait.failed).toBe(true);
+    expect(world.getWaitState().chainCount).toBe(0);
+
     // Wait chain cap = 2; user activity resets chain and cancels active wait
     expect(await waitTool.handler({ seconds: 30, reason: 'first check' }, {} as never)).toContain('1/2');
     expect(world.getWaitState().active).toBe(true);

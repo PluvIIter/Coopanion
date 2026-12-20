@@ -319,6 +319,9 @@ export class ProactiveWorld implements World {
     if (this.waitChainCount >= MAX_WAIT_CHAIN) {
       return { ok: false, error: `Already waited ${MAX_WAIT_CHAIN} times in a row without user interaction; stop polling and wait for the user.` };
     }
+    if (!Number.isFinite(opts.seconds) || opts.seconds < 15 || opts.seconds > 600) {
+      return { ok: false, error: 'seconds must be a finite number between 15 and 600.' };
+    }
     const sec = Math.max(15, Math.min(600, Math.round(opts.seconds)));
     const cleanReason = opts.reason.replace(/\s+/g, ' ').trim().slice(0, 160);
     if (!cleanReason) return { ok: false, error: 'reason is required.' };
@@ -808,6 +811,7 @@ export class ProactiveWorld implements World {
         !sampled
         || !this.running
         || this.bus.guardrails?.isPrivacyMode()
+        || this.engine.isPausedByUser(Date.now())
         || this.bus.guardrails?.isQuietHours(new Date().getHours())
         || this.bus.guardrails?.getTemporaryDnd?.(Date.now())?.active
       ) return;
