@@ -387,7 +387,6 @@ export const S: CompanionStrings = {
     cooldown_active: '尚在退避冷卻期內',
     in_flight: '上一輪主動陪伴仍在產生或等待播報',
     no_candidate: '目前沒有合適的搭話話題',
-    blocked_anti_repeat: '與近期話題或內容重複，已攔截',
     preempted_by_user: '你剛好發起互動，已禮貌讓位',
     delivery_failed: '投遞至桌寵失敗，請檢查桌寵執行狀態',
     reacted: '已執行微反應',

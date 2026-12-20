@@ -1,21 +1,18 @@
 /**
- * `brain` panel (决策大脑与日志):
- * - Single global active Decision Model profile management (no multi-slot binding indirection)
- * - Live white-box Decision Call Logs stream with filter, auto-refresh, clear, and expandable details
+ * `brain` panel (决策大脑):
+ * Single global active Decision Model profile management (no multi-slot binding indirection).
+ * Call logs live in the `debug` panel.
  */
 import type {
   ConnectivityResult,
   DecisionBreakerStatus,
-  DecisionCallSource,
   DecisionImageResolution,
-  DecisionLogEntry,
-  DecisionLogOutcome,
   ModelPoolPublicView,
   ModelProfilePublicView,
   ModelProfileUpsertInput,
 } from 'companion-runtime';
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
-import { emptyInline, errText, formatLocalTime, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
+import { emptyInline, errText, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
 import { brainText, type BrainStrings } from './strings.ts';
 
 type BrainPoolView = ModelPoolPublicView & { breaker?: DecisionBreakerStatus };
@@ -36,46 +33,9 @@ function validateUrl(raw: string, t: BrainStrings): string | null {
   }
 }
 
-function outcomePillClass(outcome: DecisionLogOutcome): string {
-  if (outcome === 'error') return 'pill companion-pill-bad';
-  if (outcome === 'speak' || outcome === 'react_only' || outcome === 'routed') return 'pill on';
-  return 'pill off';
-}
-
-function formatLogDetails(entry: DecisionLogEntry): string {
-  const lines: string[] = [];
-  if (entry.inputSummary) lines.push(`summary: ${entry.inputSummary}`);
-  if (entry.model || entry.latencyMs !== undefined || entry.inputTokens !== undefined) {
-    lines.push([
-      entry.model ? `model=${entry.model}` : '',
-      entry.latencyMs !== undefined ? `latency=${entry.latencyMs}ms` : '',
-      entry.inputTokens !== undefined ? `input_tokens=${entry.inputTokens}` : '',
-      entry.imageCount !== undefined ? `images=${entry.imageCount}` : '',
-      entry.longFrameCount !== undefined || entry.shortFrameCount !== undefined
-        ? `dual_frames(long=${entry.longFrameCount ?? 0}, short=${entry.shortFrameCount ?? 0})`
-        : '',
-    ].filter(Boolean).join(' · '));
-  }
-  if (entry.routeSelected) {
-    const r = entry.routeSelected;
-    lines.push(`route: ${JSON.stringify(r)}`);
-  }
-  if (entry.answers && Object.keys(entry.answers).length > 0) {
-    const ansParts = Object.entries(entry.answers).map(([k, a]) => {
-      if (a.type === 'noul') return `${k}=noul(${a.probability.toFixed(2)}, c=${a.confidence.toFixed(2)})`;
-      if (a.type === 'score') return `${k}=score(${a.score.toFixed(2)}, c=${a.confidence.toFixed(2)})`;
-      return `${k}=choice(${a.choice}, c=${a.confidence.toFixed(2)})`;
-    });
-    lines.push(`answers: ${ansParts.join(' | ')}`);
-  }
-  if (entry.error) lines.push(`error: ${entry.error}`);
-  return lines.join('\n') || `${entry.stage} · ${entry.reason}`;
-}
-
 export const brainPanel: WebUiPanel = {
   mount(ctx) {
     const { ui, signal, language } = ctx;
-    const doc = ctx.root.ownerDocument;
     const t = brainText(language);
     const row = makeRowBuilder(ui);
     const wrap = ui.h('div', 'companion-section-group companion-suite-scope companion-wide-inputs');
@@ -84,15 +44,9 @@ export const brainPanel: WebUiPanel = {
     let formDirty = false;
     let formEditRev = 0;
     let confirmDeleteId: string | null = null;
-    let logFilter: DecisionLogOutcome | 'all' = 'all';
-    let sourceFilter: DecisionCallSource | 'all' = 'all';
-    let lastLogsFingerprint = '';
-    let autoRefresh = true;
     let poolSyncSeq = 0;
-    let logSyncSeq = 0;
     let poolMutSeq = 0;
     let poolInFlight = 0;
-    const expandedLogs = new Set<string>();
     const probeResults = new Map<string, { ok: boolean; text: string }>();
 
     /* ---------- 1. Single Active Decision Model Pool ---------- */
@@ -139,7 +93,6 @@ export const brainPanel: WebUiPanel = {
         msgEl.classList.toggle('bad', !res.ok);
         msgEl.textContent = text;
         if (res.ok && typeof target === 'string') syncPool();
-        syncLogs();
       } catch (e) {
         if (signal.aborted) return;
         const text = t.testFail(errText(e));
@@ -362,115 +315,6 @@ export const brainPanel: WebUiPanel = {
       }
     };
 
-    /* ---------- 3. Live Decision Call Logs ---------- */
-    const logsSheet = ui.sheet({ title: t.logsTitle, desc: t.logsDesc });
-    const sourceSel = ui.select({
-      value: 'all',
-      options: [
-        { value: 'all', label: t.srcAll },
-        { value: 'proactive', label: t.srcProactive },
-        { value: 'context-router', label: t.srcRouter },
-        { value: 'diagnostic', label: t.srcDiagnostic },
-        { value: 'probe', label: t.srcProbe },
-      ],
-      onChange: (v) => {
-        sourceFilter = v as DecisionCallSource | 'all';
-        lastLogsFingerprint = '';
-        syncLogs();
-      },
-    });
-    const filterSel = ui.select({
-      value: 'all',
-      options: [
-        { value: 'all', label: t.filterAll },
-        { value: 'speak', label: t.filterSpeak },
-        { value: 'react_only', label: t.filterReact },
-        { value: 'routed', label: t.filterRouted },
-        { value: 'silent', label: t.filterSilent },
-        { value: 'blocked', label: t.filterBlocked },
-        { value: 'error', label: t.filterError },
-      ],
-      onChange: (v) => {
-        logFilter = v as DecisionLogOutcome | 'all';
-        lastLogsFingerprint = '';
-        syncLogs();
-      },
-    });
-    const autoRefSw = ui.checkbox(t.autoRefreshCheck, {
-      checked: true,
-      onChange: (on) => { autoRefresh = on; },
-    });
-    const logMsg = ui.msgline('');
-    const refreshBtn = outlineButton(ui, t.refreshBtn, () => { lastLogsFingerprint = ''; syncLogs(); });
-    const clearBtn = outlineButton(ui, t.clearLogsBtn, () => {
-      logSyncSeq += 1;
-      void runLocked(ui, [clearBtn], () => ctx.invoke<DecisionLogEntry[]>('clearDecisionLogs', []))
-        .then(() => {
-          if (!signal.aborted) {
-            logSyncSeq += 1;
-            logMsg.classList.remove('bad');
-            logMsg.textContent = '';
-            expandedLogs.clear();
-            lastLogsFingerprint = '';
-            renderLogs([]);
-          }
-        })
-        .catch((e) => {
-          if (!signal.aborted) {
-            logMsg.classList.add('bad');
-            logMsg.textContent = t.logsClearFail(errText(e));
-          }
-        });
-    });
-    const logToolbar = ui.rowbar();
-    logToolbar.append(sourceSel, filterSel, refreshBtn, clearBtn, autoRefSw.el, logMsg);
-    const logsList = ui.h('div', 'companion-card-list');
-    logsSheet.body.append(logToolbar, logsList);
-
-    const renderLogs = (entries: DecisionLogEntry[]) => {
-      const fp = entries.map((e) => `${e.id}:${e.outcome}:${e.reason}:${e.latencyMs ?? ''}`).join('|');
-      if (fp === lastLogsFingerprint && logsList.childElementCount > 0) return;
-      lastLogsFingerprint = fp;
-      const activeIds = new Set(entries.map((e) => e.id));
-      for (const id of expandedLogs) {
-        if (!activeIds.has(id)) expandedLogs.delete(id);
-      }
-      logsList.replaceChildren();
-      if (entries.length === 0) {
-        logsList.append(emptyInline(ui, t.logsEmpty));
-        return;
-      }
-      for (const e of entries) {
-        const box = ui.h('div', 'companion-log-entry');
-        const headBtn = doc.createElement('button');
-        headBtn.type = 'button';
-        headBtn.className = 'companion-log-summary';
-        const timeEl = ui.h('span', 'companion-log-time', formatLocalTime(e.at));
-        const srcPill = ui.pill(e.source, 'off');
-        const outPill = ui.h('span', outcomePillClass(e.outcome), e.outcome);
-        const mainText = ui.h('span', null, `${e.triggerReason} → ${e.reason}`);
-        const meta = ui.h('span', 'companion-log-time', [
-          e.latencyMs !== undefined ? `${e.latencyMs}ms` : '',
-          e.imageCount !== undefined && e.imageCount > 0 ? `${e.imageCount}img` : '',
-        ].filter(Boolean).join(' · '));
-        headBtn.append(timeEl, srcPill, outPill, mainText, ui.h('span', 'grow'), meta);
-
-        const detail = ui.h('div', 'companion-log-detail', formatLogDetails(e));
-        detail.hidden = !expandedLogs.has(e.id);
-        headBtn.addEventListener('click', () => {
-          if (expandedLogs.has(e.id)) {
-            expandedLogs.delete(e.id);
-            detail.hidden = true;
-          } else {
-            expandedLogs.add(e.id);
-            detail.hidden = false;
-          }
-        }, { signal });
-        box.append(headBtn, detail);
-        logsList.append(box);
-      }
-    };
-
     const syncPool = () => {
       if (poolInFlight > 0) return;
       const mySeq = ++poolSyncSeq;
@@ -484,33 +328,10 @@ export const brainPanel: WebUiPanel = {
         });
     };
 
-    const syncLogs = () => {
-      const mySeq = ++logSyncSeq;
-      const filter: Record<string, unknown> = { limit: 100 };
-      if (logFilter !== 'all') filter.outcome = logFilter;
-      if (sourceFilter !== 'all') filter.source = sourceFilter;
-      void ctx.invoke<DecisionLogEntry[]>('getDecisionLogs', [filter])
-        .then((list) => {
-          if (signal.aborted || mySeq !== logSyncSeq) return;
-          logMsg.classList.remove('bad');
-          logMsg.textContent = '';
-          renderLogs(list);
-        })
-        .catch((e) => {
-          if (signal.aborted || mySeq !== logSyncSeq) return;
-          logMsg.classList.add('bad');
-          logMsg.textContent = t.logsLoadFail(errText(e));
-        });
-    };
-
-    wrap.append(decisionSheet.el, logsSheet.el);
+    wrap.append(decisionSheet.el);
     ctx.root.append(wrap);
     ctx.guardLeave(() => (formDirty ? t.unsavedLeave : null));
 
     syncPool();
-    syncLogs();
-    ctx.interval(() => {
-      if (!doc.hidden && autoRefresh) syncLogs();
-    }, 5_000);
   },
 };

@@ -119,6 +119,57 @@ describe('cortico-world-companion ProactiveWorld', () => {
     await modelPool.flush();
   });
 
+  it('emits visual_spike when rollingVideoEnabled returns 0 frames with delta above threshold', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-pro-spike-'));
+    dirs.push(dir);
+    const modelPool = new ModelPoolStore(dir);
+    await modelPool.upsertProfile({
+      id: 'dec-s',
+      capability: 'decision',
+      baseUrl: 'https://example.com/v1beta',
+      model: 'decision-test',
+      apiKey: 'k',
+      activate: true,
+    });
+    const decisionLog = new DecisionLogStore();
+    const auxClient = new AuxiliaryModelClient({ store: modelPool, decisionLog });
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: (hour) => hour === 99,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    bus.modelPool = modelPool;
+    bus.decisionLog = decisionLog;
+    bus.auxClient = auxClient;
+    bus.visualPulse = {
+      isScreenshotAvailable: () => true,
+      isAnyVisualAvailable: () => true,
+      isRollingVideoEnabled: () => true,
+      isSnapshotArchiveEnabled: () => false,
+      sampleVisualPulse: async () => ({ frames: [], visualDelta: 0.25 }),
+      readDualScaleFrames: async () => null,
+      clearVisualPulse: () => {},
+      captureScreenshot: async () => null,
+      captureRecentReplay: async () => null,
+      getTurnAnchor: () => null,
+      recordUserTurnAnchor: () => null,
+    };
+    const seen: string[] = [];
+    bus.onCompanionEvent((ev) => seen.push(ev.kind));
+    const world = new ProactiveWorld({ deployDir: dir, bus, canDeliver: () => true });
+    await world.start({
+      pushDeferred: () => {},
+      modelFacts: { accepts: () => true },
+    } as unknown as WorldHost);
+    await world.saveConfig({ decision: { visualDeltaThreshold: 0.06 } });
+    await (world as unknown as { maybeProbeVisualSpike: () => Promise<void> }).maybeProbeVisualSpike();
+    expect(seen).toContain('visual_spike');
+    await world.stop();
+    await modelPool.flush();
+  });
+
   it('degrades recent_video to screenshot in rule mode and does not commit streak if render drops', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'coo-pro-defer-'));
     dirs.push(dir);

@@ -33,6 +33,8 @@ export interface DesktopContextEngineOptions {
   focusBus?: FocusSignalBus;
   /** Layer-0 global privacy mode reader (defaults to false in isolated tests). */
   isPrivacyMode?: () => boolean;
+  /** Layer-0 temporary focus/DND lock reader (e.g. Pomodoro). */
+  getTemporaryDnd?: (nowMs?: number) => { active: boolean; ownerId?: string; label?: string; expiresAtMs?: number };
   legacySeed?: Partial<DesktopContextConfig>;
   now?: () => number;
 }
@@ -46,6 +48,7 @@ export class DesktopContextEngine {
 
   private readonly sensors: DesktopSensorProvider;
   private readonly isPrivacyModeFn: () => boolean;
+  private readonly getTemporaryDndFn?: (nowMs?: number) => { active: boolean; ownerId?: string; label?: string; expiresAtMs?: number };
   private readonly now: () => number;
   private readonly watchListeners = new Set<(trigger: DesktopWatchTrigger) => void>();
   private readonly transitionListeners = new Set<(ev: DesktopTransitionEvent) => void>();
@@ -78,7 +81,23 @@ export class DesktopContextEngine {
     this.watches = new WatchManager(opts.dir);
     this.sensors = opts.sensors;
     this.isPrivacyModeFn = opts.isPrivacyMode ?? (() => false);
+    this.getTemporaryDndFn = opts.getTemporaryDnd;
     this.now = opts.now ?? Date.now;
+  }
+
+  private resolveFocusLock(nowMs: number) {
+    const busLock = this.focusBus.getActiveLock(nowMs);
+    if (busLock?.locked) return busLock;
+    const dnd = this.getTemporaryDndFn?.(nowMs);
+    if (dnd?.active) {
+      return {
+        locked: true,
+        source: dnd.ownerId ?? 'host_dnd',
+        label: dnd.label ?? 'Focus',
+        expiresAtMs: dnd.expiresAtMs ?? (nowMs + 60_000),
+      };
+    }
+    return null;
   }
 
   /** Strict boolean view of Layer-0 global privacyMode. */
@@ -208,7 +227,7 @@ export class DesktopContextEngine {
     const privacy = this.isPrivacyMode();
     const includeTitle = !privacy;
     const rawWin = this.sensors.readForegroundWindow(includeTitle);
-    const input = this.sensors.readInputActivity(30);
+    const input = this.sensors.readInputActivity(cfg.intensityWindowSeconds, cfg.intenseThresholdPct);
     const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(rawWin, cfg);
 
     this.lastWindowInfo = windowInfo;
@@ -221,7 +240,7 @@ export class DesktopContextEngine {
       afkMinutes: cfg.afkMinutes,
       privacyMode: sensitive,
       rules: cfg.sceneRules,
-      focusLock: this.focusBus.getActiveLock(nowMs),
+      focusLock: this.resolveFocusLock(nowMs),
       nowMs,
     });
 
@@ -372,44 +391,6 @@ export class DesktopContextEngine {
     }
   }
 
-  /** Builds a concise factual foreground + recent-timeline hint for piggyback delivery injection. */
-  formatDeliveryContext(nowMs = this.now()): string | null {
-    const cfg = this.policy.getConfig();
-    if (!cfg.enabled || this.isPrivacyMode() || !cfg.foregroundInjection) return null;
-
-    const snap = this.getSnapshot(nowMs);
-    const parts: string[] = [];
-    const focusLock = this.focusBus.getActiveLock(nowMs);
-    const lockSuffix = focusLock?.locked ? (focusLock.label ? ` · ${focusLock.label}` : ' · 专注中') : '';
-    const sceneText = snap.scene.scene === 'entertainment_game'
-      ? '游戏/娱乐'
-      : snap.scene.scene === 'deep_work'
-        ? '工作/专注'
-        : snap.scene.scene === 'away'
-          ? '离席'
-          : '日常';
-
-    if (snap.scene.processName || snap.scene.title) {
-      const label = snap.browser.isBrowser
-        ? (cfg.trackBrowserTitles && snap.browser.pageTitle
-            ? `${snap.browser.browserName} · 网页「${snap.browser.pageTitle.slice(0, 60)}」`
-            : (snap.browser.browserName || snap.scene.processName || '浏览器'))
-        : [snap.scene.title, snap.scene.processName ? `(${snap.scene.processName})` : ''].filter(Boolean).join(' ');
-      parts.push(`[当前前台] ${label} · 场景：${sceneText}${snap.input.gamepadActive ? ' · 手柄活跃' : ''}${lockSuffix}`);
-    } else if (focusLock?.locked || snap.input.gamepadActive) {
-      const envBits: string[] = [];
-      if (snap.input.gamepadActive) envBits.push('手柄活跃');
-      if (focusLock?.locked) envBits.push(focusLock.label || '专注中');
-      parts.push(`[当前环境] ${envBits.join(' · ')}`);
-    }
-
-    if (cfg.trackWindows && snap.timelineText) {
-      parts.push(`[近期桌面轨迹（最近${cfg.timelineWindowMinutes}分钟）]\n${snap.timelineText}`);
-    }
-
-    return parts.length > 0 ? parts.join('\n') : null;
-  }
-
   getSnapshot(nowMs = this.now()): DesktopContextSnapshot {
     const cfg = this.policy.getConfig();
     const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(this.lastWindowInfo, cfg);
@@ -420,7 +401,7 @@ export class DesktopContextEngine {
       afkMinutes: cfg.afkMinutes,
       privacyMode: sensitive,
       rules: cfg.sceneRules,
-      focusLock: this.focusBus.getActiveLock(nowMs),
+      focusLock: this.resolveFocusLock(nowMs),
       nowMs,
     });
     const browser = sensitive

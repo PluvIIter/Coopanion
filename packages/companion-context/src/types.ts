@@ -223,20 +223,18 @@ export interface DesktopContextConfig {
   enabled: boolean;
   trackWindows: boolean;
   trackBrowserTitles: boolean;
-  foregroundInjection: boolean;
-  touchAttachVisual: boolean;
-  /** Use the bound Decision model to attach screenshot/recent replay automatically on user messages. */
-  smartVisualAttachEnabled: boolean;
   minDwellSec: number;
   timelineWindowMinutes: number;
   maxTimelineEntries: number;
-  habitSummaryEnabled: boolean;
+  /** Sliding input-intensity window in seconds (10–120), shared by `burst_pause` and scene assessment. */
+  intensityWindowSeconds: number;
+  /** Active-slot ratio percentage (35–95) counted as `intense` input activity. */
+  intenseThresholdPct: number;
   watchesEnabled: boolean;
   allowSelfInitiatedWatches: boolean;
   maxActiveWatches: number;
   maxPermanentWatches: number;
   defaultWatchTtlHours: number;
-  watchAttachScreenshot: boolean;
   watchCooldownSec: number;
   afkDeferEnabled: boolean;
   afkMinutes: number;

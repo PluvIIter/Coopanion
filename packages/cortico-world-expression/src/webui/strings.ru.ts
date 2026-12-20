@@ -387,7 +387,6 @@ export const S: CompanionStrings = {
     cooldown_active: 'Действует пауза ожидания',
     in_flight: 'Предыдущая реплика ещё готовится',
     no_candidate: 'Сейчас нет подходящей темы',
-    blocked_anti_repeat: 'Заблокировано как повтор',
     preempted_by_user: 'Уступило вашему действию',
     delivery_failed: 'Не удалось доставить питомцу',
     reacted: 'Выполнена микрореакция',

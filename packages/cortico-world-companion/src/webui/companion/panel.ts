@@ -2,12 +2,12 @@
  * `companion` panel (陪伴方式):
  * - Single status banner showing active driver (`decision` vs `rule`), guardrails, hourly budget, and Normal/Advanced toggle.
  * - Normal mode: concise presets (`quiet / balanced / lively`), micro-reactions toggle, chat/touch/watch visual policies,
- *   loud red banner if auto-routing lacks a configured Decision Model, and live "Inspect screen now" diagnostic preview.
- * - Advanced mode: full Decision Engine parameters + full Rule Engine parameters + Scene App Rules + Recent Ledger.
+ *   and loud red banner if auto-routing lacks a configured Decision Model.
+ * - Advanced mode: full Decision Engine parameters + full Rule Engine parameters + Scene App Rules.
+ *   Runtime observability, manual triggers, outreach ledger, and Decision logs live in the `debug` panel.
  */
 import type {
   CompanionActivityPreset,
-  DecisionEvalSnapshot,
   ProactiveConfig,
   ProactiveConfigPatch,
   ProactiveDriverActive,
@@ -24,7 +24,7 @@ import type {
   SimpleVisualPolicy,
 } from '../../attach/context-router.ts';
 import { navigateCompanionTab } from '../nav.ts';
-import { emptyInline, errText, formatLocalTime, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
+import { emptyInline, errText, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
 import { companionText } from './strings.ts';
 
 interface CompanionPanelStatus {
@@ -45,9 +45,6 @@ interface CompanionPanelStatus {
     unansweredStreak: number;
     effectiveCooldownMinutes: number;
     budget: { usedLastHour: number; limit: number; modelReady: boolean; visualAvailable: boolean; activeDriver: ProactiveDriverActive };
-    recentOutreach: Array<{ text: string; topicKey: string; deliveredAt: string }>;
-    recentReactions: Array<{ at: string; move: string; vibe: string; reason: string }>;
-    lastDecisionEval: DecisionEvalSnapshot | null;
   };
   routerConfig: ContextRouterConfig;
   sceneRules: SceneAppRule[];
@@ -122,14 +119,6 @@ export const companionPanel: WebUiPanel = {
     const breakMinNum = makeNumberUnit(ui, signal, { min: 15, max: 360, step: '1', unit: t.unitMin, ariaLabel: t.breakMinLabel, onCommit: (v) => void saveProactive({ breakMinutes: v }), onInvalid: showErr });
     const breakResetNum = makeNumberUnit(ui, signal, { min: 3, max: 120, step: '1', unit: t.unitMin, ariaLabel: t.breakResetLabel, onCommit: (v) => void saveProactive({ breakResetAwayMinutes: v }), onInvalid: showErr });
 
-    const previewBox = ui.h('div', 'companion-preview-box');
-    previewBox.hidden = true;
-    const previewBtn = outlineButton(ui, t.previewBtn, () => void runPreview(false));
-    const triggerNowBtn = outlineButton(ui, t.triggerNowBtn, () => void runPreview(true));
-    const previewBar = ui.rowbar();
-    previewBar.style.marginBottom = '0';
-    previewBar.append(previewBtn, triggerNowBtn, msgLine);
-
     bannerSheet.body.append(
       guardBar,
       noModelBanner,
@@ -143,8 +132,7 @@ export const companionPanel: WebUiPanel = {
       row(t.breakMinLabel, breakMinNum.box),
       row(t.breakResetLabel, breakResetNum.box),
       row(t.advancedModeLabel, advSw.el),
-      previewBar,
-      previewBox,
+      msgLine,
     );
 
     /* ---------- Chat & Interaction Vision ---------- */
@@ -274,14 +262,11 @@ export const companionPanel: WebUiPanel = {
     const ruleRecSw = ui.checkbox(t.ruleRecoveryCheck, { onChange: (on) => void saveProactive({ rule: { recoveryBufferEnabled: on } }) });
     const ruleRecMin = makeNumberUnit(ui, signal, { min: 0, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.ruleRecoveryMinLabel, onCommit: (v) => void saveProactive({ rule: { recoveryBufferMinSeconds: v } }), onInvalid: showErr });
     const ruleRecMax = makeNumberUnit(ui, signal, { min: 0, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.ruleRecoveryMaxLabel, onCommit: (v) => void saveProactive({ rule: { recoveryBufferMaxSeconds: v } }), onInvalid: showErr });
-    const ruleSceneSw = ui.checkbox(t.ruleSceneAwareCheck, { onChange: (on) => void saveProactive({ rule: { sceneAwareEnabled: on } }) });
     const ruleGameSw = ui.checkbox(t.ruleGameCheck, { onChange: (on) => void saveProactive({ rule: { gameCompanionEnabled: on } }) });
     const ruleGameMult = makeNumberUnit(ui, signal, { min: 0.15, max: 1, step: '0.05', ariaLabel: t.ruleGameMultLabel, onCommit: (v) => void saveProactive({ rule: { gameCooldownMultiplier: v } }), onInvalid: showErr });
     const ruleGameFloor = makeNumberUnit(ui, signal, { min: 1, max: 60, step: '1', unit: t.unitMin, ariaLabel: t.ruleGameFloorLabel, onCommit: (v) => void saveProactive({ rule: { gameMinIntervalMinutes: v } }), onInvalid: showErr });
     const ruleWorkSw = ui.checkbox(t.ruleWorkQuietCheck, { onChange: (on) => void saveProactive({ rule: { workQuietEnabled: on } }) });
-    const ruleIntenseWin = makeNumberUnit(ui, signal, { min: 10, max: 120, step: '1', unit: t.unitSec, ariaLabel: t.ruleIntenseWinLabel, onCommit: (v) => void saveProactive({ rule: { intensityWindowSeconds: v } }), onInvalid: showErr });
-    const ruleIntensePct = makeNumberUnit(ui, signal, { min: 35, max: 95, step: '1', unit: t.unitPct, ariaLabel: t.ruleIntensePctLabel, onCommit: (v) => void saveProactive({ rule: { intenseThresholdPct: v } }), onInvalid: showErr });
-    const ruleTransSw = ui.checkbox(t.ruleTransCheck, { onChange: (on) => void saveProactive({ rule: { transitionTriggersEnabled: on } }) });
+    const transSw = ui.checkbox(t.ruleTransCheck, { onChange: (on) => void saveProactive({ transitionTriggersEnabled: on }) });
     const ruleVisSel = ui.select({
       value: 'recent_video',
       options: [
@@ -300,6 +285,7 @@ export const companionPanel: WebUiPanel = {
     advSheet.body.append(
       row(t.driverModeLabel, driverSel),
       row(t.ctxThresholdLabel, ctxThreshNum.box),
+      row(t.ruleTransLabel, transSw.el),
       decHead,
       row(t.gameHbLabel, gameHbRow),
       row(t.normalHbLabel, normHbRow),
@@ -320,14 +306,10 @@ export const companionPanel: WebUiPanel = {
       row(t.ruleRecoveryLabel, ruleRecSw.el),
       row(t.ruleRecoveryMinLabel, ruleRecMin.box),
       row(t.ruleRecoveryMaxLabel, ruleRecMax.box),
-      row(t.ruleSceneAwareLabel, ruleSceneSw.el),
       row(t.ruleGameLabel, ruleGameSw.el),
       row(t.ruleGameMultLabel, ruleGameMult.box),
       row(t.ruleGameFloorLabel, ruleGameFloor.box),
       row(t.ruleWorkQuietLabel, ruleWorkSw.el),
-      row(t.ruleIntenseWinLabel, ruleIntenseWin.box),
-      row(t.ruleIntensePctLabel, ruleIntensePct.box),
-      row(t.ruleTransLabel, ruleTransSw.el),
       row(t.ruleVisLabel, ruleVisSel),
     );
 
@@ -350,11 +332,6 @@ export const companionPanel: WebUiPanel = {
     });
     rulesBar.append(addRuleBtn, saveRulesBtn);
     rulesSheet.body.append(rulesList, rulesBar);
-
-    const ledgerSheet = ui.foldSheet('companion-ledger', { title: t.ledgerTitle });
-    ledgerSheet.el.hidden = true;
-    const ledgerList = ui.h('div', 'companion-card-list');
-    ledgerSheet.body.append(ledgerList);
 
     const renderRules = () => {
       rulesList.replaceChildren();
@@ -469,9 +446,9 @@ export const companionPanel: WebUiPanel = {
 
       advSheet.el.hidden = !p.uiAdvancedMode;
       rulesSheet.el.hidden = !p.uiAdvancedMode;
-      ledgerSheet.el.hidden = !p.uiAdvancedMode;
 
       driverSel.value = p.driverMode;
+      transSw.setChecked(p.transitionTriggersEnabled);
       ctxOverrideSel.value = r.contextOverride;
       manualSelected = new Set(r.manualBlocks ?? ['desktop.foreground', 'os.media']);
       manualRow.hidden = r.contextOverride !== 'manual';
@@ -503,30 +480,15 @@ export const companionPanel: WebUiPanel = {
       ruleRecSw.setChecked(p.rule.recoveryBufferEnabled);
       ruleRecMin.setValue(p.rule.recoveryBufferMinSeconds);
       ruleRecMax.setValue(p.rule.recoveryBufferMaxSeconds);
-      ruleSceneSw.setChecked(p.rule.sceneAwareEnabled);
       ruleGameSw.setChecked(p.rule.gameCompanionEnabled);
       ruleGameMult.setValue(p.rule.gameCooldownMultiplier);
       ruleGameFloor.setValue(p.rule.gameMinIntervalMinutes);
       ruleWorkSw.setChecked(p.rule.workQuietEnabled);
-      ruleIntenseWin.setValue(p.rule.intensityWindowSeconds);
-      ruleIntensePct.setValue(p.rule.intenseThresholdPct);
-      ruleTransSw.setChecked(p.rule.transitionTriggersEnabled);
       ruleVisSel.value = p.rule.visualMode;
 
       if (!rulesDirty) {
         draftRules = st.sceneRules.map((item) => ({ ...item }));
         renderRules();
-      }
-
-      ledgerList.replaceChildren();
-      const items = [
-        ...st.proactive.recentOutreach.map((o) => ({ at: o.deliveredAt, text: `[${formatLocalTime(o.deliveredAt)}] ${o.text}` })),
-        ...st.proactive.recentReactions.map((x) => ({ at: x.at, text: `[${formatLocalTime(x.at)}] ${x.vibe} · ${x.move} (${x.reason})` })),
-      ].sort((a, b) => b.at.localeCompare(a.at));
-      if (items.length === 0) {
-        ledgerList.append(emptyInline(ui, t.ledgerEmpty));
-      } else {
-        for (const item of items) ledgerList.append(ui.h('div', 'companion-item-card', item.text));
       }
     };
 
@@ -654,39 +616,7 @@ export const companionPanel: WebUiPanel = {
       }
     };
 
-    const runPreview = async (live: boolean) => {
-      previewBox.hidden = false;
-      previewBox.textContent = t.previewRunning;
-      try {
-        const res = await runLocked(ui, [previewBtn, triggerNowBtn], () =>
-          ctx.invoke<DecisionEvalSnapshot>(live ? 'triggerDecision' : 'previewDecision', []),
-        );
-        if (signal.aborted) return;
-        if (res.reason === 'no_decision_model') {
-          previewBox.textContent = t.previewNoModel;
-          return;
-        }
-        if (res.reason === 'circuit_open') {
-          previewBox.textContent = t.previewCircuitOpen;
-          return;
-        }
-        const lines = [
-          `${t.pvAction}: ${res.action} (${res.reason})`,
-          res.momentValue !== undefined ? `${t.pvScore}: ${res.momentValue}/5 · -${res.interruptCost}/5 · ${res.netScore} / ${res.threshold}` : '',
-          `${t.pvFrames}: ${res.longFrameCount} (${res.visualSources?.long ?? t.pvNone}) + ${res.shortFrameCount} (${res.visualSources?.short ?? t.pvNone}) · Δ${res.visualDelta}`,
-          res.petMove || res.petVibe ? `${t.pvPet}: ${res.petMove ?? 'stay'} · ${res.petVibe ?? '—'}` : '',
-          res.visualForMain ? `${t.pvVisual}: ${res.visualForMain}` : '',
-          `${t.pvBlocks}: ${res.selectedBlocks && res.selectedBlocks.length > 0 ? res.selectedBlocks.join(', ') : t.pvNone}`,
-          res.latencyMs !== undefined ? `${t.pvLatency}: ${res.latencyMs}ms · ${res.model ?? '—'}` : '',
-        ].filter(Boolean);
-        previewBox.textContent = lines.join('\n');
-        if (live) sync();
-      } catch (e) {
-        if (!signal.aborted) previewBox.textContent = errText(e);
-      }
-    };
-
-    wrap.append(bannerSheet.el, chatSheet.el, advSheet.el, rulesSheet.el, ledgerSheet.el);
+    wrap.append(bannerSheet.el, chatSheet.el, advSheet.el, rulesSheet.el);
     ctx.root.append(wrap);
     ctx.guardLeave(() => (rulesDirty ? t.unsavedLeave : null));
 

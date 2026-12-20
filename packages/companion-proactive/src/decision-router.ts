@@ -143,6 +143,7 @@ export async function runProactiveDecision(params: {
   roamOff?: boolean;
   localClock?: string;
   continuousActiveMin?: number;
+  videoDurationSec?: number;
   nowMs: number;
   dryRun?: boolean;
   signal?: AbortSignal;
@@ -203,7 +204,7 @@ export async function runProactiveDecision(params: {
     visualCriteria.timeline_and_burst = 'Pass BOTH the long-horizon monitor frames and short-horizon burst frames to highlight multi-minute progression or change.';
   }
   if (params.canRecentVideo && (acceptsVideo || acceptsImage)) {
-    visualCriteria.recent_video = 'Fetch the rolling RAM video replay covering the last ~15 seconds (ideal for fast gameplay highlights, deaths, animations).';
+    visualCriteria.recent_video = `Fetch the rolling RAM video replay covering the last ~${params.videoDurationSec ?? 15} seconds (ideal for fast gameplay highlights, deaths, animations).`;
   }
 
   const actionCriteria: Record<string, string> = {

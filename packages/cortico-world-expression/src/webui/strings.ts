@@ -400,6 +400,7 @@ const zh = {
   proLoadFailed: (err: string) => `无法读取主动陪伴状态：${err}`,
   proReasons: {
     delivered: '已直接送出',
+    reacted: '已执行微反应',
     queued: '已排队待桌宠播报',
     disabled: '主动陪伴总开关已关闭',
     quiet_hours: '当前处于免打扰时段',
@@ -410,7 +411,6 @@ const zh = {
     cooldown_active: '尚在退避冷却期内',
     in_flight: '上一轮主动陪伴仍在生成或等待播报',
     no_candidate: '当前没有合适的搭话话题',
-    blocked_anti_repeat: '与近期话题或内容重复，已拦截',
     preempted_by_user: '你刚好发起互动，已礼貌让位',
     delivery_failed: '投递至桌宠失败，请检查桌宠运行状态',
   } as Record<ProactiveReasonCode, string>,
@@ -824,7 +824,6 @@ export const en: CompanionStrings = {
     cooldown_active: 'Cooldown still active',
     in_flight: 'Previous outreach is still generating or queued',
     no_candidate: 'No suitable topic right now',
-    blocked_anti_repeat: 'Blocked as repetitive',
     preempted_by_user: 'Yielded to your interaction',
     delivery_failed: 'Delivery to desktop pet failed',
     reacted: 'Pet micro-reaction performed',

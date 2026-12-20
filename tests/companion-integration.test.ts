@@ -24,7 +24,7 @@ describe('Companion end-to-end integration (v4 Decision Brain + AntiRepeatLedger
     for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
   });
 
-  it('commits spoken proactive speech to AntiRepeatLedger via validateSpeech / onAfterSpeak / onBatchOrTurnEnded', async () => {
+  it('records spoken proactive speech into outreach history without blocking repeated text', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'coo-int-ar-'));
     dirs.push(dir);
     const bus = createInternalCompanionBus({
@@ -55,17 +55,14 @@ describe('Companion end-to-end integration (v4 Decision Brain + AntiRepeatLedger
     expect(queued).toHaveLength(1);
     expect(queued[0]!.render()).toBeTruthy();
 
-    // Speak once -> commits to AntiRepeatLedger
-    expect(pro.validateSpeech('今天也要加油呀！')).toBeNull();
+    // Speak once -> commits to outreach history
     pro.onAssistantSpeechDelivered('今天也要加油呀！');
     expect(pro.engine.antiRepeat.getRecent(5)[0]?.text).toBe('今天也要加油呀！');
 
-    // Repeating same line on next proactive turn is rejected
+    // Second identical proactive line is still recorded and never blocked
     pro.engine.recordPendingProactiveTopic('test-topic', 60_000);
-    expect(pro.validateSpeech('今天也要加油呀！')).toContain('repeats a recent proactive remark verbatim');
+    pro.onAssistantSpeechDelivered('今天也要加油呀！');
     pro.onBatchOrTurnEnded();
-    // After batch/turn ends, normal replies are never blocked
-    expect(pro.validateSpeech('今天也要加油呀！')).toBeNull();
 
     await pro.stop();
     await modelPool.flush();
@@ -96,7 +93,7 @@ describe('Companion end-to-end integration (v4 Decision Brain + AntiRepeatLedger
     });
     await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
     expect(world.proactive.engine.getActiveDriver()).toBe('decision');
-    expect(world.webUi('zh').panels?.map((p) => p.id)).toEqual(['companion', 'perception', 'brain']);
+    expect(world.webUi('zh').panels?.map((p) => p.id)).toEqual(['companion', 'perception', 'brain', 'debug']);
     await world.stop();
   });
 

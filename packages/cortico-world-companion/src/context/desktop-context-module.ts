@@ -260,9 +260,8 @@ export class DesktopContextWorld implements World {
 
   handleWatchTrigger(trigger: DesktopWatchTrigger): void {
     if (!this.canTriggerWatch(trigger.watch) || !this.host) return;
-    const cfg = this.a.engine.policy.getConfig();
     const origin = trigger.watch.origin;
-    const wantShot = trigger.attachScreenshot && cfg.watchAttachScreenshot;
+    const wantShot = Boolean(trigger.attachScreenshot);
 
     this.host.pushDeferred({
       type: DESKTOP_WATCH_EVENT_TYPE,
@@ -408,6 +407,39 @@ export class DesktopContextWorld implements World {
       watches: this.a.engine.watches.listWatches(),
       foreground: this.formatForegroundBlock(),
       scene: snap.scene.scene,
+      todayStats: snap.todayStats,
+    };
+  }
+
+  getDebugSnapshot(nowMs = Date.now()) {
+    const privacy = this.isPrivacy();
+    const cfg = this.a.engine.policy.getConfig();
+    const rawFg = privacy ? null : this.a.sensors.readForegroundWindow(true);
+    const sensitiveHit = rawFg ? isSensitiveWindow(rawFg, cfg.sensitivePatterns) : null;
+    const sanitizedFg = this.a.engine.readSanitizedForegroundWindow(!privacy);
+    const snap = this.a.engine.getSnapshot(nowMs);
+    const input = this.a.sensors.readInputActivity(cfg.intensityWindowSeconds, cfg.intenseThresholdPct);
+    return {
+      running: this.running,
+      privacyMode: privacy,
+      policy: cfg,
+      rawForeground: privacy || sensitiveHit ? null : rawFg,
+      sanitizedForeground: sanitizedFg,
+      sensitiveHit,
+      scene: snap.scene,
+      browser: snap.browser,
+      input: {
+        ...input,
+        windowSec: cfg.intensityWindowSeconds,
+        intenseThresholdPct: cfg.intenseThresholdPct,
+      },
+      burstPauseState: {
+        wasIntense: this.wasIntense,
+        pauseSince: this.pauseSince,
+        burstPauseFired: this.burstPauseFired,
+      },
+      timelineText: this.formatTimelineBlock(cfg.maxTimelineEntries),
+      watches: snap.watches,
       todayStats: snap.todayStats,
     };
   }

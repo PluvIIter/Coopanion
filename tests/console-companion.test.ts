@@ -7,6 +7,7 @@ import { panelText } from '../core/webui/strings.ts';
 import { companionText } from '../packages/cortico-world-companion/src/webui/companion/strings.ts';
 import { perceptionText } from '../packages/cortico-world-companion/src/webui/perception/strings.ts';
 import { brainText } from '../packages/cortico-world-companion/src/webui/brain/strings.ts';
+import { debugText } from '../packages/cortico-world-companion/src/webui/debug/strings.ts';
 import { COMPANION_STRINGS } from '../packages/cortico-world-expression/src/webui/strings.ts';
 
 interface PanelLike {
@@ -153,9 +154,9 @@ function samplePoolView(active = false): ModelPoolPublicView {
   };
 }
 
-describe('cortico-world-companion 3-panel WebUI bundle', () => {
-  it('exports exactly companion, perception, and brain panels', () => {
-    expect(Object.keys(companionBundle.panels)).toEqual(['companion', 'perception', 'brain']);
+describe('cortico-world-companion 4-panel WebUI bundle', () => {
+  it('exports exactly companion, perception, brain, and debug panels', () => {
+    expect(Object.keys(companionBundle.panels)).toEqual(['companion', 'perception', 'brain', 'debug']);
     expect(Object.keys(expressionBundle.panels)).toEqual(['expression']);
     expect(Object.keys(coopanionBundle.panels)).toEqual(['alarms']);
   });
@@ -207,13 +208,13 @@ describe('cortico-world-companion 3-panel WebUI bundle', () => {
         trackWindows: true,
         trackBrowserTitles: true,
         afkDeferEnabled: true,
-        afkMinutes: 5,
+        afkMinutes: 3,
+        intensityWindowSeconds: 15,
+        intenseThresholdPct: 75,
         watchesEnabled: true,
         allowSelfInitiatedWatches: false,
-        watchAttachScreenshot: true,
         sensitivePatterns: ['keepass'],
       },
-      watches: [],
     };
     const { root, leaveGuards } = mountPanel(companionBundle.panels.perception, {
       language: 'zh',
@@ -232,8 +233,9 @@ describe('cortico-world-companion 3-panel WebUI bundle', () => {
         };
         if (method === 'os:status') return {
           privacyMode: false,
+          helperNeeded: false,
+          helperRunning: false,
           config: { enabled: true, mediaEnabled: true, hardwareEnabled: true, notificationsEnabled: false, clipboardEnabled: false, notificationBlocklist: [] },
-          media: null, audio: null, battery: null, clipboardPreview: null, notificationCount: 0,
         };
         return desktopStatus;
       },
@@ -246,7 +248,29 @@ describe('cortico-world-companion 3-panel WebUI bundle', () => {
     expect(leaveGuards.some((g) => g() !== null)).toBe(true);
   });
 
-  it('renders brain panel with single active Decision Model and expandable white-box call logs', async () => {
+  it('renders brain panel with single active Decision Model (no logs section)', async () => {
+    let pool = samplePoolView(false);
+    const { root } = mountPanel(companionBundle.panels.brain, {
+      language: 'zh',
+      invoke: async (method) => {
+        if (method === 'get') return pool;
+        if (method === 'setActiveProfile') { pool = samplePoolView(true); return pool; }
+        throw new Error(`unexpected ${method}`);
+      },
+    });
+    const t = brainText('zh');
+    await vi.waitFor(() => expect(root.textContent).toContain(t.activeMissing));
+    expect(root.textContent).not.toContain('辅助模型');
+    expect(root.textContent).not.toContain('主对话模型');
+    expect(root.querySelector('.companion-log-summary')).toBeNull();
+
+    // Activate profile
+    const setActBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.setActiveBtn)!;
+    setActBtn.click();
+    await vi.waitFor(() => expect(root.textContent).toContain(t.activeBadge));
+  });
+
+  it('renders debug panel with live snapshot, watches cancel, and expandable decision call logs', async () => {
     const sampleLog: DecisionLogEntry = {
       id: 'dl-1',
       at: '2026-12-20T07:00:00.000Z',
@@ -264,22 +288,83 @@ describe('cortico-world-companion 3-panel WebUI bundle', () => {
       inputSummary: 'foreground=Game.exe',
       routeSelected: { petMove: 'jump_active_window', petVibe: 'curious' },
     };
-    let pool = samplePoolView(false);
-    const { root } = mountPanel(companionBundle.panels.brain, {
+    const makeSnap = (watches: Array<{ id: string; kind: string; origin: string; reason: string; triggeredCount: number }>) => ({
+      nowMs: Date.now(),
+      worldRunning: true,
+      mainLoopBusy: false,
+      voiceActive: false,
+      canDeliverProactive: true,
+      guardrails: { privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 },
+      quietHoursActive: false,
+      temporaryDnd: { active: false },
+      petState: { quietActive: false },
+      decisionModel: { ready: true, activeProfileName: 'Main Decision', activeProfileId: 'p-1', breaker: { open: false, remainingMs: 0 } },
+      proactive: {
+        nowMs: Date.now(),
+        enabled: true,
+        activeDriver: 'decision',
+        driverMode: 'auto',
+        activityPreset: 'lively',
+        currentScene: { scene: 'entertainment_game', reason: 'game_rule', source: 'user_rule', processName: 'Game.exe', title: 'Boss Arena' },
+        countdown: { effectiveCooldownMinutes: 5 },
+        budget: { usedLastHour: 4, limit: 240, modelReady: true, visualAvailable: true },
+        flags: {
+          inFlight: false, pendingQueued: false, pendingProactiveTurn: null, pendingTransition: null,
+          startupGreeted: true, startupGreetingAttempted: true, unansweredStreak: 0, inHotChatWindow: false,
+        },
+        timers: {
+          sinceLastMs: 12000, lastUserActivityAt: Date.now() - 12000, lastRealChatAt: Date.now() - 60000,
+          lastProactiveAt: 0, lastBreakAttemptAt: 0, lastMicroReactionAt: 0, minSilenceRemainingMs: 3000,
+          microReactionCooldownRemainingMs: 0, nextGameHeartbeatInMs: 18000, nextNormalHeartbeatInMs: null,
+          continuousActiveMs: 120000, breakTargetMs: 5400000, awayAccumMs: 0, recoveryRemainingMs: 0, backoffRemainingMs: 0,
+        },
+        triggerBus: { pending: null, lastDispatchedAt: Date.now() - 5000, lastHeartbeatAt: Date.now() - 12000 },
+        lastDecisionEval: null,
+        recentOutreach: [{ text: '刚才打得真漂亮', topicKey: 'decision:1', deliveredAt: '2026-12-20T07:00:00.000Z' }],
+        recentReactions: [],
+      },
+      desktop: {
+        running: true, privacyMode: false,
+        rawForeground: { processName: 'Game.exe', title: 'Boss Arena', fullscreen: true },
+        sanitizedForeground: { processName: 'Game.exe', title: 'Boss Arena', fullscreen: true },
+        sensitiveHit: null,
+        browser: { isBrowser: false, browserName: null, pageTitle: null },
+        input: { idleMs: 500, keyboardMouseIdleMs: 500, gamepadActive: true, intensity: 'intense', activeTicksInWindow: 12, windowSec: 15, intenseThresholdPct: 75 },
+        burstPauseState: { wasIntense: true, pauseSince: 0, burstPauseFired: false },
+        timelineText: '- 10:00 Game.exe',
+        watches,
+      },
+      vision: {
+        running: true, screenshotAvailable: true, rollingVideoEnabled: true, snapshotArchiveEnabled: true, acceptsVideo: true,
+        snapshots: { count: 3, totalBytes: 1024 * 1024 },
+        stats: { pulseRingCount: 2, macroRingCount: 1, lastVisualDelta: 0.123, lastPulseAt: Date.now(), recorderRunning: true, recorderError: null, pausedReason: null },
+      },
+      os: {
+        worldRunning: true, platformSupported: true, privacyMode: false, helperRunning: true, helperNeeded: true,
+        media: { title: 'BGM', artist: 'Composer', status: 'Playing' },
+        audio: { volumePct: 60, muted: false, deviceName: 'Speakers' },
+        battery: null, clipboardPreview: null, notificationCount: 1,
+        recentNotifications: [{ at: Date.now(), appId: 'Chat', title: 'Ping', body: 'Hello' }],
+      },
+      recentDialogue: [{ role: 'assistant', text: 'hello from coo', at: Date.now() }],
+    });
+    let watches = [{ id: 'w-1', kind: 'app_opened', origin: 'self_initiated', reason: 'watch boss', triggeredCount: 1 }];
+    let cancelledId = '';
+    const { root } = mountPanel(companionBundle.panels.debug, {
       language: 'zh',
-      invoke: async (method) => {
-        if (method === 'get') return pool;
-        if (method === 'setActiveProfile') { pool = samplePoolView(true); return pool; }
+      invoke: async (method, args) => {
+        if (method === 'snapshot') return makeSnap(watches);
         if (method === 'getDecisionLogs') return [sampleLog];
         if (method === 'clearDecisionLogs') return [];
+        if (method === 'cancelWatch') { cancelledId = String(args?.[0] ?? ''); watches = []; return makeSnap(watches); }
         throw new Error(`unexpected ${method}`);
       },
     });
-    const t = brainText('zh');
-    await vi.waitFor(() => expect(root.textContent).toContain(t.activeMissing));
-    expect(root.textContent).not.toContain('辅助模型');
-    expect(root.textContent).not.toContain('主对话模型');
-    expect(root.textContent).toContain('visual_spike → react_passed');
+    const t = debugText('zh');
+    await vi.waitFor(() => expect(root.textContent).toContain('visual_spike → react_passed'));
+    expect(root.textContent).toContain('hello from coo');
+    expect(root.textContent).toContain('watch boss');
+    expect(root.textContent).toContain('刚才打得真漂亮');
 
     // Expand log details
     const sumBtn = root.querySelector<HTMLButtonElement>('.companion-log-summary')!;
@@ -289,10 +374,13 @@ describe('cortico-world-companion 3-panel WebUI bundle', () => {
     expect(detail.textContent).toContain('jump_active_window');
     expect(detail.textContent).toContain('dual_frames(long=2, short=2)');
 
-    // Activate profile
-    const setActBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.setActiveBtn)!;
-    setActBtn.click();
-    await vi.waitFor(() => expect(root.textContent).toContain(t.activeBadge));
+    // Cancel active watch
+    const cancelBtn = [...root.querySelectorAll<HTMLButtonElement>('button')].find((b) => b.textContent === t.cancelWatchBtn)!;
+    cancelBtn.click();
+    await vi.waitFor(() => {
+      expect(cancelledId).toBe('w-1');
+      expect(root.textContent).toContain(t.watchesEmpty);
+    });
   });
 
   it('disables mutations when brain pool is loadBlocked', async () => {
@@ -304,7 +392,6 @@ describe('cortico-world-companion 3-panel WebUI bundle', () => {
       language: 'zh',
       invoke: async (method) => {
         if (method === 'get') return blockedPool;
-        if (method === 'getDecisionLogs') return [];
         throw new Error(`unexpected ${method}`);
       },
     });
@@ -316,7 +403,7 @@ describe('cortico-world-companion 3-panel WebUI bundle', () => {
     expect(delBtn.disabled).toBe(true);
   });
 
-  it('resolves non-empty distinct strings across all 11 languages for all 3 panels', () => {
+  it('resolves non-empty distinct strings across all 11 languages for all 4 panels', () => {
     for (const lang of LANGUAGES) {
       expect(panelText(lang).title).toBeTruthy();
       expect(companionText(lang).proactiveTitle).toBeTruthy();
@@ -325,16 +412,19 @@ describe('cortico-world-companion 3-panel WebUI bundle', () => {
       expect(perceptionText(lang).unsavedLeave).toBeTruthy();
       expect(brainText(lang).decisionTitle).toBeTruthy();
       expect(brainText(lang).clearKeyCheck).toBeTruthy();
+      expect(debugText(lang).triggerTitle).toBeTruthy();
+      expect(debugText(lang).logsTitle).toBeTruthy();
       expect(COMPANION_STRINGS[lang].memTitle).toBeTruthy();
       if (lang !== 'en') {
         expect(companionText(lang).noModelWarn).not.toBe(companionText('en').noModelWarn);
         expect(perceptionText(lang).privacyDesc).not.toBe(perceptionText('en').privacyDesc);
-        expect(brainText(lang).logsDesc).not.toBe(brainText('en').logsDesc);
+        expect(debugText(lang).triggerTitle).not.toBe(debugText('en').triggerTitle);
       }
       if (lang !== 'zh') {
         expect(companionText(lang).proactiveTitle).not.toBe(companionText('zh').proactiveTitle);
         expect(perceptionText(lang).privacyTitle).not.toBe(perceptionText('zh').privacyTitle);
         expect(brainText(lang).decisionTitle).not.toBe(brainText('zh').decisionTitle);
+        expect(debugText(lang).triggerTitle).not.toBe(debugText('zh').triggerTitle);
       }
     }
   });

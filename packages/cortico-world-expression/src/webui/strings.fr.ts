@@ -387,7 +387,6 @@ export const S: CompanionStrings = {
     cooldown_active: 'Délai de refroidissement actif',
     in_flight: 'Message précédent encore en cours',
     no_candidate: 'Aucun sujet pertinent pour le moment',
-    blocked_anti_repeat: 'Bloqué car trop répétitif',
     preempted_by_user: 'Priorité laissée à votre interaction',
     delivery_failed: 'Échec de l’envoi vers le compagnon',
     reacted: 'Micro-réaction effectuée',

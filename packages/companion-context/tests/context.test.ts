@@ -366,9 +366,54 @@ describe('companion-context', () => {
     expect(seenWatches).toHaveLength(1);
     expect(seenTransitions).toEqual([]);
 
-    const delivery = engine.formatDeliveryContext(t0 + 10_000);
-    expect(delivery).toContain('[当前前台]');
-    expect(delivery).toContain('[近期桌面轨迹');
+    const summary = engine.readSanitizedActivitySummary();
+    expect(summary).toContain('player.exe');
+    const timeline = engine.getSnapshot(t0 + 10_000).timelineText ?? '';
+    expect(timeline).toContain('Code');
+    await engine.flush();
+  });
+
+  it('passes configured intensityWindowSeconds and intenseThresholdPct to readInputActivity and maps temporary DND to focusLock', async () => {
+    const dir = makeDir();
+    const seenArgs: Array<{ windowSec?: number; intenseThresholdPct?: number }> = [];
+    const sensors: DesktopSensorProvider = {
+      start: () => {},
+      stop: () => {},
+      readForegroundWindow: () => makeWin({ processName: 'chrome.exe', title: 'Reading' }),
+      readVisibleWindows: () => [],
+      readInputActivity: (windowSec, intenseThresholdPct) => {
+        seenArgs.push({ windowSec, intenseThresholdPct });
+        return makeInput({ windowSec: windowSec ?? 15 });
+      },
+      isFullscreenActive: () => false,
+      getSystemIdleMs: () => 500,
+    };
+    let dndActive = false;
+    const engine = new DesktopContextEngine({
+      dir,
+      sensors,
+      isPrivacyMode: () => false,
+      getTemporaryDnd: () => (dndActive ? { active: true, label: 'Pomodoro' } : { active: false }),
+    });
+    const def = defaultDesktopContextConfig();
+    expect(def.afkMinutes).toBe(3);
+    expect(def.watchCooldownSec).toBe(30);
+    expect(def.intensityWindowSeconds).toBe(15);
+    expect(def.intenseThresholdPct).toBe(75);
+    expect('watchAttachScreenshot' in def).toBe(false);
+    expect('foregroundInjection' in def).toBe(false);
+    expect('touchAttachVisual' in def).toBe(false);
+    expect('smartVisualAttachEnabled' in def).toBe(false);
+    expect('habitSummaryEnabled' in def).toBe(false);
+
+    engine.policy.update({ intensityWindowSeconds: 20, intenseThresholdPct: 82 });
+    engine.tick(10_000);
+    expect(seenArgs.at(-1)).toEqual({ windowSec: 20, intenseThresholdPct: 82 });
+    expect(engine.getSnapshot(10_000).scene.scene).toBe('casual');
+
+    dndActive = true;
+    engine.tick(12_000);
+    expect(engine.getSnapshot(12_000).scene.scene).toBe('deep_work');
     await engine.flush();
   });
 

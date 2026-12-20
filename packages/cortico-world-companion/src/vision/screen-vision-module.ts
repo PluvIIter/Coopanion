@@ -46,7 +46,6 @@ export interface ScreenVisionConfigShape {
   maxHeight: number;
   jpegQuality: number;
   captureSystemAudio?: boolean;
-  sensitivePatterns: string[];
 }
 
 export interface ScreenVisionBackend {
@@ -111,6 +110,15 @@ export interface ScreenVisionBackend {
   clearVisualPulse(): void;
   pinBookmark(id: string, anchorAt: number, ttlMs?: number): void;
   clearBookmark(id?: string): void;
+  getDebugStats?(): {
+    pulseRingCount: number;
+    macroRingCount: number;
+    lastVisualDelta: number;
+    lastPulseAt: number | null;
+    recorderRunning: boolean;
+    recorderError: string | null;
+    pausedReason: string | null;
+  };
   flush(): Promise<void>;
 }
 
@@ -244,6 +252,7 @@ export interface ScreenVisionWorldAssembly {
   vision: ScreenVisionBackend;
   snapshots?: ScreenSnapshotBackend;
   readVisibleWindows?: (includeTitle: boolean) => ForegroundWindowInfo[];
+  readForegroundWindowSync?: (includeTitle: boolean) => ForegroundWindowInfo;
   readForegroundWindowFresh?: (includeTitle: boolean) => Promise<ForegroundWindowInfo>;
   bus?: InternalCompanionBus;
   language?: () => Language;
@@ -281,9 +290,7 @@ export class ScreenVisionWorld implements World {
   }
 
   private readSensitivePatterns(): string[] {
-    const shared = this.bus.desktopContext?.getSensitivePatterns?.();
-    if (shared) return [...shared];
-    return this.a.vision.getConfig().sensitivePatterns;
+    return [...(this.bus.desktopContext?.getSensitivePatterns?.() ?? [])];
   }
 
   private async readCaptureWindows(privacy: boolean): Promise<{
@@ -536,9 +543,11 @@ export class ScreenVisionWorld implements World {
     if (!this.a.vision.isRecorderNeededOrRunning() && !this.a.vision.getConfig().screenVisionEnabled) return;
     const privacy = this.isPrivacy();
     const dc = this.bus.desktopContext;
-    const winInfo = dc
-      ? dc.readSanitizedForegroundWindow(!privacy)
-      : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+    const winInfo = !privacy && this.a.readForegroundWindowSync
+      ? this.a.readForegroundWindowSync(true)
+      : dc
+        ? dc.readSanitizedForegroundWindow(!privacy)
+        : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
     const visibleWindows = !privacy ? this.a.readVisibleWindows?.(true) : undefined;
     const idleMs = dc?.getSystemIdleMs() ?? this.bus.getSystemIdleMs?.() ?? null;
     const afk = dc?.getAfkPolicy() ?? { afkDeferEnabled: false, afkMinutes: 10 };
@@ -1075,6 +1084,31 @@ export class ScreenVisionWorld implements World {
           return { ok: true, mode: clip.mode, durationSec: clip.durationSec, frameCount: clip.frames?.length ?? 0 };
         }
         throw new Error(`no method ${method}`);
+      },
+    };
+  }
+
+  getDebugSnapshot() {
+    const st = this.buildStatus();
+    const visionStatus = st.vision;
+    const pausedReason = typeof visionStatus.pausedReason === 'string' ? visionStatus.pausedReason : null;
+    const recorderError = typeof visionStatus.recorderError === 'string' ? visionStatus.recorderError : null;
+    return {
+      running: this.running,
+      config: visionStatus.config,
+      screenshotAvailable: this.isScreenshotAvailable(),
+      rollingVideoEnabled: this.isRollingVideoEnabled(),
+      snapshotArchiveEnabled: this.isSnapshotArchiveEnabled(),
+      acceptsVideo: this.host?.modelFacts?.accepts?.('video/webm') === true,
+      snapshots: st.snapshots ?? { count: 0, totalBytes: 0 },
+      stats: this.a.vision.getDebugStats?.() ?? {
+        pulseRingCount: 0,
+        macroRingCount: 0,
+        lastVisualDelta: 0,
+        lastPulseAt: null,
+        recorderRunning: false,
+        recorderError,
+        pausedReason,
       },
     };
   }

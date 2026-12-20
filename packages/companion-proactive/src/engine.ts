@@ -70,7 +70,6 @@ export type ProactiveReasonCode =
   | 'cooldown_active'
   | 'in_flight'
   | 'no_candidate'
-  | 'blocked_anti_repeat'
   | 'preempted_by_user'
   | 'delivery_failed'
   | 'reacted';
@@ -155,6 +154,8 @@ export interface ProactiveEngineDeps {
   }) => Promise<DualScaleFramesInput | null>;
   isScreenshotAvailable?: () => boolean;
   isRollingVideoEnabled?: () => boolean;
+  getVideoDurationSec?: () => number;
+  getInputIntensityPolicy?: () => { intensityWindowSeconds: number; intenseThresholdPct: number };
   mainModelAcceptsImage?: () => boolean;
   mainModelAcceptsVideo?: () => boolean;
   isFullscreenActive?: () => boolean;
@@ -175,7 +176,6 @@ const MAX_RECENT_REACTIONS = 12;
 const HOT_CHAT_WINDOW_MS = 3 * 60_000;
 const BACKOFF_MS = 90_000;
 const DISMISS_COOLDOWN_MS = 45_000;
-const DECISION_TOPIC_COOLDOWN_MS = 10 * 60_000;
 const BREAK_RETRY_COOLDOWN_MS = 10 * 60_000;
 const PENDING_QUEUED_SAFETY_MS = 60_000;
 const PENDING_TURN_SAFETY_MS = 180_000;
@@ -369,7 +369,8 @@ export class ProactiveEngine {
   }
 
   notifyTransition(ev: DesktopTransitionEvent): void {
-    if (!this.cfgStore.get().enabled || this.isPrivacyActive()) return;
+    const cfg = this.cfgStore.get();
+    if (!cfg.enabled || !cfg.transitionTriggersEnabled || this.isPrivacyActive()) return;
     this.pendingTransition = ev;
     if (
       ev.kind === 'long_focus_ended'
@@ -400,7 +401,7 @@ export class ProactiveEngine {
   }
 
   private isQuietHoursNow(nowMs: number): boolean {
-    if (this.deps.guardrails?.isQuietHours(nowMs)) return true;
+    if (this.deps.guardrails?.isQuietHours(new Date(nowMs).getHours())) return true;
     const tmp = (this.deps.guardrails as { getTemporaryDnd?: (ms?: number) => { active: boolean } } | undefined)?.getTemporaryDnd?.(nowMs);
     return tmp?.active === true;
   }
@@ -416,15 +417,15 @@ export class ProactiveEngine {
   }
 
   private readInputSnapshot(): InputActivitySnapshot {
-    const rule = this.cfgStore.get().rule;
-    return this.deps.readInputActivity?.(rule.intensityWindowSeconds, rule.intenseThresholdPct) ?? {
+    const policy = this.deps.getInputIntensityPolicy?.() ?? { intensityWindowSeconds: 15, intenseThresholdPct: 75 };
+    return this.deps.readInputActivity?.(policy.intensityWindowSeconds, policy.intenseThresholdPct) ?? {
       idleMs: this.deps.getSystemIdleMs?.() ?? null,
       keyboardMouseIdleMs: this.deps.getSystemIdleMs?.() ?? null,
       gamepadIdleMs: null,
       gamepadActive: false,
       intensity: 'low',
       activeTicksInWindow: 0,
-      windowSec: rule.intensityWindowSeconds,
+      windowSec: policy.intensityWindowSeconds,
     };
   }
 
@@ -487,25 +488,9 @@ export class ProactiveEngine {
     return items.slice(-limit).map((i) => i.line);
   }
 
-  /** Registers the topic key for an in-flight proactive turn awaiting LLM speech validation/commit. */
+  /** Registers the topic key for an in-flight proactive turn awaiting commit. */
   recordPendingProactiveTopic(topicKey: string, topicCooldownMs: number): void {
     this.pendingProactiveTopic = { topicKey, topicCooldownMs };
-  }
-
-  /** Validates outbound proactive speech against the 3-layer AntiRepeatLedger. Returns a rejection reason or `null`. */
-  validateProactiveSpeech(draftText: string, nowMs = this.now()): string | null {
-    const pending = this.pendingProactiveTopic;
-    if (!pending) return null;
-    // Once beat 1 in this turn has already spoken and recorded `topicKey`, skip Layer-3 topic cooldown for follow-up beats.
-    const topicCooldownMs = this.pendingProactiveTurn?.spoke ? 0 : pending.topicCooldownMs;
-    const res = this.antiRepeat.check(draftText, pending.topicKey, nowMs, topicCooldownMs);
-    if (res.allowed) return null;
-    this.nextAttemptAt = nowMs + BACKOFF_MS;
-    return res.reason === 'exact_repeat'
-      ? 'This line repeats a recent proactive remark verbatim; rephrase it or stay silent.'
-      : res.reason === 'bm25_similar'
-        ? 'This line is too similar to a recent proactive remark; take a different angle or stay silent.'
-        : 'This topic is still on cooldown; pick another topic or stay silent.';
   }
 
   /** Registers an emitted deferred proactive turn; final streak/startup/reaction commit happens only when the LLM actually speaks. */
@@ -650,7 +635,7 @@ export class ProactiveEngine {
         this.continuousActiveMs = 0;
       }
     } else {
-      if (this.prevScene === 'away' && cfg.rule.recoveryBufferEnabled) {
+      if ((this.prevScene === 'away' || this.prevScene === 'deep_work') && scene.scene !== 'deep_work' && cfg.rule.recoveryBufferEnabled) {
         const lo = cfg.rule.recoveryBufferMinSeconds * 1000;
         const hi = Math.max(lo, cfg.rule.recoveryBufferMaxSeconds * 1000);
         this.recoveryUntil = nowMs + lo + this.rng() * (hi - lo);
@@ -819,6 +804,7 @@ export class ProactiveEngine {
       roamOff: petState?.roamOff === true,
       localClock: formatLocalClock(this.now()),
       continuousActiveMin: Math.round(this.continuousActiveMs / 60_000),
+      videoDurationSec: this.deps.getVideoDurationSec?.(),
       nowMs: this.now(),
       signal,
     });
@@ -903,7 +889,7 @@ export class ProactiveEngine {
         ? 6 * 3600_000
         : kind === 'break_reminder'
           ? cfg.breakMinutes * 60_000
-          : DECISION_TOPIC_COOLDOWN_MS;
+          : 0;
     const isTransition = due.reason === 'long_focus_ended'
       || due.reason === 'game_session_ended'
       || due.reason === 'returned_from_away'
@@ -970,7 +956,7 @@ export class ProactiveEngine {
         if (evalSnap.logId) {
           this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: outcome.reasonCode });
         }
-        if (outcome.reasonCode === 'delivery_failed' || outcome.reasonCode === 'blocked_anti_repeat') {
+        if (outcome.reasonCode === 'delivery_failed') {
           this.nextAttemptAt = this.now() + BACKOFF_MS;
         }
       }
@@ -1046,7 +1032,7 @@ export class ProactiveEngine {
               deliveredAt: new Date(this.lastProactiveAt).toISOString(),
             });
           }
-        } else if (outcome.reasonCode === 'delivery_failed' || outcome.reasonCode === 'blocked_anti_repeat') {
+        } else if (outcome.reasonCode === 'delivery_failed') {
           this.nextAttemptAt = this.now() + BACKOFF_MS;
         }
       }
@@ -1150,6 +1136,7 @@ export class ProactiveEngine {
       roamOff: petState?.roamOff === true,
       localClock: formatLocalClock(nowMs),
       continuousActiveMin: Math.round(this.continuousActiveMs / 60_000),
+      videoDurationSec: this.deps.getVideoDurationSec?.(),
       nowMs,
       dryRun: true,
       signal,
@@ -1223,6 +1210,72 @@ export class ProactiveEngine {
       budget: this.getBudgetStatus(nowMs),
       lastDecisionEval: this.lastDecisionEval,
       loadBlocked: this.isLoadBlocked(),
+    };
+  }
+
+  /** Comprehensive live state & timers snapshot for the Debug tab. */
+  getDebugSnapshot(nowMs = this.now()) {
+    const cfg = this.cfgStore.get();
+    const scene = this.assessScene(nowMs);
+    const countdown = this.computeCountdown(nowMs, scene);
+    const sinceLastMs = Math.max(0, nowMs - Math.max(this.lastUserActivityAt, this.lastProactiveAt));
+    const minSilenceMs = cfg.decision.minSilenceSeconds * 1000;
+    const microCdMs = cfg.decision.microReactionCooldownSeconds * 1000;
+    return {
+      nowMs,
+      enabled: cfg.enabled,
+      activeDriver: this.getActiveDriver(),
+      driverMode: cfg.driverMode,
+      activityPreset: cfg.activityPreset,
+      currentScene: scene,
+      countdown,
+      budget: this.getBudgetStatus(nowMs),
+      flags: {
+        inFlight: this.inFlight,
+        pendingQueued: this.pendingQueued,
+        pendingProactiveTurn: this.pendingProactiveTurn
+          ? {
+            kind: this.pendingProactiveTurn.candidate.kind,
+            topicKey: this.pendingProactiveTurn.candidate.topicKey,
+            deliveredAt: this.pendingProactiveTurn.deliveredAt,
+            ageMs: Math.max(0, nowMs - this.pendingProactiveTurn.deliveredAt),
+            spoke: this.pendingProactiveTurn.spoke,
+          }
+          : null,
+        pendingTransition: this.pendingTransition
+          ? {
+            kind: this.pendingTransition.kind,
+            summary: this.pendingTransition.summary,
+            at: this.pendingTransition.at,
+            ageMs: Math.max(0, nowMs - this.pendingTransition.at),
+          }
+          : null,
+        startupGreeted: this.startupGreeted,
+        startupGreetingAttempted: this.startupGreetingAttempted,
+        unansweredStreak: this.unansweredStreak,
+        inHotChatWindow: this.lastRealChatAt > 0 && nowMs - this.lastRealChatAt <= HOT_CHAT_WINDOW_MS,
+      },
+      timers: {
+        sinceLastMs,
+        lastUserActivityAt: this.lastUserActivityAt,
+        lastRealChatAt: this.lastRealChatAt,
+        lastProactiveAt: this.lastProactiveAt,
+        lastBreakAttemptAt: this.lastBreakAttemptAt,
+        lastMicroReactionAt: this.lastMicroReactionAt,
+        minSilenceRemainingMs: Math.max(0, minSilenceMs - sinceLastMs),
+        microReactionCooldownRemainingMs: this.lastMicroReactionAt > 0 ? Math.max(0, microCdMs - (nowMs - this.lastMicroReactionAt)) : 0,
+        nextGameHeartbeatInMs: this.triggerBus.nextHeartbeatInMs(nowMs, true, cfg.decision),
+        nextNormalHeartbeatInMs: this.triggerBus.nextHeartbeatInMs(nowMs, false, cfg.decision),
+        continuousActiveMs: this.continuousActiveMs,
+        breakTargetMs: cfg.breakMinutes * 60_000,
+        awayAccumMs: this.awayAccumMs,
+        recoveryRemainingMs: Math.max(0, this.recoveryUntil - nowMs),
+        backoffRemainingMs: Math.max(0, this.nextAttemptAt - nowMs),
+      },
+      triggerBus: this.triggerBus.getDebugState(nowMs),
+      lastDecisionEval: this.lastDecisionEval,
+      recentOutreach: this.antiRepeat.getRecent(20),
+      recentReactions: this.recentReactions.slice(-MAX_RECENT_REACTIONS),
     };
   }
 }

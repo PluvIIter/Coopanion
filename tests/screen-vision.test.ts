@@ -201,7 +201,8 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     await dcWorld.start(host);
     await visWorld.start(host);
 
-    // Vision starts OFF -> no look_screen / look_recent_video tools yet
+    // When both vision toggles are turned OFF, no look_screen / look_recent_video tools are exposed
+    vision.updateConfig({ screenVisionEnabled: false, rollingVideoEnabled: false, snapshotArchiveEnabled: false });
     expect(visWorld.tools().map((t) => t.name)).toEqual([]);
     expect(dcWorld.tools().map((t) => t.name)).toContain('desktop_get_timeline');
 
@@ -297,7 +298,9 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     dirs.push(dir);
     const stateHolder: { cb: ((st: { running: boolean; error: string | null }) => void) | null } = { cb: null };
     const { transport: privTransport } = makeTransport();
-    const privVision = new ScreenVisionController(join(dir, 'vision-priv'), privTransport);
+    const privVision = new ScreenVisionController(join(dir, 'vision-priv'), privTransport, {
+      getSensitivePatterns: () => ['1password'],
+    });
     privVision.updateConfig({ screenVisionEnabled: true });
     const sensitiveWin = {
       title: '1Password Vault - Bank Credentials',
@@ -306,7 +309,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
       fullscreen: false,
       fullscreenKind: 'none' as const,
     };
-    expect(isSensitiveWindow(sensitiveWin, privVision.getConfig().sensitivePatterns)).toBeTruthy();
+    expect(isSensitiveWindow(sensitiveWin, ['1password'])).toBeTruthy();
     const { guardrails: privG } = makeTestGuardrails();
     const privSensors = makeSensors(() => sensitiveWin);
     const privEngine = new DesktopContextEngine({ dir: join(dir, 'ctx-priv'), sensors: privSensors, isPrivacyMode: () => privG.isPrivacyMode() });

@@ -516,14 +516,6 @@ export async function main(): Promise<void> {
   const readLegacyContextSeed = (): { seed: Partial<DesktopContextConfig> } => {
     const seed: Partial<DesktopContextConfig> = {};
     try {
-      const rawCfg = JSON.parse(readFileSync(join(deployDir, 'config.json'), 'utf8')) as { companion?: Record<string, unknown> };
-      const comp = rawCfg.companion;
-      if (comp && typeof comp === 'object') {
-        if (typeof comp.foregroundContext === 'boolean') seed.foregroundInjection = comp.foregroundContext;
-        if (typeof comp.touchAttachVisual === 'boolean') seed.touchAttachVisual = comp.touchAttachVisual;
-      }
-    } catch { /* missing or unreadable config.json */ }
-    try {
       const rawPro = JSON.parse(readFileSync(join(deployDir, 'proactive', 'proactive_config.json'), 'utf8')) as {
         afkDeferEnabled?: unknown;
         afkMinutes?: unknown;
@@ -535,16 +527,8 @@ export async function main(): Promise<void> {
     } catch { /* no legacy proactive config */ }
     try {
       const rawVis = JSON.parse(readFileSync(join(deployDir, 'vision', 'vision_config.json'), 'utf8')) as {
-        foregroundContextEnabled?: unknown;
-        touchAttachVisual?: unknown;
         sensitivePatterns?: unknown;
       };
-      if (seed.foregroundInjection === undefined && typeof rawVis.foregroundContextEnabled === 'boolean') {
-        seed.foregroundInjection = rawVis.foregroundContextEnabled;
-      }
-      if (seed.touchAttachVisual === undefined && typeof rawVis.touchAttachVisual === 'boolean') {
-        seed.touchAttachVisual = rawVis.touchAttachVisual;
-      }
       if (Array.isArray(rawVis.sensitivePatterns)) seed.sensitivePatterns = rawVis.sensitivePatterns.filter((x): x is string => typeof x === 'string');
     } catch { /* no legacy vision config */ }
     return { seed };
@@ -837,9 +821,8 @@ export async function main(): Promise<void> {
         priority: 20,
         isActive: () => Boolean(companionWorld?.isRunning && (!core || core.isWorldVisible(COMPANION_WORLD_ID))),
         onDelivery: (events, inject) => companionWorld?.handleDelivery(events, inject),
-        validateSpeech: (text, ctx) => (ctx.turnOrigin === 'user' ? null : (companionWorld?.validateSpeech(text) ?? null)),
         onAfterSpeak: (ctx) => {
-          if (ctx.turnOrigin !== 'user' && ctx.displayText.trim()) companionWorld?.onAfterSpeak(ctx.displayText);
+          if (ctx.displayText.trim()) companionWorld?.onAfterSpeak(ctx.displayText);
         },
         onBatchOrTurnEnd: () => companionWorld?.onBatchOrTurnEnded(),
       });

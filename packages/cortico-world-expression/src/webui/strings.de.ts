@@ -387,7 +387,6 @@ export const S: CompanionStrings = {
     cooldown_active: 'Abklingzeit läuft noch',
     in_flight: 'Vorherige Nachricht wird noch erstellt',
     no_candidate: 'Derzeit kein passendes Thema',
-    blocked_anti_repeat: 'Wegen Wiederholung blockiert',
     preempted_by_user: 'Deiner Interaktion Vortritt gelassen',
     delivery_failed: 'Zustellung an Desktop-Haustier fehlgeschlagen',
     reacted: 'Mikroreaktion ausgeführt',

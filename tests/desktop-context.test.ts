@@ -348,6 +348,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
     await engine.flush();
     } finally {
       await world.stop();
+      await engine.flush();
     }
   });
 
@@ -435,6 +436,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       expect(injected.some((i) => i.kind === 'context_visual' && i.blobs?.length === 1)).toBe(true);
     } finally {
       await world.stop();
+      await engine.flush();
     }
   });
 
@@ -494,6 +496,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       expect(injected).toHaveLength(0);
     } finally {
       await world.stop();
+      await engine.flush();
     }
   });
 
@@ -523,7 +526,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
         return { ok: true, reasonCode: 'delivered', topicKey: cand.topicKey };
       },
     });
-    await proactive.saveConfig({ enabled: true, startupGreeting: false, rule: { transitionTriggersEnabled: true } });
+    await proactive.saveConfig({ enabled: true, startupGreeting: false, transitionTriggersEnabled: true });
     // Advance past min spacing
     nowMs += 20 * 60_000;
 
@@ -545,7 +548,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
     expect(delivered).toHaveLength(1);
 
     // Disabling transitionTriggersEnabled blocks subsequent transition triggers
-    await proactive.saveConfig({ rule: { transitionTriggersEnabled: false, intervalMinutes: 120 } });
+    await proactive.saveConfig({ transitionTriggersEnabled: false, rule: { intervalMinutes: 120 } });
     nowMs += 3 * 60_000;
     proactive.notifyTransition({ ...ev, at: nowMs });
     const disabledRes = await proactive.tick(nowMs);
@@ -682,7 +685,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
 
       const snap = engine.getSnapshot();
       expect(snap.scene.title).toBeNull();
-      const ctxText = engine.formatDeliveryContext();
+      const ctxText = world.dc.formatForegroundBlock();
       expect(ctxText).toContain('Chrome');
       expect(ctxText).not.toContain('Medical');
 
@@ -692,6 +695,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       expect(tlOut).not.toContain('Medical');
     } finally {
       await world.stop();
+      await engine.flush();
     }
   });
 
@@ -723,7 +727,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
         return { ok: true, reasonCode: 'delivered', topicKey: cand.topicKey };
       },
     });
-    await proactive.saveConfig({ enabled: true, startupGreeting: false, rule: { transitionTriggersEnabled: true } });
+    await proactive.saveConfig({ enabled: true, startupGreeting: false, transitionTriggersEnabled: true });
     nowMs += 20 * 60_000;
     const ev = {
       kind: 'returned_from_away' as const,
@@ -822,6 +826,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       expect(engine.getSnapshot().timelineText).toBeNull();
     } finally {
       await world.stop();
+      await engine.flush();
     }
     // 5. P2-8: after stop(), lastWindowInfo is cleared
     expect(engine.getSnapshot().scene.processName).toBeNull();
@@ -1193,7 +1198,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       readInputActivity: () => ({ idleMs: 10_000, keyboardMouseIdleMs: 10_000, gamepadIdleMs: null, gamepadActive: false, intensity: 'low', activeTicksInWindow: 1, windowSec: 30 }),
       deliverCandidate: async (cand: ProactiveCandidate) => ({ ok: true, reasonCode: 'delivered', topicKey: cand.topicKey, text: '刚结束一段专注，要不要歇一会儿？' }),
     });
-    await proactive.saveConfig({ enabled: true, startupGreeting: false, rule: { transitionTriggersEnabled: true, intervalMinutes: 120 } });
+    await proactive.saveConfig({ enabled: true, startupGreeting: false, transitionTriggersEnabled: true, rule: { intervalMinutes: 120 } });
     nowMs += 20 * 60_000;
     const ev = {
       kind: 'long_focus_ended' as const,
@@ -1303,6 +1308,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       expect(render()).toBeNull();
     } finally {
       await world.stop();
+      await engine.flush();
     }
   });
 
@@ -1338,6 +1344,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       expect(pushed).toHaveLength(0);
     } finally {
       await world.stop();
+      await engine.flush();
     }
   });
 
@@ -1380,7 +1387,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
 
     await world.start(host);
     try {
-      await vision.saveConfig({ snapshotArchiveEnabled: true, snapshotIntervalSec: 30, snapshotMaxCount: 10 });
+      await vision.saveConfig({ screenVisionEnabled: false, rollingVideoEnabled: false, snapshotArchiveEnabled: true, snapshotIntervalSec: 30, snapshotMaxCount: 10 });
       expect(world.tools().some((t) => t.name === 'look_screen_archive')).toBe(true);
       const envVars = world.envPromptVars()!;
       expect(envVars['vision.section']).toContain('look_screen_archive');
@@ -1539,6 +1546,8 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       expect(new ScreenSnapshotArchive(snapDir).query()).toHaveLength(0);
     } finally {
       await world.stop();
+      await engine.flush();
+      await vision.flush();
     }
   });
 
@@ -1761,6 +1770,8 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       gCfg.privacyMode = false;
     } finally {
       await world.stop();
+      await engine.flush();
+      await vision.flush();
     }
   });
 
@@ -1774,7 +1785,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
     const sensors = makeFakeSensors(sensorState);
     const { guardrails, cfg: gCfg } = makeTestGuardrails({ privacyMode: false });
     const engine = new DesktopContextEngine({ dir: join(dir, 'context'), sensors, isPrivacyMode: () => guardrails.isPrivacyMode() });
-    engine.policy.update({ smartVisualAttachEnabled: true, foregroundInjection: false });
+    engine.policy.update({ enabled: true });
     const fakeJpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2]).toString('base64');
     const vision = new ScreenVisionController(join(dir, 'vision'), {
       captureScreenshot: async () => ({ ok: true, jpegBase64: fakeJpeg, width: 1280, height: 720 }),
@@ -1874,6 +1885,8 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       expect(seenPromptTexts.at(-1)).not.toContain('SecretBank');
     } finally {
       await world.stop();
+      await engine.flush();
+      await vision.flush();
     }
   });
 });

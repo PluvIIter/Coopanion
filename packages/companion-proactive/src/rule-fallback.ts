@@ -31,7 +31,7 @@ export function computeEffectiveCooldownMinutes(params: {
   const { rule, scene, unansweredStreak, cycleJitterFactor } = params;
   const streakMult = Math.min(4, 1 + unansweredStreak * 0.5);
   let base = rule.intervalMinutes * streakMult;
-  if (rule.sceneAwareEnabled && rule.gameCompanionEnabled && scene === 'entertainment_game') {
+  if (rule.gameCompanionEnabled && scene === 'entertainment_game') {
     const floor = Math.max(1, rule.gameMinIntervalMinutes);
     base = Math.max(floor, rule.intervalMinutes * rule.gameCooldownMultiplier) * Math.min(2, 1 + unansweredStreak * 0.35);
   }
@@ -70,7 +70,7 @@ export function pickRuleCandidate(params: {
   }
 
   if (
-    rule.transitionTriggersEnabled
+    cfg.transitionTriggersEnabled
     && params.pendingTransition
     && nowMs - params.pendingTransition.at <= 10 * 60_000
   ) {
@@ -117,7 +117,7 @@ export function pickRuleCandidate(params: {
   const lastRef = Math.max(params.lastUserActivityAt, params.lastProactiveAt);
   if (nowMs - lastRef < cooldownMin * 60_000) return null;
 
-  const isGame = rule.sceneAwareEnabled && rule.gameCompanionEnabled && scene.scene === 'entertainment_game';
+  const isGame = rule.gameCompanionEnabled && scene.scene === 'entertainment_game';
   const appHint = [scene.title, scene.processName ? `(${scene.processName})` : ''].filter(Boolean).join(' ');
   return {
     kind: 'gentle_checkin',

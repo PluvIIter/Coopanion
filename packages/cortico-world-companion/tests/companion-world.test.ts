@@ -119,7 +119,7 @@ describe('cortico-world-companion unified 3-panel World', () => {
 
     guardrails.setTemporaryDnd('pomodoro', true, { label: '番茄专注中' });
     const webUi = world.webUi('zh');
-    expect(webUi.panels?.map((p) => p.id)).toEqual(['companion', 'perception', 'brain']);
+    expect(webUi.panels?.map((p) => p.id)).toEqual(['companion', 'perception', 'brain', 'debug']);
 
     const compStatus = await webUi.invoke!('companion', 'status', []) as {
       temporaryDnd: { active: boolean; label?: string };
@@ -131,7 +131,20 @@ describe('cortico-world-companion unified 3-panel World', () => {
     expect(await webUi.invoke!('perception', 'os:status', [])).toBeTruthy();
     expect(await webUi.invoke!('perception', 'vision:status', [])).toBeTruthy();
     expect(await webUi.invoke!('brain', 'get', [])).toBeTruthy();
-    expect(await webUi.invoke!('brain', 'getDecisionLogs', [])).toEqual([]);
+    await expect(webUi.invoke!('brain', 'getDecisionLogs', [])).rejects.toThrow(/no method/);
+    expect(await webUi.invoke!('debug', 'getDecisionLogs', [])).toEqual([]);
+    const dbgSnap = await webUi.invoke!('debug', 'snapshot', []) as {
+      worldRunning: boolean;
+      proactive: { activeDriver: string };
+      desktop: { running: boolean };
+      vision: { running: boolean };
+      os: { worldRunning: boolean };
+    };
+    expect(dbgSnap.worldRunning).toBe(true);
+    expect(dbgSnap.proactive.activeDriver).toBe('rule');
+    expect(dbgSnap.desktop.running).toBe(true);
+    expect(dbgSnap.vision.running).toBe(true);
+    expect(dbgSnap.os.worldRunning).toBe(true);
     expect(world.desktop.formatForegroundBlock()).toContain('番茄专注中');
 
     // Configure watch screenshot to fixed policy and enable screen vision

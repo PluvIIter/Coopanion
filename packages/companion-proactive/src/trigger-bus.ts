@@ -168,4 +168,20 @@ export class ProactiveTriggerBus {
     if (this.lastHeartbeatAt === 0) return 0;
     return Math.max(0, hbMs - (nowMs - this.lastHeartbeatAt));
   }
+
+  /** Returns live queue and timer state for the Debug tab. */
+  getDebugState(nowMs: number): {
+    pending: (QueuedTriggerEvent & { ttlRemainingMs: number }) | null;
+    lastDispatchedAt: number;
+    lastHeartbeatAt: number;
+  } {
+    this.pruneExpired(nowMs);
+    return {
+      pending: this.pending
+        ? { ...this.pending, ttlRemainingMs: Math.max(0, PENDING_EVENT_TTL_MS - (nowMs - this.pending.at)) }
+        : null,
+      lastDispatchedAt: this.lastDispatchedAt,
+      lastHeartbeatAt: this.lastHeartbeatAt,
+    };
+  }
 }

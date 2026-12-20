@@ -1,13 +1,13 @@
 /**
- * 3-Layer Anti-Repeat Ledger for Proactive Companion Outreach:
- * 1. Exact normalized text deduplication
- * 2. BM25 lexical similarity guard (rejects paraphrased repeats)
- * 3. Long-window topic cooldown (`topicKey` cannot repeat within `topicCooldownMs`)
+ * Outreach History & Topic-Cooldown Ledger for Proactive Companion:
+ * - Stores recent proactive outreach messages for Decision Model soft context and Debug ledger.
+ * - Tracks pre-trigger topic cooldowns (`break_reminder`, `transition`).
+ * - Never blocks or rejects outbound `pet_say` tool calls.
  *
  * Invariant: entries are recorded ONLY after `finishDelivery` confirms the outreach actually reached the user.
  */
 import { join } from 'node:path';
-import { scoreBm25, SerializedJsonStore } from 'companion-runtime';
+import { SerializedJsonStore } from 'companion-runtime';
 
 export interface OutreachRecord {
   text: string;
@@ -18,11 +18,6 @@ export interface OutreachRecord {
 
 const MAX_HISTORY = 80;
 const DEFAULT_TOPIC_COOLDOWN_MS = 12 * 3600_000;
-const DEFAULT_EXACT_WINDOW_MS = 72 * 3600_000;
-
-function normalizeText(s: string): string {
-  return s.trim().replace(/[\s，。！？、,.!?~～…]+/g, '').toLowerCase();
-}
 
 export class AntiRepeatLedger {
   private readonly store: SerializedJsonStore<OutreachRecord[]>;
@@ -74,38 +69,6 @@ export class AntiRepeatLedger {
     return this.records.some(
       (r) => r.topicKey === topicKey && nowMs - (Date.parse(r.deliveredAt) || 0) < topicCooldownMs,
     );
-  }
-
-  /** Checks whether `draftText` / `topicKey` violates any of the 3 anti-repeat layers. Does NOT write to disk. */
-  check(
-    draftText: string,
-    topicKey: string,
-    nowMs = Date.now(),
-    topicCooldownMs = DEFAULT_TOPIC_COOLDOWN_MS,
-  ): { allowed: boolean; reason?: 'exact_repeat' | 'bm25_similar' | 'topic_cooldown' } {
-    const norm = normalizeText(draftText);
-    const recentWindow = this.records.filter((r) => nowMs - (Date.parse(r.deliveredAt) || 0) <= DEFAULT_EXACT_WINDOW_MS);
-
-    // Layer 1: Exact normalized match
-    if (recentWindow.some((r) => normalizeText(r.text) === norm)) {
-      return { allowed: false, reason: 'exact_repeat' };
-    }
-
-    // Layer 3: Topic cooldown (only enforced when topicCooldownMs > 0 to avoid backward clock-skew false triggers)
-    if (this.isTopicOnCooldown(topicKey, topicCooldownMs, nowMs)) {
-      return { allowed: false, reason: 'topic_cooldown' };
-    }
-
-    // Layer 2: Corpus-size-invariant BM25 similarity over recent outreach corpus
-    if (recentWindow.length > 0) {
-      const docs = recentWindow.map((r, i) => ({ id: String(i), text: r.text }));
-      const top = scoreBm25(draftText, docs)[0];
-      if (top && (top.coverage ?? 0) >= 0.72 && (top.matchedCount ?? 0) >= 3) {
-        return { allowed: false, reason: 'bm25_similar' };
-      }
-    }
-
-    return { allowed: true };
   }
 
   /** Commits a successfully delivered outreach record to the ledger. */

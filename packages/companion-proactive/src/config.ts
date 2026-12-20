@@ -54,18 +54,12 @@ export interface ProactiveRuleConfig {
   recoveryBufferEnabled: boolean;
   recoveryBufferMinSeconds: number;
   recoveryBufferMaxSeconds: number;
-  /** Enable 4-state local scene awareness. */
-  sceneAwareEnabled: boolean;
   /** Allow speaking during games/entertainment with accelerated pacing. */
   gameCompanionEnabled: boolean;
   gameCooldownMultiplier: number;
   gameMinIntervalMinutes: number;
   /** Suppress proactive outreach during `deep_work`. */
   workQuietEnabled: boolean;
-  intensityWindowSeconds: number;
-  intenseThresholdPct: number;
-  /** Enable desktop state transition triggers (focus ended, game ended, return from away, late night). */
-  transitionTriggersEnabled: boolean;
   /** Default visual attachment in rule-only mode. */
   visualMode: ProactiveRuleVisualMode;
 }
@@ -77,8 +71,10 @@ export interface ProactiveConfig {
   driverMode: ProactiveDriverMode;
   /** High-level activity preset for Normal mode. */
   activityPreset: CompanionActivityPreset;
-  /** Allow non-verbal desktop pet micro-reactions (`react_only`) without waking the main LLM. */
+  /** Allow non-verbal desktop pet micro-reactions (`react_only`) without waking the main LLM (Decision mode). */
   allowMicroReactions: boolean;
+  /** Enable desktop state transition triggers (focus ended, game ended, return from away, late night) in both modes. */
+  transitionTriggersEnabled: boolean;
   /** Once-per-launch gentle startup greeting (rule & decision modes share this mechanical milestone). */
   startupGreeting: boolean;
   /** Continuous-activity break reminder. */
@@ -122,7 +118,7 @@ export function presetDefaults(preset: CompanionActivityPreset): {
   if (preset === 'lively') {
     return {
       decision: {
-        gameHeartbeatSeconds: 18,
+        gameHeartbeatSeconds: 30,
         normalHeartbeatSeconds: 45,
         minSilenceSeconds: 15,
         microReactionCooldownSeconds: 25,
@@ -154,12 +150,13 @@ export function presetDefaults(preset: CompanionActivityPreset): {
 }
 
 export function defaultProactiveConfig(): ProactiveConfig {
-  const p = presetDefaults('balanced');
+  const p = presetDefaults('lively');
   return {
     enabled: true,
     driverMode: 'auto',
-    activityPreset: 'balanced',
+    activityPreset: 'lively',
     allowMicroReactions: true,
+    transitionTriggersEnabled: true,
     startupGreeting: true,
     breakReminder: true,
     breakMinutes: 90,
@@ -168,9 +165,9 @@ export function defaultProactiveConfig(): ProactiveConfig {
     decision: {
       ...p.decision,
       gameHeartbeatEnabled: true,
-      normalHeartbeatEnabled: true,
+      normalHeartbeatEnabled: false,
       visualDeltaThreshold: 0.06,
-      hourlyBudget: 180,
+      hourlyBudget: 240,
       longFrameCount: 3,
       longSpanMinutes: 4,
       shortFrameCount: 3,
@@ -184,12 +181,8 @@ export function defaultProactiveConfig(): ProactiveConfig {
       recoveryBufferEnabled: true,
       recoveryBufferMinSeconds: 30,
       recoveryBufferMaxSeconds: 150,
-      sceneAwareEnabled: true,
       gameCompanionEnabled: true,
       workQuietEnabled: true,
-      intensityWindowSeconds: 30,
-      intenseThresholdPct: 75,
-      transitionTriggersEnabled: true,
       visualMode: 'recent_video',
     },
   };
@@ -220,6 +213,7 @@ export function cloneProactiveConfig(c: ProactiveConfig): ProactiveConfig {
     driverMode: c.driverMode,
     activityPreset: c.activityPreset,
     allowMicroReactions: c.allowMicroReactions,
+    transitionTriggersEnabled: c.transitionTriggersEnabled,
     startupGreeting: c.startupGreeting,
     breakReminder: c.breakReminder,
     breakMinutes: c.breakMinutes,
@@ -235,6 +229,7 @@ export interface ProactiveConfigPatch {
   driverMode?: ProactiveDriverMode;
   activityPreset?: CompanionActivityPreset;
   allowMicroReactions?: boolean;
+  transitionTriggersEnabled?: boolean;
   startupGreeting?: boolean;
   breakReminder?: boolean;
   breakMinutes?: number;
@@ -282,6 +277,7 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
       driverMode: 'auto',
       activityPreset: legacyPreset,
       allowMicroReactions: fallback.allowMicroReactions,
+      transitionTriggersEnabled: typeof rec.transitionTriggersEnabled === 'boolean' ? rec.transitionTriggersEnabled : fallback.transitionTriggersEnabled,
       startupGreeting: typeof rec.startupGreeting === 'boolean' ? rec.startupGreeting : fallback.startupGreeting,
       breakReminder: typeof rec.breakReminder === 'boolean' ? rec.breakReminder : fallback.breakReminder,
       breakMinutes: clampNum(rec.breakMinutes, 15, 360, fallback.breakMinutes, true),
@@ -303,14 +299,10 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
         recoveryBufferEnabled: typeof rec.recoveryBufferEnabled === 'boolean' ? rec.recoveryBufferEnabled : fallback.rule.recoveryBufferEnabled,
         recoveryBufferMinSeconds: recMin,
         recoveryBufferMaxSeconds: recMax,
-        sceneAwareEnabled: typeof rec.sceneAwareEnabled === 'boolean' ? rec.sceneAwareEnabled : fallback.rule.sceneAwareEnabled,
         gameCompanionEnabled: typeof rec.gameCompanionEnabled === 'boolean' ? rec.gameCompanionEnabled : fallback.rule.gameCompanionEnabled,
         gameCooldownMultiplier: clampNum(rec.gameCooldownMultiplier, 0.15, 1, fallback.rule.gameCooldownMultiplier),
         gameMinIntervalMinutes: clampNum(rec.gameMinIntervalMinutes, 1, 60, fallback.rule.gameMinIntervalMinutes, true),
         workQuietEnabled: typeof rec.workQuietEnabled === 'boolean' ? rec.workQuietEnabled : fallback.rule.workQuietEnabled,
-        intensityWindowSeconds: clampNum(rec.intensityWindowSeconds, 10, 120, fallback.rule.intensityWindowSeconds, true),
-        intenseThresholdPct: clampNum(rec.intenseThresholdPct, 35, 95, fallback.rule.intenseThresholdPct, true),
-        transitionTriggersEnabled: typeof rec.transitionTriggersEnabled === 'boolean' ? rec.transitionTriggersEnabled : fallback.rule.transitionTriggersEnabled,
         visualMode: ruleVis,
       },
     };
@@ -329,6 +321,9 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
     driverMode: isDriverMode(rec.driverMode) ? rec.driverMode : fallback.driverMode,
     activityPreset: isPreset(rec.activityPreset) ? rec.activityPreset : fallback.activityPreset,
     allowMicroReactions: typeof rec.allowMicroReactions === 'boolean' ? rec.allowMicroReactions : fallback.allowMicroReactions,
+    transitionTriggersEnabled: typeof rec.transitionTriggersEnabled === 'boolean'
+      ? rec.transitionTriggersEnabled
+      : (typeof ruleRaw.transitionTriggersEnabled === 'boolean' ? ruleRaw.transitionTriggersEnabled : fallback.transitionTriggersEnabled),
     startupGreeting: typeof rec.startupGreeting === 'boolean' ? rec.startupGreeting : fallback.startupGreeting,
     breakReminder: typeof rec.breakReminder === 'boolean' ? rec.breakReminder : fallback.breakReminder,
     breakMinutes: clampNum(rec.breakMinutes, 15, 360, fallback.breakMinutes, true),
@@ -358,14 +353,10 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
       recoveryBufferEnabled: typeof ruleRaw.recoveryBufferEnabled === 'boolean' ? ruleRaw.recoveryBufferEnabled : fallback.rule.recoveryBufferEnabled,
       recoveryBufferMinSeconds: recMin,
       recoveryBufferMaxSeconds: recMax,
-      sceneAwareEnabled: typeof ruleRaw.sceneAwareEnabled === 'boolean' ? ruleRaw.sceneAwareEnabled : fallback.rule.sceneAwareEnabled,
       gameCompanionEnabled: typeof ruleRaw.gameCompanionEnabled === 'boolean' ? ruleRaw.gameCompanionEnabled : fallback.rule.gameCompanionEnabled,
       gameCooldownMultiplier: clampNum(ruleRaw.gameCooldownMultiplier, 0.15, 1, fallback.rule.gameCooldownMultiplier),
       gameMinIntervalMinutes: clampNum(ruleRaw.gameMinIntervalMinutes, 1, 60, fallback.rule.gameMinIntervalMinutes, true),
       workQuietEnabled: typeof ruleRaw.workQuietEnabled === 'boolean' ? ruleRaw.workQuietEnabled : fallback.rule.workQuietEnabled,
-      intensityWindowSeconds: clampNum(ruleRaw.intensityWindowSeconds, 10, 120, fallback.rule.intensityWindowSeconds, true),
-      intenseThresholdPct: clampNum(ruleRaw.intenseThresholdPct, 35, 95, fallback.rule.intenseThresholdPct, true),
-      transitionTriggersEnabled: typeof ruleRaw.transitionTriggersEnabled === 'boolean' ? ruleRaw.transitionTriggersEnabled : fallback.rule.transitionTriggersEnabled,
       visualMode: isRuleVisualMode(ruleRaw.visualMode) ? ruleRaw.visualMode : fallback.rule.visualMode,
     },
   };

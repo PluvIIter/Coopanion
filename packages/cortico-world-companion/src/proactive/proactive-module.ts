@@ -70,6 +70,8 @@ export interface ProactiveWorldAssembly {
   deployDir: string;
   bus?: InternalCompanionBus;
   canDeliver?: () => boolean;
+  getVideoDurationSec?: () => number;
+  getInputIntensityPolicy?: () => { intensityWindowSeconds: number; intenseThresholdPct: number };
   onActiveChange?: (world: ProactiveWorld | null) => void;
 }
 
@@ -95,7 +97,7 @@ export class ProactiveWorld implements World {
     this.promptDir = join(a.deployDir, 'proactive', 'prompts');
     const guardrails: CompanionGuardrailsReader = {
       isPrivacyMode: () => this.bus.guardrails?.isPrivacyMode() ?? FALLBACK_GUARDRAILS.isPrivacyMode(),
-      isQuietHours: (nowMs) => this.bus.guardrails?.isQuietHours(nowMs) ?? FALLBACK_GUARDRAILS.isQuietHours(nowMs),
+      isQuietHours: (hour) => this.bus.guardrails?.isQuietHours(hour) ?? FALLBACK_GUARDRAILS.isQuietHours(hour),
       getSnapshot: () => this.bus.guardrails?.getSnapshot() ?? FALLBACK_GUARDRAILS.getSnapshot(),
       ...(this.bus.guardrails?.getTemporaryDnd
         ? { getTemporaryDnd: (ms?: number) => this.bus.guardrails!.getTemporaryDnd!(ms) }
@@ -132,6 +134,8 @@ export class ProactiveWorld implements World {
       ),
       isScreenshotAvailable: () => this.bus.visualPulse?.isScreenshotAvailable() === true,
       isRollingVideoEnabled: () => this.bus.visualPulse?.isRollingVideoEnabled() === true,
+      getVideoDurationSec: () => this.a.getVideoDurationSec?.() ?? 15,
+      getInputIntensityPolicy: () => this.a.getInputIntensityPolicy?.() ?? { intensityWindowSeconds: 15, intenseThresholdPct: 75 },
       mainModelAcceptsImage: () => this.host?.modelFacts?.accepts?.('image/jpeg') !== false,
       mainModelAcceptsVideo: () => this.host?.modelFacts?.accepts?.('video/webm') === true,
       isFullscreenActive: () => this.bus.desktopContext?.isFullscreenActive() ?? this.bus.isFullscreenActive?.() ?? false,
@@ -177,6 +181,10 @@ export class ProactiveWorld implements World {
     return this.engine.getStatus();
   }
 
+  getDebugSnapshot(nowMs = Date.now()) {
+    return this.engine.getDebugSnapshot(nowMs);
+  }
+
   previewDecisionNow(signal?: AbortSignal) {
     return this.engine.previewDecisionNow(signal);
   }
@@ -192,10 +200,6 @@ export class ProactiveWorld implements World {
 
   readRecentOutreachSummary(limit = 6): string[] {
     return this.engine.readRecentOutreachSummary(limit);
-  }
-
-  validateSpeech(text: string): string | null {
-    return this.engine.validateProactiveSpeech(text);
   }
 
   onAssistantSpeechDelivered(text: string): void {
@@ -433,7 +437,7 @@ export class ProactiveWorld implements World {
     if (!cfg.enabled || this.engine.getActiveDriver() !== 'decision') return;
     if (
       this.bus.guardrails?.isPrivacyMode()
-      || this.bus.guardrails?.isQuietHours(nowMs)
+      || this.bus.guardrails?.isQuietHours(new Date(nowMs).getHours())
       || this.bus.guardrails?.getTemporaryDnd?.(nowMs)?.active
     ) return;
     if (this.bus.isVoiceActive?.() || this.bus.isUserBusy?.()) return;
@@ -452,10 +456,10 @@ export class ProactiveWorld implements World {
         !sampled
         || !this.running
         || this.bus.guardrails?.isPrivacyMode()
-        || this.bus.guardrails?.isQuietHours(Date.now())
+        || this.bus.guardrails?.isQuietHours(new Date().getHours())
         || this.bus.guardrails?.getTemporaryDnd?.(Date.now())?.active
       ) return;
-      if (sampled.frames.length >= 2 && sampled.visualDelta >= cfg.decision.visualDeltaThreshold) {
+      if (sampled.visualDelta >= cfg.decision.visualDeltaThreshold) {
         this.bus.emitCompanionEvent({
           kind: 'visual_spike',
           at: nowMs,

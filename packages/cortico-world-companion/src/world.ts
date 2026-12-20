@@ -2,10 +2,11 @@
  * Unified Cortico World Plugin: `cortico-world-companion` (情感陪伴)
  *
  * Consolidates the companion/perception modules into one zero-cross-plugin-dependency World
- * with strict unidirectional internal layering and a 3-panel WebUI:
+ * with strict unidirectional internal layering and a 4-panel WebUI:
  *   - `companion` (陪伴方式): Decision-first proactive engine + rule fallback + chat context policy + Normal/Advanced toggle
  *   - `perception` (感知与隐私): Privacy kill switch, sensitive blacklist, screen vision/replay/archive, desktop & OS permissions
- *   - `brain` (决策大脑与日志): Single global Decision Model config + white-box live call log viewer
+ *   - `brain` (决策大脑): Single global Decision Model config
+ *   - `debug` (调试): Observability dashboard, live timers, environment snapshot, ledger, manual trigger, and Decision call logs
  *
  * Communicates with unrelated host capabilities solely through `HostGuardrails`,
  * `HostScreenCapture`, and `HostPetDirector`.
@@ -80,7 +81,7 @@ const LABELS: Readonly<Record<Language, string>> = {
   ru: 'Компаньон',
 };
 
-const PANEL_TITLES: Readonly<Record<'companion' | 'perception' | 'brain', Readonly<Record<Language, string>>>> = {
+const PANEL_TITLES: Readonly<Record<'companion' | 'perception' | 'brain' | 'debug', Readonly<Record<Language, string>>>> = {
   companion: {
     zh: '陪伴方式',
     'zh-Hant': '陪伴方式',
@@ -108,17 +109,30 @@ const PANEL_TITLES: Readonly<Record<'companion' | 'perception' | 'brain', Readon
     ru: 'Восприятие и приватность',
   },
   brain: {
-    zh: '决策大脑与日志',
-    'zh-Hant': '決策大腦與日誌',
-    en: 'Decision Brain & Logs',
-    ja: '判断モデルとログ',
-    ko: '결정 모델 및 로그',
-    fr: 'Modèle de décision et journaux',
-    de: 'Entscheidungsmodell & Protokolle',
-    'es-419': 'Modelo de decisión y registros',
-    'pt-BR': 'Modelo de decisão e logs',
-    it: 'Modello decisionale e log',
-    ru: 'Модель решений и журнал',
+    zh: '决策大脑',
+    'zh-Hant': '決策大腦',
+    en: 'Decision Brain',
+    ja: '判断モデル',
+    ko: '결정 모델',
+    fr: 'Modèle de décision',
+    de: 'Entscheidungsmodell',
+    'es-419': 'Modelo de decisión',
+    'pt-BR': 'Modelo de decisão',
+    it: 'Modello decisionale',
+    ru: 'Модель решений',
+  },
+  debug: {
+    zh: '调试',
+    'zh-Hant': '偵錯',
+    en: 'Debug',
+    ja: 'デバッグ',
+    ko: '디버그',
+    fr: 'Débogage',
+    de: 'Debug',
+    'es-419': 'Depuración',
+    'pt-BR': 'Depuração',
+    it: 'Debug',
+    ru: 'Отладка',
   },
 };
 
@@ -212,6 +226,9 @@ export class CompanionWorld implements World {
       dir: contextDir,
       sensors: this.sensors,
       isPrivacyMode: () => this.isPrivacy(),
+      ...(a.guardrails?.getTemporaryDnd
+        ? { getTemporaryDnd: (ms?: number) => a.guardrails!.getTemporaryDnd!(ms) }
+        : {}),
       ...(existsSync(join(contextDir, 'context_config.json')) || !legacySeed ? {} : { legacySeed }),
     });
     this.desktop = new DesktopContextWorld({
@@ -244,6 +261,7 @@ export class CompanionWorld implements World {
       vision: this.visionController,
       snapshots: this.snapshots,
       readVisibleWindows: (includeTitle) => this.sensors.readVisibleWindows?.(includeTitle) ?? [],
+      readForegroundWindowSync: (includeTitle) => this.sensors.readForegroundWindow(includeTitle),
       readForegroundWindowFresh: (includeTitle) => (
         this.sensors.readForegroundWindowFresh
           ? this.sensors.readForegroundWindowFresh(includeTitle)
@@ -263,6 +281,11 @@ export class CompanionWorld implements World {
       deployDir: a.deployDir,
       bus: this.bus,
       canDeliver: a.canDeliverProactive,
+      getVideoDurationSec: () => this.visionController.getConfig().videoDurationSec,
+      getInputIntensityPolicy: () => {
+        const c = this.desktopEngine.policy.getConfig();
+        return { intensityWindowSeconds: c.intensityWindowSeconds, intenseThresholdPct: c.intenseThresholdPct };
+      },
     });
   }
 
@@ -305,7 +328,7 @@ export class CompanionWorld implements World {
       return { foreground: null, timeline: null, media: null, hardware: null, notifications: null, clipboard: null };
     }
     const foreground = this.desktop.formatForegroundBlock();
-    const timelineText = this.desktop.formatTimelineBlock(12);
+    const timelineText = this.desktop.formatTimelineBlock(this.desktopEngine.policy.getConfig().maxTimelineEntries);
     const osSnap = this.bus.osSensors
       ? await this.bus.osSensors.readAuthorizedSnapshot(nowMs)
       : { media: null, hardware: null, notifications: null, clipboard: null };
@@ -343,11 +366,6 @@ export class CompanionWorld implements World {
     this.vision.handleDelivery(events);
     await this.router.handleDelivery(events, injectInternal);
     await this.proactive.handleDelivery(events, injectInternal);
-  }
-
-  validateSpeech(text: string): string | null {
-    if (!this.running) return null;
-    return this.proactive.validateSpeech(text);
   }
 
   onAfterSpeak(displayText: string): void {
@@ -410,7 +428,7 @@ export class CompanionWorld implements World {
       quietStartHour: 0,
       quietEndHour: 0,
     };
-    const quietHoursActive = this.a.guardrails?.isQuietHours(nowMs) === true;
+    const quietHoursActive = this.a.guardrails?.isQuietHours(new Date(nowMs).getHours()) === true;
     const temporaryDnd = this.a.guardrails?.getTemporaryDnd(nowMs) ?? { active: false };
     const proactive = this.proactive.getStatus();
     const routerConfig = this.router.getConfig();
@@ -432,6 +450,45 @@ export class CompanionWorld implements World {
       proactive,
       routerConfig,
       sceneRules: desktopPolicy.sceneRules,
+    };
+  }
+
+  private buildDebugSnapshot() {
+    const nowMs = Date.now();
+    const guardrails = this.a.guardrails?.getSnapshot() ?? {
+      privacyMode: false,
+      quietHoursEnabled: false,
+      quietStartHour: 0,
+      quietEndHour: 0,
+    };
+    const quietHoursActive = this.a.guardrails?.isQuietHours(new Date(nowMs).getHours()) === true;
+    const temporaryDnd = this.a.guardrails?.getTemporaryDnd(nowMs) ?? { active: false };
+    const pool = this.models.modelPool.getPublicView();
+    const activeProfile = pool.profiles.find((p) => p.active) ?? null;
+    const breaker = this.models.auxClient.getDecisionBreakerStatus();
+    const petState = this.a.petDirector?.getState() ?? null;
+    return {
+      nowMs,
+      worldRunning: this.running,
+      mainLoopBusy: this.mainLoopBusy,
+      voiceActive: this.a.isVoiceActive?.() === true,
+      canDeliverProactive: this.a.canDeliverProactive ? this.a.canDeliverProactive() : true,
+      guardrails,
+      quietHoursActive,
+      temporaryDnd,
+      petState,
+      decisionModel: {
+        ready: this.models.auxClient.isDecisionConfigured(),
+        activeProfileName: activeProfile?.name ?? null,
+        activeProfileId: activeProfile?.id ?? null,
+        breaker,
+      },
+      proactive: this.proactive.getDebugSnapshot(nowMs),
+      desktop: this.desktop.getDebugSnapshot(nowMs),
+      vision: this.vision.getDebugSnapshot(),
+      os: this.os.getDebugSnapshot(),
+      routerConfig: this.router.getConfig(),
+      recentDialogue: guardrails.privacyMode ? [] : this.recentDialogue.map((e) => ({ ...e })),
     };
   }
 
@@ -510,7 +567,12 @@ export class CompanionWorld implements World {
         {
           id: 'brain',
           title: PANEL_TITLES.brain[language] ?? PANEL_TITLES.brain.en,
-          getMethods: ['get', 'getDecisionLogs'],
+          getMethods: ['get'],
+        },
+        {
+          id: 'debug',
+          title: PANEL_TITLES.debug[language] ?? PANEL_TITLES.debug.en,
+          getMethods: ['snapshot', 'getDecisionLogs'],
         },
       ],
       invoke: async (panel, method, args) => {
@@ -553,12 +615,6 @@ export class CompanionWorld implements World {
             await desktopUi.invoke?.('desktop-context', 'save', [{ sceneRules: rules }]);
             return this.buildCompanionStatus();
           }
-          if (method === 'previewDecision') {
-            return this.proactive.previewDecisionNow();
-          }
-          if (method === 'triggerDecision') {
-            return this.proactive.triggerDecisionNow();
-          }
           throw new Error(`no method ${method}`);
         }
         if (panel === 'perception') {
@@ -572,7 +628,26 @@ export class CompanionWorld implements World {
           throw new Error(`no namespace ${ns}`);
         }
         if (panel === 'brain') {
+          if (method === 'getDecisionLogs' || method === 'clearDecisionLogs') {
+            throw new Error(`no method ${method}`);
+          }
           return this.models.invoke(method, args);
+        }
+        if (panel === 'debug') {
+          if (method === 'snapshot') return this.buildDebugSnapshot();
+          if (method === 'previewDecision') return this.proactive.previewDecisionNow();
+          if (method === 'triggerDecision') return this.proactive.triggerDecisionNow();
+          if (method === 'getDecisionLogs') return this.models.invoke('getDecisionLogs', args);
+          if (method === 'clearDecisionLogs') return this.models.invoke('clearDecisionLogs', args);
+          if (method === 'resetBreaker') {
+            await this.models.invoke('resetBreaker', args);
+            return this.buildDebugSnapshot();
+          }
+          if (method === 'cancelWatch') {
+            await desktopUi.invoke?.('desktop-context', 'cancelWatch', args);
+            return this.buildDebugSnapshot();
+          }
+          throw new Error(`no method ${method}`);
         }
         throw new Error(`no panel ${panel}`);
       },
@@ -598,6 +673,7 @@ export class CompanionWorld implements World {
     }
     this.unsubs.push(
       this.desktopEngine.policy.onChange(() => {
+        this.visionController.clearVisualPulse();
         this.vision.syncRecorder();
       }),
     );

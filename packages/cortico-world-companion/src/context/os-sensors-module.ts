@@ -51,8 +51,8 @@ export function defaultOsSensorsConfig(): OsSensorsConfig {
     enabled: true,
     mediaEnabled: true,
     hardwareEnabled: true,
-    notificationsEnabled: false,
-    clipboardEnabled: false,
+    notificationsEnabled: true,
+    clipboardEnabled: true,
     notificationBlocklist: [],
   };
 }
@@ -82,6 +82,7 @@ export interface OsSensorsStatusView {
   platformSupported: boolean;
   privacyMode: boolean;
   helperRunning: boolean;
+  helperNeeded: boolean;
   config: OsSensorsConfig;
   media: MediaPlaybackSnapshot | null;
   audio: AudioEndpointSnapshot | null;
@@ -465,20 +466,38 @@ export class OsSensorsWorld implements World {
     const cfg = this.getConfig();
     const privacy = this.isPrivacy();
     const latest = privacy ? { media: null, audio: null } : this.helper.getLatest();
-    const clip = privacy || !cfg.clipboardEnabled || this.bus.desktopContext?.isSensitiveForeground?.()
+    const clip = privacy || !cfg.enabled || !cfg.clipboardEnabled || this.bus.desktopContext?.isSensitiveForeground?.()
       ? null
       : this.clipboard.getLatest();
+    const helperNeeded = this.running && cfg.enabled && !privacy && (cfg.mediaEnabled || cfg.hardwareEnabled);
     return {
       worldRunning: this.running,
       platformSupported: process.platform === 'win32',
       privacyMode: privacy,
       helperRunning: this.helper.isRunning(),
+      helperNeeded,
       config: cfg,
-      media: cfg.mediaEnabled ? latest.media : null,
-      audio: cfg.hardwareEnabled ? latest.audio : null,
-      battery: privacy || !cfg.hardwareEnabled ? null : this.readBatteryFn(),
+      media: cfg.enabled && cfg.mediaEnabled ? latest.media : null,
+      audio: cfg.enabled && cfg.hardwareEnabled ? latest.audio : null,
+      battery: privacy || !cfg.enabled || !cfg.hardwareEnabled ? null : this.readBatteryFn(),
       clipboardPreview: clip?.text ?? null,
-      notificationCount: privacy || !cfg.notificationsEnabled ? 0 : this.cachedNotifications.length,
+      notificationCount: privacy || !cfg.enabled || !cfg.notificationsEnabled ? 0 : this.cachedNotifications.length,
+    };
+  }
+
+  getDebugSnapshot() {
+    const st = this.getStatus();
+    const recentNotifications = st.privacyMode || !st.config.enabled || !st.config.notificationsEnabled
+      ? []
+      : this.cachedNotifications.slice(-10).map((n) => ({
+        at: n.arrivalMs,
+        appId: n.appId,
+        title: n.title,
+        body: n.body,
+      }));
+    return {
+      ...st,
+      recentNotifications,
     };
   }
 

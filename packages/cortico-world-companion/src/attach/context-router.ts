@@ -62,8 +62,8 @@ export function defaultContextRouterConfig(): ContextRouterConfig {
     version: 2,
     enabled: true,
     chatVisualPolicy: 'decision_auto',
-    touchVisualPolicy: 'decision_auto',
-    watchVisualPolicy: 'decision_auto',
+    touchVisualPolicy: 'screenshot',
+    watchVisualPolicy: 'screenshot',
     contextOverride: 'decision_auto',
     manualBlocks: ['desktop.foreground', 'os.media'],
     contextBlockThreshold: 0.55,
@@ -266,7 +266,6 @@ export class ContextRouterWorld implements World {
     let sawTouch = false;
     let sawUserInput = false;
     let sawWatch = false;
-    let sawWatchWantShot = false;
     const userLines: string[] = [];
     const touchLines: string[] = [];
     const watchLines: string[] = [];
@@ -276,7 +275,6 @@ export class ContextRouterWorld implements World {
         if (typeof ev.text === 'string' && ev.text.trim()) touchLines.push(ev.text.trim());
       } else if (ev.type === DESKTOP_WATCH_EVENT_TYPE_REF) {
         sawWatch = true;
-        if (ev.meta?.attachScreenshot === true) sawWatchWantShot = true;
         if (typeof ev.text === 'string' && ev.text.trim()) watchLines.push(ev.text.trim());
       } else if (
         ev.type === 'desktop-pet.message'
@@ -295,7 +293,7 @@ export class ContextRouterWorld implements World {
       ? cfg.chatVisualPolicy
       : sawTouch
         ? cfg.touchVisualPolicy
-        : (sawWatchWantShot ? cfg.watchVisualPolicy : 'off');
+        : cfg.watchVisualPolicy;
 
     const visual = this.bus.visualPulse;
     const anchor = visual?.getTurnAnchor() ?? null;

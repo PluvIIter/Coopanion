@@ -56,7 +56,7 @@ describe('ProactiveConfig one-way legacy migration', () => {
 describe('ProactiveTriggerBus', () => {
   it('coalesces fast events by priority and switches heartbeat interval for game/high-activity mode', () => {
     const bus = new ProactiveTriggerBus();
-    const cfg = defaultProactiveConfig().decision;
+    const cfg = { ...defaultProactiveConfig().decision, normalHeartbeatEnabled: true };
     const t0 = 1_000_000;
 
     // Initial poll fires immediately as heartbeat
@@ -285,7 +285,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       deliverCandidate: async () => ({ ok: true, reasonCode: 'delivered', text: 'hey' }),
     });
     await engine.applyPreset('lively');
-    await engine.saveConfig({ enabled: true, decision: { minSilenceSeconds: 15 } });
+    await engine.saveConfig({ enabled: true, decision: { normalHeartbeatEnabled: true, minSilenceSeconds: 15 } });
 
     // Repeated ticks during min_silence only log once
     expect(await engine.tick(now + 2_000)).toBeNull();
@@ -302,7 +302,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
 
   it('expires stale pending events in TriggerBus, blocks react_only on high interruptCost, and defers streak commit until LLM speaks', async () => {
     const bus = new ProactiveTriggerBus();
-    const dec = defaultProactiveConfig().decision;
+    const dec = { ...defaultProactiveConfig().decision, normalHeartbeatEnabled: true };
     bus.enqueue('visual_spike', 'stale flash', 1_000);
     // After 95s (> 90s TTL), stale pending event is pruned so fresh heartbeat fires instead
     const peeked = bus.peekDue({ nowMs: 96_000, highActivity: false, cfg: dec });
@@ -358,7 +358,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       deliverCandidate: async (c) => { queued.push(c); return { ok: true, reasonCode: 'queued' }; },
     });
     await engine.applyPreset('lively');
-    await engine.saveConfig({ decision: { minSilenceSeconds: 10 }, startupGreeting: false });
+    await engine.saveConfig({ decision: { normalHeartbeatEnabled: true, minSilenceSeconds: 10 }, startupGreeting: false });
 
     // High interrupt_cost (5) must return silent/high_interrupt_cost, NEVER downgrade to react_only
     now += 60_000;
@@ -377,16 +377,13 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect(engine.getStatus().unansweredStreak).toBe(0);
     expect(log.list({ outcome: 'silent' })[0]?.reason).toBe('llm_chose_silence');
 
-    // If LLM actually speaks, multi-beat validateProactiveSpeech passes beat 2 (no self topic_cooldown)
-    // while still blocking verbatim repeats, and unansweredStreak increments once.
+    // If LLM actually speaks, outreach is recorded without blocking repeats and unansweredStreak increments once.
     now += 60_000;
     expect(await engine.tick(now)).toMatchObject({ ok: true, reasonCode: 'queued' });
     engine.commitDeferredProactive(queued[1]!, now);
-    expect(engine.validateProactiveSpeech('first line about this build', now + 50)).toBeNull();
     engine.commitProactiveSpeech('first line about this build', now + 100);
-    expect(engine.validateProactiveSpeech('second distinct follow-up thought', now + 150)).toBeNull();
-    expect(engine.validateProactiveSpeech('first line about this build', now + 160)).toContain('repeats');
-    engine.commitProactiveSpeech('second distinct follow-up thought', now + 200);
+    engine.commitProactiveSpeech('first line about this build', now + 200);
+    expect(engine.antiRepeat.getRecent(5).some((e) => e.text === 'first line about this build')).toBe(true);
     expect(engine.getStatus().unansweredStreak).toBe(1);
     engine.clearPendingProactive();
 
@@ -466,7 +463,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.saveConfig({
       startupGreeting: false,
       allowMicroReactions: true,
-      decision: { minSilenceSeconds: 5, microReactionCooldownSeconds: 120, speakThreshold: 1.35 },
+      decision: { normalHeartbeatEnabled: true, minSilenceSeconds: 5, microReactionCooldownSeconds: 120, speakThreshold: 1.35 },
     });
 
     // First micro-reaction includes react_only and starts cooldown
@@ -492,17 +489,16 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.triggerDecisionNow();
     expect(seenActionCriteria.at(-1)).toContain('react_only');
 
-    // notifyUserActivity clears pendingProactiveTopic & pendingProactiveTurn so user reply isn't blocked or counted
+    // notifyUserActivity clears pendingProactiveTopic & pendingProactiveTurn so user reply isn't counted
     const fakeCand: ProactiveCandidate = {
       kind: 'decision_companion',
       topicKey: 'decision:window_switch:code',
-      topicCooldownMs: 600_000,
+      topicCooldownMs: 0,
       contextHint: 'test',
       visualChoice: 'none',
     };
     engine.commitDeferredProactive(fakeCand, now);
     engine.notifyUserActivity(now + 100, true);
-    expect(engine.validateProactiveSpeech('repeated text', now + 200)).toBeNull();
     engine.commitProactiveSpeech('user reply text', now + 300);
     expect(engine.getStatus().unansweredStreak).toBe(0);
 
@@ -530,10 +526,10 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       startupGreeting: true,
       breakReminder: true,
       breakMinutes: 15,
+      transitionTriggersEnabled: true,
       rule: {
         intervalMinutes: 30,
         naturalRhythm: false,
-        transitionTriggersEnabled: true,
         workQuietEnabled: false,
       },
     });
@@ -705,6 +701,98 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     const expiredAt = now + 185_000;
     expect(await engine.tick(expiredAt)).toBeNull();
     expect(log.list({ source: 'proactive' }).find((e) => e.id === latestLogId)?.reason).toBe('pending_turn_timeout');
+
+    await engine.flush();
+    await pool.flush();
+  });
+
+  it('passes local hour (0..23) to isQuietHours, applies recoveryBuffer after deep_work, honors transitionTriggersEnabled in Decision mode, and uses updated defaults', async () => {
+    const def = defaultProactiveConfig();
+    expect(def.uiAdvancedMode).toBe(false);
+    expect(def.activityPreset).toBe('lively');
+    expect(def.transitionTriggersEnabled).toBe(true);
+    expect(def.decision.normalHeartbeatEnabled).toBe(false);
+    expect(def.decision.gameHeartbeatEnabled).toBe(true);
+    expect(def.decision.gameHeartbeatSeconds).toBe(30);
+    expect(def.decision.hourlyBudget).toBe(240);
+    expect('sceneAwareEnabled' in def.rule).toBe(false);
+    expect('intensityWindowSeconds' in def.rule).toBe(false);
+    expect('intenseThresholdPct' in def.rule).toBe(false);
+
+    const dir = makeDir();
+    const pool = new ModelPoolStore(dir);
+    await pool.upsertProfile({
+      id: 'dec-reg',
+      capability: 'decision',
+      baseUrl: 'https://example.com/v1beta',
+      model: 'decision-test',
+      apiKey: 'k',
+      activate: true,
+    });
+    const log = new DecisionLogStore();
+    let decideCalls = 0;
+    const client = new AuxiliaryModelClient({
+      store: pool,
+      decisionLog: log,
+      fetchImpl: (async () => {
+        decideCalls += 1;
+        return new Response(JSON.stringify({
+          answers: {
+            moment_value: { type: 'score', score: 2, confidence: 0.9 },
+            interrupt_cost: { type: 'score', score: 2, confidence: 0.9 },
+            action_mode: { type: 'choice', choice: 'silent', confidence: 0.9 },
+          },
+          usage: { inputTokens: 20 },
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const seenHours: Array<number | undefined> = [];
+    let fg = { title: 'Editor', processName: 'Code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
+    let now = new Date('2026-12-20T14:30:00').getTime();
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client,
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: (h) => { seenHours.push(h); return false; },
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: true, quietStartHour: 3, quietEndHour: 6 }),
+      },
+      now: () => now,
+      rng: () => 0.5,
+      readForegroundWindow: () => fg,
+      getSceneRules: () => [{ id: 'w1', pattern: 'code.exe', mode: 'deep_work' }],
+      deliverCandidate: async () => ({ ok: true, reasonCode: 'queued' }),
+    });
+    await engine.saveConfig({ startupGreeting: false, transitionTriggersEnabled: false });
+
+    // Transition suppressed in Decision mode when transitionTriggersEnabled=false
+    engine.notifyTransition({
+      kind: 'long_focus_ended',
+      at: now,
+      summary: 'Finished focus',
+      durationMinutes: 45,
+      fromScene: 'deep_work',
+      toScene: 'casual',
+      processName: 'chrome.exe',
+      title: 'Browser',
+    });
+    await engine.tick(now + 10_000);
+    expect(decideCalls).toBe(0);
+    expect(seenHours.length).toBeGreaterThan(0);
+    for (const h of seenHours) {
+      expect(h).toBeGreaterThanOrEqual(0);
+      expect(h).toBeLessThanOrEqual(23);
+    }
+
+    // Recovery buffer activates on returning from deep_work to casual
+    await engine.saveConfig({ driverMode: 'rule', rule: { recoveryBufferEnabled: true, recoveryBufferMinSeconds: 60, recoveryBufferMaxSeconds: 60 } });
+    now += 20_000;
+    await engine.tick(now); // records deep_work
+    fg = { title: 'Home', processName: 'explorer.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    now += 5_000;
+    await engine.tick(now); // transitions deep_work -> casual
+    expect(engine.getDebugSnapshot(now).timers.recoveryRemainingMs).toBeGreaterThan(0);
 
     await engine.flush();
     await pool.flush();

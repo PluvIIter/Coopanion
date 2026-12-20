@@ -387,7 +387,6 @@ export const S: CompanionStrings = {
     cooldown_active: 'En periodo de espera',
     in_flight: 'Mensaje anterior aún en curso',
     no_candidate: 'Sin tema adecuado por ahora',
-    blocked_anti_repeat: 'Bloqueado por repetición',
     preempted_by_user: 'Se cedió el turno a tu interacción',
     delivery_failed: 'Error al entregar a la mascota',
     reacted: 'Microreacción ejecutada',

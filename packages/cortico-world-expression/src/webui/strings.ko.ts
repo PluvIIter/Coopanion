@@ -387,7 +387,6 @@ export const S: CompanionStrings = {
     cooldown_active: '쿨다운 진행 중',
     in_flight: '이전 대화 생성 또는 대기 중',
     no_candidate: '적절한 대화 주제가 없음',
-    blocked_anti_repeat: '최근 주제와 중복되어 차단됨',
     preempted_by_user: '사용자 상호작용을 우선함',
     delivery_failed: '데스크톱 펫 전달 실패',
     reacted: '마이크로 반응 실행됨',

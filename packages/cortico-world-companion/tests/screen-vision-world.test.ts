@@ -25,7 +25,6 @@ describe('cortico-world-screen-vision', () => {
       maxWidth: 1280,
       maxHeight: 720,
       jpegQuality: 75,
-      sensitivePatterns: [],
     };
     const backend: ScreenVisionBackend = {
       getConfig: () => ({ ...cfg }),
@@ -96,7 +95,6 @@ describe('cortico-world-screen-vision', () => {
         maxWidth: 1280,
         maxHeight: 720,
         jpegQuality: 75,
-        sensitivePatterns: [],
       }),
       saveConfig: async () => { throw new Error('unused'); },
       getStatus: () => ({ config: backend.getConfig() }),
@@ -128,6 +126,60 @@ describe('cortico-world-screen-vision', () => {
     const out = await look.handler({}, {} as never) as { text: string };
     expect(out.text).not.toContain('Private Tab Title');
     expect(out.text).toContain('Chrome');
+    await world.stop();
+  });
+
+  it('passes raw foreground window from readForegroundWindowSync into syncRecorderState for sensitive checks', async () => {
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    const seenWins: Array<{ processName: string | null; title: string | null }> = [];
+    const cfg = {
+      screenVisionEnabled: true,
+      rollingVideoEnabled: true,
+      videoDurationSec: 15,
+      videoRetentionSec: 60,
+      videoFps: 10,
+      snapshotArchiveEnabled: false,
+      snapshotIntervalSec: 60,
+      snapshotMaxCount: 100,
+      maxWidth: 1280,
+      maxHeight: 720,
+      jpegQuality: 75,
+    };
+    const backend: ScreenVisionBackend = {
+      getConfig: () => ({ ...cfg }),
+      saveConfig: async () => { throw new Error('unused'); },
+      getStatus: () => ({ config: { ...cfg } }),
+      isWorldEnabled: () => true,
+      setWorldEnabled: () => {},
+      isRecorderNeededOrRunning: () => true,
+      syncRecorderState: (opts) => { seenWins.push({ processName: opts.windowInfo.processName, title: opts.windowInfo.title }); },
+      captureScreen: async () => ({ ok: false }),
+      captureRecentReplay: async () => ({ ok: false }),
+      sampleVisualPulse: async () => ({ ok: true, frames: [], visualDelta: 0 }),
+      clearVisualPulse: () => {},
+      pinBookmark: () => {},
+      clearBookmark: () => {},
+      flush: async () => {},
+    };
+    const world = new ScreenVisionWorld({
+      vision: backend,
+      readForegroundWindowSync: () => ({
+        title: '1Password Vault',
+        processName: '1Password.exe',
+        processPath: null,
+        fullscreen: false,
+        fullscreenKind: 'none',
+      }),
+      bus,
+    });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    expect(seenWins.at(-1)).toEqual({ processName: '1Password.exe', title: '1Password Vault' });
     await world.stop();
   });
 });

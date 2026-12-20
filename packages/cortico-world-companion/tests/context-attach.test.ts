@@ -150,6 +150,48 @@ describe('cortico-world-companion ContextRouterWorld', () => {
     await modelPool.flush();
   });
 
+  it('attaches watch screenshot based on watchVisualPolicy even when ev.meta.attachScreenshot is false', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-router-watch-'));
+    dirs.push(dir);
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    bus.visualPulse = {
+      isScreenshotAvailable: () => true,
+      isAnyVisualAvailable: () => true,
+      isRollingVideoEnabled: () => false,
+      isSnapshotArchiveEnabled: () => false,
+      sampleVisualPulse: async () => null,
+      readDualScaleFrames: async () => null,
+      clearVisualPulse: () => {},
+      captureScreenshot: async () => ({ text: '[watch shot]', blobs: [{ bytes: Buffer.from([1, 2]), mime: 'image/jpeg', name: 'w.jpg', fallbackText: 'w' }] }),
+      captureRecentReplay: async () => null,
+      getTurnAnchor: () => null,
+      recordUserTurnAnchor: () => null,
+    };
+    const router = new ContextRouterWorld({ deployDir: dir, bus });
+    await router.start({ modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    await router.saveConfig({ watchVisualPolicy: 'screenshot', contextOverride: 'none' });
+    const injected: Array<{ kind?: string; blobCount: number }> = [];
+    const ev: EventEnvelope = {
+      cursor: 1,
+      source: 'companion',
+      type: 'desktop-context.watch',
+      origin: 'internal',
+      ts: new Date().toISOString(),
+      text: 'watch fired',
+      meta: { attachScreenshot: false },
+      contextDelivery: 'deliver',
+    };
+    await router.handleDelivery([ev], (_t, kind, blobs) => { injected.push({ kind, blobCount: blobs?.length ?? 0 }); });
+    expect(injected).toContainEqual({ kind: 'context_visual', blobCount: 1 });
+    await router.stop();
+  });
+
   it('supports manual 6-block selection, none mode, and migrates legacy foreground_only', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'coo-router-manual-'));
     dirs.push(dir);

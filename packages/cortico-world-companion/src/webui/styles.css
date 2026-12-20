@@ -1,4 +1,4 @@
-/* Shared styles for `cortico-world-companion` 3-panel WebUI. Scoped strictly to `.companion-suite-scope`. */
+/* Shared styles for `cortico-world-companion` 4-panel WebUI. Scoped strictly to `.companion-suite-scope`. */
 
 .companion-suite-scope .companion-guardrails-bar {
   display: flex;
@@ -240,4 +240,59 @@
 }
 .companion-suite-scope .companion-rangebox[hidden] {
   display: none;
+}
+
+.companion-suite-scope .companion-debug-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+  gap: 8px;
+  margin-top: 6px;
+}
+.companion-suite-scope .companion-debug-card {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
+  min-width: 0;
+}
+.companion-suite-scope .companion-debug-key {
+  font-size: 11.5px;
+  color: var(--ink-dim);
+}
+.companion-suite-scope .companion-debug-val {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.companion-suite-scope .companion-debug-sub {
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  overflow-wrap: anywhere;
+}
+.companion-suite-scope .companion-debug-pre {
+  margin: 6px 0 0;
+  padding: 9px 11px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-hover);
+  font-family: var(--font-mono, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow-y: auto;
+  -webkit-user-select: text;
+  user-select: text;
+}
+.companion-suite-scope .companion-debug-subhead {
+  margin: 12px 0 4px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink);
 }

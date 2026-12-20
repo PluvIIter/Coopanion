@@ -440,9 +440,9 @@ function sampleContextAttachStatus(overrides: Record<string, unknown> = {}) {
   };
 }
 
-describe('cortico-world-companion 3-panel host contract', () => {
-  it('exports exactly companion, perception, and brain panels', () => {
-    expect(Object.keys(companionBundle.panels)).toEqual(['companion', 'perception', 'brain']);
+describe('cortico-world-companion 4-panel host contract', () => {
+  it('exports exactly companion, perception, brain, and debug panels', () => {
+    expect(Object.keys(companionBundle.panels)).toEqual(['companion', 'perception', 'brain', 'debug']);
   });
 });
 
@@ -645,9 +645,9 @@ describe('tts-client', () => {
 });
 
 describe('web-search-client and atomic companion panel bundles', () => {
-  it('separates expression, companion (3 panels), and coopanion (alarms)', () => {
+  it('separates expression, companion (4 panels), and coopanion (alarms)', () => {
     expect(Object.keys(expressionBundle.panels)).toEqual(['expression']);
-    expect(Object.keys(companionBundle.panels)).toEqual(['companion', 'perception', 'brain']);
+    expect(Object.keys(companionBundle.panels)).toEqual(['companion', 'perception', 'brain', 'debug']);
     expect(Object.keys(coopanionBundle.panels)).toEqual(['alarms']);
   });
 

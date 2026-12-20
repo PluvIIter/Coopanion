@@ -23,7 +23,6 @@ import {
 import {
   findSensitiveWindow,
   isSensitiveWindow,
-  sanitizeSensitivePatterns,
   type ForegroundWindowInfo,
 } from 'companion-context';
 
@@ -54,8 +53,6 @@ export interface ScreenVisionConfig {
   jpegQuality: number;
   /** Optional Windows desktop loopback audio track when rolling video is enabled (default false). */
   captureSystemAudio: boolean;
-  /** Extra case-insensitive sensitive window/process keywords to skip capture. */
-  sensitivePatterns: string[];
 }
 
 export const VIDEO_FPS_MIN = 1;
@@ -66,19 +63,18 @@ export const VIDEO_RETENTION_DEFAULT = 60;
 
 export function defaultScreenVisionConfig(): ScreenVisionConfig {
   return {
-    screenVisionEnabled: false,
-    rollingVideoEnabled: false,
-    snapshotArchiveEnabled: false,
+    screenVisionEnabled: true,
+    rollingVideoEnabled: true,
+    snapshotArchiveEnabled: true,
     snapshotIntervalSec: 60,
     snapshotMaxCount: 120,
     videoDurationSec: 15,
     videoRetentionSec: VIDEO_RETENTION_DEFAULT,
-    videoFps: 2,
+    videoFps: 10,
     maxWidth: 1280,
     maxHeight: 720,
     jpegQuality: 75,
     captureSystemAudio: false,
-    sensitivePatterns: [],
   };
 }
 
@@ -119,10 +115,6 @@ function clampInt(val: unknown, min: number, max: number, fallback: number): num
   return Math.max(min, Math.min(max, Math.round(n)));
 }
 
-function sanitizePatterns(raw: unknown): string[] {
-  return sanitizeSensitivePatterns(raw);
-}
-
 const WORLD_DISABLED_REASON = '屏幕视觉扩展已停用';
 const PULSE_RING_MAX_FRAMES = 4;
 const MACRO_RING_MAX_FRAMES = 4;
@@ -147,6 +139,8 @@ export class ScreenVisionController {
   private pulseRing: VisualPulseFrame[] = [];
   private macroRing: VisualPulseFrame[] = [];
   private lastPulseLuma: string | undefined;
+  private lastVisualDelta = 0;
+  private lastPulseAt: number | null = null;
   private pulseClearEpoch = 0;
 
   private readonly getExternalSensitivePatterns?: () => string[];
@@ -178,7 +172,6 @@ export class ScreenVisionController {
           maxHeight: clampInt(parsed.maxHeight, 360, 1080, def.maxHeight),
           jpegQuality: clampInt(parsed.jpegQuality, 40, 95, def.jpegQuality),
           captureSystemAudio: typeof parsed.captureSystemAudio === 'boolean' ? parsed.captureSystemAudio : def.captureSystemAudio,
-          sensitivePatterns: sanitizePatterns(parsed.sensitivePatterns),
         };
       },
       serialize: (cfg) => `${JSON.stringify(cfg, null, 2)}\n`,
@@ -232,10 +225,7 @@ export class ScreenVisionController {
   }
 
   getConfig(): ScreenVisionConfig {
-    return {
-      ...this.config,
-      sensitivePatterns: [...this.config.sensitivePatterns],
-    };
+    return { ...this.config };
   }
 
   /** True when rolling video is configured ON or a recorder state transition is still active (avoids idle polling when OFF). */
@@ -244,9 +234,7 @@ export class ScreenVisionController {
   }
 
   private resolveSensitivePatterns(): string[] {
-    return this.getExternalSensitivePatterns
-      ? this.getExternalSensitivePatterns()
-      : this.config.sensitivePatterns;
+    return this.getExternalSensitivePatterns ? this.getExternalSensitivePatterns() : [];
   }
 
   getStatus(): {
@@ -298,10 +286,9 @@ export class ScreenVisionController {
       maxHeight: clampInt(patch.maxHeight, 360, 1080, this.config.maxHeight),
       jpegQuality: clampInt(patch.jpegQuality, 40, 95, this.config.jpegQuality),
       ...(typeof patch.captureSystemAudio === 'boolean' ? { captureSystemAudio: patch.captureSystemAudio } : {}),
-      sensitivePatterns: patch.sensitivePatterns !== undefined ? sanitizePatterns(patch.sensitivePatterns) : this.config.sensitivePatterns,
     };
     this.config = next;
-    if (!next.screenVisionEnabled || patch.sensitivePatterns !== undefined) {
+    if (!next.screenVisionEnabled) {
       this.clearVisualPulse();
     }
     const shouldForceResync = !this.recorderRunning || this.recorderError !== null;
@@ -317,7 +304,7 @@ export class ScreenVisionController {
   /** Serialized, targeted rollback-safe persistence for RPC saves (throws when startup read failed or disk write fails). */
   saveConfig(patch: Partial<ScreenVisionConfig>): Promise<{ config: ScreenVisionConfig; toolsChanged: boolean }> {
     return this.cfgStore.transact((cur) => {
-      const prev = { ...cur, sensitivePatterns: [...cur.sensitivePatterns] };
+      const prev = { ...cur };
       const prevTools = `${cur.screenVisionEnabled}|${cur.rollingVideoEnabled}|${cur.snapshotArchiveEnabled}`;
       const prevRecorderKey = this.lastRecorderKey;
       const prevConsecutiveErrors = this.consecutiveErrors;
@@ -521,6 +508,8 @@ export class ScreenVisionController {
       };
     }
     this.lastPulseLuma = res.lumaGridBase64;
+    this.lastVisualDelta = delta;
+    this.lastPulseAt = frame.at;
     this.pulseRing.push(frame);
     if (this.pulseRing.length > PULSE_RING_MAX_FRAMES) {
       this.pulseRing = this.pulseRing.slice(-PULSE_RING_MAX_FRAMES);
@@ -573,7 +562,11 @@ export class ScreenVisionController {
   }): number {
     const delta = computeLumaDelta(this.lastPulseLuma, opts.lumaGridBase64);
     if (!opts.dryRun && (opts.epochBefore === undefined || this.pulseClearEpoch === opts.epochBefore)) {
-      if (opts.lumaGridBase64) this.lastPulseLuma = opts.lumaGridBase64;
+      if (opts.lumaGridBase64) {
+        this.lastPulseLuma = opts.lumaGridBase64;
+        this.lastVisualDelta = delta;
+        this.lastPulseAt = Date.now();
+      }
       if (opts.macroFrame) {
         const lastMacro = this.macroRing.at(-1);
         if (!lastMacro || opts.macroFrame.at - lastMacro.at >= MACRO_FRAME_INTERVAL_MS) {
@@ -593,6 +586,20 @@ export class ScreenVisionController {
     this.pulseRing = [];
     this.macroRing = [];
     this.lastPulseLuma = undefined;
+    this.lastVisualDelta = 0;
+    this.lastPulseAt = null;
+  }
+
+  getDebugStats() {
+    return {
+      pulseRingCount: this.pulseRing.length,
+      macroRingCount: this.macroRing.length,
+      lastVisualDelta: this.lastVisualDelta,
+      lastPulseAt: this.lastPulseAt,
+      recorderRunning: this.recorderRunning,
+      recorderError: this.recorderError,
+      pausedReason: this.pausedReason,
+    };
   }
 
   pinBookmark(id: string, anchorAt: number, ttlMs?: number): void {

@@ -4,7 +4,7 @@
  * screen vision / rolling replay / snapshot archive, desktop context / watches, and OS sensors.
  */
 import type { WebUiPanel } from 'cortico/web/shared/client-panel.ts';
-import { emptyInline, errText, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
+import { errText, makeNumberUnit, makeRowBuilder, outlineButton, runLocked } from '../ui-helpers.ts';
 import { perceptionText } from './strings.ts';
 
 interface DesktopStatusView {
@@ -15,12 +15,12 @@ interface DesktopStatusView {
     trackBrowserTitles: boolean;
     afkDeferEnabled: boolean;
     afkMinutes: number;
+    intensityWindowSeconds: number;
+    intenseThresholdPct: number;
     watchesEnabled: boolean;
     allowSelfInitiatedWatches: boolean;
-    watchAttachScreenshot: boolean;
     sensitivePatterns: string[];
   };
-  watches: Array<{ id: string; kind: string; reason: string; triggeredCount: number }>;
 }
 
 interface VisionStatusView {
@@ -46,6 +46,7 @@ interface VisionStatusView {
 interface OsStatusView {
   platformSupported?: boolean;
   helperRunning?: boolean;
+  helperNeeded?: boolean;
   privacyMode: boolean;
   config: {
     enabled: boolean;
@@ -55,11 +56,6 @@ interface OsStatusView {
     clipboardEnabled: boolean;
     notificationBlocklist: string[];
   };
-  media: { title?: string; artist?: string } | null;
-  audio: { volumePct?: number; muted?: boolean } | null;
-  battery: { percent?: number } | null;
-  clipboardPreview: string | null;
-  notificationCount: number;
 }
 
 export const perceptionPanel: WebUiPanel = {
@@ -130,7 +126,7 @@ export const perceptionPanel: WebUiPanel = {
     const archiveSw = ui.checkbox(t.archiveCheck, { onChange: (on) => void saveVision({ snapshotArchiveEnabled: on }) });
     const archiveInt = makeNumberUnit(ui, signal, { min: 10, max: 600, step: '1', unit: t.unitSec, ariaLabel: t.archiveIntLabel, onCommit: (v) => void saveVision({ snapshotIntervalSec: v }), onInvalid: showVisErr });
     const archiveMax = makeNumberUnit(ui, signal, { min: 10, max: 500, step: '1', unit: t.unitCount, ariaLabel: t.archiveMaxLabel, onCommit: (v) => void saveVision({ snapshotMaxCount: v }), onInvalid: showVisErr });
-    const archiveStatsLine = ui.h('p', 'home-note', '—');
+    const qualNum = makeNumberUnit(ui, signal, { min: 40, max: 95, step: '1', ariaLabel: t.qualityLabel, onCommit: (v) => void saveVision({ jpegQuality: v }), onInvalid: showVisErr });
     const clearSnapBtn = outlineButton(ui, t.archiveClearBtn, () => {
       inFlight += 1;
       seq += 1;
@@ -176,21 +172,20 @@ export const perceptionPanel: WebUiPanel = {
     const durNum = makeNumberUnit(ui, signal, { min: 10, max: 30, step: '1', unit: t.unitSec, ariaLabel: t.durationLabel, onCommit: (v) => void saveVision({ videoDurationSec: v }), onInvalid: showVisErr });
     const retNum = makeNumberUnit(ui, signal, { min: 30, max: 180, step: '1', unit: t.unitSec, ariaLabel: t.retentionLabel, onCommit: (v) => void saveVision({ videoRetentionSec: v }), onInvalid: showVisErr });
     const fpsNum = makeNumberUnit(ui, signal, { min: 1, max: 15, step: '1', ariaLabel: t.fpsLabel, onCommit: (v) => void saveVision({ videoFps: v }), onInvalid: showVisErr });
-    const qualNum = makeNumberUnit(ui, signal, { min: 40, max: 95, step: '1', ariaLabel: t.qualityLabel, onCommit: (v) => void saveVision({ jpegQuality: v }), onInvalid: showVisErr });
     rollFold.body.append(
       row(t.sysAudioLabel, sysAudioSw.el),
       row(t.durationLabel, durNum.box),
       row(t.retentionLabel, retNum.box),
       row(t.fpsLabel, fpsNum.box),
-      row(t.qualityLabel, qualNum.box),
     );
     const visHint = ui.h('p', 'home-note', '');
     visSheet.body.append(
       row(t.screenVisLabel, screenVisSw.el),
       row(t.rollingLabel, rollingSw.el),
-      row(t.archiveLabel, archiveSw.el, archiveStatsLine),
+      row(t.archiveLabel, archiveSw.el),
       row(t.archiveIntLabel, archiveInt.box),
       row(t.archiveMaxLabel, archiveMax.box),
+      row(t.qualityLabel, qualNum.box),
       visActBar,
       visHint,
       rollFold.el,
@@ -203,39 +198,23 @@ export const perceptionPanel: WebUiPanel = {
     const trackBrowserSw = ui.checkbox(t.trackBrowserCheck, { onChange: (on) => void saveDesktop({ trackBrowserTitles: on }) });
     const afkSw = ui.checkbox(t.afkCheck, { onChange: (on) => void saveDesktop({ afkDeferEnabled: on }) });
     const afkMinNum = makeNumberUnit(ui, signal, { min: 1, max: 60, step: '1', unit: t.unitMin, ariaLabel: t.afkMinLabel, onCommit: (v) => void saveDesktop({ afkMinutes: v }), onInvalid: showDcErr });
+    const intenseWinNum = makeNumberUnit(ui, signal, { min: 10, max: 120, step: '1', unit: t.unitSec, ariaLabel: t.intenseWinLabel, onCommit: (v) => void saveDesktop({ intensityWindowSeconds: v }), onInvalid: showDcErr });
+    const intensePctNum = makeNumberUnit(ui, signal, { min: 35, max: 95, step: '1', unit: t.unitPct, ariaLabel: t.intensePctLabel, onCommit: (v) => void saveDesktop({ intenseThresholdPct: v }), onInvalid: showDcErr });
 
     const watchSw = ui.checkbox(t.watchesEnabledCheck, { onChange: (on) => void saveDesktop({ watchesEnabled: on }) });
     const watchSelfSw = ui.checkbox(t.watchesSelfCheck, { onChange: (on) => void saveDesktop({ allowSelfInitiatedWatches: on }) });
-    const watchShotSw = ui.checkbox(t.watchesShotCheck, { onChange: (on) => void saveDesktop({ watchAttachScreenshot: on }) });
     const watchCheckGroup = ui.h('div', 'companion-checks');
-    watchCheckGroup.append(watchSw.el, watchSelfSw.el, watchShotSw.el);
-    const watchesList = ui.h('div', 'companion-card-list');
-    const clearWatchesBtn = outlineButton(ui, t.watchesClearBtn, () => {
-      inFlight += 1;
-      seq += 1;
-      const myMut = ++desktopMutSeq;
-      showDcOk(t.saving);
-      void runLocked(ui, [clearWatchesBtn], () => ctx.invoke<DesktopStatusView>('desktop:clearWatches', []))
-        .then((next) => {
-          if (signal.aborted) return;
-          seq += 1;
-          if (myMut === desktopMutSeq) { applyDesktop(next); showDcOk(t.saved); }
-        })
-        .catch((e) => { if (!signal.aborted && myMut === desktopMutSeq) showDcErr(t.saveFailed(errText(e))); })
-        .finally(() => { inFlight = Math.max(0, inFlight - 1); });
-    });
-    const watchBar = ui.rowbar();
-    watchBar.style.marginBottom = '0';
-    watchBar.append(clearWatchesBtn, dcMsg);
+    watchCheckGroup.append(watchSw.el, watchSelfSw.el);
     dcSheet.body.append(
       row(t.dcEnabledLabel, dcOnSw.el),
       row(t.trackWinLabel, trackWinSw.el),
       row(t.trackBrowserLabel, trackBrowserSw.el),
       row(t.afkLabel, afkSw.el),
       row(t.afkMinLabel, afkMinNum.box),
+      row(t.intenseWinLabel, intenseWinNum.box),
+      row(t.intensePctLabel, intensePctNum.box),
       row(t.watchesTitle, watchCheckGroup),
-      watchesList,
-      watchBar,
+      dcMsg,
     );
 
     /* ---------- 4. OS Sensors ---------- */
@@ -259,7 +238,6 @@ export const perceptionPanel: WebUiPanel = {
     notifBar.append(notifSaveBtn, osMsg);
     notifStack.append(notifArea, notifBar);
     const clipSw = ui.checkbox(t.clipCheck, { onChange: (on) => void saveOs({ clipboardEnabled: on }) });
-    const osReadout = ui.h('div', 'companion-kv-status', '—');
     osSheet.body.append(
       osPlatformBanner,
       osHelperBanner,
@@ -269,7 +247,6 @@ export const perceptionPanel: WebUiPanel = {
       row(t.notifLabel, notifSw.el),
       row(t.notifBlockLabel, notifStack),
       row(t.clipLabel, clipSw.el),
-      osReadout,
     );
 
     const applyDesktop = (st: DesktopStatusView) => {
@@ -281,47 +258,11 @@ export const perceptionPanel: WebUiPanel = {
       trackBrowserSw.setChecked(st.policy.trackBrowserTitles);
       afkSw.setChecked(st.policy.afkDeferEnabled);
       afkMinNum.setValue(st.policy.afkMinutes);
+      intenseWinNum.setValue(st.policy.intensityWindowSeconds);
+      intensePctNum.setValue(st.policy.intenseThresholdPct);
       watchSw.setChecked(st.policy.watchesEnabled);
       watchSelfSw.setChecked(st.policy.allowSelfInitiatedWatches);
-      watchShotSw.setChecked(st.policy.watchAttachScreenshot);
       if (!sensDirty && doc.activeElement !== sensArea) sensArea.value = st.policy.sensitivePatterns.join('\n');
-
-      watchesList.replaceChildren();
-      if (st.watches.length === 0) {
-        watchesList.append(emptyInline(ui, t.watchesEmpty));
-      } else {
-        for (const w of st.watches) {
-          const card = ui.h('div', 'companion-item-card');
-          const bar = ui.rowbar();
-          bar.style.marginBottom = '0';
-          const cancelBtn = outlineButton(ui, t.cancelBtn, () => {
-            inFlight += 1;
-            seq += 1;
-            const myMut = ++desktopMutSeq;
-            showDcOk(t.saving);
-            void runLocked(ui, [cancelBtn], () => ctx.invoke<DesktopStatusView>('desktop:cancelWatch', [w.id]))
-              .then((next) => {
-                if (signal.aborted) return;
-                seq += 1;
-                if (myMut === desktopMutSeq) {
-                  applyDesktop(next);
-                  showDcOk(t.saved);
-                }
-              })
-              .catch((e) => {
-                if (!signal.aborted && myMut === desktopMutSeq) showDcErr(t.saveFailed(errText(e)));
-              })
-              .finally(() => { inFlight = Math.max(0, inFlight - 1); });
-          });
-          bar.append(
-            ui.h('span', null, `[${w.kind}] ${w.reason} (${w.triggeredCount}×)`),
-            ui.h('span', 'grow'),
-            cancelBtn,
-          );
-          card.append(bar);
-          watchesList.append(card);
-        }
-      }
     };
 
     const applyVision = (st: VisionStatusView) => {
@@ -337,9 +278,6 @@ export const perceptionPanel: WebUiPanel = {
       retNum.setValue(c.videoRetentionSec);
       fpsNum.setValue(c.videoFps);
       qualNum.setValue(c.jpegQuality);
-      const count = st.snapshots?.count ?? 0;
-      const mb = ((st.snapshots?.totalBytes ?? 0) / (1024 * 1024)).toFixed(2);
-      archiveStatsLine.textContent = t.archiveStats(count, mb);
       visHint.textContent = st.vision.recorderError || st.vision.pausedReason || '';
     };
 
@@ -347,7 +285,7 @@ export const perceptionPanel: WebUiPanel = {
       lastOs = st;
       const supported = st.platformSupported !== false;
       osPlatformBanner.hidden = supported;
-      osHelperBanner.hidden = !supported || !st.config.enabled || st.privacyMode || st.helperRunning !== false;
+      osHelperBanner.hidden = !supported || st.helperNeeded !== true || st.helperRunning !== false;
       osOnSw.setChecked(st.config.enabled);
       mediaSw.setChecked(st.config.mediaEnabled);
       hwSw.setChecked(st.config.hardwareEnabled);
@@ -360,14 +298,6 @@ export const perceptionPanel: WebUiPanel = {
       notifArea.disabled = !supported;
       notifSaveBtn.disabled = !supported;
       if (!notifDirty && doc.activeElement !== notifArea) notifArea.value = st.config.notificationBlocklist.join('\n');
-      const parts = [
-        st.media?.title ? `${st.media.title}` : '—',
-        st.audio?.volumePct !== undefined ? (st.audio.muted ? t.mutedLabel : `${st.audio.volumePct}%`) : '',
-        st.battery?.percent !== undefined ? `${st.battery.percent}%` : '',
-        t.notifTag(st.notificationCount),
-        st.clipboardPreview ? t.clipTag(st.clipboardPreview.slice(0, 24)) : '',
-      ].filter(Boolean);
-      osReadout.textContent = t.liveStatus(parts);
     };
 
     const saveDesktop = async (patch: Record<string, unknown>, lock: Array<{ disabled: boolean }> = [], onSaved?: () => void, targetMsg: HTMLElement = dcMsg) => {
