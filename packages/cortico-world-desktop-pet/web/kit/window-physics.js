@@ -340,6 +340,12 @@ export function pickJumpLedge(fromX, fromY, ledges, currentWindowId, body, rng =
  */
 export function pickActiveWindowLedge(fromX, fromY, ledges, windowsById, currentWindowId, body, rng = Math.random) {
   if (!Array.isArray(ledges) || !ledges.length) return null;
+  let activeWin = null;
+  if (windowsById) {
+    for (const w of windowsById.values()) {
+      if (w?.active) { activeWin = w; break; }
+    }
+  }
   const activeLedges = [];
   const otherLedges = [];
   for (const l of ledges) {
@@ -347,6 +353,12 @@ export function pickActiveWindowLedge(fromX, fromY, ledges, windowsById, current
     if (win?.active) activeLedges.push(l);
     else if (!currentWindowId || l.windowId !== currentWindowId) otherLedges.push(l);
   }
+  // If the foreground active window is known and maximized (filtered out of ledges), do not jump onto an unrelated background window.
+  if (activeWin?.maximized && activeLedges.length === 0) {
+    return null;
+  }
+  // Sort fallback ledges front-to-back by z-order instead of screen top-y order.
+  otherLedges.sort((a, b) => (a.zIndex ?? 999) - (b.zIndex ?? 999));
   const ordered = activeLedges.length ? activeLedges : otherLedges;
   let nearestFallbackX = null;
   let nearestDist = Infinity;

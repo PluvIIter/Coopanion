@@ -110,7 +110,8 @@ function openDarwin(koffi) {
         if (!bounds || !CGRectMakeWithDictionaryRepresentation(bounds, r) || !(r.width > 0) || !(r.height > 0)) continue;
         const number = CFDictionaryGetValue(w, NUMBER), id = [0n];
         if (!number || !CFNumberGetValue(number, SINT64, id)) continue;
-        out.push({ id: String(id[0]), x: r.x, y: r.y, w: r.width, h: r.height });
+        // CGWindowListCopyWindowInfo returns front-to-back order: first layer-0 window is the active foreground window.
+        out.push({ id: String(id[0]), x: r.x, y: r.y, w: r.width, h: r.height, active: out.length === 0 });
       }
     } finally {
       CFRelease(list);

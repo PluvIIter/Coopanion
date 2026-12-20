@@ -216,6 +216,7 @@ export function createPet(els, opts) {
   const freeGround = opts.ground === 'free';
   let surface = null;
   let ignoreLedgeWinId = null;
+  let surfaceFollowUntil = 0;
   let pendingWalk = null;
   const wallCooldowns = new Map();
   const setWallCooldown = (key, expiry) => {
@@ -717,6 +718,7 @@ export function createPet(els, opts) {
           }
           dropFromSurface('drop', 0, 0);
         } else if (synced.kind === 'follow') {
+          const moved = synced.dx !== 0 || synced.y !== pet.gy;
           surface = synced.surface;
           if (synced.dx) {
             pet.x = clamp(pet.x + synced.dx, minX(), maxX());
@@ -724,6 +726,7 @@ export function createPet(els, opts) {
           }
           pet.gy = synced.y;
           pet.fy = synced.y;
+          if (moved) surfaceFollowUntil = T + 0.25;
         }
       }
     }
@@ -1387,7 +1390,7 @@ export function createPet(els, opts) {
     const reach = narrow ? Math.max(half * S, reachLeft, reachRight) : half * S;
     return {
       x: pet.x, ...(freeGround ? { y: pet.gy } : {}), onWindow: !!surface, facing: pet.facing, mode: pet.mode, busy: busy(), pressing: !!press, cursor: pet.cursor,
-      moving: !!press || MOVING_MODES.has(pet.mode) || !!pet.pulse || Math.abs(pet.faceVis - pet.facing) > .05,
+      moving: !!press || MOVING_MODES.has(pet.mode) || !!pet.pulse || Math.abs(pet.faceVis - pet.facing) > .05 || T < surfaceFollowUntil,
       box, hit: hits(), bubble: anchor(), ...(custom?.anchors?.head && { head: toStage(...custom.anchors.head) }), side: { x: side.x, y: side.y, reach, reachLeft, reachRight },
     };
   }
@@ -1400,7 +1403,7 @@ export function createPet(els, opts) {
     get pressing() { return !!press; },
     /** Pressed, carried, airborne, walking, running, dancing, turning round, or in a short gesture (nod, wave, bow…): motion that frames far apart show as jumps. */
     get moving() {
-      return !!press || MOVING_MODES.has(pet.mode) || !!pet.pulse || Math.abs(pet.faceVis - pet.facing) > .05;
+      return !!press || MOVING_MODES.has(pet.mode) || !!pet.pulse || Math.abs(pet.faceVis - pet.facing) > .05 || T < surfaceFollowUntil;
     },
     get time() { return T; },
     /** The stage, where the body's middle may stand as it faces now (`minX`, `maxX`), and the highest and lowest ground lines of a free body (`minY`, `maxY`). */

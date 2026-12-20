@@ -568,7 +568,12 @@ function onOrder(m) {
     case 'move': walk(m); break;
     case 'walk-stop': body?.stopWalk(m.id); break;
     case 'ask-close': closeAsk(m.id); break;
-    case 'act': acts.push(...m.actions); holdRoam(20); break;
+    case 'act': {
+      const reaction = m.reaction === true;
+      for (const word of m.actions) acts.push({ word, reaction });
+      holdRoam(20);
+      break;
+    }
     case 'portrait': portraits = portraits.then(() => takePortrait(m.id)); break;
     case 'listen': onListen(m); break;
     case 'talk-key': hushForTalkKey(m.down === true); break;
@@ -653,14 +658,30 @@ function moveIntent(m) {
 const acts = [];
 /** When the word playing lets the next one start (its `seconds`, or its `done`), and which word it is. */
 let actUntil = 0, actWord = null;
+let reactionStandTimer = null;
+function scheduleReactionStand() {
+  if (reactionStandTimer) clearTimeout(reactionStandTimer);
+  reactionStandTimer = setTimeout(() => {
+    reactionStandTimer = null;
+    if (at()?.mode === 'sit') body?.do('stand');
+  }, 18_000);
+}
 function stepActs() {
   if (T < actUntil || !acts.length) return;
   const l = at();
   if (!l || l.busy) return;
-  const a = acts.shift();
-  body.do(a);
-  actWord = a;
-  actUntil = T + (words.get(a)?.seconds ?? 1);
+  const entry = acts[0];
+  const word = typeof entry === 'string' ? entry : entry.word;
+  const reaction = typeof entry === 'object' && entry.reaction === true;
+  const isWalking = walkTargets.size > 0 || l.mode === 'walk' || l.mode === 'run';
+  // Defer mode-changing body motions until walk/jump finishes; allow pure facial expressions while moving.
+  if (isWalking && words.get(word)?.kind === 'motion') return;
+  acts.shift();
+  body.do(word);
+  if (reaction && word === 'sit') scheduleReactionStand();
+  else if (reactionStandTimer && word !== 'sit') { clearTimeout(reactionStandTimer); reactionStandTimer = null; }
+  actWord = word;
+  actUntil = T + (words.get(word)?.seconds ?? 1);
   holdRoam(15);
 }
 

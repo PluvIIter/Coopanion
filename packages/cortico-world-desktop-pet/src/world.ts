@@ -2791,12 +2791,21 @@ export class DesktopPetWorld implements World {
   }
 
   /** Returns a minimal host-agnostic snapshot for Companion's `HostPetDirector`. */
-  getDirectorState(): { connected: boolean; onDesktop: boolean; quietActive: boolean; onWindowSurface: boolean } {
+  getDirectorState(): {
+    connected: boolean;
+    onDesktop: boolean;
+    quietActive: boolean;
+    onWindowSurface: boolean;
+    windowPlay: boolean;
+    roamOff: boolean;
+  } {
     return {
       connected: this.server.petConnected,
       onDesktop: this.server.petInWindow && !this.petHidden,
       quietActive: this.quiet !== null,
       onWindowSurface: this.petOnWindow,
+      windowPlay: this.cfg.windowPlay !== false,
+      roamOff: this.cfg.roam === 'off',
     };
   }
 
@@ -2809,18 +2818,26 @@ export class DesktopPetWorld implements World {
       ? req.move
       : null;
     const vibeCandidates = typeof req.vibe === 'string' ? (PET_VIBE_ACTIONS[req.vibe] ?? []) : [];
+    const windowMove = wantMove === 'jump_active_window' || wantMove === 'jump_down';
+    const allowMove = Boolean(wantMove)
+      && this.cfg.roam !== 'off'
+      && (!windowMove || this.cfg.windowPlay !== false);
     let didAny = false;
-    if (vibeCandidates.length > 0) {
-      const { actions } = parseActions([...vibeCandidates], this.vocab());
-      if (actions.length > 0) {
-        if (this.server.sendPet({ t: 'act', id: nextId('r'), actions })) didAny = true;
-      }
-    }
-    if (wantMove && this.cfg.roam !== 'off') {
+    // Dispatch spatial move-intent before body act so walking/jumping begins cleanly and body motions queue until arrival.
+    if (allowMove && wantMove) {
       const pack = this.currentPack();
       if (pack?.manifest.can.walk !== false) {
         if (this.server.sendPet({ t: 'move-intent', id: nextId('m'), intent: wantMove })) didAny = true;
       }
+    }
+    if (vibeCandidates.length > 0) {
+      const { actions } = parseActions([...vibeCandidates], this.vocab());
+      if (actions.length > 0) {
+        if (this.server.sendPet({ t: 'act', id: nextId('r'), actions, reaction: true })) didAny = true;
+      }
+    }
+    if (!didAny && windowMove && this.cfg.windowPlay === false) {
+      return { ok: false, reason: 'window_play_disabled' };
     }
     return didAny ? { ok: true } : { ok: false, reason: 'no_action_dispatched' };
   }
