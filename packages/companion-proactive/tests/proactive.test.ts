@@ -10,6 +10,7 @@ import {
 } from 'companion-runtime';
 import {
   defaultProactiveConfig,
+  presetDefaults,
   ProactiveEngine,
   ProactiveTriggerBus,
   sanitizeProactiveConfig,
@@ -719,6 +720,16 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect('intensityWindowSeconds' in def.rule).toBe(false);
     expect('intenseThresholdPct' in def.rule).toBe(false);
 
+    // Legacy rule.transitionTriggersEnabled migrates cleanly to top-level
+    const legacy = sanitizeProactiveConfig({ rule: { transitionTriggersEnabled: false } } as unknown as Record<string, unknown>, def);
+    expect(legacy.transitionTriggersEnabled).toBe(false);
+
+    // Preset gameHeartbeatSeconds stays monotonic: quiet > balanced > lively
+    const quietDef = presetDefaults('quiet');
+    const balancedDef = presetDefaults('balanced');
+    expect(quietDef.decision.gameHeartbeatSeconds).toBeGreaterThan(balancedDef.decision.gameHeartbeatSeconds);
+    expect(balancedDef.decision.gameHeartbeatSeconds).toBeGreaterThan(def.decision.gameHeartbeatSeconds);
+
     const dir = makeDir();
     const pool = new ModelPoolStore(dir);
     await pool.upsertProfile({
@@ -780,10 +791,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.tick(now + 10_000);
     expect(decideCalls).toBe(0);
     expect(seenHours.length).toBeGreaterThan(0);
-    for (const h of seenHours) {
-      expect(h).toBeGreaterThanOrEqual(0);
-      expect(h).toBeLessThanOrEqual(23);
-    }
+    expect(seenHours.every((h) => h === 14)).toBe(true);
 
     // Recovery buffer activates on returning from deep_work to casual
     await engine.saveConfig({ driverMode: 'rule', rule: { recoveryBufferEnabled: true, recoveryBufferMinSeconds: 60, recoveryBufferMaxSeconds: 60 } });

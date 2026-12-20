@@ -133,10 +133,11 @@ describe('cortico-world-companion ProactiveWorld', () => {
     });
     const decisionLog = new DecisionLogStore();
     const auxClient = new AuxiliaryModelClient({ store: modelPool, decisionLog });
+    const seenHours: Array<number | undefined> = [];
     const bus = createInternalCompanionBus({
       guardrails: {
         isPrivacyMode: () => false,
-        isQuietHours: (hour) => hour === 99,
+        isQuietHours: (hour) => { seenHours.push(hour); return false; },
         getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
       },
     });
@@ -166,6 +167,8 @@ describe('cortico-world-companion ProactiveWorld', () => {
     await world.saveConfig({ decision: { visualDeltaThreshold: 0.06 } });
     await (world as unknown as { maybeProbeVisualSpike: () => Promise<void> }).maybeProbeVisualSpike();
     expect(seen).toContain('visual_spike');
+    expect(seenHours.length).toBeGreaterThan(0);
+    expect(seenHours.every((h) => h === new Date().getHours())).toBe(true);
     await world.stop();
     await modelPool.flush();
   });

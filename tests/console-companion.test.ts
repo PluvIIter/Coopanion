@@ -242,6 +242,9 @@ describe('cortico-world-companion 4-panel WebUI bundle', () => {
     });
     const t = perceptionText('zh');
     await vi.waitFor(() => expect(root.textContent).toContain(t.visionTitle));
+    // osHelperBanner stays hidden when helperNeeded is false even if helperRunning is false
+    const banners = [...root.querySelectorAll<HTMLElement>('.companion-banner-note.bad')];
+    expect(banners.every((b) => b.hidden)).toBe(true);
     const sensArea = root.querySelector('textarea')!;
     sensArea.value = 'keepass\nmybank';
     sensArea.dispatchEvent(new Event('input', { bubbles: true }));

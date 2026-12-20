@@ -479,7 +479,7 @@ export class OsSensorsWorld implements World {
       config: cfg,
       media: cfg.enabled && cfg.mediaEnabled ? latest.media : null,
       audio: cfg.enabled && cfg.hardwareEnabled ? latest.audio : null,
-      battery: privacy || !cfg.enabled || !cfg.hardwareEnabled ? null : this.readBatteryFn(),
+      battery: !this.running || privacy || !cfg.enabled || !cfg.hardwareEnabled ? null : this.readBatteryFn(),
       clipboardPreview: clip?.text ?? null,
       notificationCount: privacy || !cfg.enabled || !cfg.notificationsEnabled ? 0 : this.cachedNotifications.length,
     };

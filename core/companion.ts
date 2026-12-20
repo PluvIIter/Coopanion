@@ -822,7 +822,7 @@ export async function main(): Promise<void> {
         isActive: () => Boolean(companionWorld?.isRunning && (!core || core.isWorldVisible(COMPANION_WORLD_ID))),
         onDelivery: (events, inject) => companionWorld?.handleDelivery(events, inject),
         onAfterSpeak: (ctx) => {
-          if (ctx.displayText.trim()) companionWorld?.onAfterSpeak(ctx.displayText);
+          if (ctx.displayText.trim()) companionWorld?.onAfterSpeak(ctx.displayText, ctx.turnOrigin === 'user');
         },
         onBatchOrTurnEnd: () => companionWorld?.onBatchOrTurnEnded(),
       });

@@ -234,7 +234,7 @@ export class DesktopContextWorld implements World {
       isTrackWindowsEnabled: () => this.running && this.a.engine.policy.getConfig().enabled && this.a.engine.policy.getConfig().trackWindows,
       isTrackBrowserTitlesEnabled: () => this.a.engine.policy.getConfig().trackBrowserTitles,
       getCurrentScene: () => this.a.engine.getSnapshot().scene.scene,
-      isGamepadActive: () => this.a.sensors.readInputActivity(30).gamepadActive,
+      isGamepadActive: () => this.a.sensors.readInputActivity(this.a.engine.policy.getConfig().intensityWindowSeconds).gamepadActive,
       onTransition: (listener) => {
         this.transitionListeners.add(listener);
         return () => { this.transitionListeners.delete(listener); };
@@ -261,12 +261,11 @@ export class DesktopContextWorld implements World {
   handleWatchTrigger(trigger: DesktopWatchTrigger): void {
     if (!this.canTriggerWatch(trigger.watch) || !this.host) return;
     const origin = trigger.watch.origin;
-    const wantShot = Boolean(trigger.attachScreenshot);
 
     this.host.pushDeferred({
       type: DESKTOP_WATCH_EVENT_TYPE,
       origin: 'internal',
-      meta: { watchId: trigger.watch.id, origin, attachScreenshot: wantShot },
+      meta: { watchId: trigger.watch.id, origin },
       render: () => {
         const freshCfg = this.a.engine.policy.getConfig();
         if (!this.running || !freshCfg.enabled || this.isPrivacy() || !freshCfg.watchesEnabled) return null;
@@ -414,11 +413,24 @@ export class DesktopContextWorld implements World {
   getDebugSnapshot(nowMs = Date.now()) {
     const privacy = this.isPrivacy();
     const cfg = this.a.engine.policy.getConfig();
-    const rawFg = privacy ? null : this.a.sensors.readForegroundWindow(true);
+    const active = this.running && cfg.enabled && !privacy;
+    const rawFg = active ? this.a.sensors.readForegroundWindow(true) : null;
     const sensitiveHit = rawFg ? isSensitiveWindow(rawFg, cfg.sensitivePatterns) : null;
-    const sanitizedFg = this.a.engine.readSanitizedForegroundWindow(!privacy);
+    const sanitizedFg = active
+      ? this.a.engine.readSanitizedForegroundWindow(true)
+      : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
     const snap = this.a.engine.getSnapshot(nowMs);
-    const input = this.a.sensors.readInputActivity(cfg.intensityWindowSeconds, cfg.intenseThresholdPct);
+    const input = active
+      ? this.a.sensors.readInputActivity(cfg.intensityWindowSeconds, cfg.intenseThresholdPct)
+      : {
+        idleMs: null,
+        keyboardMouseIdleMs: null,
+        gamepadIdleMs: null,
+        gamepadActive: false,
+        intensity: 'idle' as const,
+        activeTicksInWindow: 0,
+        windowSec: cfg.intensityWindowSeconds,
+      };
     return {
       running: this.running,
       privacyMode: privacy,

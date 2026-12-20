@@ -240,24 +240,27 @@ export class ProactiveWorld implements World {
     events: readonly EventEnvelope[],
     _injectInternal: (text: string, kind?: string, blobs?: BlobInput[]) => void,
   ): Promise<void> {
+    let sawChat = false;
+    let sawTouch = false;
+    let sawDismiss = false;
     for (const ev of events) {
       if (
         ev.type === 'desktop-pet.message'
         || ev.type === 'desktop-pet.speech'
         || (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed !== true)
       ) {
-        this.onUserActivity(Date.now(), true);
+        sawChat = true;
         break;
       }
       if (ev.type === 'desktop-pet.touch') {
-        this.onUserActivity(Date.now(), false);
-        break;
-      }
-      if (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed === true) {
-        this.onUserDismissed(Date.now());
-        break;
+        sawTouch = true;
+      } else if (ev.type === 'desktop-pet.answer' && ev.meta?.dismissed === true) {
+        sawDismiss = true;
       }
     }
+    if (sawChat) this.onUserActivity(Date.now(), true);
+    else if (sawTouch) this.onUserActivity(Date.now(), false);
+    else if (sawDismiss) this.onUserDismissed(Date.now());
   }
 
   private async deliverCandidate(

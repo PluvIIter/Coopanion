@@ -169,14 +169,44 @@ describe('cortico-world-companion unified 3-panel World', () => {
 
     // Dialogue ring keeps up to 24 timestamped lines and hides them under privacy mode
     for (let i = 0; i < 20; i += 1) {
-      world.onAfterSpeak(`line ${i}`);
+      world.onAfterSpeak(`line ${i}`, true);
     }
     expect(world.readRecentDialogue(18, 5000).length).toBe(18);
     expect(world.readRecentDialogue(18, 5000)[0]).toMatch(/^\[.+ago\] Coo:/);
+    // User-origin replies must NOT mutate proactive outreach history or unansweredStreak
+    expect(world.proactive.engine.antiRepeat.getRecent(5)).toHaveLength(0);
+    expect(world.proactive.engine.getStatus().unansweredStreak).toBe(0);
+
+    // Changing unrelated desktop policy must NOT wipe pulse cache; changing sensitivePatterns MUST wipe it
+    let clearCalls = 0;
+    const origClear = world.visionController.clearVisualPulse.bind(world.visionController);
+    world.visionController.clearVisualPulse = () => { clearCalls += 1; origClear(); };
+    await webUi.invoke!('perception', 'desktop:save', [{ afkMinutes: 7 }]);
+    expect(clearCalls).toBe(0);
+    await webUi.invoke!('perception', 'desktop:save', [{ sensitivePatterns: ['secret-vault'] }]);
+    expect(clearCalls).toBe(1);
+
+    // Record proactive outreach and ensure privacy mode redacts recentOutreach & skips rawForeground in debug:snapshot
+    world.proactive.engine.recordPendingProactiveTopic('test-privacy-topic', 60_000);
+    world.onAfterSpeak('proactive remark', false);
+    const openSnap = await webUi.invoke!('debug', 'snapshot', []) as {
+      proactive: { recentOutreach: unknown[] };
+    };
+    expect(openSnap.proactive.recentOutreach.length).toBe(1);
 
     setPrivacy(true);
     expect(world.envPromptVars()).toBeNull();
     expect(world.readRecentDialogue(18)).toEqual([]);
+    const privSnap = await webUi.invoke!('debug', 'snapshot', []) as {
+      proactive: { recentOutreach: unknown[]; recentReactions: unknown[] };
+      desktop: { rawForeground: unknown; input: { idleMs: number | null } };
+      recentDialogue: unknown[];
+    };
+    expect(privSnap.proactive.recentOutreach).toEqual([]);
+    expect(privSnap.proactive.recentReactions).toEqual([]);
+    expect(privSnap.desktop.rawForeground).toBeNull();
+    expect(privSnap.desktop.input.idleMs).toBeNull();
+    expect(privSnap.recentDialogue).toEqual([]);
 
     await world.stop();
   });

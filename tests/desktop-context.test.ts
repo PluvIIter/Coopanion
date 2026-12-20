@@ -1184,7 +1184,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
   });
 
   it('prevents duplicate transition backoff, re-checks sensitivePatterns on deferred render, and updates scene on away under sensitive window (Round 5)', async () => {
-    // A. Round-5 P2-1: duplicate transition returns blocked_anti_repeat without setting global nextAttemptAt backoff
+    // A. Round-5 P2-1: duplicate transition returns no_candidate without setting global nextAttemptAt backoff
     const dirA = makeTempDir();
     dirs.push(dirA);
     let nowMs = Date.parse('2026-12-19T14:00:00');
@@ -1418,7 +1418,6 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
         trackWindows: false,
         allowSelfInitiatedWatches: false,
         maxPermanentWatches: 0,
-        watchAttachScreenshot: true,
       }]);
       expect(prefixReloads).toBe(reloadsBeforePolicy + 1);
       await invokeDc('desktop-context', 'save', [{ watchesEnabled: false }]);
@@ -1775,7 +1774,7 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
     }
   });
 
-  it('attaches screenshot/recent_video automatically via Decisions smartVisualAttachEnabled and guards confidence/privacy', async () => {
+  it('attaches screenshot/recent_video automatically via Decisions and guards confidence/privacy', async () => {
     const dir = makeTempDir('coo-smart-vis-');
     dirs.push(dir);
     const sensorState: { fg: ForegroundWindowInfo; input: { idleMs: number } } = {

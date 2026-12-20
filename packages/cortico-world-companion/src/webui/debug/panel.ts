@@ -190,6 +190,7 @@ export const debugPanel: WebUiPanel = {
     let sourceFilter: DecisionCallSource | 'all' = 'all';
     let lastLogsFingerprint = '';
     const expandedLogs = new Set<string>();
+    const pendingCancelWatchIds = new Set<string>();
 
     const makeCard = (grid: HTMLElement, key: string, val: string, sub?: string) => {
       const card = ui.h('div', 'companion-debug-card');
@@ -217,9 +218,16 @@ export const debugPanel: WebUiPanel = {
     const previewBtn = outlineButton(ui, t.previewBtn, () => void runPreview(false));
     const triggerNowBtn = outlineButton(ui, t.triggerNowBtn, () => void runPreview(true));
     const resetBreakerBtn = outlineButton(ui, t.resetBreakerBtn, () => {
+      const mySeq = ++snapSeq;
       void runLocked(ui, [resetBreakerBtn], () => ctx.invoke<DebugSnapshot>('resetBreaker', []))
-        .then((s) => { if (!signal.aborted) renderSnapshot(s); })
-        .catch((e) => { if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = errText(e); } });
+        .then((s) => {
+          if (signal.aborted || mySeq !== snapSeq) return;
+          snapSeq += 1;
+          msgLine.classList.remove('bad');
+          msgLine.textContent = '';
+          renderSnapshot(s);
+        })
+        .catch((e) => { if (!signal.aborted && mySeq === snapSeq) { msgLine.classList.add('bad'); msgLine.textContent = errText(e); } });
     });
     resetBreakerBtn.hidden = true;
 
@@ -508,10 +516,29 @@ export const debugPanel: WebUiPanel = {
           const bar = ui.rowbar();
           bar.style.marginBottom = '0';
           const cancelBtn = outlineButton(ui, t.cancelWatchBtn, () => {
-            void runLocked(ui, [cancelBtn], () => ctx.invoke<DebugSnapshot>('cancelWatch', [w.id]))
-              .then((next) => { if (!signal.aborted) renderSnapshot(next); })
-              .catch((e) => { if (!signal.aborted) { msgLine.classList.add('bad'); msgLine.textContent = errText(e); } });
+            if (pendingCancelWatchIds.has(w.id)) return;
+            pendingCancelWatchIds.add(w.id);
+            cancelBtn.disabled = true;
+            const mySeq = ++snapSeq;
+            void ctx.invoke<DebugSnapshot>('cancelWatch', [w.id])
+              .then((next) => {
+                pendingCancelWatchIds.delete(w.id);
+                if (signal.aborted || mySeq !== snapSeq) return;
+                snapSeq += 1;
+                msgLine.classList.remove('bad');
+                msgLine.textContent = '';
+                renderSnapshot(next);
+              })
+              .catch((e) => {
+                pendingCancelWatchIds.delete(w.id);
+                if (!signal.aborted) {
+                  cancelBtn.disabled = false;
+                  msgLine.classList.add('bad');
+                  msgLine.textContent = errText(e);
+                }
+              });
           });
+          if (pendingCancelWatchIds.has(w.id)) cancelBtn.disabled = true;
           bar.append(
             ui.h('span', null, `[${w.kind}${w.permanent ? ' · permanent' : ''}] ${w.reason} (${w.origin}, ${w.triggeredCount}×)`),
             ui.h('span', 'grow'),

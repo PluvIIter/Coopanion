@@ -101,7 +101,7 @@ export function presetDefaults(preset: CompanionActivityPreset): {
   if (preset === 'quiet') {
     return {
       decision: {
-        gameHeartbeatSeconds: 45,
+        gameHeartbeatSeconds: 60,
         normalHeartbeatSeconds: 120,
         minSilenceSeconds: 60,
         microReactionCooldownSeconds: 90,
@@ -134,7 +134,7 @@ export function presetDefaults(preset: CompanionActivityPreset): {
   }
   return {
     decision: {
-      gameHeartbeatSeconds: 25,
+      gameHeartbeatSeconds: 45,
       normalHeartbeatSeconds: 75,
       minSilenceSeconds: 30,
       microReactionCooldownSeconds: 45,

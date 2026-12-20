@@ -562,7 +562,7 @@ describe('Atomic EnvironmentWorld, MemoryWorld, ExpressionWorld & TtsWorld', () 
     await envStore.flush();
   });
 
-  it('injects foreground environment (with Z-order fallback) on pure touch and attaches screenshot only when touchAttachVisual is enabled', async () => {
+  it('injects foreground environment (with Z-order fallback) on pure touch and attaches screenshot when touchVisualPolicy is screenshot', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'companion-touch-env-'));
     dirs.push(dir);
     let shotCount = 0;

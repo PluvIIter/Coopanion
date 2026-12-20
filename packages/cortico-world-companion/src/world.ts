@@ -187,6 +187,7 @@ export class CompanionWorld implements World {
   readonly proactive: ProactiveWorld;
   private readonly recentDialogue: DialogueEntry[] = [];
   private readonly unsubs: Array<() => void> = [];
+  private lastSensitiveKey = '';
   private host: WorldHost | null = null;
   private running = false;
   private mainLoopBusy = false;
@@ -368,10 +369,12 @@ export class CompanionWorld implements World {
     await this.proactive.handleDelivery(events, injectInternal);
   }
 
-  onAfterSpeak(displayText: string): void {
+  onAfterSpeak(displayText: string, isUserTurn = false): void {
     if (!this.running || !displayText.trim()) return;
     this.pushDialogueLine('assistant', displayText);
-    this.proactive.onAssistantSpeechDelivered(displayText);
+    if (!isUserTurn) {
+      this.proactive.onAssistantSpeechDelivered(displayText);
+    }
   }
 
   onBatchOrTurnEnded(): void {
@@ -483,7 +486,11 @@ export class CompanionWorld implements World {
         activeProfileId: activeProfile?.id ?? null,
         breaker,
       },
-      proactive: this.proactive.getDebugSnapshot(nowMs),
+      proactive: (() => {
+        const snap = this.proactive.getDebugSnapshot(nowMs);
+        if (!guardrails.privacyMode) return snap;
+        return { ...snap, recentOutreach: [], recentReactions: [] };
+      })(),
       desktop: this.desktop.getDebugSnapshot(nowMs),
       vision: this.vision.getDebugSnapshot(),
       os: this.os.getDebugSnapshot(),
@@ -671,9 +678,15 @@ export class CompanionWorld implements World {
         }),
       );
     }
+    this.lastSensitiveKey = JSON.stringify(this.desktopEngine.policy.getConfig().sensitivePatterns);
     this.unsubs.push(
       this.desktopEngine.policy.onChange(() => {
-        this.visionController.clearVisualPulse();
+        const cur = this.desktopEngine.policy.getConfig();
+        const nextKey = JSON.stringify(cur.sensitivePatterns);
+        if (!cur.enabled || nextKey !== this.lastSensitiveKey) {
+          this.lastSensitiveKey = nextKey;
+          this.visionController.clearVisualPulse();
+        }
         this.vision.syncRecorder();
       }),
     );

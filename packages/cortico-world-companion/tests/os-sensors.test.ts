@@ -311,4 +311,49 @@ describe('cortico-world-os-sensors', () => {
     expect(emitted.filter((e) => e.kind === 'notification_arrived')).toHaveLength(1);
     await world.stop();
   });
+
+  it('sets helperNeeded=false when media/hardware are disabled and skips readBattery when disabled or stopped', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-os-gate-'));
+    dirs.push(dir);
+    let batteryCalls = 0;
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    const world = new OsSensorsWorld({
+      deployDir: dir,
+      bus,
+      backends: {
+        helper: { sync: () => {}, stop: () => {}, resetForStart: () => {}, clearCache: () => {}, isRunning: () => false, getLatest: () => ({ media: null, audio: null }) },
+        clipboard: { poll: () => null, getLatest: () => null, clear: () => {} },
+        readBattery: () => { batteryCalls += 1; return { percent: 80, charging: true, onAc: true }; },
+        readNotifications: async () => [],
+      },
+    });
+    // Stopped -> never polls battery and helperNeeded is false
+    expect(world.getDebugSnapshot().helperNeeded).toBe(false);
+    expect(world.getDebugSnapshot().battery).toBeNull();
+    expect(batteryCalls).toBe(0);
+
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    await world.saveConfig({ enabled: true, mediaEnabled: false, hardwareEnabled: false });
+    expect(world.getDebugSnapshot().helperNeeded).toBe(false);
+    expect(world.getDebugSnapshot().battery).toBeNull();
+    expect(batteryCalls).toBe(0);
+
+    await world.saveConfig({ enabled: false, mediaEnabled: true, hardwareEnabled: true });
+    expect(world.getDebugSnapshot().helperNeeded).toBe(false);
+    expect(world.getDebugSnapshot().battery).toBeNull();
+    expect(batteryCalls).toBe(0);
+
+    await world.saveConfig({ enabled: true, hardwareEnabled: true });
+    const enabledSnap = world.getDebugSnapshot();
+    expect(enabledSnap.helperNeeded).toBe(true);
+    expect(enabledSnap.battery?.percent).toBe(80);
+    expect(batteryCalls).toBe(1);
+    await world.stop();
+  });
 });
