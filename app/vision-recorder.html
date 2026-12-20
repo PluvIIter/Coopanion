@@ -60,7 +60,7 @@
     // Scale bitrate with fps while staying safely below MAX_VIDEO_BYTES for the configured durationSec
     const maxBpsForDuration = Math.floor((MAX_VIDEO_BYTES * 8 * 0.75) / Math.max(10, cfg.durationSec));
     const bps = Math.max(250_000, Math.min(2_000_000, maxBpsForDuration, cfg.fps * 220_000));
-    const hasAudio = Boolean(stream && typeof stream.getAudioTracks === 'function' && stream.getAudioTracks().length > 0);
+    const hasAudio = Boolean(stream && typeof stream.getAudioTracks === 'function' && stream.getAudioTracks().some((t) => t.readyState === 'live'));
     const rawMimes = hasAudio
       ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
       : ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'];
@@ -112,6 +112,25 @@
     }
   }
 
+  let thumbCanvasEl = null;
+  function captureThumbBase64() {
+    try {
+      if (!videoEl || videoEl.videoWidth <= 640 && videoEl.videoHeight <= 360) return undefined;
+      if (!thumbCanvasEl) thumbCanvasEl = document.createElement('canvas');
+      const scale = Math.min(1, 640 / videoEl.videoWidth, 360 / videoEl.videoHeight);
+      thumbCanvasEl.width = Math.max(160, Math.round(videoEl.videoWidth * scale));
+      thumbCanvasEl.height = Math.max(90, Math.round(videoEl.videoHeight * scale));
+      const tctx = thumbCanvasEl.getContext('2d');
+      if (!tctx) return undefined;
+      tctx.drawImage(videoEl, 0, 0, thumbCanvasEl.width, thumbCanvasEl.height);
+      const dataUrl = thumbCanvasEl.toDataURL('image/jpeg', 0.65);
+      const idx = dataUrl.indexOf(',');
+      return idx > 0 ? dataUrl.slice(idx + 1) : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   function captureFrameData() {
     if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return null;
     if (!canvasEl) canvasEl = document.createElement('canvas');
@@ -125,7 +144,13 @@
     const idx = dataUrl.indexOf(',');
     if (idx <= 0) return null;
     const lumaGridBase64 = computeFrameLumaGrid();
-    return { jpegBase64: dataUrl.slice(idx + 1), capturedAt: Date.now(), ...(lumaGridBase64 ? { lumaGridBase64 } : {}) };
+    const thumbBase64 = captureThumbBase64();
+    return {
+      jpegBase64: dataUrl.slice(idx + 1),
+      capturedAt: Date.now(),
+      ...(lumaGridBase64 ? { lumaGridBase64 } : {}),
+      ...(thumbBase64 ? { thumbBase64 } : {}),
+    };
   }
 
   function clipKey(c) {
@@ -536,11 +561,41 @@
         return;
       }
       stream = acquired;
-      for (const track of stream.getTracks()) {
+      const videoTracks = typeof stream.getVideoTracks === 'function' ? stream.getVideoTracks() : stream.getTracks();
+      for (const track of videoTracks) {
         track.onended = () => {
           if (activeStreamSeq !== streamSeq || !stream) return;
           stopStreamAndTimers();
           emitState({ running: false, error: '屏幕采集流已中断' });
+        };
+      }
+      const audioTracks = typeof stream.getAudioTracks === 'function' ? stream.getAudioTracks() : [];
+      for (const track of audioTracks) {
+        track.onended = () => {
+          if (activeStreamSeq !== streamSeq || !stream) return;
+          track.onended = null;
+          if (typeof stream.removeTrack === 'function') {
+            try { stream.removeTrack(track); } catch {}
+          }
+          void enqueueOp(async () => {
+            if (activeStreamSeq !== streamSeq || !stream || !cfg.recordVideo) return;
+            const liveVideo = typeof stream.getVideoTracks === 'function'
+              ? stream.getVideoTracks().some((t) => t.readyState === 'live')
+              : true;
+            if (!liveVideo) {
+              stopStreamAndTimers();
+              emitState({ running: false, error: '屏幕采集流已中断' });
+              return;
+            }
+            if (staggerTimer) { clearTimeout(staggerTimer); staggerTimer = null; }
+            const c0 = await finishSlot(0);
+            const c1 = await finishSlot(1);
+            if (activeStreamSeq !== streamSeq || !stream) return;
+            storeClip(c0);
+            storeClip(c1);
+            if (!startSlot(0, activeStreamSeq)) return;
+            scheduleStaggeredSlot1(activeStreamSeq, Math.max(4_000, Math.round((cfg.durationSec * 1000) / 2)));
+          });
         };
       }
       videoEl = document.createElement('video');
@@ -683,8 +738,12 @@
         const maxFrames = Math.max(1, Math.min(MAX_KEYFRAMES, Number(req.maxFrames) || 5));
         let chosenFrames = [];
         if (liveEdge) {
-          const inWin = framePool.filter((f) => f.capturedAt >= now - cfg.durationSec * 1000 - 2_000);
-          chosenFrames = sampleEvenly(inWin.length > 0 ? inWin : framePool.slice(-maxFrames), maxFrames);
+          if (req.latestOnly) {
+            chosenFrames = framePool.slice(-maxFrames);
+          } else {
+            const inWin = framePool.filter((f) => f.capturedAt >= now - cfg.durationSec * 1000 - 2_000);
+            chosenFrames = sampleEvenly(inWin.length > 0 ? inWin : framePool.slice(-maxFrames), maxFrames);
+          }
         } else {
           const inWin = framePool.filter((f) => f.capturedAt >= desiredStart - 2_000 && f.capturedAt <= desiredEnd + 2_000);
           if (inWin.length >= 2) {
@@ -699,7 +758,7 @@
           }
         }
         const frames = chosenFrames.map((f) => ({
-          jpegBase64: f.jpegBase64,
+          jpegBase64: req.omitJpeg ? '' : (req.thumb && f.thumbBase64 ? f.thumbBase64 : f.jpegBase64),
           offsetSec: Math.max(0, Math.round((now - f.capturedAt) / 1000)),
           ...(f.lumaGridBase64 ? { lumaGridBase64: f.lumaGridBase64 } : {}),
         }));

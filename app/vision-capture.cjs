@@ -11,8 +11,12 @@ const { join } = require('node:path');
 
 let winFgReader = null;
 let winFgInitAttempted = false;
+let lastExternalDisplayId = null;
 
-/** Returns the center point (physical screen px) of the active foreground window on Windows, or null. */
+/**
+ * Returns the center point (physical screen px) of the active foreground window on Windows,
+ * `{ self: true }` when Coopanion itself owns the foreground window, or `null` otherwise.
+ */
 function getWinForegroundCenterPx() {
   if (process.platform !== 'win32') return null;
   if (!winFgInitAttempted) {
@@ -22,11 +26,16 @@ function getWinForegroundCenterPx() {
       const user32 = koffi.load('user32.dll');
       const GetForegroundWindow = user32.func('void *GetForegroundWindow()');
       const GetWindowRect = user32.func('bool GetWindowRect(void *hWnd, _Out_ uint8_t *lpRect)');
+      const GetWindowThreadProcessId = user32.func('uint32 GetWindowThreadProcessId(void *hWnd, _Out_ uint8_t *lpdwProcessId)');
       const IsIconic = user32.func('bool IsIconic(void *hWnd)');
       const rect = Buffer.alloc(16);
+      const pidBuf = Buffer.alloc(4);
       winFgReader = () => {
         const hwnd = GetForegroundWindow();
         if (!hwnd || IsIconic(hwnd)) return null;
+        pidBuf.fill(0);
+        GetWindowThreadProcessId(hwnd, pidBuf);
+        if (pidBuf.readUInt32LE(0) === process.pid) return { self: true };
         if (!GetWindowRect(hwnd, rect)) return null;
         const left = rect.readInt32LE(0);
         const top = rect.readInt32LE(4);
@@ -46,13 +55,31 @@ function getWinForegroundCenterPx() {
   }
 }
 
-function getTargetDisplay() {
+function getTargetDisplay(fallbackDisplayId = null) {
   try {
-    const fgPx = getWinForegroundCenterPx();
-    if (fgPx) {
-      const dip = typeof screen.screenToDipPoint === 'function' ? screen.screenToDipPoint(fgPx) : fgPx;
+    const fg = getWinForegroundCenterPx();
+    if (fg && !fg.self) {
+      const dip = typeof screen.screenToDipPoint === 'function' ? screen.screenToDipPoint(fg) : fg;
       const d = screen.getDisplayNearestPoint(dip);
-      if (d) return d;
+      if (d) {
+        lastExternalDisplayId = String(d.id);
+        return d;
+      }
+    }
+    if (fg && fg.self) {
+      const displays = typeof screen.getAllDisplays === 'function' ? screen.getAllDisplays() : [];
+      const preferId = lastExternalDisplayId ?? fallbackDisplayId;
+      if (preferId !== null && preferId !== undefined) {
+        const remembered = displays.find((d) => String(d.id) === String(preferId));
+        if (remembered) return remembered;
+      }
+      if (displays.length > 1) {
+        const pt = screen.getCursorScreenPoint();
+        const cursorDisp = screen.getDisplayNearestPoint(pt);
+        const other = displays.find((d) => !cursorDisp || d.id !== cursorDisp.id);
+        if (other) return other;
+      }
+      return screen.getPrimaryDisplay() || displays[0] || null;
     }
     const pt = screen.getCursorScreenPoint();
     return screen.getDisplayNearestPoint(pt) || screen.getPrimaryDisplay();
@@ -61,10 +88,10 @@ function getTargetDisplay() {
   }
 }
 
-function pickActiveDisplaySource(sources) {
+function pickActiveDisplaySource(sources, fallbackDisplayId = null) {
   if (!Array.isArray(sources) || sources.length === 0) return null;
   try {
-    const target = getTargetDisplay();
+    const target = getTargetDisplay(fallbackDisplayId);
     if (target) {
       const targetId = String(target.id);
       const matched = sources.find((s) => s.display_id && String(s.display_id) === targetId);
@@ -131,7 +158,7 @@ function createVisionCapture(opts = {}) {
       types: ['screen'],
       thumbnailSize: { width: 0, height: 0 },
     });
-    const picked = pickActiveDisplaySource(sources);
+    const picked = pickActiveDisplaySource(sources, activeDisplayId);
     if (!picked) return { sourceId: null, displayId: null };
     const displayId = picked.display_id ? String(picked.display_id) : getCursorDisplayId();
     return { sourceId: picked.id ?? null, displayId };
@@ -147,7 +174,7 @@ function createVisionCapture(opts = {}) {
         types: ['screen'],
         thumbnailSize: { width: maxWidth, height: maxHeight },
       });
-      const picked = pickActiveDisplaySource(sources);
+      const picked = pickActiveDisplaySource(sources, activeDisplayId);
       if (!picked || picked.thumbnail.isEmpty()) {
         return { ok: false, error: '未获取到桌面画面（请检查系统录屏权限）' };
       }
@@ -184,7 +211,7 @@ function createVisionCapture(opts = {}) {
   }
 
   function getCursorDisplayId() {
-    const d = getTargetDisplay();
+    const d = getTargetDisplay(activeDisplayId);
     return d ? String(d.id) : null;
   }
 
@@ -409,6 +436,9 @@ function createVisionCapture(opts = {}) {
           ...(typeof reqOpts.bookmarkId === 'string' && reqOpts.bookmarkId
             ? { bookmarkId: reqOpts.bookmarkId }
             : {}),
+          ...(reqOpts.latestOnly ? { latestOnly: true } : {}),
+          ...(reqOpts.omitJpeg ? { omitJpeg: true } : {}),
+          ...(reqOpts.thumb ? { thumb: true } : {}),
         });
       } catch (err) {
         clearTimeout(timer);
