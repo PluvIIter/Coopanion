@@ -17,11 +17,15 @@ import { CompanionEnvStore } from './env-store.ts';
 import { SerializedJsonStore } from './json-store.ts';
 
 export type ModelCapability = 'decision';
+export type DecisionProtocol = 'gemini' | 'perplexity';
 export type DecisionImageResolution = 'low' | 'medium';
 
 export const PRIMARY_CHAT_PROFILE_ID = 'primary';
+export const DEFAULT_DECISION_PROTOCOL: DecisionProtocol = 'gemini';
 export const DEFAULT_DECISION_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
 export const DEFAULT_DECISION_MODEL = 'gemini-decision-2';
+export const DEFAULT_PERPLEXITY_DECISION_BASE_URL = 'https://api.perplexity.ai/v1';
+export const DEFAULT_PERPLEXITY_DECISION_MODEL = 'pplx-decider-v1.3';
 
 function isGoogleGeminiHost(baseUrl: string): boolean {
   try {
@@ -31,10 +35,37 @@ function isGoogleGeminiHost(baseUrl: string): boolean {
   }
 }
 
+const HOSTED_PERPLEXITY_HOSTS = new Set([
+  'api.perplexity.ai',
+  'openrouter.ai',
+  'integrate.api.nvidia.com',
+]);
+
+function isHostedPerplexityHost(baseUrl: string): boolean {
+  try {
+    return HOSTED_PERPLEXITY_HOSTS.has(new URL(baseUrl).hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function defaultBaseUrlFor(protocol: DecisionProtocol): string {
+  return protocol === 'perplexity' ? DEFAULT_PERPLEXITY_DECISION_BASE_URL : DEFAULT_DECISION_BASE_URL;
+}
+
+function defaultModelFor(protocol: DecisionProtocol): string {
+  return protocol === 'perplexity' ? DEFAULT_PERPLEXITY_DECISION_MODEL : DEFAULT_DECISION_MODEL;
+}
+
+function sanitizeProtocol(raw: unknown, fallback: DecisionProtocol = DEFAULT_DECISION_PROTOCOL): DecisionProtocol {
+  return raw === 'perplexity' ? 'perplexity' : raw === 'gemini' ? 'gemini' : fallback;
+}
+
 export interface ModelProfile {
   id: string;
   name: string;
   capability: 'decision';
+  protocol: DecisionProtocol;
   enabled: boolean;
   baseUrl: string;
   model: string;
@@ -46,6 +77,7 @@ export interface ModelProfileUpsertInput {
   id?: string;
   name?: string;
   capability?: ModelCapability;
+  protocol?: DecisionProtocol;
   enabled?: boolean;
   baseUrl?: string;
   model?: string;
@@ -92,6 +124,7 @@ export interface ResolvedChatEndpoint {
 export interface ResolvedDecisionEndpoint {
   profileId: string;
   name: string;
+  protocol: DecisionProtocol;
   baseUrl: string;
   model: string;
   apiKey: string;
@@ -194,18 +227,20 @@ function sanitizeProfile(raw: unknown): ModelProfile | null {
   } catch {
     return null;
   }
-  const baseUrl = sanitizeBaseUrl(rec.baseUrl) || DEFAULT_DECISION_BASE_URL;
-  const model = typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : DEFAULT_DECISION_MODEL;
+  const protocol = sanitizeProtocol(rec.protocol);
+  const baseUrl = sanitizeBaseUrl(rec.baseUrl) || defaultBaseUrlFor(protocol);
+  const model = typeof rec.model === 'string' && rec.model.trim() ? rec.model.trim() : defaultModelFor(protocol);
   const name = typeof rec.name === 'string' && rec.name.trim() ? rec.name.trim() : model;
   return {
     id,
     name,
     capability: 'decision',
+    protocol,
     enabled: rec.enabled !== false,
     baseUrl,
     model,
     imageResolution: sanitizeImageResolution(rec.imageResolution, 'medium'),
-    reusePrimaryGeminiKey: Boolean(rec.reusePrimaryGeminiKey),
+    reusePrimaryGeminiKey: protocol === 'gemini' ? Boolean(rec.reusePrimaryGeminiKey) : false,
   };
 }
 
@@ -467,16 +502,19 @@ export class ModelPoolStore {
     const id = sanitizeProfileId(input.id);
     const existing = this.store.get().profiles.find((p) => p.id === id) ?? null;
 
+    const protocol = input.protocol !== undefined
+      ? sanitizeProtocol(input.protocol)
+      : (existing?.protocol ?? DEFAULT_DECISION_PROTOCOL);
     const rawUrl = input.baseUrl !== undefined
       ? input.baseUrl
-      : (existing?.baseUrl ?? DEFAULT_DECISION_BASE_URL);
+      : (existing?.baseUrl ?? defaultBaseUrlFor(protocol));
     if (typeof rawUrl === 'string' && rawUrl.trim() && !sanitizeBaseUrl(rawUrl)) {
       throw new Error(`无效的接口地址：${redactUrlForError(rawUrl)}`);
     }
     const baseUrl = sanitizeBaseUrl(rawUrl);
     const model = input.model !== undefined
       ? input.model.trim()
-      : (existing?.model ?? DEFAULT_DECISION_MODEL);
+      : (existing?.model ?? defaultModelFor(protocol));
     if (!baseUrl) throw new Error('请填写接口地址');
     if (!model) throw new Error('请填写模型名称');
     const name = input.name !== undefined && input.name.trim()
@@ -488,13 +526,16 @@ export class ModelPoolStore {
       id,
       name,
       capability: 'decision',
+      protocol,
       enabled,
       baseUrl,
       model,
       imageResolution: sanitizeImageResolution(input.imageResolution, existing?.imageResolution ?? 'medium'),
-      reusePrimaryGeminiKey: typeof input.reusePrimaryGeminiKey === 'boolean'
-        ? input.reusePrimaryGeminiKey
-        : Boolean(existing?.reusePrimaryGeminiKey),
+      reusePrimaryGeminiKey: protocol === 'gemini'
+        ? (typeof input.reusePrimaryGeminiKey === 'boolean'
+          ? input.reusePrimaryGeminiKey
+          : Boolean(existing?.reusePrimaryGeminiKey))
+        : false,
     };
 
     const envKey = profileSecretEnvKey(id);
@@ -668,10 +709,15 @@ export class ModelPoolStore {
     const p = s.profiles.find((item) => item.id === activeId);
     if (!p || !p.enabled || !p.baseUrl || !p.model) return null;
     const apiKey = this.resolveSecretForProfile(p);
-    if (!apiKey && (p.reusePrimaryGeminiKey || isGoogleGeminiHost(p.baseUrl))) return null;
+    if (!apiKey && (
+      p.reusePrimaryGeminiKey
+      || (p.protocol === 'gemini' && isGoogleGeminiHost(p.baseUrl))
+      || (p.protocol === 'perplexity' && isHostedPerplexityHost(p.baseUrl))
+    )) return null;
     return {
       profileId: p.id,
       name: p.name,
+      protocol: p.protocol,
       baseUrl: p.baseUrl,
       model: p.model,
       apiKey,
@@ -710,16 +756,19 @@ export class ModelPoolStore {
           return { error: err instanceof Error ? err.message : String(err) };
         }
       }
+      const protocol = target.protocol !== undefined
+        ? sanitizeProtocol(target.protocol)
+        : (existingRaw?.protocol ?? DEFAULT_DECISION_PROTOCOL);
       const rawUrl = target.baseUrl !== undefined
         ? target.baseUrl
-        : (existingRaw?.baseUrl ?? DEFAULT_DECISION_BASE_URL);
+        : (existingRaw?.baseUrl ?? defaultBaseUrlFor(protocol));
       if (typeof rawUrl === 'string' && rawUrl.trim() && !sanitizeBaseUrl(rawUrl)) {
         return { error: `无效的接口地址：${redactUrlForError(rawUrl)}` };
       }
       const baseUrl = sanitizeBaseUrl(rawUrl);
       const model = target.model !== undefined
         ? target.model.trim()
-        : (existingRaw?.model ?? DEFAULT_DECISION_MODEL);
+        : (existingRaw?.model ?? defaultModelFor(protocol));
       if (!baseUrl || !model) return { error: '接口地址或模型名称未填写完整' };
       if (typeof target.apiKey === 'string') {
         try {
@@ -732,13 +781,16 @@ export class ModelPoolStore {
         id: existingRaw?.id ?? '__draft__',
         name: target.name?.trim() || existingRaw?.name || model,
         capability: 'decision',
+        protocol,
         enabled: true,
         baseUrl,
         model,
         imageResolution: sanitizeImageResolution(target.imageResolution, existingRaw?.imageResolution ?? 'medium'),
-        reusePrimaryGeminiKey: typeof target.reusePrimaryGeminiKey === 'boolean'
-          ? target.reusePrimaryGeminiKey
-          : Boolean(existingRaw?.reusePrimaryGeminiKey),
+        reusePrimaryGeminiKey: protocol === 'gemini'
+          ? (typeof target.reusePrimaryGeminiKey === 'boolean'
+            ? target.reusePrimaryGeminiKey
+            : Boolean(existingRaw?.reusePrimaryGeminiKey))
+          : false,
       };
     }
 
@@ -749,14 +801,18 @@ export class ModelPoolStore {
     if (!apiKey && profile.reusePrimaryGeminiKey) {
       return { error: '当前主模型未配置可用的 Gemini 密钥，请取消复用或填入独立密钥' };
     }
-    if (!apiKey && isGoogleGeminiHost(profile.baseUrl)) {
+    if (!apiKey && profile.protocol === 'gemini' && isGoogleGeminiHost(profile.baseUrl)) {
       return { error: 'Google Gemini Decisions 接口需要填写 API 密钥或复用主模型 Gemini 密钥' };
+    }
+    if (!apiKey && profile.protocol === 'perplexity' && isHostedPerplexityHost(profile.baseUrl)) {
+      return { error: '托管 Perplexity Decisions 接口需要填写 API 密钥' };
     }
     return {
       capability: 'decision',
       endpoint: {
         profileId: profile.id,
         name: profile.name,
+        protocol: profile.protocol,
         baseUrl: profile.baseUrl,
         model: profile.model,
         apiKey,

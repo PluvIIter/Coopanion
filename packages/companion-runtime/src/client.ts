@@ -15,6 +15,7 @@ import { DecisionLogStore, type DecisionCallSource } from './decision-log.ts';
 import {
   PRIMARY_CHAT_PROFILE_ID,
   type DecisionImageResolution,
+  type DecisionProtocol,
   type ModelPoolStore,
   type ModelProfileUpsertInput,
   type ResolvedChatEndpoint,
@@ -155,17 +156,59 @@ function sanitizeTimeoutMs(timeoutMs: number, fallback = 15_000): number {
   return Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : fallback;
 }
 
+const MAX_PERPLEXITY_IMAGES = 8;
+
 function resolveDecisionsUrl(baseUrl: string): string {
   const clean = baseUrl.replace(/\/+$/, '');
-  return clean.endsWith('/decisions') ? clean : `${clean}/decisions`;
+  if (clean.endsWith('/decisions') || clean.endsWith('/systemone')) return clean;
+  return `${clean}/decisions`;
 }
 
-function decisionHeaders(apiKey: string): Record<string, string> {
+function decisionHeaders(apiKey: string, protocol: DecisionProtocol): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (apiKey) {
-    headers['x-goog-api-key'] = apiKey;
+    if (protocol === 'perplexity') {
+      headers.Authorization = `Bearer ${apiKey}`;
+    } else {
+      headers['x-goog-api-key'] = apiKey;
+    }
   }
   return headers;
+}
+
+type PerplexityStatePart = string | { type: 'image_url'; image_url: { url: string } };
+
+function buildPerplexityState(blocks: readonly DecisionInputBlock[]): {
+  state: string | PerplexityStatePart[];
+  imageCount: number;
+} {
+  let totalImages = 0;
+  for (const blk of blocks) {
+    if (blk.type === 'image') totalImages += 1;
+  }
+  if (totalImages === 0) {
+    const textJoined = blocks
+      .filter((b): b is { type: 'text'; text: string } => b.type === 'text')
+      .map((b) => b.text)
+      .join('\n\n');
+    return { state: textJoined, imageCount: 0 };
+  }
+  let skipImages = Math.max(0, totalImages - MAX_PERPLEXITY_IMAGES);
+  const parts: PerplexityStatePart[] = [];
+  let keptImages = 0;
+  for (const blk of blocks) {
+    if (blk.type === 'text') {
+      if (blk.text.length > 0) parts.push(blk.text);
+    } else if (skipImages > 0) {
+      skipImages -= 1;
+    } else {
+      const cleanBase64 = blk.dataBase64.replace(/^data:[^;]+;base64,/, '');
+      const mime = blk.mimeType || 'image/jpeg';
+      parts.push({ type: 'image_url', image_url: { url: `data:${mime};base64,${cleanBase64}` } });
+      keptImages += 1;
+    }
+  }
+  return { state: parts, imageCount: keptImages };
 }
 
 function finiteNumber(val: unknown): number | null {
@@ -185,6 +228,7 @@ function parseProbMap(raw: unknown): Record<string, number> {
 function parseDecisionAnswers(
   rawAnswers: unknown,
   specs: Record<string, DecisionQuestionSpec>,
+  protocol: DecisionProtocol = 'gemini',
 ): Record<string, DecisionAnswer> {
   const out: Record<string, DecisionAnswer> = {};
   if (!rawAnswers || typeof rawAnswers !== 'object') return out;
@@ -220,8 +264,11 @@ function parseDecisionAnswers(
       const maxScore = Math.max(1, spec.criteria.length);
       const probabilities = parseProbMap(ans.probabilities);
       const legend = ans.legend && typeof ans.legend === 'object' ? ans.legend as Record<string, unknown> : null;
-      const isZeroIndexed = ('0' in probabilities && !(String(maxScore) in probabilities))
-        || (legend !== null && '0' in legend && !(String(maxScore) in legend));
+      const hasMaxKey = String(maxScore) in probabilities || (legend !== null && String(maxScore) in legend);
+      const isZeroIndexed = protocol === 'perplexity'
+        ? !hasMaxKey
+        : (('0' in probabilities && !(String(maxScore) in probabilities))
+          || (legend !== null && '0' in legend && !(String(maxScore) in legend)));
       const normalized = isZeroIndexed ? rawScore + 1 : rawScore;
       const normalizedProbs = isZeroIndexed
         ? Object.fromEntries(
@@ -307,7 +354,7 @@ export class AuxiliaryModelClient {
         }
         const key = resolved.capability === 'primary'
           ? `chat|${resolved.endpoint.source}|${resolved.endpoint.providerName ?? ''}|${resolved.endpoint.baseUrl ?? ''}|${resolved.endpoint.model}|${hashApiKey(resolved.endpoint.apiKey)}`
-          : `decision|${resolved.endpoint.baseUrl}|${resolved.endpoint.model}|${resolved.endpoint.imageResolution}|${hashApiKey(resolved.endpoint.apiKey)}`;
+          : `decision|${resolved.endpoint.protocol}|${resolved.endpoint.baseUrl}|${resolved.endpoint.model}|${resolved.endpoint.imageResolution}|${hashApiKey(resolved.endpoint.apiKey)}`;
         this.syncEndpointKey(id, key);
       }
     });
@@ -390,7 +437,7 @@ export class AuxiliaryModelClient {
   isDecisionConfigured(): boolean {
     const ep = this.deps.store.resolveActiveDecision();
     if (!ep) return false;
-    this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+    this.syncEndpointKey(ep.profileId, `decision|${ep.protocol}|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
     return true;
   }
 
@@ -398,7 +445,7 @@ export class AuxiliaryModelClient {
   isDecisionCircuitOpen(): boolean {
     const ep = this.deps.store.resolveActiveDecision();
     if (!ep) return false;
-    this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+    this.syncEndpointKey(ep.profileId, `decision|${ep.protocol}|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
     return this.isCircuitOpen(ep.profileId);
   }
 
@@ -406,7 +453,7 @@ export class AuxiliaryModelClient {
   getDecisionBreakerStatus(): DecisionBreakerStatus {
     const ep = this.deps.store.resolveActiveDecision();
     if (!ep) return { open: false, remainingMs: 0, consecutiveFailures: 0, profileId: null };
-    this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+    this.syncEndpointKey(ep.profileId, `decision|${ep.protocol}|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
     const b = this.breakers.get(ep.profileId);
     if (!b) return { open: false, remainingMs: 0, consecutiveFailures: 0, profileId: ep.profileId };
     const remainingMs = Math.max(0, b.openUntil - this.now());
@@ -422,7 +469,7 @@ export class AuxiliaryModelClient {
   hasDecisionModel(): boolean {
     const ep = this.deps.store.resolveActiveDecision();
     if (!ep) return false;
-    this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+    this.syncEndpointKey(ep.profileId, `decision|${ep.protocol}|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
     return !this.isCircuitOpen(ep.profileId);
   }
 
@@ -516,7 +563,7 @@ export class AuxiliaryModelClient {
       });
       return null;
     }
-    this.syncEndpointKey(ep.profileId, `decision|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
+    this.syncEndpointKey(ep.profileId, `decision|${ep.protocol}|${ep.baseUrl}|${ep.model}|${ep.imageResolution}|${hashApiKey(ep.apiKey)}`);
     if (!this.tryAcquire(ep.profileId)) {
       this.decisionLog.record({
         source: opts.source,
@@ -548,31 +595,44 @@ export class AuxiliaryModelClient {
     const updateBreaker = controls.updateBreaker !== false;
     const epoch = this.currentEpoch(ep.profileId);
     const safeTimeoutMs = sanitizeTimeoutMs(opts.timeoutMs, 8_000);
-    const imageCount = opts.input.reduce((acc, blk) => acc + (blk.type === 'image' ? 1 : 0), 0);
     const textPreview = opts.inputSummary
       ?? opts.input.filter((b): b is { type: 'text'; text: string } => b.type === 'text').map((b) => b.text).join('\n');
-    const input = opts.input.map((blk) => (
-      blk.type === 'text'
-        ? { type: 'text', text: blk.text }
-        : {
-          type: 'image',
-          mime_type: blk.mimeType || 'image/jpeg',
-          data: blk.dataBase64.replace(/^data:[^;]+;base64,/, ''),
-          resolution: blk.resolution ?? ep.imageResolution,
-        }
-    ));
+    let imageCount: number;
+    let payload: Record<string, unknown>;
+    if (ep.protocol === 'perplexity') {
+      const built = buildPerplexityState(opts.input);
+      imageCount = built.imageCount;
+      payload = {
+        model: ep.model,
+        state: built.state,
+        questions: opts.questions,
+      };
+    } else {
+      imageCount = opts.input.reduce((acc, blk) => acc + (blk.type === 'image' ? 1 : 0), 0);
+      const input = opts.input.map((blk) => (
+        blk.type === 'text'
+          ? { type: 'text', text: blk.text }
+          : {
+            type: 'image',
+            mime_type: blk.mimeType || 'image/jpeg',
+            data: blk.dataBase64.replace(/^data:[^;]+;base64,/, ''),
+            resolution: blk.resolution ?? ep.imageResolution,
+          }
+      ));
+      payload = {
+        model: ep.model,
+        input,
+        questions: opts.questions,
+      };
+    }
     const url = resolveDecisionsUrl(ep.baseUrl);
     const signal = this.combineSignals(safeTimeoutMs, opts.signal);
     const t0 = this.now();
     try {
       const res = await this.fetchImpl(url, {
         method: 'POST',
-        headers: decisionHeaders(ep.apiKey),
-        body: JSON.stringify({
-          model: ep.model,
-          input,
-          questions: opts.questions,
-        }),
+        headers: decisionHeaders(ep.apiKey, ep.protocol),
+        body: JSON.stringify(payload),
         signal,
       });
       const rawText = await readTextWithAbort(res, signal);
@@ -600,7 +660,7 @@ export class AuxiliaryModelClient {
         const msg = typeof data.error === 'string' ? data.error : data.error.message ?? JSON.stringify(data.error);
         throw new Error(`Decisions error: ${msg.slice(0, 200)}`);
       }
-      const answers = parseDecisionAnswers(data.answers, opts.questions);
+      const answers = parseDecisionAnswers(data.answers, opts.questions, ep.protocol);
       if (Object.keys(answers).length === 0) {
         throw new Error('Decisions API returned empty answers');
       }

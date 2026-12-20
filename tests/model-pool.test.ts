@@ -6,6 +6,8 @@ import {
   AuxiliaryModelClient,
   CompanionEnvStore,
   DEFAULT_DECISION_BASE_URL,
+  DEFAULT_PERPLEXITY_DECISION_BASE_URL,
+  DEFAULT_PERPLEXITY_DECISION_MODEL,
   DecisionLogStore,
   ModelPoolStore,
   profileSecretEnvKey,
@@ -135,5 +137,173 @@ describe('ModelPoolStore v4 (single active Decision Model) & DecisionLogStore', 
     const first = log.list()[0]!;
     first.reason = 'mutated';
     expect(log.list()[0]!.reason).toBe('ok');
+  });
+
+  it('defaults legacy v4 profiles to gemini protocol and supports perplexity hosted vs local profiles', async () => {
+    const dir = makeDir();
+    writeFileSync(
+      join(dir, 'companion-tiers.json'),
+      JSON.stringify({
+        version: 4,
+        primaryThinking: false,
+        activeDecisionProfileId: 'legacy-g',
+        profiles: [
+          {
+            id: 'legacy-g',
+            name: 'Legacy Gemini',
+            capability: 'decision',
+            enabled: true,
+            baseUrl: DEFAULT_DECISION_BASE_URL,
+            model: 'gemini-decision-2',
+            imageResolution: 'medium',
+            reusePrimaryGeminiKey: false,
+          },
+        ],
+      }),
+      'utf8',
+    );
+    const store = new ModelPoolStore(dir);
+    expect(store.getProfile('legacy-g')?.protocol).toBe('gemini');
+
+    // Perplexity defaults + force reusePrimaryGeminiKey: false
+    const { profile: pplx } = await store.upsertProfile({
+      name: 'PPLX',
+      capability: 'decision',
+      protocol: 'perplexity',
+      reusePrimaryGeminiKey: true,
+      activate: true,
+    });
+    expect(pplx.protocol).toBe('perplexity');
+    expect(pplx.baseUrl).toBe(DEFAULT_PERPLEXITY_DECISION_BASE_URL);
+    expect(pplx.model).toBe(DEFAULT_PERPLEXITY_DECISION_MODEL);
+    expect(pplx.reusePrimaryGeminiKey).toBe(false);
+    // Hosted Perplexity endpoint requires an API key
+    expect(store.resolveActiveDecision()).toBeNull();
+    expect('error' in store.resolveProfileForTest(pplx.id)).toBe(true);
+
+    // OpenRouter hosted endpoint also requires an API key
+    const openRouterProbe = store.resolveProfileForTest({
+      protocol: 'perplexity',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      model: 'perplexity/pplx-decider-v1.3',
+    });
+    expect('error' in openRouterProbe).toBe(true);
+
+    // Local self-hosted Perplexity endpoint works without an API key
+    const { profile: localPplx } = await store.upsertProfile({
+      name: 'Local Decider',
+      capability: 'decision',
+      protocol: 'perplexity',
+      baseUrl: 'http://127.0.0.1:8080/v1',
+      model: 'pplx-decider-flash-v1.2',
+      activate: true,
+    });
+    const resolvedLocal = store.resolveActiveDecision();
+    expect(resolvedLocal?.profileId).toBe(localPplx.id);
+    expect(resolvedLocal?.protocol).toBe('perplexity');
+    expect(resolvedLocal?.apiKey).toBe('');
+    await store.flush();
+  });
+
+  it('sends Perplexity Decisions wire format, caps images at 8 keeping latest, and normalizes 0-indexed scores', async () => {
+    const dir = makeDir();
+    const store = new ModelPoolStore(dir);
+    await store.upsertProfile({
+      name: 'PPLX Hosted',
+      capability: 'decision',
+      protocol: 'perplexity',
+      baseUrl: 'https://api.perplexity.ai/v1',
+      model: 'pplx-decider-v1.3',
+      apiKey: 'pplx-secret',
+      activate: true,
+    });
+
+    const captured: Array<{ url: string; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    const responses: Array<Record<string, unknown>> = [
+      // 1st call: text-only, 0-indexed score WITHOUT probabilities
+      {
+        model: 'pplx-decider-v1.3',
+        answers: {
+          q_bool: { type: 'noul', noul: 0.8 },
+          q_score: { type: 'score', score: 2 },
+        },
+        usage: { input_tokens: 42 },
+      },
+      // 2nd call: 10 images -> keeps latest 8, 0-indexed score WITH probabilities
+      {
+        model: 'pplx-decider-v1.3',
+        answers: {
+          q_score: { type: 'score', score: 1.5, probabilities: { '0': 0, '1': 0.5, '2': 0.5 } },
+        },
+        usage: { input_tokens: 100 },
+      },
+    ];
+    let idx = 0;
+    const log = new DecisionLogStore();
+    const client = new AuxiliaryModelClient({
+      store,
+      decisionLog: log,
+      fetchImpl: (async (url, init) => {
+        captured.push({
+          url: String(url),
+          headers: (init?.headers ?? {}) as Record<string, string>,
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        });
+        return new Response(JSON.stringify(responses[idx++]!), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    // 1) Text-only request
+    const r1 = await client.decide({
+      source: 'proactive',
+      triggerReason: 'heartbeat',
+      input: [
+        { type: 'text', text: 'line A' },
+        { type: 'text', text: 'line B' },
+      ],
+      questions: {
+        q_bool: { type: 'noul', instructions: 'yes?' },
+        q_score: { type: 'score', instructions: 'rate', criteria: ['low', 'mid', 'high'] },
+      },
+      timeoutMs: 3_000,
+    });
+    expect(r1?.answers.q_bool).toMatchObject({ type: 'noul', probability: 0.8 });
+    expect(r1?.answers.q_score).toMatchObject({ type: 'score', score: 3 });
+    expect(captured[0]?.url).toBe('https://api.perplexity.ai/v1/decisions');
+    expect(captured[0]?.headers.Authorization).toBe('Bearer pplx-secret');
+    expect(captured[0]?.headers['x-goog-api-key']).toBeUndefined();
+    expect(captured[0]?.body.state).toBe('line A\n\nline B');
+    expect(captured[0]?.body.input).toBeUndefined();
+
+    // 2) Multimodal request with 10 images (keeps latest 8)
+    const images = Array.from({ length: 10 }, (_, i) => ({
+      type: 'image' as const,
+      mimeType: 'image/png',
+      dataBase64: `img-${i}`,
+    }));
+    const r2 = await client.decide({
+      source: 'proactive',
+      triggerReason: 'visual_spike',
+      input: [{ type: 'text', text: 'frames:' }, ...images],
+      questions: {
+        q_score: { type: 'score', instructions: 'rate', criteria: ['low', 'mid', 'high'] },
+      },
+      timeoutMs: 3_000,
+    });
+    expect(r2?.answers.q_score).toMatchObject({
+      type: 'score',
+      score: 2.5,
+      probabilities: { '1': 0, '2': 0.5, '3': 0.5 },
+    });
+    const stateArr = captured[1]?.body.state as Array<unknown>;
+    expect(Array.isArray(stateArr)).toBe(true);
+    expect(stateArr[0]).toBe('frames:');
+    const keptImgParts = stateArr.slice(1) as Array<{ type: string; image_url: { url: string } }>;
+    expect(keptImgParts).toHaveLength(8);
+    expect(keptImgParts[0]?.image_url.url).toBe('data:image/png;base64,img-2');
+    expect(keptImgParts[7]?.image_url.url).toBe('data:image/png;base64,img-9');
+    expect(log.list()[0]?.imageCount).toBe(8);
+
+    await store.flush();
   });
 });
