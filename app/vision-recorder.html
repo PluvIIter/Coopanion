@@ -60,12 +60,17 @@
     // Scale bitrate with fps while staying safely below MAX_VIDEO_BYTES for the configured durationSec
     const maxBpsForDuration = Math.floor((MAX_VIDEO_BYTES * 8 * 0.75) / Math.max(10, cfg.durationSec));
     const bps = Math.max(250_000, Math.min(2_000_000, maxBpsForDuration, cfg.fps * 220_000));
-    const mimes = [
-      'video/webm;codecs=vp8',
-      'video/webm;codecs=vp9',
-      'video/webm',
-    ].filter((m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m));
-    const out = mimes.map((m) => ({ mime: m, opts: { mimeType: m, videoBitsPerSecond: bps } }));
+    const hasAudio = Boolean(stream && typeof stream.getAudioTracks === 'function' && stream.getAudioTracks().length > 0);
+    const rawMimes = hasAudio
+      ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm']
+      : ['video/webm;codecs=vp8', 'video/webm;codecs=vp9', 'video/webm'];
+    const mimes = rawMimes.filter((m) => typeof MediaRecorder !== 'undefined' && MediaRecorder.isTypeSupported(m));
+    const out = mimes.map((m) => ({
+      mime: m,
+      opts: hasAudio
+        ? { mimeType: m, videoBitsPerSecond: bps, audioBitsPerSecond: 64_000 }
+        : { mimeType: m, videoBitsPerSecond: bps },
+    }));
     out.push({ mime: 'video/webm', opts: {} });
     return out;
   }
@@ -82,6 +87,31 @@
     return btoa(bin);
   }
 
+  let lumaCanvasEl = null;
+  function computeFrameLumaGrid() {
+    try {
+      if (!lumaCanvasEl) {
+        lumaCanvasEl = document.createElement('canvas');
+        lumaCanvasEl.width = 16;
+        lumaCanvasEl.height = 9;
+      }
+      const lctx = lumaCanvasEl.getContext('2d', { willReadFrequently: true });
+      if (!lctx) return undefined;
+      lctx.drawImage(videoEl, 0, 0, 16, 9);
+      const rgba = lctx.getImageData(0, 0, 16, 9).data;
+      const grid = new Uint8Array(16 * 9);
+      for (let i = 0; i < grid.length; i++) {
+        const off = i * 4;
+        grid[i] = Math.round(0.299 * rgba[off] + 0.587 * rgba[off + 1] + 0.114 * rgba[off + 2]);
+      }
+      let bin = '';
+      for (let i = 0; i < grid.length; i++) bin += String.fromCharCode(grid[i]);
+      return btoa(bin);
+    } catch {
+      return undefined;
+    }
+  }
+
   function captureFrameData() {
     if (!videoEl || videoEl.readyState < 2 || !videoEl.videoWidth || !videoEl.videoHeight) return null;
     if (!canvasEl) canvasEl = document.createElement('canvas');
@@ -94,7 +124,8 @@
     const dataUrl = canvasEl.toDataURL('image/jpeg', cfg.jpegQuality);
     const idx = dataUrl.indexOf(',');
     if (idx <= 0) return null;
-    return { jpegBase64: dataUrl.slice(idx + 1), capturedAt: Date.now() };
+    const lumaGridBase64 = computeFrameLumaGrid();
+    return { jpegBase64: dataUrl.slice(idx + 1), capturedAt: Date.now(), ...(lumaGridBase64 ? { lumaGridBase64 } : {}) };
   }
 
   function clipKey(c) {
@@ -441,6 +472,7 @@
       maxHeight: Math.max(360, Math.min(1080, Number(next.maxHeight) || 720)),
       jpegQuality: Math.max(0.4, Math.min(0.95, (Number(next.jpegQuality) || 75) / 100)),
       recordVideo: next.recordVideo !== false,
+      captureSystemAudio: Boolean(next.captureSystemAudio),
     };
     // Fast path: retentionSec-only updates preserve the live capture stream, history, and active bookmark
     const streamLive = stream && stream.getVideoTracks().some((t) => t.readyState === 'live');
@@ -453,6 +485,7 @@
       && cfg.maxHeight === nextCfg.maxHeight
       && cfg.jpegQuality === nextCfg.jpegQuality
       && cfg.recordVideo === nextCfg.recordVideo
+      && Boolean(cfg.captureSystemAudio) === Boolean(nextCfg.captureSystemAudio)
     ) {
       cfg.retentionSec = nextCfg.retentionSec;
       pruneHistory(Date.now());
@@ -465,19 +498,31 @@
     let acquired = null;
     let abandoned = false;
     try {
-      const gumPromise = navigator.mediaDevices.getUserMedia({
-        audio: false,
-        video: {
-          mandatory: {
-            chromeMediaSource: 'desktop',
-            chromeMediaSourceId: cfg.sourceId,
-            maxWidth: cfg.maxWidth,
-            maxHeight: cfg.maxHeight,
-            // Keyframe-only fallback grabs 1 frame every few seconds; no need to capture desktop at 15 fps when not encoding video
-            maxFrameRate: cfg.recordVideo ? cfg.fps : Math.min(cfg.fps, 2),
-          },
+      const videoConstraints = {
+        mandatory: {
+          chromeMediaSource: 'desktop',
+          chromeMediaSourceId: cfg.sourceId,
+          maxWidth: cfg.maxWidth,
+          maxHeight: cfg.maxHeight,
+          // Keyframe-only fallback grabs 1 frame every few seconds; no need to capture desktop at 15 fps when not encoding video
+          maxFrameRate: cfg.recordVideo ? cfg.fps : Math.min(cfg.fps, 2),
         },
-      });
+      };
+      const wantAudio = Boolean(cfg.recordVideo && cfg.captureSystemAudio);
+      const acquireStream = async () => {
+        if (wantAudio) {
+          try {
+            return await navigator.mediaDevices.getUserMedia({
+              audio: { mandatory: { chromeMediaSource: 'desktop' } },
+              video: videoConstraints,
+            });
+          } catch {
+            // Fall back cleanly to video-only when platform/device does not support desktop loopback audio.
+          }
+        }
+        return navigator.mediaDevices.getUserMedia({ audio: false, video: videoConstraints });
+      };
+      const gumPromise = acquireStream();
       // Stop tracks only if applyConfig timed out or was superseded before getUserMedia resolved.
       void gumPromise.then((s) => {
         if (abandoned || seq !== configSeq) {
@@ -656,6 +701,7 @@
         const frames = chosenFrames.map((f) => ({
           jpegBase64: f.jpegBase64,
           offsetSec: Math.max(0, Math.round((now - f.capturedAt) / 1000)),
+          ...(f.lumaGridBase64 ? { lumaGridBase64: f.lumaGridBase64 } : {}),
         }));
 
         let video = null;

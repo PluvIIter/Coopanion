@@ -9,11 +9,62 @@
 const { BrowserWindow, desktopCapturer, ipcMain, screen } = require('electron');
 const { join } = require('node:path');
 
+let winFgReader = null;
+let winFgInitAttempted = false;
+
+/** Returns the center point (physical screen px) of the active foreground window on Windows, or null. */
+function getWinForegroundCenterPx() {
+  if (process.platform !== 'win32') return null;
+  if (!winFgInitAttempted) {
+    winFgInitAttempted = true;
+    try {
+      const koffi = require('koffi');
+      const user32 = koffi.load('user32.dll');
+      const GetForegroundWindow = user32.func('void *GetForegroundWindow()');
+      const GetWindowRect = user32.func('bool GetWindowRect(void *hWnd, _Out_ uint8_t *lpRect)');
+      const IsIconic = user32.func('bool IsIconic(void *hWnd)');
+      const rect = Buffer.alloc(16);
+      winFgReader = () => {
+        const hwnd = GetForegroundWindow();
+        if (!hwnd || IsIconic(hwnd)) return null;
+        if (!GetWindowRect(hwnd, rect)) return null;
+        const left = rect.readInt32LE(0);
+        const top = rect.readInt32LE(4);
+        const right = rect.readInt32LE(8);
+        const bottom = rect.readInt32LE(12);
+        if (right <= left || bottom <= top) return null;
+        return { x: Math.round((left + right) / 2), y: Math.round((top + bottom) / 2) };
+      };
+    } catch {
+      winFgReader = null;
+    }
+  }
+  try {
+    return winFgReader ? winFgReader() : null;
+  } catch {
+    return null;
+  }
+}
+
+function getTargetDisplay() {
+  try {
+    const fgPx = getWinForegroundCenterPx();
+    if (fgPx) {
+      const dip = typeof screen.screenToDipPoint === 'function' ? screen.screenToDipPoint(fgPx) : fgPx;
+      const d = screen.getDisplayNearestPoint(dip);
+      if (d) return d;
+    }
+    const pt = screen.getCursorScreenPoint();
+    return screen.getDisplayNearestPoint(pt) || screen.getPrimaryDisplay();
+  } catch {
+    return null;
+  }
+}
+
 function pickActiveDisplaySource(sources) {
   if (!Array.isArray(sources) || sources.length === 0) return null;
   try {
-    const pt = screen.getCursorScreenPoint();
-    const target = screen.getDisplayNearestPoint(pt) || screen.getPrimaryDisplay();
+    const target = getTargetDisplay();
     if (target) {
       const targetId = String(target.id);
       const matched = sources.find((s) => s.display_id && String(s.display_id) === targetId);
@@ -133,13 +184,8 @@ function createVisionCapture(opts = {}) {
   }
 
   function getCursorDisplayId() {
-    try {
-      const pt = screen.getCursorScreenPoint();
-      const d = screen.getDisplayNearestPoint(pt) || screen.getPrimaryDisplay();
-      return d ? String(d.id) : null;
-    } catch {
-      return null;
-    }
+    const d = getTargetDisplay();
+    return d ? String(d.id) : null;
   }
 
   function clearDisplayFollowTimer() {
