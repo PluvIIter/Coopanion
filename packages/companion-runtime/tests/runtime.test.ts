@@ -300,4 +300,43 @@ describe('Gemini Decisions API usage, legend normalization, empty key guard & br
     await store.flush();
     await envStore.flush();
   });
+
+  it('sends only x-goog-api-key and omits Authorization header on custom reverse-proxy hosts', async () => {
+    const dir = makeDir();
+    const envStore = new CompanionEnvStore(dir);
+    const store = new ModelPoolStore(dir, undefined, envStore);
+    await store.upsertProfile({
+      id: 'proxy-dec',
+      capability: 'decision',
+      baseUrl: 'https://proxy.example.test/v1beta',
+      model: 'gemini-decision-2',
+      apiKey: 'test-api-key-value',
+      activate: true,
+    });
+
+    let capturedHeaders: Record<string, string> = {};
+    const client = new AuxiliaryModelClient({
+      store,
+      fetchImpl: (async (_url, init) => {
+        capturedHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+        return new Response(JSON.stringify({
+          answers: { ping: { type: 'noul', probability: 0.9, confidence: 0.9 } },
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    const res = await client.decide({
+      source: 'probe',
+      triggerReason: 'header_check',
+      timeoutMs: 3_000,
+      input: [{ type: 'text', text: 'ping' }],
+      questions: { ping: { type: 'noul', instructions: 'ping?' } },
+    });
+    expect(res?.answers.ping).toMatchObject({ type: 'noul', probability: 0.9 });
+    expect(capturedHeaders['x-goog-api-key']).toBe('test-api-key-value');
+    expect(capturedHeaders.authorization).toBeUndefined();
+
+    await store.flush();
+    await envStore.flush();
+  });
 });

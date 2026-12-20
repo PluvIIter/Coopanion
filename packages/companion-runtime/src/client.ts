@@ -160,21 +160,10 @@ function resolveDecisionsUrl(baseUrl: string): string {
   return clean.endsWith('/decisions') ? clean : `${clean}/decisions`;
 }
 
-function isGoogleGeminiHost(baseUrl: string): boolean {
-  try {
-    return new URL(baseUrl).hostname.toLowerCase() === 'generativelanguage.googleapis.com';
-  } catch {
-    return false;
-  }
-}
-
-function decisionHeaders(baseUrl: string, apiKey: string): Record<string, string> {
+function decisionHeaders(apiKey: string): Record<string, string> {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
   if (apiKey) {
     headers['x-goog-api-key'] = apiKey;
-    if (!isGoogleGeminiHost(baseUrl)) {
-      headers.Authorization = `Bearer ${apiKey}`;
-    }
   }
   return headers;
 }
@@ -578,7 +567,7 @@ export class AuxiliaryModelClient {
     try {
       const res = await this.fetchImpl(url, {
         method: 'POST',
-        headers: decisionHeaders(ep.baseUrl, ep.apiKey),
+        headers: decisionHeaders(ep.apiKey),
         body: JSON.stringify({
           model: ep.model,
           input,
