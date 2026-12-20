@@ -810,6 +810,7 @@ export class ScreenVisionWorld implements World {
         }
         if (!cfg.screenVisionEnabled) return null;
       }
+      const fallbackEpochBefore = this.a.vision.getPulseClearEpoch?.();
       const res = await this.a.vision.sampleVisualPulse({
         windowInfo: winInfo,
         visibleWindows,
@@ -818,11 +819,17 @@ export class ScreenVisionWorld implements World {
         dryRun: opts?.dryRun,
       });
       if (!res.ok) return null;
+      if (fallbackEpochBefore !== undefined && this.a.vision.getPulseClearEpoch?.() !== fallbackEpochBefore) {
+        return null;
+      }
       if (this.captureBlockedReason() || !this.a.vision.getConfig().screenVisionEnabled) {
         this.a.vision.clearVisualPulse();
         return null;
       }
       const after = await this.readCaptureWindows(this.isPrivacy());
+      if (fallbackEpochBefore !== undefined && this.a.vision.getPulseClearEpoch?.() !== fallbackEpochBefore) {
+        return null;
+      }
       if (
         this.captureBlockedReason()
         || !this.a.vision.getConfig().screenVisionEnabled

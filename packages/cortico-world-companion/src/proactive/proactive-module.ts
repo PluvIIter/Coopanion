@@ -337,7 +337,7 @@ export class ProactiveWorld implements World {
       }
     }
 
-    if (!this.running || this.userSeq !== startUserSeq || this.bus.guardrails?.isPrivacyMode()) {
+    if (!this.running || this.userSeq !== startUserSeq || this.engine.getEngagementSeq() !== expectedSeq || this.bus.guardrails?.isPrivacyMode()) {
       return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
     }
 
@@ -355,7 +355,7 @@ export class ProactiveWorld implements World {
       if (selected.has('os.hardware') && snap.hardware) ctxLines.push(snap.hardware.text);
     }
 
-    if (!this.running || this.userSeq !== startUserSeq || this.bus.guardrails?.isPrivacyMode()) {
+    if (!this.running || this.userSeq !== startUserSeq || this.engine.getEngagementSeq() !== expectedSeq || this.bus.guardrails?.isPrivacyMode()) {
       return { ok: false, reasonCode: 'preempted_by_user', scene: scene.scene };
     }
 
@@ -389,7 +389,7 @@ export class ProactiveWorld implements World {
             this.engine.abortDeferredProactive(candidate.logId, 'blocked_before_render');
             return null;
           }
-          if (this.userSeq !== startUserSeq) {
+          if (this.userSeq !== startUserSeq || this.engine.getEngagementSeq() !== expectedSeq) {
             this.engine.abortDeferredProactive(candidate.logId, 'preempted_before_render');
             return null;
           }

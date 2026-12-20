@@ -181,7 +181,7 @@ export class DesktopContextWorld implements World {
     const lock = tempDnd?.active ? { locked: true, label: tempDnd.label } : undefined;
     const lockSuffix = lock?.locked ? (lock.label ? ` · ${lock.label}` : ' · 专注中') : '';
     const sceneText = SCENE_LABELS_ZH[snap.scene.scene];
-    if (snap.scene.processName || snap.scene.title) {
+    if (cfg.trackWindows && (snap.scene.processName || snap.scene.title)) {
       const label = snap.browser.isBrowser
         ? (cfg.trackBrowserTitles && snap.browser.pageTitle
           ? `${snap.browser.browserName} · 网页「${snap.browser.pageTitle.slice(0, 60)}」`

@@ -372,6 +372,9 @@ export class OsSensorsWorld implements World {
     const mediaText = this.collectMedia();
     const hardwareText = this.collectHardware();
     const notifText = await this.collectNotifications();
+    if (!this.running || !this.store.get().enabled || this.isPrivacy()) {
+      return { media: null, hardware: null, notifications: null, clipboard: null };
+    }
     const clipText = this.collectClipboard();
     return {
       media: mediaText
@@ -457,6 +460,9 @@ export class OsSensorsWorld implements World {
           await this.collectNotifications(),
           this.collectClipboard(),
         ].filter((x): x is string => Boolean(x));
+        if (!this.running || !this.store.get().enabled || this.isPrivacy()) {
+          return 'Global privacy mode is enabled; OS status is hidden.';
+        }
         return parts.length > 0 ? parts.join('\n') : 'No active OS sensor data right now.';
       },
     }];

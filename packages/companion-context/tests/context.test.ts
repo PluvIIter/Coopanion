@@ -414,6 +414,13 @@ describe('companion-context', () => {
     dndActive = true;
     engine.tick(12_000);
     expect(engine.getSnapshot(12_000).scene.scene).toBe('deep_work');
+
+    // trackWindows: false redacts scene process/title and browser fields in getSnapshot()
+    engine.policy.update({ trackWindows: false });
+    const noWinSnap = engine.getSnapshot(12_000);
+    expect(noWinSnap.scene.processName).toBeNull();
+    expect(noWinSnap.scene.title).toBeNull();
+    expect(noWinSnap.browser.isBrowser).toBe(false);
     await engine.flush();
   });
 

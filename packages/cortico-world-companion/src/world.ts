@@ -333,6 +333,9 @@ export class CompanionWorld implements World {
     const osSnap = this.bus.osSensors
       ? await this.bus.osSensors.readAuthorizedSnapshot(nowMs)
       : { media: null, hardware: null, notifications: null, clipboard: null };
+    if (this.isPrivacy() || !this.running) {
+      return { foreground: null, timeline: null, media: null, hardware: null, notifications: null, clipboard: null };
+    }
     return {
       foreground,
       timeline: timelineText ? { text: timelineText, updatedAt: nowMs, fresh: true } : null,

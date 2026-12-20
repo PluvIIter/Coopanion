@@ -408,7 +408,14 @@ export class DesktopContextEngine {
       ? { isBrowser: false, browserName: null, pageTitle: null }
       : parseBrowserTitle(windowInfo.processName, windowInfo.title);
     const privacy = this.isPrivacyMode();
-    const showTimeline = cfg.enabled && !privacy && cfg.trackWindows;
+    const showWindows = cfg.enabled && !privacy && cfg.trackWindows;
+    const redactedScene = !showWindows
+      ? { ...scene, processName: null, title: null }
+      : (!cfg.trackBrowserTitles && browser.isBrowser ? { ...scene, title: null } : scene);
+    const redactedBrowser = !showWindows
+      ? { isBrowser: false, browserName: null, pageTitle: null }
+      : (!cfg.trackBrowserTitles && browser.isBrowser ? { ...browser, pageTitle: null } : browser);
+    const showTimeline = showWindows;
     const timelineFilter = { sensitivePatterns: cfg.sensitivePatterns, trackBrowserTitles: cfg.trackBrowserTitles };
     const recentSessions = showTimeline
       ? this.timeline.getRecentSessions(cfg.timelineWindowMinutes, cfg.maxTimelineEntries, nowMs, timelineFilter)
@@ -424,8 +431,8 @@ export class DesktopContextEngine {
     return {
       policy: cfg,
       privacyMode: privacy,
-      scene,
-      browser,
+      scene: redactedScene,
+      browser: redactedBrowser,
       input: { ...this.lastInput },
       recentSessions,
       timelineText,

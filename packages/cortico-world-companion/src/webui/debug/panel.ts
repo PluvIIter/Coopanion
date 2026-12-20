@@ -381,6 +381,8 @@ export const debugPanel: WebUiPanel = {
         const p = ui.pill(t.privacyOn, 'off');
         p.classList.add('companion-pill-bad');
         statusPills.append(p);
+        previewBox.hidden = true;
+        previewBox.textContent = '';
       }
       if (s.quietHoursActive) statusPills.append(ui.pill(t.quietOn, 'off'));
       if (s.temporaryDnd.active) statusPills.append(ui.pill(s.temporaryDnd.label || t.dndOn, 'on'));

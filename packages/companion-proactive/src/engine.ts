@@ -490,6 +490,11 @@ export class ProactiveEngine {
     return items.slice(-limit).map((i) => i.line);
   }
 
+  /** Returns current engagement/guardrail sequence so async delivery checks cannot bypass privacy/quiet bumps. */
+  getEngagementSeq(): number {
+    return this.engagementSeq;
+  }
+
   /** Registers the topic key for an in-flight proactive turn awaiting commit. */
   recordPendingProactiveTopic(topicKey: string, topicCooldownMs: number): void {
     this.pendingProactiveTopic = { topicKey, topicCooldownMs };
@@ -814,8 +819,6 @@ export class ProactiveEngine {
       nowMs: this.now(),
       signal,
     });
-    if (due.reason === 'startup_greeting') this.startupGreetingAttempted = true;
-    if (due.reason === 'break_reminder') this.lastBreakAttemptAt = this.now();
     if (evalSnap.logId) {
       this.decisionCallTimestamps.push(this.now());
     }
@@ -825,6 +828,8 @@ export class ProactiveEngine {
       }
       return { evalSnap: null, outcome: { ok: false, reasonCode: 'preempted_by_user' } };
     }
+    if (due.reason === 'startup_greeting') this.startupGreetingAttempted = true;
+    if (due.reason === 'break_reminder') this.lastBreakAttemptAt = this.now();
     this.lastDecisionEval = evalSnap;
 
     if (evalSnap.action === 'react_only') {
@@ -850,15 +855,17 @@ export class ProactiveEngine {
           return { evalSnap, outcome: { ok: false, reasonCode: 'delivery_failed' } };
         }
         if (res.ok) {
-          this.lastMicroReactionAt = this.now();
-          this.recentReactions.push({
-            at: new Date(this.lastMicroReactionAt).toISOString(),
-            move: evalSnap.petMove ?? 'stay',
-            vibe: evalSnap.petVibe ?? 'curious',
-            reason: due.reason,
-          });
-          if (this.recentReactions.length > MAX_RECENT_REACTIONS) {
-            this.recentReactions = this.recentReactions.slice(-MAX_RECENT_REACTIONS);
+          if (!this.isPrivacyActive()) {
+            this.lastMicroReactionAt = this.now();
+            this.recentReactions.push({
+              at: new Date(this.lastMicroReactionAt).toISOString(),
+              move: evalSnap.petMove ?? 'stay',
+              vibe: evalSnap.petVibe ?? 'curious',
+              reason: due.reason,
+            });
+            if (this.recentReactions.length > MAX_RECENT_REACTIONS) {
+              this.recentReactions = this.recentReactions.slice(-MAX_RECENT_REACTIONS);
+            }
           }
           return { evalSnap, outcome: { ok: true, reasonCode: 'reacted', scene: scene.scene } };
         }
@@ -1210,8 +1217,17 @@ export class ProactiveEngine {
         expectedSeq,
         signal,
       });
+      if (!evalSnap) {
+        return blocked(
+          this.isPrivacyActive()
+            ? 'privacy_mode'
+            : this.isQuietHoursNow(this.now())
+              ? 'quiet_hours'
+              : 'preempted_by_user',
+        );
+      }
       this.triggerBus.markDispatched(this.now());
-      return evalSnap ?? blocked('preempted_by_user');
+      return evalSnap;
     } finally {
       this.inFlight = false;
     }
