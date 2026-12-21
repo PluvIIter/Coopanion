@@ -216,11 +216,14 @@ export class ProactiveWorld implements World {
       ),
       readRecentDialogue: (limit, maxChars) => this.bus.readRecentDialogue?.(limit, maxChars) ?? [],
       readActivePromises: (nowMs) => this.formatPromiseLines(nowMs),
-      readDualScaleFrames: (opts) => (
-        this.bus.visualPulse
-          ? this.bus.visualPulse.readDualScaleFrames(opts)
-          : Promise.resolve(null)
-      ),
+      readDualScaleFrames: async (opts) => {
+        if (!this.bus.visualPulse) return null;
+        const res = await this.bus.visualPulse.readDualScaleFrames(opts);
+        if (res && !opts.dryRun) {
+          this.lastVisualProbeAt = Math.max(this.lastVisualProbeAt, Date.now());
+        }
+        return res;
+      },
       isScreenshotAvailable: () => this.bus.visualPulse?.isScreenshotAvailable() === true,
       isRollingVideoEnabled: () => this.bus.visualPulse?.isRollingVideoEnabled() === true,
       getVideoDurationSec: () => this.a.getVideoDurationSec?.() ?? 15,
@@ -810,6 +813,8 @@ export class ProactiveWorld implements World {
       if (
         !sampled
         || !this.running
+        || this.lastVisualProbeAt !== nowMs
+        || this.engine.isTurnActive()
         || this.bus.guardrails?.isPrivacyMode()
         || this.engine.isPausedByUser(Date.now())
         || this.bus.guardrails?.isQuietHours(new Date().getHours())

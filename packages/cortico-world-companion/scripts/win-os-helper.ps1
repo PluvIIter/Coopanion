@@ -165,6 +165,38 @@ function Await-WinRT($op, $resultType) {
   return $null
 }
 
+function Is-IgnoredMediaSession($title, $appId) {
+  if ($title -and ([string]$title).Trim().ToLowerInvariant() -eq 'tts streaming audio player') {
+    return $true
+  }
+  if ($appId -and ([string]$appId).ToLowerInvariant().Contains('ai.pal.coopanion')) {
+    return $true
+  }
+  return $false
+}
+
+function Read-MediaSession($session) {
+  if ($null -eq $session) { return $null }
+  try {
+    $appId = if ($session.SourceAppUserModelId) { [string]$session.SourceAppUserModelId } else { '' }
+    if (Is-IgnoredMediaSession '' $appId) { return $null }
+    $pb = $session.GetPlaybackInfo()
+    $status = if ($null -ne $pb) { [string]$pb.PlaybackStatus } else { 'Unknown' }
+    $props = Await-WinRT ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
+    if ($null -eq $props -or (-not $props.Title -and -not $props.Artist)) { return $null }
+    if (Is-IgnoredMediaSession $props.Title $appId) { return $null }
+    return @{
+      title = if ($props.Title) { [string]$props.Title } else { '' }
+      artist = if ($props.Artist) { [string]$props.Artist } else { '' }
+      album = if ($props.AlbumTitle) { [string]$props.AlbumTitle } else { '' }
+      appId = $appId
+      status = $status
+    }
+  } catch {
+    return $null
+  }
+}
+
 $mgr = $null
 $sleepMs = [Math]::Max(500, [Math]::Min(10000, $IntervalMs))
 
@@ -176,20 +208,35 @@ while ($true) {
         $mgr = Await-WinRT ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
       }
       if ($null -ne $mgr) {
-        $session = $mgr.GetCurrentSession()
-        if ($null -ne $session) {
-          $pb = $session.GetPlaybackInfo()
-          $status = if ($null -ne $pb) { [string]$pb.PlaybackStatus } else { 'Unknown' }
-          $props = Await-WinRT ($session.TryGetMediaPropertiesAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionMediaProperties])
-          if ($null -ne $props -and ($props.Title -or $props.Artist)) {
-            $mediaObj = @{
-              title = if ($props.Title) { [string]$props.Title } else { '' }
-              artist = if ($props.Artist) { [string]$props.Artist } else { '' }
-              album = if ($props.AlbumTitle) { [string]$props.AlbumTitle } else { '' }
-              appId = if ($session.SourceAppUserModelId) { [string]$session.SourceAppUserModelId } else { '' }
-              status = $status
+        $candidates = New-Object System.Collections.Generic.List[object]
+        $cur = $mgr.GetCurrentSession()
+        if ($null -ne $cur) { $candidates.Add($cur) }
+        $all = $mgr.GetSessions()
+        if ($null -ne $all) {
+          foreach ($s in $all) {
+            if ($null -ne $s) {
+              $dup = $false
+              foreach ($existing in $candidates) {
+                if ([object]::ReferenceEquals($existing, $s)) { $dup = $true; break }
+              }
+              if (-not $dup) { $candidates.Add($s) }
             }
           }
+        }
+        $fallbackMedia = $null
+        foreach ($cand in $candidates) {
+          $entry = Read-MediaSession $cand
+          if ($null -eq $entry) { continue }
+          if ($entry.status -eq 'Playing') {
+            $mediaObj = $entry
+            break
+          }
+          if ($null -eq $fallbackMedia) {
+            $fallbackMedia = $entry
+          }
+        }
+        if ($null -eq $mediaObj) {
+          $mediaObj = $fallbackMedia
         }
       }
     } catch {

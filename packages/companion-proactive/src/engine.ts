@@ -35,6 +35,7 @@ import {
 } from './config.ts';
 import {
   runProactiveDecision,
+  type AuthorizedContextBlockInput,
   type AuthorizedContextSnapshotInput,
   type DecisionEvalSnapshot,
   type DecisionVisualChoice,
@@ -228,6 +229,17 @@ export class ProactiveEngine {
   private pendingQueued = false;
   private pendingQueuedSetAt = 0;
   private lastLocalGateKey = '';
+  private lastInjectedClipboardKey = '';
+
+  private clipboardKey(clip: AuthorizedContextBlockInput | null | undefined): string {
+    return clip ? `${clip.updatedAt}|${clip.text}` : '';
+  }
+
+  private filterAlreadyInjectedClipboard(ctx: AuthorizedContextSnapshotInput): AuthorizedContextSnapshotInput {
+    return ctx.clipboard && this.clipboardKey(ctx.clipboard) === this.lastInjectedClipboardKey
+      ? { ...ctx, clipboard: null }
+      : ctx;
+  }
 
   constructor(private readonly deps: ProactiveEngineDeps) {
     this.now = deps.now ?? Date.now;
@@ -456,7 +468,10 @@ export class ProactiveEngine {
   resetTransientOnGuardrails(): void {
     if (this.isPrivacyActive() || this.isQuietHoursNow(this.now())) {
       this.triggerBus.clearPending();
-      if (this.isPrivacyActive()) this.pendingTransition = null;
+      if (this.isPrivacyActive()) {
+        this.pendingTransition = null;
+        this.lastInjectedClipboardKey = '';
+      }
       this.engagementSeq += 1;
       this.lastLocalGateKey = '';
       this.pendingQueued = false;
@@ -571,6 +586,9 @@ export class ProactiveEngine {
     this.pendingQueued = false;
     this.pendingProactiveTopic = { topicKey: candidate.topicKey, topicCooldownMs: candidate.topicCooldownMs };
     this.pendingProactiveTurn = { candidate, deliveredAt: nowMs, spoke: false };
+    if (candidate.selectedBlocks?.includes('os.clipboard') && candidate.authorizedContext?.clipboard) {
+      this.lastInjectedClipboardKey = this.clipboardKey(candidate.authorizedContext.clipboard);
+    }
   }
 
   /** Clears deferred waiting state and patches decision log when `render()` drops a queued proactive turn. */
@@ -853,15 +871,18 @@ export class ProactiveEngine {
     const petState = director?.getState();
     const inHotChatWindow = this.lastRealChatAt > 0 && nowMs - this.lastRealChatAt <= HOT_CHAT_WINDOW_MS;
     const inMicroCooldown = due.reason !== 'manual_trigger'
+      && this.lastMicroReactionAt > 0
       && nowMs - this.lastMicroReactionAt < cfg.decision.microReactionCooldownSeconds * 1000;
 
+    const effectiveCtx = this.filterAlreadyInjectedClipboard(ctx);
     const evalSnap = await runProactiveDecision({
       client: this.deps.client,
       cfg: cfg.decision,
-      allowMicroReactions: cfg.allowMicroReactions && !inMicroCooldown,
+      allowMicroReactions: cfg.allowMicroReactions,
+      microReactionOnCooldown: inMicroCooldown,
       triggerReason: due.reason,
       triggerSummary: due.summary,
-      ctx,
+      ctx: effectiveCtx,
       recentDialogue: dialogue,
       recentOutreach: outreach,
       activePromises,
@@ -896,7 +917,10 @@ export class ProactiveEngine {
 
     if (evalSnap.action === 'react_only') {
       const reactCdMs = cfg.decision.microReactionCooldownSeconds * 1000;
-      if (!cfg.allowMicroReactions || (due.reason !== 'manual_trigger' && nowMs - this.lastMicroReactionAt < reactCdMs)) {
+      if (
+        !cfg.allowMicroReactions
+        || (due.reason !== 'manual_trigger' && this.lastMicroReactionAt > 0 && nowMs - this.lastMicroReactionAt < reactCdMs)
+      ) {
         if (evalSnap.logId) {
           this.deps.client.decisionLog.patch(evalSnap.logId, { outcome: 'blocked', reason: 'micro_reaction_cooldown' });
         }
@@ -943,7 +967,13 @@ export class ProactiveEngine {
     }
 
     if (evalSnap.action !== 'speak') {
-      return { evalSnap, outcome: { ok: false, reasonCode: 'no_candidate' } };
+      return {
+        evalSnap,
+        outcome: {
+          ok: false,
+          reasonCode: evalSnap.reason === 'micro_reaction_cooldown' ? 'cooldown_active' : 'no_candidate',
+        },
+      };
     }
 
     const dateKey = new Date(nowMs).toISOString().slice(0, 10);
@@ -980,7 +1010,7 @@ export class ProactiveEngine {
       visualChoice: evalSnap.visualForMain ?? 'none',
       selectedBlocks: evalSnap.selectedBlocks ?? [],
       dualScaleFrames: frames,
-      authorizedContext: ctx,
+      authorizedContext: effectiveCtx,
       logId: evalSnap.logId,
       isTransition,
       petMove: evalSnap.petMove,
@@ -1000,6 +1030,9 @@ export class ProactiveEngine {
     } else {
       this.pendingQueued = false;
       if (outcome.ok) {
+        if (candidate.selectedBlocks?.includes('os.clipboard') && candidate.authorizedContext?.clipboard) {
+          this.lastInjectedClipboardKey = this.clipboardKey(candidate.authorizedContext.clipboard);
+        }
         if (kind === 'startup_greeting') {
           this.startupGreeted = true;
           this.startupGreetingAttempted = true;
@@ -1193,14 +1226,16 @@ export class ProactiveEngine {
       clipboard: null,
     }));
     if (this.isPrivacyActive()) return blockedPreview('privacy_mode');
+    const effectiveCtx = this.filterAlreadyInjectedClipboard(ctx);
     const petState = this.deps.petDirector?.()?.getState();
     const snap = await runProactiveDecision({
       client: this.deps.client,
       cfg: cfg.decision,
       allowMicroReactions: cfg.allowMicroReactions,
+      microReactionOnCooldown: false,
       triggerReason: 'manual_preview',
       triggerSummary: 'Manual screen inspection preview',
-      ctx,
+      ctx: effectiveCtx,
       recentDialogue: this.deps.readRecentDialogue?.(18, 1800) ?? [],
       recentOutreach: this.readRecentOutreachSummary(6),
       activePromises: this.isPrivacyActive() ? [] : (this.deps.readActivePromises?.(nowMs) ?? []),

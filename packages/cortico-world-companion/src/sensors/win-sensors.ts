@@ -60,6 +60,19 @@ const CLIPBOARD_MAX_CHARS = 300;
 const CLIPBOARD_MAX_DECODE_CHARS = 16_384;
 const MAX_RESTARTS_PER_MIN = 3;
 
+const IGNORED_MEDIA_TITLES = new Set(['tts streaming audio player']);
+const IGNORED_MEDIA_APP_IDS = ['ai.pal.coopanion'];
+
+/** Filters out Coopanion's own hidden TTS audio player from Windows SMTC media tracking. */
+export function isIgnoredMediaSession(media: MediaPlaybackSnapshot | null | undefined): boolean {
+  if (!media) return false;
+  const title = (media.title ?? '').trim().toLowerCase();
+  if (title && IGNORED_MEDIA_TITLES.has(title)) return true;
+  const appId = (media.appId ?? '').trim().toLowerCase();
+  if (appId && IGNORED_MEDIA_APP_IDS.some((id) => appId.includes(id))) return true;
+  return false;
+}
+
 const SECRET_CLIPBOARD_RE = /(?:-----BEGIN [A-Z ]*PRIVATE KEY-----|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}|\b(?:sk|pk|ghp|gho|glpat|xox[baprs]|AKIA|AIza)[-_A-Za-z0-9]{16,}|(?:password|passwd|secret|api[_-]?key|access[_-]?token|bearer)\s*[:=]\s*\S{6,})/i;
 
 const OTP_NOTIFICATION_RE = /(?:验证码|校验码|动态码|安全码|一次性密码|密码|口令|login\s*code|verification\s*code|security\s*code|auth\s*code|passcode|\b(?:otp|2fa|mfa|pin)\b|password\s*reset)/i;
@@ -222,15 +235,18 @@ export class WinOsHelperClient {
               media?: MediaPlaybackSnapshot | null;
               audio?: AudioEndpointSnapshot | null;
             };
+            const parsedMedia: MediaPlaybackSnapshot | null = this.desired.media && parsed.media && typeof parsed.media.title === 'string'
+              ? {
+                  title: parsed.media.title.slice(0, 140),
+                  artist: typeof parsed.media.artist === 'string' ? parsed.media.artist.slice(0, 120) : '',
+                  album: typeof parsed.media.album === 'string' ? parsed.media.album.slice(0, 120) : '',
+                  appId: typeof parsed.media.appId === 'string' ? parsed.media.appId.slice(0, 120) : '',
+                  status: typeof parsed.media.status === 'string' ? parsed.media.status.slice(0, 32) : 'Unknown',
+                }
+              : null;
             this.lastPayload = {
-              media: this.desired.media && parsed.media && typeof parsed.media.title === 'string'
-                ? {
-                    title: parsed.media.title.slice(0, 140),
-                    artist: typeof parsed.media.artist === 'string' ? parsed.media.artist.slice(0, 120) : '',
-                    album: typeof parsed.media.album === 'string' ? parsed.media.album.slice(0, 120) : '',
-                    appId: typeof parsed.media.appId === 'string' ? parsed.media.appId.slice(0, 120) : '',
-                    status: typeof parsed.media.status === 'string' ? parsed.media.status.slice(0, 32) : 'Unknown',
-                  }
+              media: parsedMedia
+                ? (isIgnoredMediaSession(parsedMedia) ? this.lastPayload.media : parsedMedia)
                 : null,
               audio: this.desired.audio && parsed.audio && typeof parsed.audio.volumePct === 'number'
                 ? {

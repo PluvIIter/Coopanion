@@ -24,6 +24,7 @@ import {
 } from '../internal-bus.ts';
 import {
   ClipboardWatcher,
+  isIgnoredMediaSession,
   readBatteryStatus,
   readRecentNotifications,
   WinOsHelperClient,
@@ -35,6 +36,7 @@ import {
 } from '../sensors/win-sensors.ts';
 
 export const OS_SENSORS_WORLD_ID = 'os-sensors';
+export const CLIPBOARD_SNAPSHOT_MAX_AGE_MS = 5 * 60_000;
 
 const OS_SENSORS_ENV_PATH = fileURLToPath(new URL('../companion-env.md', import.meta.url));
 
@@ -297,42 +299,52 @@ export class OsSensorsWorld implements World {
       return;
     }
     if (cfg.mediaEnabled) {
-      const m = this.helper.getLatest().media;
-      const key = m && (m.title || m.artist) ? `${m.title ?? ''}|${m.artist ?? ''}|${m.status ?? ''}` : '';
-      if (!this.mediaInitialized) {
-        this.mediaInitialized = true;
-        this.lastMediaKey = key;
-        if (key) this.lastMediaChangedAt = nowMs;
-      } else if (key !== this.lastMediaKey) {
-        this.lastMediaKey = key;
-        this.lastMediaChangedAt = nowMs;
-        if (m && m.status === 'Playing' && (m.title || m.artist)) {
-          this.bus.emitCompanionEvent({
-            kind: 'media_changed',
-            at: nowMs,
-            summary: [m.title, m.artist].filter(Boolean).join(' - '),
-          });
+      const rawMedia = this.helper.getLatest().media;
+      if (isIgnoredMediaSession(rawMedia)) {
+        if (!this.mediaInitialized) {
+          this.mediaInitialized = true;
+          this.lastMediaKey = '';
+        }
+      } else {
+        const m = rawMedia;
+        const key = m && (m.title || m.artist) ? `${m.title ?? ''}|${m.artist ?? ''}|${m.status ?? ''}` : '';
+        if (!this.mediaInitialized) {
+          this.mediaInitialized = true;
+          this.lastMediaKey = key;
+          if (key) this.lastMediaChangedAt = nowMs;
+        } else if (key !== this.lastMediaKey) {
+          this.lastMediaKey = key;
+          this.lastMediaChangedAt = nowMs;
+          if (m && m.status === 'Playing' && (m.title || m.artist)) {
+            this.bus.emitCompanionEvent({
+              kind: 'media_changed',
+              at: nowMs,
+              summary: [m.title, m.artist].filter(Boolean).join(' - '),
+            });
+          }
         }
       }
     }
     if (cfg.clipboardEnabled) {
       const sensitive = Boolean(this.bus.desktopContext?.isSensitiveForeground?.());
       const clip = this.clipboard.poll({ enabled: true, privacyMode: privacy, sensitiveForeground: sensitive, nowMs });
-      if (sensitive) {
-        this.lastClipText = '';
-        this.lastClipChangedAt = 0;
-      } else if (!this.clipInitialized) {
-        this.clipInitialized = true;
-        this.lastClipText = clip?.text ?? '';
-        if (this.lastClipText) this.lastClipChangedAt = nowMs;
-      } else if (clip?.text && clip.text !== this.lastClipText) {
-        this.lastClipText = clip.text;
-        this.lastClipChangedAt = nowMs;
-        this.bus.emitCompanionEvent({
-          kind: 'clipboard_updated',
-          at: nowMs,
-          summary: clip.text.slice(0, 80),
-        });
+      if (!sensitive) {
+        if (!this.clipInitialized) {
+          this.clipInitialized = true;
+          this.lastClipText = clip?.text ?? '';
+          if (this.lastClipText) this.lastClipChangedAt = clip?.capturedAtMs || nowMs;
+        } else if (!clip?.text) {
+          this.lastClipText = '';
+          this.lastClipChangedAt = 0;
+        } else if (clip.text !== this.lastClipText) {
+          this.lastClipText = clip.text;
+          this.lastClipChangedAt = clip.capturedAtMs || nowMs;
+          this.bus.emitCompanionEvent({
+            kind: 'clipboard_updated',
+            at: nowMs,
+            summary: clip.text.slice(0, 80),
+          });
+        }
       }
     }
     if (cfg.notificationsEnabled && nowMs - this.lastNotifPollMs >= 10_000) {
@@ -381,7 +393,10 @@ export class OsSensorsWorld implements World {
     if (!this.running || !this.store.get().enabled || this.isPrivacy()) {
       return { media: null, hardware: null, notifications: null, clipboard: null };
     }
-    const clipText = this.collectClipboard();
+    const clip = this.collectClipboardSnapshot(nowMs);
+    const clipUpdatedAt = clip ? (clip.capturedAtMs || this.lastClipChangedAt || 0) : 0;
+    const clipExpired = clipUpdatedAt > 0 && nowMs - clipUpdatedAt > CLIPBOARD_SNAPSHOT_MAX_AGE_MS;
+    const clipText = clip && !clipExpired ? formatClipboardLine(clip) : null;
     return {
       media: mediaText
         ? { text: mediaText, updatedAt: this.lastMediaChangedAt || nowMs, fresh: this.lastMediaChangedAt > 0 && nowMs - this.lastMediaChangedAt <= FRESH_MS }
@@ -393,15 +408,20 @@ export class OsSensorsWorld implements World {
         ? { text: notifText, updatedAt: this.lastNotifChangedAt || 0, fresh: this.lastNotifChangedAt > 0 && nowMs - this.lastNotifChangedAt <= FRESH_MS }
         : null,
       clipboard: clipText
-        ? { text: clipText, updatedAt: this.lastClipChangedAt || 0, fresh: this.lastClipChangedAt > 0 && nowMs - this.lastClipChangedAt <= FRESH_MS }
+        ? { text: clipText, updatedAt: clipUpdatedAt, fresh: this.clipInitialized && clipUpdatedAt > 0 && nowMs - clipUpdatedAt <= FRESH_MS }
         : null,
     };
+  }
+
+  private readMediaSnapshot(): MediaPlaybackSnapshot | null {
+    const m = this.helper.getLatest().media;
+    return isIgnoredMediaSession(m) ? null : m;
   }
 
   private collectMedia(): string | null {
     const cfg = this.store.get();
     if (!this.running || !cfg.enabled || !cfg.mediaEnabled || this.isPrivacy()) return null;
-    return formatMediaLine(this.helper.getLatest().media);
+    return formatMediaLine(this.readMediaSnapshot());
   }
 
   private collectHardware(): string | null {
@@ -423,7 +443,7 @@ export class OsSensorsWorld implements World {
     return formatNotificationsBlock(this.cachedNotifications, nowMs);
   }
 
-  private collectClipboard(): string | null {
+  private collectClipboardSnapshot(nowMs = Date.now()): ClipboardSnapshot | null {
     const cfg = this.store.get();
     if (!this.running || !cfg.enabled || !cfg.clipboardEnabled || this.isPrivacy()) return null;
     if (this.wasPrivacy) {
@@ -431,15 +451,19 @@ export class OsSensorsWorld implements World {
       return null;
     }
     if (this.bus.desktopContext?.isSensitiveForeground?.()) {
-      this.clipboard.poll({ enabled: true, privacyMode: false, sensitiveForeground: true });
+      this.clipboard.poll({ enabled: true, privacyMode: false, sensitiveForeground: true, nowMs });
       return null;
     }
-    const clip = this.clipboard.poll({
+    return this.clipboard.poll({
       enabled: true,
       privacyMode: false,
       sensitiveForeground: false,
+      nowMs,
     });
-    return formatClipboardLine(clip);
+  }
+
+  private collectClipboard(nowMs = Date.now()): string | null {
+    return formatClipboardLine(this.collectClipboardSnapshot(nowMs));
   }
 
   envPromptVars(): Record<string, string> | null {
@@ -488,7 +512,7 @@ export class OsSensorsWorld implements World {
       helperRunning: this.helper.isRunning(),
       helperNeeded,
       config: cfg,
-      media: cfg.enabled && cfg.mediaEnabled ? latest.media : null,
+      media: cfg.enabled && cfg.mediaEnabled && !isIgnoredMediaSession(latest.media) ? latest.media : null,
       audio: cfg.enabled && cfg.hardwareEnabled ? latest.audio : null,
       battery: !this.running || privacy || !cfg.enabled || !cfg.hardwareEnabled ? null : this.readBatteryFn(),
       clipboardPreview: clip?.text ?? null,

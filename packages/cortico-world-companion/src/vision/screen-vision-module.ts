@@ -109,6 +109,7 @@ export interface ScreenVisionBackend {
     macroFrame?: SharedVisualPulseFrame;
     dryRun?: boolean;
     epochBefore?: number;
+    capturedAtMs?: number;
   }): number;
   clearVisualPulse(): void;
   pinBookmark(id: string, anchorAt: number, ttlMs?: number): void;
@@ -365,6 +366,9 @@ export class ScreenVisionWorld implements World {
     let shortFrames: InternalTimedFrame[] = [];
     let shortSource: InternalDualScaleFramesResult['sources']['short'] = 'none';
     let visualDelta = 0;
+    let latestShortLuma: string | undefined;
+    let latestPicked: { bytes: Buffer; offsetSec: number; lumaGridBase64?: string } | undefined;
+    const pulseEpochBefore = this.a.vision.getPulseClearEpoch?.();
 
     if (visCfg.rollingVideoEnabled) {
       const clip = await this.a.vision.captureRecentReplay({
@@ -383,6 +387,8 @@ export class ScreenVisionWorld implements World {
           ageSec: Math.max(0, Math.round(f.offsetSec)),
           jpegBase64: f.bytes.toString('base64'),
         }));
+        latestPicked = picked[picked.length - 1];
+        latestShortLuma = latestPicked?.lumaGridBase64;
         if (picked.length >= 2) {
           const prevGrid = picked[picked.length - 2]?.lumaGridBase64;
           const nextGrid = picked[picked.length - 1]?.lumaGridBase64;
@@ -418,6 +424,24 @@ export class ScreenVisionWorld implements World {
     ) {
       this.a.vision.clearVisualPulse();
       return null;
+    }
+    if (!opts.dryRun && latestShortLuma) {
+      const needMacro = this.a.vision.needsMacroFrame?.(opts.nowMs) ?? false;
+      const macroFrame = needMacro && latestPicked && latestPicked.bytes.length > 0
+        ? {
+          at: opts.nowMs - Math.max(0, Math.round(latestPicked.offsetSec * 1000)),
+          jpegBase64: latestPicked.bytes.toString('base64'),
+          width: Math.min(960, visCfg.maxWidth),
+          height: Math.min(540, visCfg.maxHeight),
+        }
+        : undefined;
+      this.a.vision.recordExternalVisualPulse?.({
+        lumaGridBase64: latestShortLuma,
+        macroFrame,
+        dryRun: false,
+        epochBefore: pulseEpochBefore,
+        capturedAtMs: opts.nowMs,
+      });
     }
 
     let longFrames: InternalTimedFrame[] = [];
@@ -790,8 +814,8 @@ export class ScreenVisionWorld implements World {
               ? {
                 at: frameAt,
                 jpegBase64: latest.bytes.toString('base64'),
-                width: Math.min(640, cfg.maxWidth),
-                height: Math.min(360, cfg.maxHeight),
+                width: Math.min(960, cfg.maxWidth),
+                height: Math.min(540, cfg.maxHeight),
               }
               : undefined;
             const hasBaseline = Boolean(this.a.vision.hasVisualBaseline?.() && latest.lumaGridBase64);
@@ -800,6 +824,7 @@ export class ScreenVisionWorld implements World {
               macroFrame,
               dryRun: opts?.dryRun,
               epochBefore,
+              capturedAtMs: nowMs,
             }) ?? 0;
             return {
               frames: macroFrame ? [macroFrame] : [],

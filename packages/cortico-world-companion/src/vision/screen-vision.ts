@@ -509,6 +509,14 @@ export class ScreenVisionController {
         hasBaseline,
       };
     }
+    if (this.lastPulseAt !== null && frame.at < this.lastPulseAt) {
+      return {
+        ok: true,
+        frames: this.pulseRing.map((f) => ({ ...f })),
+        visualDelta: delta,
+        hasBaseline,
+      };
+    }
     this.lastPulseLuma = res.lumaGridBase64;
     this.lastVisualDelta = hasBaseline ? delta : 0;
     this.lastPulseAt = frame.at;
@@ -567,14 +575,17 @@ export class ScreenVisionController {
     macroFrame?: VisualPulseFrame;
     dryRun?: boolean;
     epochBefore?: number;
+    capturedAtMs?: number;
   }): number {
     const hasBaseline = Boolean(this.lastPulseLuma && opts.lumaGridBase64);
     const delta = computeLumaDelta(this.lastPulseLuma, opts.lumaGridBase64);
-    if (!opts.dryRun && (opts.epochBefore === undefined || this.pulseClearEpoch === opts.epochBefore)) {
+    const capAt = opts.capturedAtMs ?? Date.now();
+    const isStale = opts.capturedAtMs !== undefined && this.lastPulseAt !== null && opts.capturedAtMs < this.lastPulseAt;
+    if (!opts.dryRun && !isStale && (opts.epochBefore === undefined || this.pulseClearEpoch === opts.epochBefore)) {
       if (opts.lumaGridBase64) {
         this.lastPulseLuma = opts.lumaGridBase64;
         this.lastVisualDelta = hasBaseline ? delta : 0;
-        this.lastPulseAt = Date.now();
+        this.lastPulseAt = capAt;
       }
       if (opts.macroFrame) {
         const lastMacro = this.macroRing.at(-1);

@@ -18,6 +18,7 @@ export {
 } from './config.ts';
 
 export {
+  PROACTIVE_DECISION_TIMEOUT_MS,
   runProactiveDecision,
   VALID_MOVES,
   VALID_VIBES,

@@ -4,10 +4,11 @@ import { join } from 'node:path';
 import type { WorldHost } from 'cortico/core/types.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createInternalCompanionBus } from '../src/internal-bus.ts';
-import { OsSensorsWorld } from '../src/context/os-sensors-module.ts';
+import { CLIPBOARD_SNAPSHOT_MAX_AGE_MS, OsSensorsWorld } from '../src/context/os-sensors-module.ts';
 import {
   ClipboardWatcher,
   decodeClipboardUtf16,
+  isIgnoredMediaSession,
   parseToastXml,
   readRecentNotifications,
   sanitizeClipboardText,
@@ -354,6 +355,187 @@ describe('cortico-world-os-sensors', () => {
     expect(enabledSnap.helperNeeded).toBe(true);
     expect(enabledSnap.battery?.percent).toBe(80);
     expect(batteryCalls).toBe(1);
+    await world.stop();
+  });
+
+  it('ignores Coopanion TTS media session without resetting real music baseline', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-os-tts-ignore-'));
+    dirs.push(dir);
+    expect(isIgnoredMediaSession({ title: 'TTS Streaming Audio Player', artist: '', album: '', appId: 'chrome', status: 'Playing' })).toBe(true);
+    expect(isIgnoredMediaSession({ title: 'tts streaming audio player', artist: '', album: '', appId: 'x', status: 'Paused' })).toBe(true);
+    expect(isIgnoredMediaSession({ title: 'Some Audio', artist: '', album: '', appId: 'ai.pal.coopanion', status: 'Playing' })).toBe(true);
+    expect(isIgnoredMediaSession({ title: 'Some Audio', artist: '', album: '', appId: 'ai.pal.coopanion.dev', status: 'Playing' })).toBe(true);
+    expect(isIgnoredMediaSession({ title: 'Whirling-In-Rags', artist: 'Sea Power', album: '', appId: 'music.exe', status: 'Playing' })).toBe(false);
+
+    let media: { title: string; artist: string; album: string; appId: string; status: string } | null = {
+      title: 'Whirling-In-Rags',
+      artist: 'Sea Power',
+      album: '',
+      appId: 'music.exe',
+      status: 'Playing',
+    };
+    const emitted: Array<{ kind: string; summary: string }> = [];
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    bus.onCompanionEvent((ev) => emitted.push({ kind: ev.kind, summary: ev.summary }));
+    const world = new OsSensorsWorld({
+      deployDir: dir,
+      bus,
+      backends: {
+        helper: { sync: () => {}, stop: () => {}, resetForStart: () => {}, clearCache: () => {}, isRunning: () => true, getLatest: () => ({ media, audio: null }) },
+        clipboard: { poll: () => null, getLatest: () => null, clear: () => {} },
+        readBattery: () => null,
+        readNotifications: async () => [],
+      },
+    });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    await world.saveConfig({ mediaEnabled: true, hardwareEnabled: false, notificationsEnabled: false, clipboardEnabled: false });
+
+    // First poll sees ignored TTS session -> initializes media baseline as empty
+    media = { title: 'TTS Streaming Audio Player', artist: '', album: '', appId: 'ai.pal.coopanion.dev', status: 'Playing' };
+    await world.pollOnce(8_000);
+    expect(emitted).toHaveLength(0);
+
+    // First real song after initial ignored TTS session MUST emit media_changed
+    media = { title: 'Whirling-In-Rags', artist: 'Sea Power', album: '', appId: 'music.exe', status: 'Playing' };
+    await world.pollOnce(10_000);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({ kind: 'media_changed', summary: 'Whirling-In-Rags - Sea Power' });
+    emitted.length = 0;
+
+    // Transient TTS playback session must be ignored everywhere
+    media = { title: 'TTS Streaming Audio Player', artist: '', album: '', appId: 'ai.pal.coopanion.dev', status: 'Playing' };
+    await world.pollOnce(12_000);
+    expect(emitted).toHaveLength(0);
+    expect((await bus.osSensors!.readAuthorizedSnapshot(12_000)).media).toBeNull();
+    const tool = world.tools().find((t) => t.name === 'os_get_status')!;
+    expect(await tool.handler({}, {} as never)).not.toContain('TTS Streaming Audio Player');
+
+    // Original song returning must NOT emit a duplicate media_changed
+    media = { title: 'Whirling-In-Rags', artist: 'Sea Power', album: '', appId: 'music.exe', status: 'Playing' };
+    await world.pollOnce(14_000);
+    expect(emitted).toHaveLength(0);
+
+    // Different song emits media_changed normally
+    media = { title: 'Track Two', artist: 'Sea Power', album: '', appId: 'music.exe', status: 'Playing' };
+    await world.pollOnce(16_000);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({ kind: 'media_changed', summary: 'Track Two - Sea Power' });
+    await world.stop();
+  });
+
+  it('expires clipboard from passive authorized snapshots after max age while keeping os_get_status available', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-os-clip-ttl-'));
+    dirs.push(dir);
+    let seq = 1;
+    let text = 'https://example.com/share';
+    const watcher = new ClipboardWatcher({ getSequence: () => seq, readText: () => text });
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    const world = new OsSensorsWorld({
+      deployDir: dir,
+      bus,
+      backends: {
+        helper: { sync: () => {}, stop: () => {}, resetForStart: () => {}, clearCache: () => {}, isRunning: () => false, getLatest: () => ({ media: null, audio: null }) },
+        clipboard: watcher,
+        readBattery: () => null,
+        readNotifications: async () => [],
+      },
+    });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    await world.saveConfig({ clipboardEnabled: true, mediaEnabled: false, hardwareEnabled: false, notificationsEnabled: false });
+
+    const t0 = 1_000_000;
+    await world.pollOnce(t0);
+    const freshSnap = await bus.osSensors!.readAuthorizedSnapshot(t0 + 10_000);
+    expect(freshSnap.clipboard?.text).toContain('https://example.com/share');
+    expect(freshSnap.clipboard?.fresh).toBe(true);
+
+    const expiredAt = t0 + CLIPBOARD_SNAPSHOT_MAX_AGE_MS + 1_000;
+    const expiredSnap = await bus.osSensors!.readAuthorizedSnapshot(expiredAt);
+    expect(expiredSnap.clipboard).toBeNull();
+
+    // Explicit os_get_status tool still reads the latest clipboard snippet on demand
+    const tool = world.tools().find((t) => t.name === 'os_get_status')!;
+    expect(await tool.handler({}, {} as never)).toContain('https://example.com/share');
+
+    // Copying new text refreshes the TTL
+    seq = 2;
+    text = 'new-copied-link';
+    await world.pollOnce(expiredAt + 2_000);
+    const refreshedSnap = await bus.osSensors!.readAuthorizedSnapshot(expiredAt + 3_000);
+    expect(refreshedSnap.clipboard?.text).toContain('new-copied-link');
+    expect(refreshedSnap.clipboard?.fresh).toBe(true);
+    await world.stop();
+  });
+
+  it('keeps clipboard timestamp immutable across sensitive round-trips and snapshot-before-poll reads', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-os-clip-imm-'));
+    dirs.push(dir);
+    let seq = 1;
+    let text = 'https://example.com/early';
+    let sensitive = false;
+    const watcher = new ClipboardWatcher({ getSequence: () => seq, readText: () => text });
+    const emitted: Array<{ kind: string; summary: string }> = [];
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => false,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: false, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    bus.desktopContext = {
+      isSensitiveForeground: () => sensitive,
+    } as never;
+    bus.onCompanionEvent((ev) => emitted.push({ kind: ev.kind, summary: ev.summary }));
+    const world = new OsSensorsWorld({
+      deployDir: dir,
+      bus,
+      backends: {
+        helper: { sync: () => {}, stop: () => {}, resetForStart: () => {}, clearCache: () => {}, isRunning: () => false, getLatest: () => ({ media: null, audio: null }) },
+        clipboard: watcher,
+        readBattery: () => null,
+        readNotifications: async () => [],
+      },
+    });
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    await world.saveConfig({ clipboardEnabled: true, mediaEnabled: false, hardwareEnabled: false, notificationsEnabled: false });
+
+    // Initialize baseline empty, then capture via readAuthorizedSnapshot BEFORE pollOnce runs
+    const t0 = 2_000_000;
+    seq = 1;
+    text = 'init-note';
+    await world.pollOnce(t0 - 10_000);
+    seq = 2;
+    text = 'https://example.com/early';
+    const earlySnap = await bus.osSensors!.readAuthorizedSnapshot(t0);
+    expect(earlySnap.clipboard?.updatedAt).toBe(t0);
+
+    // Subsequent pollOnce must NOT drift updatedAt from t0 to t0 + 1000
+    await world.pollOnce(t0 + 1_000);
+    const afterPollSnap = await bus.osSensors!.readAuthorizedSnapshot(t0 + 2_000);
+    expect(afterPollSnap.clipboard?.updatedAt).toBe(t0);
+    emitted.length = 0;
+
+    // Wait past TTL, enter sensitive window (no copy), then exit sensitive window:
+    // must NOT emit fake clipboard_updated or resurrect expired clipboard as fresh
+    const expiredAt = t0 + CLIPBOARD_SNAPSHOT_MAX_AGE_MS + 5_000;
+    sensitive = true;
+    await world.pollOnce(expiredAt);
+    sensitive = false;
+    await world.pollOnce(expiredAt + 2_000);
+    expect(emitted.filter((e) => e.kind === 'clipboard_updated')).toHaveLength(0);
+    expect((await bus.osSensors!.readAuthorizedSnapshot(expiredAt + 3_000)).clipboard).toBeNull();
     await world.stop();
   });
 });

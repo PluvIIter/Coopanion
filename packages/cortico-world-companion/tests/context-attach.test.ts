@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import type { BlobInput, EventEnvelope, WorldHost } from 'cortico/core/types.ts';
 import { afterEach, describe, expect, it } from 'vitest';
 import { AuxiliaryModelClient, DecisionLogStore, ModelPoolStore } from 'companion-runtime';
-import { ContextRouterWorld } from '../src/attach/context-router.ts';
+import { CONTEXT_ROUTER_TIMEOUT_MS, ContextRouterWorld } from '../src/attach/context-router.ts';
 import { createInternalCompanionBus } from '../src/internal-bus.ts';
 
 describe('cortico-world-companion ContextRouterWorld', () => {
@@ -75,19 +75,30 @@ describe('cortico-world-companion ContextRouterWorld', () => {
       activate: true,
     });
     const decisionLog = new DecisionLogStore();
+    let seenTimeoutMs = 0;
+    let seenInputText = '';
     const auxClient = new AuxiliaryModelClient({
       store: modelPool,
       decisionLog,
-      fetchImpl: (async () => new Response(JSON.stringify({
-        answers: {
-          visual_need: { type: 'choice', choice: 'screenshot', confidence: 0.91 },
-          need_timeline: { type: 'noul', noul: 0.8, confidence: 0.85 },
-          need_clipboard: { type: 'noul', noul: 0.72, confidence: 0.8 },
-          need_notifications: { type: 'noul', noul: 0.1, confidence: 0.9 },
-        },
-        usage: { inputTokens: 60 },
-      }), { status: 200 })) as typeof fetch,
+      fetchImpl: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { input?: Array<{ type?: string; text?: string }> };
+        seenInputText = (body.input ?? []).map((b) => b.text ?? '').join('\n');
+        return new Response(JSON.stringify({
+          answers: {
+            visual_need: { type: 'choice', choice: 'screenshot', confidence: 0.91 },
+            need_timeline: { type: 'noul', noul: 0.8, confidence: 0.85 },
+            need_clipboard: { type: 'noul', noul: 0.72, confidence: 0.8 },
+            need_notifications: { type: 'noul', noul: 0.1, confidence: 0.9 },
+          },
+          usage: { inputTokens: 60 },
+        }), { status: 200 });
+      }) as typeof fetch,
     });
+    const origDecide = auxClient.decide.bind(auxClient);
+    auxClient.decide = (opts) => {
+      seenTimeoutMs = opts.timeoutMs;
+      return origDecide(opts);
+    };
 
     const bus = createInternalCompanionBus({
       guardrails: {
@@ -105,7 +116,7 @@ describe('cortico-world-companion ContextRouterWorld', () => {
       media: { text: '[当前媒体] Lo-fi', updatedAt: nowMs, fresh: true },
       hardware: null,
       notifications: { text: '[系统通知] unrelated ping', updatedAt: nowMs, fresh: true },
-      clipboard: { text: '[剪贴板摘录] TypeError: undefined', updatedAt: nowMs, fresh: true },
+      clipboard: { text: '[剪贴板摘录] TypeError: undefined', updatedAt: nowMs - 45_000, fresh: true },
     });
     bus.visualPulse = {
       isScreenshotAvailable: () => true,
@@ -145,6 +156,9 @@ describe('cortico-world-companion ContextRouterWorld', () => {
     expect(log.outcome).toBe('routed');
     expect(log.routeSelected?.visual).toBe('screenshot');
     expect(log.routeSelected?.blocks).toEqual(['desktop.timeline', 'os.clipboard']);
+    expect(CONTEXT_ROUTER_TIMEOUT_MS).toBe(5_000);
+    expect(seenTimeoutMs).toBe(CONTEXT_ROUTER_TIMEOUT_MS);
+    expect(seenInputText).toMatch(/\(copied \d+[sm] ago\)/);
 
     await router.stop();
     await modelPool.flush();

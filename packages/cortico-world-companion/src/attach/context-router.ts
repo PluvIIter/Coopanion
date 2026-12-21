@@ -4,7 +4,7 @@
  * Replaces the old 3x7 static checkbox recipe matrix and hidden `slotRow` binding.
  * On user messages, voice speech, or pet touches:
  * - Reads the single global authorized context snapshot (gated by privacy & sensitive windows).
- * - In `'decision_auto'` mode, runs a fast text-only Decisions request (3000ms timeout) with
+ * - In `'decision_auto'` mode, runs a fast text-only Decisions request (5000ms timeout) with
  *   recent 16–20 dialogue lines + full authorized text brief to pick:
  *   - `visual_need` (`none | screenshot | recent_video`, pruned to available capabilities)
  *   - Multi-select `noul` blocks (`need_timeline`, `need_notifications`, `need_clipboard`, `need_hardware`)
@@ -23,6 +23,7 @@ import { createInternalCompanionBus, type InternalAuthorizedContextSnapshot, typ
 
 export const CONTEXT_ROUTER_WORLD_ID = 'context-attach';
 export const DESKTOP_WATCH_EVENT_TYPE_REF = 'desktop-context.watch';
+export const CONTEXT_ROUTER_TIMEOUT_MS = 5_000;
 
 export type ChatVisualPolicy = 'decision_auto' | 'screenshot' | 'recent_video' | 'off';
 export type SimpleVisualPolicy = 'decision_auto' | 'screenshot' | 'off';
@@ -302,7 +303,8 @@ export class ContextRouterWorld implements World {
     const canShot = Boolean(visual?.isScreenshotAvailable() && acceptsImage);
     const canVid = Boolean(visual?.isRollingVideoEnabled() && (acceptsVideo || acceptsImage) && sawUserInput);
 
-    const snap = await (this.bus.readAuthorizedContextSnapshot?.(Date.now()) ?? Promise.resolve<InternalAuthorizedContextSnapshot>({
+    const nowMs = Date.now();
+    const snap = await (this.bus.readAuthorizedContextSnapshot?.(nowMs) ?? Promise.resolve<InternalAuthorizedContextSnapshot>({
       foreground: this.bus.desktopContext?.readSanitizedActivitySummary() ?? null,
       timeline: null,
       media: null,
@@ -373,7 +375,15 @@ export class ContextRouterWorld implements World {
           snap.media ? `${snap.media.text}${snap.media.fresh ? ' [FRESH]' : ''}` : '',
           snap.timeline ? `Timeline:\n${snap.timeline.text.slice(0, 500)}` : '',
           snap.notifications ? `${snap.notifications.text.slice(0, 300)}${snap.notifications.fresh ? ' [FRESH]' : ''}` : '',
-          snap.clipboard ? `${snap.clipboard.text.slice(0, 250)}${snap.clipboard.fresh ? ' [FRESH]' : ''}` : '',
+          snap.clipboard
+            ? (() => {
+              const ageSec = Math.max(0, Math.round((nowMs - snap.clipboard.updatedAt) / 1000));
+              const ageLabel = snap.clipboard.updatedAt > 0
+                ? ` (copied ${ageSec >= 60 ? `${Math.round(ageSec / 60)}m` : `${ageSec}s`} ago)`
+                : '';
+              return `${snap.clipboard.text.slice(0, 250)}${ageLabel}${snap.clipboard.fresh ? ' [FRESH]' : ''}`;
+            })()
+            : '',
           snap.hardware ? snap.hardware.text : '',
           recent.length > 0 ? `Recent dialogue:\n${recent.join('\n')}` : '',
           latestBlock,
@@ -399,7 +409,7 @@ export class ContextRouterWorld implements World {
           questions.need_notifications = { type: 'noul', instructions: 'Include recent OS notifications?' };
         }
         if (wantDecisionForCtx && snap.clipboard) {
-          questions.need_clipboard = { type: 'noul', instructions: 'Include sanitized clipboard snippet?' };
+          questions.need_clipboard = { type: 'noul', instructions: 'Include sanitized clipboard snippet only if it is directly relevant to the user message?' };
         }
         if (wantDecisionForCtx && snap.hardware) {
           questions.need_hardware = { type: 'noul', instructions: 'Include system volume/audio/battery status?' };
@@ -413,7 +423,7 @@ export class ContextRouterWorld implements World {
             inputSummary: (userLines.join(' ').slice(0, 120) || touchLines.join(' ').slice(0, 120) || watchLines.join(' ').slice(0, 120) || triggerReason) + (snap.foreground ? ` | ${snap.foreground.slice(0, 80)}` : ''),
             input,
             questions,
-            timeoutMs: 3_000,
+            timeoutMs: CONTEXT_ROUTER_TIMEOUT_MS,
           });
           if (!this.running || this.bus.guardrails?.isPrivacyMode() || !this.store.get().enabled) {
             if (decided?.logId) {

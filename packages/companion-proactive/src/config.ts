@@ -157,9 +157,9 @@ export function defaultProactiveConfig(): ProactiveConfig {
       normalHeartbeatEnabled: false,
       visualDeltaThreshold: 0.15,
       hourlyBudget: 240,
-      longFrameCount: 3,
+      longFrameCount: 2,
       longSpanMinutes: 4,
-      shortFrameCount: 3,
+      shortFrameCount: 2,
       contextBlockThreshold: 0.55,
     },
     rule: {

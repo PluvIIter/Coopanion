@@ -11,6 +11,7 @@ import {
 import {
   defaultProactiveConfig,
   presetDefaults,
+  PROACTIVE_DECISION_TIMEOUT_MS,
   ProactiveEngine,
   ProactiveTriggerBus,
   sanitizeProactiveConfig,
@@ -258,7 +259,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       id: 'dec-cal',
       capability: 'decision',
       baseUrl: 'https://example.com/v1beta',
-      model: 'gemini-decision-2',
+      model: 'decision-test',
       apiKey: 'k',
       activate: true,
     });
@@ -315,7 +316,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       id: 'dec-def',
       capability: 'decision',
       baseUrl: 'https://example.com/v1beta',
-      model: 'gemini-decision-2',
+      model: 'decision-test',
       apiKey: 'k',
       activate: true,
     });
@@ -411,14 +412,14 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await pool.flush();
   });
 
-  it('clears pending proactive state on notifyUserActivity, omits react_only during cooldown, and honors speakThreshold=0.95', async () => {
+  it('clears pending proactive state on notifyUserActivity, keeps react_only during cooldown, and honors speakThreshold=0.95', async () => {
     const dir = makeDir();
     const pool = new ModelPoolStore(dir);
     await pool.upsertProfile({
       id: 'dec-c',
       capability: 'decision',
       baseUrl: 'https://example.com/v1beta',
-      model: 'gemini-decision-2',
+      model: 'decision-test',
       apiKey: 'k',
       activate: true,
     });
@@ -456,6 +457,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     });
 
     let now = 8_000_000;
+    let reactionCalls = 0;
     const queued: ProactiveCandidate[] = [];
     const engine = new ProactiveEngine({
       dir,
@@ -463,7 +465,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       now: () => now,
       petDirector: () => ({
         getState: () => ({ connected: true, onDesktop: true, quietActive: false }),
-        performReaction: async () => ({ ok: true }),
+        performReaction: async () => { reactionCalls += 1; return { ok: true }; },
       }),
       deliverCandidate: async (c) => { queued.push(c); return { ok: true, reasonCode: 'queued' }; },
     });
@@ -478,12 +480,25 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     now += 60_000;
     await engine.tick(now);
     expect(seenActionCriteria[0]).toContain('react_only');
+    expect(reactionCalls).toBe(1);
 
-    // During micro-reaction cooldown, react_only is omitted from criteria
+    // During micro-reaction cooldown, react_only stays in criteria to prevent probability shift into speak,
+    // while local gate blocks execution and records blocked/micro_reaction_cooldown.
     now += 30_000;
     engine.notifyFastEvent('window_switch', 'switched window', now);
-    await engine.tick(now);
-    expect(seenActionCriteria[1]).not.toContain('react_only');
+    const cdOutcome = await engine.tick(now);
+    expect(cdOutcome).toMatchObject({ ok: false, reasonCode: 'cooldown_active' });
+    expect(seenActionCriteria[1]).toContain('react_only');
+    expect(reactionCalls).toBe(1);
+    expect(engine.getStatus().lastDecisionEval).toMatchObject({ action: 'silent', reason: 'micro_reaction_cooldown' });
+    const cdLog = log.list({ limit: 5 }).find((e) => e.triggerReason === 'window_switch');
+    expect(cdLog).toMatchObject({ outcome: 'blocked', reason: 'micro_reaction_cooldown' });
+
+    // Explicitly disabling allowMicroReactions omits react_only from criteria
+    await engine.saveConfig({ allowMicroReactions: false });
+    await engine.previewDecisionNow();
+    expect(seenActionCriteria.at(-1)).not.toContain('react_only');
+    await engine.saveConfig({ allowMicroReactions: true });
 
     // speakThreshold = 0.95 blocks netScore = (5-1)*0.15 + 0.8*0.40 = 0.92 < 0.95
     replyAction = 'speak';
@@ -491,10 +506,11 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect(evalHigh.threshold).toBeCloseTo(0.95, 2);
     expect(evalHigh.action).not.toBe('speak');
 
-    // manual_trigger still exposes react_only even during cooldown
+    // manual_trigger still exposes and executes react_only even during cooldown
     replyAction = 'react_only';
     await engine.triggerDecisionNow();
     expect(seenActionCriteria.at(-1)).toContain('react_only');
+    expect(reactionCalls).toBe(2);
 
     // notifyUserActivity clears pendingProactiveTopic & pendingProactiveTurn so user reply isn't counted
     const fakeCand: ProactiveCandidate = {
@@ -618,7 +634,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       id: 'dec-hb',
       capability: 'decision',
       baseUrl: 'https://example.com/v1beta',
-      model: 'gemini-decision-2',
+      model: 'decision-test',
       apiKey: 'k',
       activate: true,
     });
@@ -864,6 +880,107 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect(engine.readRecentOutreachSummary(6)).toEqual([]);
     privacy = false;
     expect(engine.getStatus().lastDecisionEval).toBeNull();
+    await engine.flush();
+    await pool.flush();
+  });
+
+  it('uses 2+2 default dual-scale frames, 15s decision timeout, and deduplicates already-injected clipboard snippets', async () => {
+    const def = defaultProactiveConfig();
+    expect(def.decision.longFrameCount).toBe(2);
+    expect(def.decision.shortFrameCount).toBe(2);
+    expect(PROACTIVE_DECISION_TIMEOUT_MS).toBe(15_000);
+
+    const dir = makeDir();
+    const pool = new ModelPoolStore(dir);
+    await pool.upsertProfile({
+      id: 'dec-clip',
+      capability: 'decision',
+      baseUrl: 'https://example.com/v1beta',
+      model: 'decision-test',
+      apiKey: 'k',
+      activate: true,
+    });
+    const log = new DecisionLogStore();
+    const sawNeedClipboard: boolean[] = [];
+    const seenTimeoutMs: number[] = [];
+    const client = new AuxiliaryModelClient({
+      store: pool,
+      decisionLog: log,
+      fetchImpl: (async (_url, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as { questions?: Record<string, unknown> };
+        sawNeedClipboard.push(Boolean(body.questions && 'need_clipboard' in body.questions));
+        return new Response(JSON.stringify({
+          answers: {
+            moment_value: { type: 'score', score: 4, confidence: 0.9 },
+            action_mode: { type: 'choice', choice: 'speak', probabilities: { speak: 0.85, react_only: 0.1, silent: 0.05 }, confidence: 0.85 },
+            pet_move: { type: 'choice', choice: 'stay', confidence: 0.9 },
+            pet_vibe: { type: 'choice', choice: 'curious', confidence: 0.9 },
+            visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
+            need_clipboard: { type: 'noul', probability: 0.95, confidence: 0.95 },
+          },
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+    const origDecide = client.decide.bind(client);
+    client.decide = (opts) => {
+      seenTimeoutMs.push(opts.timeoutMs);
+      return origDecide(opts);
+    };
+
+    let now = 20_000_000;
+    let clipboard: { text: string; updatedAt: number; fresh: boolean } | null = {
+      text: '[剪贴板摘录] share-link-1',
+      updatedAt: now - 5_000,
+      fresh: true,
+    };
+    const queued: ProactiveCandidate[] = [];
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client,
+      now: () => now,
+      readAuthorizedContext: async () => ({
+        foreground: '[Foreground] Edge',
+        timeline: null,
+        media: null,
+        hardware: null,
+        notifications: null,
+        clipboard,
+      }),
+      deliverCandidate: async (c) => {
+        queued.push(c);
+        engine.commitDeferredProactive(c, now);
+        return { ok: true, reasonCode: 'queued' };
+      },
+    });
+    await engine.saveConfig({ startupGreeting: false, decision: { minSilenceSeconds: 5, speakThreshold: 0.3 } });
+
+    // First proactive call includes need_clipboard and records it when committed
+    now += 20_000;
+    engine.notifyFastEvent('clipboard_updated', 'share-link-1', now);
+    await engine.tick(now);
+    engine.clearPendingProactive(now);
+    expect(sawNeedClipboard[0]).toBe(true);
+    expect(seenTimeoutMs[0]).toBe(15_000);
+    expect(queued[0]?.selectedBlocks).toContain('os.clipboard');
+
+    // Second proactive call with the exact same clipboard snippet omits need_clipboard
+    now += 20_000;
+    engine.notifyFastEvent('window_switch', 'switched', now);
+    await engine.tick(now);
+    engine.clearPendingProactive(now);
+    expect(sawNeedClipboard[1]).toBe(false);
+
+    // previewDecisionNow matches live proactive dedup and omits need_clipboard
+    await engine.previewDecisionNow();
+    expect(sawNeedClipboard[2]).toBe(false);
+
+    // Copying a new snippet re-enables need_clipboard
+    clipboard = { text: '[剪贴板摘录] share-link-2', updatedAt: now + 1_000, fresh: true };
+    now += 20_000;
+    engine.notifyFastEvent('clipboard_updated', 'share-link-2', now);
+    await engine.tick(now);
+    expect(sawNeedClipboard[3]).toBe(true);
+
     await engine.flush();
     await pool.flush();
   });

@@ -29,6 +29,8 @@ export type DecisionActionMode = 'silent' | 'react_only' | 'speak';
 export type DecisionVisualChoice = 'none' | 'screenshot' | 'short_burst' | 'timeline_and_burst' | 'recent_video';
 export type RoutableContextBlockId = 'desktop.timeline' | 'os.notifications' | 'os.clipboard' | 'os.hardware';
 
+export const PROACTIVE_DECISION_TIMEOUT_MS = 15_000;
+
 export interface AuthorizedContextBlockInput {
   text: string;
   updatedAt: number;
@@ -122,6 +124,7 @@ export async function runProactiveDecision(params: {
   client: AuxiliaryModelClient;
   cfg: ProactiveDecisionConfig;
   allowMicroReactions: boolean;
+  microReactionOnCooldown?: boolean;
   triggerReason: ProactiveTriggerReason;
   triggerSummary: string;
   ctx: AuthorizedContextSnapshotInput;
@@ -165,7 +168,12 @@ export async function runProactiveDecision(params: {
   if (params.ctx.timeline) briefLines.push(`Recent desktop timeline:\n${params.ctx.timeline.text.slice(0, 600)}`);
   if (params.ctx.hardware) briefLines.push(params.ctx.hardware.text);
   if (params.ctx.notifications) briefLines.push(`${params.ctx.notifications.text.slice(0, 400)}${params.ctx.notifications.fresh ? ' [FRESH]' : ''}`);
-  if (params.ctx.clipboard) briefLines.push(`${params.ctx.clipboard.text.slice(0, 300)}${params.ctx.clipboard.fresh ? ' [FRESH]' : ''}`);
+  if (params.ctx.clipboard) {
+    const ageStr = params.ctx.clipboard.updatedAt > 0
+      ? ` (copied ${formatAgeLabel((params.nowMs - params.ctx.clipboard.updatedAt) / 1000).replace(/^-/, '')} ago)`
+      : '';
+    briefLines.push(`${params.ctx.clipboard.text.slice(0, 300)}${ageStr}${params.ctx.clipboard.fresh ? ' [FRESH]' : ''}`);
+  }
   if (params.activePromises && params.activePromises.length > 0) {
     briefLines.push(`Active user promises (check if any condition looks met):\n${params.activePromises.join('\n')}`);
   }
@@ -281,7 +289,7 @@ export async function runProactiveDecision(params: {
   if (params.ctx.clipboard) {
     questions.need_clipboard = {
       type: 'noul',
-      instructions: 'Should the main LLM also receive the sanitized clipboard snippet?',
+      instructions: 'Should the main LLM receive this clipboard snippet? Choose yes only if it is newly relevant to the current moment and not already discussed.',
     };
   }
   if (params.ctx.hardware) {
@@ -308,7 +316,7 @@ export async function runProactiveDecision(params: {
     shortFrameCount: shortCount,
     input,
     questions,
-    timeoutMs: 8_000,
+    timeoutMs: PROACTIVE_DECISION_TIMEOUT_MS,
     signal: params.signal,
   });
 
@@ -371,12 +379,14 @@ export async function runProactiveDecision(params: {
 
   let action: DecisionActionMode = 'silent';
   let reason = 'below_threshold';
+  let logOutcome: 'silent' | 'react_only' | 'speak' | 'blocked' = 'silent';
 
   const directSpeak = rawMode === 'speak' && netScore >= threshold && confidence >= 0.35;
   const probSpeak = speakProb >= 0.35 && netScore >= threshold && momentValue >= 3.0;
   if (directSpeak || probSpeak) {
     action = 'speak';
     reason = directSpeak ? 'speak_passed' : 'speak_prob_passed';
+    logOutcome = 'speak';
   } else if (
     params.allowMicroReactions
     && (
@@ -384,12 +394,19 @@ export async function runProactiveDecision(params: {
       || (rawMode === 'speak' && reactProb + speakProb >= 0.45 && momentValue >= 2.2)
     )
   ) {
-    action = 'react_only';
-    reason = rawMode === 'speak' ? 'downgraded_to_react_moderate' : 'react_passed';
+    if (params.microReactionOnCooldown) {
+      action = 'silent';
+      reason = 'micro_reaction_cooldown';
+      logOutcome = 'blocked';
+    } else {
+      action = 'react_only';
+      reason = rawMode === 'speak' ? 'downgraded_to_react_moderate' : 'react_passed';
+      logOutcome = 'react_only';
+    }
   }
 
   params.client.decisionLog.patch(decided.logId, {
-    outcome: action,
+    outcome: logOutcome,
     reason,
     routeSelected: {
       ...(action === 'speak' ? { visual: visualForMain, blocks: selectedBlocks } : {}),
