@@ -64,8 +64,9 @@ export const companionPanel: WebUiPanel = {
     let rulesDirty = false;
     let rulesEditRev = 0;
     let syncSeq = 0;
-    let mutationSeq = 0;
     let inFlight = 0;
+    let hadErrorInBatch = false;
+    let mutQueue: Promise<void> = Promise.resolve();
 
     /* ---------- Status Banner + Normal/Advanced Toggle ---------- */
     const bannerSheet = ui.sheet({ title: t.proactiveTitle, desc: t.proactiveDesc });
@@ -114,6 +115,79 @@ export const companionPanel: WebUiPanel = {
     presetBar.append(presetButtons.quiet, presetButtons.balanced, presetButtons.lively);
 
     const microSw = ui.checkbox(t.microCheck, { onChange: (on) => void saveProactive({ allowMicroReactions: on }) });
+    const personaHintInput = ui.input({ placeholder: t.personaHintPh, value: '' });
+    personaHintInput.setAttribute('aria-label', t.personaHintLabel);
+    personaHintInput.classList.add('companion-wide-input');
+    const personaHintCount = ui.h('span', 'companion-inline-label', '0 / 240');
+    const personaHintWrap = ui.rowbar();
+    personaHintWrap.append(personaHintInput, personaHintCount);
+    const normalizePersonaHint = (raw: string) =>
+      Array.from(raw.replace(/\s+/g, ' ').trim()).slice(0, 240).join('');
+    const updatePersonaHintCount = (raw: string) => {
+      const len = Array.from(raw.replace(/\s+/g, ' ').trim()).length;
+      personaHintCount.textContent = `${len} / 240`;
+      personaHintCount.classList.toggle('is-over', len > 240);
+    };
+    let confirmedPersonaHint = '';
+    let lastSavedPersonaHint = '';
+    let personaHintEditing = false;
+    let personaHintDirty = false;
+    let personaHintPending = 0;
+    const commitPersonaHint = () => {
+      if (!personaHintDirty) {
+        if (personaHintPending === 0) {
+          personaHintInput.value = lastSavedPersonaHint;
+          updatePersonaHintCount(lastSavedPersonaHint);
+        }
+        return;
+      }
+      personaHintDirty = false;
+      const val = normalizePersonaHint(personaHintInput.value);
+      personaHintInput.value = val;
+      updatePersonaHintCount(val);
+      if (val !== lastSavedPersonaHint) {
+        personaHintPending += 1;
+        lastSavedPersonaHint = val;
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          personaHintPending = Math.max(0, personaHintPending - 1);
+        };
+        void enqueueMutation(
+          () => ctx.invoke<CompanionPanelStatus>('saveProactive', [{ decision: { personaHint: val } }]),
+          {
+            onFinally: finish,
+            onError: () => {
+              if (personaHintPending === 0) {
+                lastSavedPersonaHint = confirmedPersonaHint;
+                if (!personaHintEditing && !personaHintDirty && doc.activeElement !== personaHintInput) {
+                  personaHintInput.value = confirmedPersonaHint;
+                  updatePersonaHintCount(confirmedPersonaHint);
+                }
+              }
+            },
+          },
+        );
+      }
+    };
+    personaHintInput.addEventListener('focus', () => {
+      personaHintEditing = true;
+    }, { signal });
+    personaHintInput.addEventListener('input', () => {
+      personaHintDirty = true;
+      updatePersonaHintCount(personaHintInput.value);
+    }, { signal });
+    personaHintInput.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) {
+        e.preventDefault();
+        personaHintInput.blur();
+      }
+    }, { signal });
+    personaHintInput.addEventListener('blur', () => {
+      personaHintEditing = false;
+      commitPersonaHint();
+    }, { signal });
     const startupSw = ui.checkbox(t.startupCheck, { onChange: (on) => void saveProactive({ startupGreeting: on }) });
     const breakSw = ui.checkbox(t.breakCheck, { onChange: (on) => void saveProactive({ breakReminder: on }) });
     const breakMinNum = makeNumberUnit(ui, signal, { min: 15, max: 360, step: '1', unit: t.unitMin, ariaLabel: t.breakMinLabel, onCommit: (v) => void saveProactive({ breakMinutes: v }), onInvalid: showErr });
@@ -127,6 +201,7 @@ export const companionPanel: WebUiPanel = {
       row(t.enabledLabel, enabledSw.el, undefined, t.tips?.enabled),
       row(t.presetLabel, presetBar, undefined, t.tips?.preset),
       row(t.microLabel, microSw.el, undefined, t.tips?.micro),
+      row(t.personaHintLabel, personaHintWrap, undefined, t.tips?.personaHint),
       row(t.startupLabel, startupSw.el, undefined, t.tips?.startup),
       row(t.breakLabel, breakSw.el, undefined, t.tips?.break),
       row(t.breakMinLabel, breakMinNum.box, undefined, t.tips?.breakMin),
@@ -252,6 +327,20 @@ export const companionPanel: WebUiPanel = {
     const longSpanNum = makeNumberUnit(ui, signal, { min: 2, max: 15, step: '1', unit: t.unitMin, ariaLabel: t.longSpanLabel, onCommit: (v) => void saveProactive({ decision: { longSpanMinutes: v } }), onInvalid: showErr });
     const shortFramesNum = makeNumberUnit(ui, signal, { min: 1, max: 4, step: '1', ariaLabel: t.shortFramesLabel, onCommit: (v) => void saveProactive({ decision: { shortFrameCount: v } }), onInvalid: showErr });
     const speakThreshNum = makeNumberUnit(ui, signal, { min: 0.1, max: 0.95, step: '0.02', ariaLabel: t.speakThreshLabel, onCommit: (v) => void saveProactive({ decision: { speakThreshold: v } }), onInvalid: showErr });
+    const silenceDecaySw = ui.checkbox(t.hbEnableCheck, { onChange: (on) => void saveProactive({ decision: { silenceDecayEnabled: on } }) });
+    silenceDecaySw.el.querySelector('input')?.setAttribute('aria-label', `${t.silenceDecayLabel} · ${t.hbEnableCheck}`);
+    const silenceDecayStartNum = makeNumberUnit(ui, signal, { min: 1, max: 60, step: '1', unit: t.unitMin, ariaLabel: `${t.silenceDecayLabel} · ${t.silenceDecayStartLabel}`, onCommit: (v) => void saveProactive({ decision: { silenceDecayStartMinutes: v } }), onInvalid: showErr });
+    const silenceDecayMaxNum = makeNumberUnit(ui, signal, { min: 0, max: 0.35, step: '0.01', ariaLabel: `${t.silenceDecayLabel} · ${t.silenceDecayMaxLabel}`, onCommit: (v) => void saveProactive({ decision: { silenceDecayMax: v } }), onInvalid: showErr });
+    const silenceDecayParams = ui.rowbar();
+    silenceDecayParams.style.marginBottom = '0';
+    silenceDecayParams.append(
+      ui.h('span', 'companion-inline-label', t.silenceDecayStartLabel),
+      silenceDecayStartNum.box,
+      ui.h('span', 'companion-inline-label', t.silenceDecayMaxLabel),
+      silenceDecayMaxNum.box,
+    );
+    const silenceDecayRow = ui.rowbar();
+    silenceDecayRow.append(silenceDecaySw.el, silenceDecayParams);
 
     // Rule engine parameters
     const ruleInterval = makeNumberUnit(ui, signal, { min: 5, max: 240, step: '1', unit: t.unitMin, ariaLabel: t.ruleIntervalLabel, onCommit: (v) => void saveProactive({ rule: { intervalMinutes: v } }), onInvalid: showErr });
@@ -292,6 +381,7 @@ export const companionPanel: WebUiPanel = {
       row(t.longSpanLabel, longSpanNum.box, undefined, t.tips?.longSpan),
       row(t.shortFramesLabel, shortFramesNum.box, undefined, t.tips?.shortFrames),
       row(t.speakThreshLabel, speakThreshNum.box, undefined, t.tips?.speakThresh),
+      row(t.silenceDecayLabel, silenceDecayRow, undefined, t.tips?.silenceDecay),
       ruleHead,
       row(t.ruleIntervalLabel, ruleInterval.box, undefined, t.tips?.ruleInterval),
       row(t.ruleRhythmLabel, ruleRhythmSw.el, undefined, t.tips?.ruleRhythm),
@@ -424,6 +514,14 @@ export const companionPanel: WebUiPanel = {
         presetButtons[k].classList.toggle('is-active', p.activityPreset === k);
       });
       microSw.setChecked(p.allowMicroReactions);
+      confirmedPersonaHint = p.decision.personaHint;
+      if (personaHintPending === 0) {
+        lastSavedPersonaHint = p.decision.personaHint;
+        if (!personaHintEditing && !personaHintDirty && doc.activeElement !== personaHintInput) {
+          personaHintInput.value = p.decision.personaHint;
+          updatePersonaHintCount(p.decision.personaHint);
+        }
+      }
       startupSw.setChecked(p.startupGreeting);
       breakSw.setChecked(p.breakReminder);
       breakMinNum.setValue(p.breakMinutes);
@@ -461,6 +559,10 @@ export const companionPanel: WebUiPanel = {
       longSpanNum.setValue(p.decision.longSpanMinutes);
       shortFramesNum.setValue(p.decision.shortFrameCount);
       speakThreshNum.setValue(p.decision.speakThreshold);
+      silenceDecaySw.setChecked(p.decision.silenceDecayEnabled);
+      silenceDecayParams.hidden = !p.decision.silenceDecayEnabled;
+      silenceDecayStartNum.setValue(p.decision.silenceDecayStartMinutes);
+      silenceDecayMaxNum.setValue(p.decision.silenceDecayMax);
 
       ruleInterval.setValue(p.rule.intervalMinutes);
       ruleRhythmSw.setChecked(p.rule.naturalRhythm);
@@ -477,139 +579,98 @@ export const companionPanel: WebUiPanel = {
       }
     };
 
-    const saveProactive = async (patch: ProactiveConfigPatch) => {
+    const enqueueMutation = (
+      run: () => Promise<CompanionPanelStatus>,
+      opts?: { revertOnError?: boolean; onError?: () => void; onFinally?: () => void },
+    ): Promise<void> => {
+      if (inFlight === 0) {
+        hadErrorInBatch = false;
+        msgLine.classList.remove('bad');
+        msgLine.textContent = t.saving;
+      }
       inFlight += 1;
       syncSeq += 1;
-      const myMut = ++mutationSeq;
-      msgLine.classList.remove('bad');
-      msgLine.textContent = t.saving;
-      try {
-        const next = await ctx.invoke<CompanionPanelStatus>('saveProactive', [patch]);
-        if (signal.aborted) return;
-        syncSeq += 1;
-        latest = next;
-        if (myMut === mutationSeq) {
-          msgLine.textContent = t.saved;
+      const task = mutQueue.then(async () => {
+        let finalized = false;
+        const finalize = () => {
+          if (!finalized) {
+            finalized = true;
+            opts?.onFinally?.();
+          }
+        };
+        let shouldResync = false;
+        if (signal.aborted) {
+          finalize();
+          inFlight = Math.max(0, inFlight - 1);
+          return;
+        }
+        try {
+          const next = await run();
+          if (signal.aborted) return;
+          syncSeq += 1;
+          latest = next;
+          finalize();
           applyStatus(next);
+          if (inFlight === 1 && !hadErrorInBatch) {
+            msgLine.classList.remove('bad');
+            msgLine.textContent = t.saved;
+          }
+        } catch (e) {
+          if (!signal.aborted) {
+            hadErrorInBatch = true;
+            shouldResync = !latest;
+            finalize();
+            opts?.onError?.();
+            showErr(t.saveFailed(errText(e)));
+            if (opts?.revertOnError !== false && latest) applyStatus(latest);
+          }
+        } finally {
+          finalize();
+          inFlight = Math.max(0, inFlight - 1);
+          if (shouldResync && inFlight === 0 && !latest && !signal.aborted) sync();
         }
-      } catch (e) {
-        if (!signal.aborted && myMut === mutationSeq) {
-          showErr(t.saveFailed(errText(e)));
-          if (latest) applyStatus(latest);
-        }
-      } finally {
-        inFlight = Math.max(0, inFlight - 1);
-      }
+      });
+      mutQueue = task.catch(() => {});
+      return task;
     };
 
-    const applyPreset = async (preset: CompanionActivityPreset) => {
-      inFlight += 1;
-      syncSeq += 1;
-      const myMut = ++mutationSeq;
-      msgLine.classList.remove('bad');
-      msgLine.textContent = t.saving;
-      try {
-        const next = await ctx.invoke<CompanionPanelStatus>('applyPreset', [preset]);
-        if (signal.aborted) return;
-        syncSeq += 1;
-        latest = next;
-        if (myMut === mutationSeq) {
-          msgLine.textContent = t.saved;
-          applyStatus(next);
-        }
-      } catch (e) {
-        if (!signal.aborted && myMut === mutationSeq) showErr(t.saveFailed(errText(e)));
-      } finally {
-        inFlight = Math.max(0, inFlight - 1);
-      }
-    };
+    const saveProactive = (patch: ProactiveConfigPatch) =>
+      enqueueMutation(() => ctx.invoke<CompanionPanelStatus>('saveProactive', [patch]));
 
-    const saveRouter = async (patch: Partial<ContextRouterConfig>) => {
-      inFlight += 1;
-      syncSeq += 1;
-      const myMut = ++mutationSeq;
-      msgLine.classList.remove('bad');
-      msgLine.textContent = t.saving;
-      try {
-        const next = await ctx.invoke<CompanionPanelStatus>('saveRouter', [patch]);
-        if (signal.aborted) return;
-        syncSeq += 1;
-        latest = next;
-        if (myMut === mutationSeq) {
-          msgLine.textContent = t.saved;
-          applyStatus(next);
-        }
-      } catch (e) {
-        if (!signal.aborted && myMut === mutationSeq) {
-          showErr(t.saveFailed(errText(e)));
-          if (latest) applyStatus(latest);
-        }
-      } finally {
-        inFlight = Math.max(0, inFlight - 1);
-      }
-    };
+    const applyPreset = (preset: CompanionActivityPreset) =>
+      enqueueMutation(() => ctx.invoke<CompanionPanelStatus>('applyPreset', [preset]), { revertOnError: false });
 
-    const saveThresholdPair = async (v: number) => {
-      inFlight += 1;
-      syncSeq += 1;
-      const myMut = ++mutationSeq;
-      msgLine.classList.remove('bad');
-      msgLine.textContent = t.saving;
-      try {
-        const next = await ctx.invoke<CompanionPanelStatus>('saveContextBlockThreshold', [v]);
-        if (signal.aborted) return;
-        syncSeq += 1;
-        latest = next;
-        if (myMut === mutationSeq) {
-          msgLine.textContent = t.saved;
-          applyStatus(next);
-        }
-      } catch (e) {
-        if (!signal.aborted && myMut === mutationSeq) {
-          showErr(t.saveFailed(errText(e)));
-          if (latest) applyStatus(latest);
-        }
-      } finally {
-        inFlight = Math.max(0, inFlight - 1);
-      }
-    };
+    const saveRouter = (patch: Partial<ContextRouterConfig>) =>
+      enqueueMutation(() => ctx.invoke<CompanionPanelStatus>('saveRouter', [patch]));
 
-    const saveRules = async () => {
-      inFlight += 1;
-      syncSeq += 1;
-      const myMut = ++mutationSeq;
+    const saveThresholdPair = (v: number) =>
+      enqueueMutation(() => ctx.invoke<CompanionPanelStatus>('saveContextBlockThreshold', [v]));
+
+    const saveRules = () => {
       const startRev = rulesEditRev;
-      msgLine.classList.remove('bad');
-      msgLine.textContent = t.saving;
-      try {
-        const clean = draftRules.filter((r) => r.pattern.trim().length > 0);
-        const next = await runLocked(ui, [saveRulesBtn], () =>
-          ctx.invoke<CompanionPanelStatus>('saveSceneRules', [clean]),
-        );
-        if (signal.aborted) return;
-        if (rulesEditRev === startRev) rulesDirty = false;
-        syncSeq += 1;
-        latest = next;
-        if (myMut === mutationSeq) {
-          msgLine.textContent = t.saved;
-          applyStatus(next);
-        }
-      } catch (e) {
-        if (!signal.aborted && myMut === mutationSeq) showErr(t.saveFailed(errText(e)));
-      } finally {
-        inFlight = Math.max(0, inFlight - 1);
-      }
+      const clean = draftRules.filter((r) => r.pattern.trim().length > 0);
+      return runLocked(ui, [saveRulesBtn], () =>
+        enqueueMutation(async () => {
+          const next = await ctx.invoke<CompanionPanelStatus>('saveSceneRules', [clean]);
+          if (rulesEditRev === startRev) rulesDirty = false;
+          return next;
+        }, { revertOnError: false }),
+      );
     };
 
     wrap.append(bannerSheet.el, chatSheet.el, advSheet.el, rulesSheet.el);
     ctx.root.append(wrap);
-    ctx.guardLeave(() => (rulesDirty ? t.unsavedLeave : null));
+    ctx.guardLeave(() => {
+      const hasPersonaHintDraft = personaHintDirty && normalizePersonaHint(personaHintInput.value) !== lastSavedPersonaHint;
+      return rulesDirty || hasPersonaHintDraft || inFlight > 0 ? t.unsavedLeave : null;
+    });
 
     const sync = () => {
       if (inFlight > 0) return;
       const mySeq = ++syncSeq;
       void ctx.invoke<CompanionPanelStatus>('status', []).then((st) => {
         if (signal.aborted || mySeq !== syncSeq) return;
+        latest = st;
         applyStatus(st);
       }).catch((e) => {
         if (signal.aborted || mySeq !== syncSeq) return;

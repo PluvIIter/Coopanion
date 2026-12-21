@@ -21,6 +21,8 @@ export interface CompanionStrings {
   presetLively: string;
   microLabel: string;
   microCheck: string;
+  personaHintLabel: string;
+  personaHintPh: string;
   startupLabel: string;
   startupCheck: string;
   breakLabel: string;
@@ -74,6 +76,9 @@ export interface CompanionStrings {
   longSpanLabel: string;
   shortFramesLabel: string;
   speakThreshLabel: string;
+  silenceDecayLabel: string;
+  silenceDecayStartLabel: string;
+  silenceDecayMaxLabel: string;
   ruleSectionTitle: string;
   ruleIntervalLabel: string;
   ruleRhythmLabel: string;
@@ -106,6 +111,7 @@ export interface CompanionStrings {
     | 'enabled'
     | 'preset'
     | 'micro'
+    | 'personaHint'
     | 'startup'
     | 'break'
     | 'breakMin'
@@ -129,6 +135,7 @@ export interface CompanionStrings {
     | 'longSpan'
     | 'shortFrames'
     | 'speakThresh'
+    | 'silenceDecay'
     | 'ruleInterval'
     | 'ruleRhythm'
     | 'ruleRhythmMin'
@@ -162,6 +169,8 @@ const zh: CompanionStrings = {
   presetLively: '活泼',
   microLabel: '桌宠微反应',
   microCheck: '仅决策模式生效：允许只做表情、动作或跳上窗口，不开口打扰',
+  personaHintLabel: 'Persona 观察偏好',
+  personaHintPh: '例如：毒舌爱吐槽，哪怕日常切换网页或小失误也乐于开口点评（留空使用默认）',
   startupLabel: '启动问候',
   startupCheck: '每次启动时打一声招呼',
   breakLabel: '久坐提醒',
@@ -215,6 +224,9 @@ const zh: CompanionStrings = {
   longSpanLabel: '长时回看跨度',
   shortFramesLabel: '短时连续帧数',
   speakThreshLabel: '开口综合阈值',
+  silenceDecayLabel: '沉默降低阈值',
+  silenceDecayStartLabel: '起算沉默',
+  silenceDecayMaxLabel: '最大降幅',
   ruleSectionTitle: '规则引擎配置（规则模式生效）',
   ruleIntervalLabel: '基础间隔',
   ruleRhythmLabel: '自然节律抖动',
@@ -242,11 +254,12 @@ const zh: CompanionStrings = {
   saved: '已保存',
   saveFailed: (e) => `保存失败：${e}`,
   loadFailed: (e) => `读取失败：${e}`,
-  unsavedLeave: '场景规则有未保存修改，确认离开？',
+  unsavedLeave: '有未保存修改，确认离开？',
   tips: {
     enabled: '控制所有主动观察、规则搭话、状态转折与久坐提醒的总开关。关闭后不再主动发言；直接对话与口头暂停工具不受影响。',
     preset: '一键调整决策心跳、开口门槛与规则冷却间隔。\n安静：心跳 55 秒、门槛 0.68、规则 75 分钟。\n适中：心跳 35 秒、门槛 0.52、规则 45 分钟。\n活泼（默认）：心跳 20 秒、门槛 0.38、规则 25 分钟。',
     micro: '仅决策模式生效。当画面值得轻微反应但不足以开口时，允许 Coo 做表情、跳跃或站上窗口边缘，不唤醒主模型。',
+    personaHint: '仅决策模式生效。填写简短的观察与说话偏好（最多 240 字），会传递给决策模型以判断何时开口或保持安静。留空时使用默认判断；按下回车或失焦后保存。',
     startup: '每次启动应用 15 秒后尝试问候一次。受免打扰时段、隐私模式与口头暂停限制。',
     break: '按连续活跃时长提醒休息。离席累计达到「离席重置」阈值后自动清零计时。',
     breakMin: '连续活跃多久后触发久坐提醒。范围 15–360 分钟，默认 90 分钟；未成功时 10 分钟后重试。',
@@ -269,7 +282,8 @@ const zh: CompanionStrings = {
     longFrames: '每次提交给决策模型的长时监控帧数量（优先从定时快照读取，其次内存缓存）。填 0 关闭，范围 0–4，默认 2。',
     longSpan: '长时监控帧向前覆盖的时间跨度。范围 2–15 分钟，默认 4 分钟。',
     shortFrames: '从最近环形录屏或脉冲帧中均匀采样的短时帧数量，避免漏掉短暂弹窗。范围 1–4，默认 2。',
-    speakThresh: '综合得分 = (momentValue - 1) × 0.15 + speakProb × 0.40（约 0.00–1.00）。得分高于该门槛才唤醒主模型开口。范围 0.10–0.95，默认 0.38。',
+    speakThresh: '综合得分 = (momentValue - 1) × 0.15 + speakProb × 0.40（约 0.00–1.00）。得分达到该门槛且满足动作条件才唤醒主模型开口；实际门槛会叠加刚发言后的临时抬高、热聊减免与下方「沉默降低阈值」调节。范围 0.10–0.95，默认 0.38。',
+    silenceDecay: '默认开启。沉默时长超过「起算沉默」（1–60 分钟，默认 3）后，开口综合阈值随时间平滑下调，最高降低「最大降幅」（0.00–0.35，默认 0.12，最终下限 0.10）。热聊窗口内不生效。',
     ruleInterval: '仅规则模式生效：距上次互动或主动发言后等待多少分钟考虑常规搭话。范围 5–240 分钟，默认 25 分钟。',
     ruleRhythm: '仅规则模式生效：每次冷却结束后在下方上下限倍率之间随机浮动，避免固定整点机械触发。',
     ruleRhythmMin: '仅规则模式生效：随机节奏浮动的最小冷却倍率。范围 0.30–2.50，默认 0.75。',
@@ -302,6 +316,8 @@ const zhHant: CompanionStrings = {
   presetLively: '活潑',
   microLabel: '桌寵微反應',
   microCheck: '允許只做表情、動作或跳上視窗，不開口打擾',
+  personaHintLabel: 'Persona 觀察偏好',
+  personaHintPh: '例如：愛吐槽，日常切換網頁或小失誤也樂於開口點評（留空使用預設）',
   startupLabel: '啟動問候',
   startupCheck: '每次啟動時打一聲招呼',
   breakLabel: '久坐提醒',
@@ -355,6 +371,9 @@ const zhHant: CompanionStrings = {
   longSpanLabel: '長時回看跨度',
   shortFramesLabel: '短時連續影格數',
   speakThreshLabel: '開口綜合閾值',
+  silenceDecayLabel: '沉默降低閾值',
+  silenceDecayStartLabel: '起算沉默',
+  silenceDecayMaxLabel: '最大降幅',
   ruleSectionTitle: '規則引擎設定（規則模式生效）',
   ruleIntervalLabel: '基礎間隔',
   ruleRhythmLabel: '自然節律抖動',
@@ -382,7 +401,7 @@ const zhHant: CompanionStrings = {
   saved: '已儲存',
   saveFailed: (e) => `儲存失敗：${e}`,
   loadFailed: (e) => `讀取失敗：${e}`,
-  unsavedLeave: '場景規則有未儲存修改，確認離開？',
+  unsavedLeave: '有未儲存修改，確認離開？',
 };
 
 const en: CompanionStrings = {
@@ -406,6 +425,8 @@ const en: CompanionStrings = {
   presetLively: 'Lively',
   microLabel: 'Micro-reactions',
   microCheck: 'Allow subtle expressions, moves, or window perches without speaking',
+  personaHintLabel: 'Persona observation style',
+  personaHintPh: 'e.g. Playful teaser who comments even on everyday tab switches or small slips (blank for default)',
   startupLabel: 'Startup greeting',
   startupCheck: 'Greet once after launch',
   breakLabel: 'Break reminder',
@@ -459,6 +480,9 @@ const en: CompanionStrings = {
   longSpanLabel: 'Long-horizon span',
   shortFramesLabel: 'Short-burst frames',
   speakThreshLabel: 'Speak net threshold',
+  silenceDecayLabel: 'Silence threshold decay',
+  silenceDecayStartLabel: 'Start after',
+  silenceDecayMaxLabel: 'Max drop',
   ruleSectionTitle: 'Rule Engine Parameters (Rule mode)',
   ruleIntervalLabel: 'Base interval',
   ruleRhythmLabel: 'Natural rhythm jitter',
@@ -486,7 +510,7 @@ const en: CompanionStrings = {
   saved: 'Saved',
   saveFailed: (e) => `Save failed: ${e}`,
   loadFailed: (e) => `Load failed: ${e}`,
-  unsavedLeave: 'Unsaved scene rule changes will be lost. Leave anyway?',
+  unsavedLeave: 'Unsaved changes will be lost. Leave anyway?',
 };
 
 const ja: CompanionStrings = {
@@ -510,6 +534,8 @@ const ja: CompanionStrings = {
   presetLively: '活発',
   microLabel: 'マイクロ反応',
   microCheck: '話さずに表情や移動だけで反応することを許可',
+  personaHintLabel: '観察スタイル',
+  personaHintPh: '例：日常のタブ切り替えや小さなミスにも軽くツッコむ（空欄で既定）',
   startupLabel: '起動あいさつ',
   startupCheck: '起動時に一度あいさつ',
   breakLabel: '休憩リマインダー',
@@ -563,6 +589,9 @@ const ja: CompanionStrings = {
   longSpanLabel: '長期参照範囲',
   shortFramesLabel: '短期フレーム数',
   speakThreshLabel: '発話しきい値',
+  silenceDecayLabel: '沈黙しきい値低下',
+  silenceDecayStartLabel: '開始まで',
+  silenceDecayMaxLabel: '最大低下',
   ruleSectionTitle: 'ルールエンジン設定',
   ruleIntervalLabel: '基本間隔',
   ruleRhythmLabel: '自然なゆらぎ',
@@ -590,7 +619,7 @@ const ja: CompanionStrings = {
   saved: '保存しました',
   saveFailed: (e) => `保存失敗: ${e}`,
   loadFailed: (e) => `読み込み失敗: ${e}`,
-  unsavedLeave: 'ルールに未保存の変更があります。離れますか？',
+  unsavedLeave: '未保存の変更があります。離れますか？',
 };
 
 const ko: CompanionStrings = {
@@ -614,6 +643,8 @@ const ko: CompanionStrings = {
   presetLively: '활발함',
   microLabel: '마이크로 반응',
   microCheck: '말하지 않고 표정과 동작으로만 반응 허용',
+  personaHintLabel: '관찰 성향',
+  personaHintPh: '예: 일상적인 탭 전환이나 작은 실수에도 가볍게 반응(비워두면 기본값)',
   startupLabel: '시작 인사',
   startupCheck: '실행 시 한 번 인사',
   breakLabel: '휴식 알림',
@@ -667,6 +698,9 @@ const ko: CompanionStrings = {
   longSpanLabel: '장기 참조 구간',
   shortFramesLabel: '단기 프레임 수',
   speakThreshLabel: '발화 임계값',
+  silenceDecayLabel: '정적 임계값 감소',
+  silenceDecayStartLabel: '시작 시간',
+  silenceDecayMaxLabel: '최대 감소',
   ruleSectionTitle: '규칙 엔진 설정',
   ruleIntervalLabel: '기본 간격',
   ruleRhythmLabel: '자연스러운 리듬',
@@ -694,7 +728,7 @@ const ko: CompanionStrings = {
   saved: '저장됨',
   saveFailed: (e) => `저장 실패: ${e}`,
   loadFailed: (e) => `불러오기 실패: ${e}`,
-  unsavedLeave: '장면 규칙 변경 사항이 사라집니다. 나가시겠습니까?',
+  unsavedLeave: '저장되지 않은 변경 사항이 사라집니다. 나가시겠습니까?',
 };
 
 const fr: CompanionStrings = {
@@ -718,6 +752,8 @@ const fr: CompanionStrings = {
   presetLively: 'Vif',
   microLabel: 'Micro-réactions',
   microCheck: 'Autoriser mimiques et déplacements sans parler',
+  personaHintLabel: 'Style d’observation',
+  personaHintPh: 'ex. Taquin, commente même les changements d’onglet (vide par défaut)',
   startupLabel: 'Accueil démarrage',
   startupCheck: 'Saluer une fois au lancement',
   breakLabel: 'Rappel pause',
@@ -771,6 +807,9 @@ const fr: CompanionStrings = {
   longSpanLabel: 'Durée long terme',
   shortFramesLabel: 'Images courtes',
   speakThreshLabel: 'Seuil de parole',
+  silenceDecayLabel: 'Baisse après silence',
+  silenceDecayStartLabel: 'Début',
+  silenceDecayMaxLabel: 'Baisse max.',
   ruleSectionTitle: 'Moteur de règles',
   ruleIntervalLabel: 'Intervalle de base',
   ruleRhythmLabel: 'Variation naturelle',
@@ -798,7 +837,7 @@ const fr: CompanionStrings = {
   saved: 'Enregistré',
   saveFailed: (e) => `Échec : ${e}`,
   loadFailed: (e) => `Erreur : ${e}`,
-  unsavedLeave: 'Des modifications de règles ne sont pas enregistrées. Quitter ?',
+  unsavedLeave: 'Des modifications ne sont pas enregistrées. Quitter ?',
 };
 
 const de: CompanionStrings = {
@@ -822,6 +861,8 @@ const de: CompanionStrings = {
   presetLively: 'Lebhaft',
   microLabel: 'Mikroreaktionen',
   microCheck: 'Ausdrücke und Bewegungen ohne Sprache erlauben',
+  personaHintLabel: 'Beobachtungsstil',
+  personaHintPh: 'z. B. Neckisch, kommentiert auch Tab-Wechsel (leer für Standard)',
   startupLabel: 'Startgruß',
   startupCheck: 'Beim Start begrüßen',
   breakLabel: 'Pausenerinnerung',
@@ -875,6 +916,9 @@ const de: CompanionStrings = {
   longSpanLabel: 'Langzeitspanne',
   shortFramesLabel: 'Kurzzeitbilder',
   speakThreshLabel: 'Sprechschwelle',
+  silenceDecayLabel: 'Stille-Absenkung',
+  silenceDecayStartLabel: 'Ab',
+  silenceDecayMaxLabel: 'Max. Abzug',
   ruleSectionTitle: 'Regel-Engine',
   ruleIntervalLabel: 'Basisintervall',
   ruleRhythmLabel: 'Natürlicher Rhythmus',
@@ -902,7 +946,7 @@ const de: CompanionStrings = {
   saved: 'Gespeichert',
   saveFailed: (e) => `Fehler: ${e}`,
   loadFailed: (e) => `Ladefehler: ${e}`,
-  unsavedLeave: 'Ungespeicherte Regeländerungen gehen verloren. Verlassen?',
+  unsavedLeave: 'Ungespeicherte Änderungen gehen verloren. Verlassen?',
 };
 
 const es: CompanionStrings = {
@@ -926,6 +970,8 @@ const es: CompanionStrings = {
   presetLively: 'Activo',
   microLabel: 'Microreacciones',
   microCheck: 'Permitir gestos y movimientos sin hablar',
+  personaHintLabel: 'Estilo de observación',
+  personaHintPh: 'ej. Bromista, comenta cambios de pestaña o descuidos (vacío por defecto)',
   startupLabel: 'Saludo inicial',
   startupCheck: 'Saludar al iniciar',
   breakLabel: 'Recordatorio de pausa',
@@ -979,6 +1025,9 @@ const es: CompanionStrings = {
   longSpanLabel: 'Rango largo plazo',
   shortFramesLabel: 'Cuadros corto plazo',
   speakThreshLabel: 'Umbral de habla',
+  silenceDecayLabel: 'Bajada por silencio',
+  silenceDecayStartLabel: 'Inicio',
+  silenceDecayMaxLabel: 'Bajada máx.',
   ruleSectionTitle: 'Motor de reglas',
   ruleIntervalLabel: 'Intervalo base',
   ruleRhythmLabel: 'Ritmo natural',
@@ -1006,7 +1055,7 @@ const es: CompanionStrings = {
   saved: 'Guardado',
   saveFailed: (e) => `Error al guardar: ${e}`,
   loadFailed: (e) => `Error al cargar: ${e}`,
-  unsavedLeave: 'Se perderán los cambios en las reglas. ¿Salir?',
+  unsavedLeave: 'Se perderán los cambios sin guardar. ¿Salir?',
 };
 
 const pt: CompanionStrings = {
@@ -1030,6 +1079,8 @@ const pt: CompanionStrings = {
   presetLively: 'Animado',
   microLabel: 'Microrreações',
   microCheck: 'Permitir expressões e movimentos sem falar',
+  personaHintLabel: 'Estilo de observação',
+  personaHintPh: 'ex. Brincalhão, comenta trocas de aba (vazio para padrão)',
   startupLabel: 'Saudação inicial',
   startupCheck: 'Saudar ao iniciar',
   breakLabel: 'Lembrete de pausa',
@@ -1083,6 +1134,9 @@ const pt: CompanionStrings = {
   longSpanLabel: 'Janela longo prazo',
   shortFramesLabel: 'Quadros curto prazo',
   speakThreshLabel: 'Limiar de fala',
+  silenceDecayLabel: 'Redução por silêncio',
+  silenceDecayStartLabel: 'Início',
+  silenceDecayMaxLabel: 'Redução máx.',
   ruleSectionTitle: 'Motor de regras',
   ruleIntervalLabel: 'Intervalo base',
   ruleRhythmLabel: 'Ritmo natural',
@@ -1110,7 +1164,7 @@ const pt: CompanionStrings = {
   saved: 'Salvo',
   saveFailed: (e) => `Falha ao salvar: ${e}`,
   loadFailed: (e) => `Falha ao carregar: ${e}`,
-  unsavedLeave: 'Alterações nas regras serão perdidas. Sair mesmo assim?',
+  unsavedLeave: 'Alterações não salvas serão perdidas. Sair mesmo assim?',
 };
 
 const it: CompanionStrings = {
@@ -1134,6 +1188,8 @@ const it: CompanionStrings = {
   presetLively: 'Vivace',
   microLabel: 'Micro-reazioni',
   microCheck: 'Consenti espressioni e movimenti senza parlare',
+  personaHintLabel: 'Stile osservazione',
+  personaHintPh: 'es. Ironico, commenta anche i cambi scheda (vuoto predefinito)',
   startupLabel: 'Saluto iniziale',
   startupCheck: 'Saluta all’avvio',
   breakLabel: 'Promemoria pausa',
@@ -1187,6 +1243,9 @@ const it: CompanionStrings = {
   longSpanLabel: 'Intervallo lungo',
   shortFramesLabel: 'Frame brevi',
   speakThreshLabel: 'Soglia parola',
+  silenceDecayLabel: 'Calo dopo silenzio',
+  silenceDecayStartLabel: 'Inizio',
+  silenceDecayMaxLabel: 'Calo max.',
   ruleSectionTitle: 'Motore a regole',
   ruleIntervalLabel: 'Intervallo base',
   ruleRhythmLabel: 'Ritmo naturale',
@@ -1214,7 +1273,7 @@ const it: CompanionStrings = {
   saved: 'Salvato',
   saveFailed: (e) => `Errore: ${e}`,
   loadFailed: (e) => `Errore lettura: ${e}`,
-  unsavedLeave: 'Le modifiche alle regole andranno perse. Uscire?',
+  unsavedLeave: 'Le modifiche non salvate andranno perse. Uscire?',
 };
 
 const ru: CompanionStrings = {
@@ -1238,6 +1297,8 @@ const ru: CompanionStrings = {
   presetLively: 'Живо',
   microLabel: 'Микрореакции',
   microCheck: 'Разрешить эмоции и движения без речи',
+  personaHintLabel: 'Стиль наблюдения',
+  personaHintPh: 'напр. Ироничный, комментирует даже смену вкладок (пусто по умолчанию)',
   startupLabel: 'Приветствие',
   startupCheck: 'Здороваться при запуске',
   breakLabel: 'Напоминание о перерыве',
@@ -1291,6 +1352,9 @@ const ru: CompanionStrings = {
   longSpanLabel: 'Долгое окно',
   shortFramesLabel: 'Коротких кадров',
   speakThreshLabel: 'Порог речи',
+  silenceDecayLabel: 'Снижение в тишине',
+  silenceDecayStartLabel: 'Начало',
+  silenceDecayMaxLabel: 'Макс. спад',
   ruleSectionTitle: 'Движок правил',
   ruleIntervalLabel: 'Базовый интервал',
   ruleRhythmLabel: 'Естественный ритм',
@@ -1318,7 +1382,7 @@ const ru: CompanionStrings = {
   saved: 'Сохранено',
   saveFailed: (e) => `Ошибка сохранения: ${e}`,
   loadFailed: (e) => `Ошибка загрузки: ${e}`,
-  unsavedLeave: 'Несохранённые изменения правил будут потеряны. Выйти?',
+  unsavedLeave: 'Несохранённые изменения будут потеряны. Выйти?',
 };
 
 const TABLE: Record<Language, CompanionStrings> = {

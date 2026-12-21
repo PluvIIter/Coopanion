@@ -373,7 +373,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     await engine.applyPreset('lively');
     await engine.saveConfig({ decision: { normalHeartbeatEnabled: true, minSilenceSeconds: 10 }, startupGreeting: false });
 
-    // No interrupt_cost question sent; react_only slightly ahead of speak still speaks when speakProb >= 0.35 & netScore >= threshold
+    // No interrupt_cost question sent; react_only ahead of speak still speaks when speakProb >= 0.25, momentValue >= 2.0 & netScore >= threshold
     now += 60_000;
     expect(await engine.tick(now)).toMatchObject({ ok: true, reasonCode: 'queued' });
     expect(seenQuestionKeys[0]).not.toContain('interrupt_cost');
@@ -980,6 +980,226 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     engine.notifyFastEvent('clipboard_updated', 'share-link-2', now);
     await engine.tick(now);
     expect(sawNeedClipboard[3]).toBe(true);
+
+    await engine.flush();
+    await pool.flush();
+  });
+
+  it('sanitizes personaHint and silence decay config fields and preserves them across preset switches', async () => {
+    const base = defaultProactiveConfig();
+    const longHint = `  爱吐槽\n\t爱点评  ${'a'.repeat(260)}`;
+    const sanitized = sanitizeProactiveConfig({
+      ...base,
+      decision: {
+        ...base.decision,
+        personaHint: longHint,
+        silenceDecayEnabled: false,
+        silenceDecayStartMinutes: 99,
+        silenceDecayMax: 0.9,
+      },
+    }, base);
+    expect(sanitized.decision.personaHint.length).toBe(240);
+    expect(sanitized.decision.personaHint.startsWith('爱吐槽 爱点评 ')).toBe(true);
+    expect(sanitized.decision.silenceDecayEnabled).toBe(false);
+    expect(sanitized.decision.silenceDecayStartMinutes).toBe(60);
+    expect(sanitized.decision.silenceDecayMax).toBe(0.35);
+
+    const cleared = sanitizeProactiveConfig({
+      ...sanitized,
+      decision: {
+        ...sanitized.decision,
+        personaHint: '   ',
+        silenceDecayStartMinutes: 0,
+        silenceDecayMax: -0.2,
+      },
+    }, sanitized);
+    expect(cleared.decision.personaHint).toBe('');
+    expect(cleared.decision.silenceDecayStartMinutes).toBe(1);
+    expect(cleared.decision.silenceDecayMax).toBe(0);
+
+    const dir = makeDir();
+    const pool = new ModelPoolStore(dir);
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client: new AuxiliaryModelClient({ store: pool }),
+      deliverCandidate: async () => ({ ok: false, reasonCode: 'disabled' }),
+    });
+    await engine.saveConfig({
+      decision: {
+        personaHint: '毒舌吐槽向',
+        silenceDecayEnabled: false,
+        silenceDecayStartMinutes: 7,
+        silenceDecayMax: 0.2,
+      },
+    });
+    await engine.applyPreset('quiet');
+    const afterPreset = engine.getConfig();
+    expect(afterPreset.activityPreset).toBe('quiet');
+    expect(afterPreset.decision.personaHint).toBe('毒舌吐槽向');
+    expect(afterPreset.decision.silenceDecayEnabled).toBe(false);
+    expect(afterPreset.decision.silenceDecayStartMinutes).toBe(7);
+    expect(afterPreset.decision.silenceDecayMax).toBe(0.2);
+    await engine.flush();
+    await pool.flush();
+  });
+
+  it('allows probSpeak in the 0.25–0.35 band below momentValue 3.0, blocks silent/low-value moments, applies silence decay, and injects personaHint once', async () => {
+    const dir = makeDir();
+    const pool = new ModelPoolStore(dir);
+    await pool.upsertProfile({
+      id: 'dec-willingness',
+      capability: 'decision',
+      baseUrl: 'https://example.com/v1beta',
+      model: 'decision-test',
+      apiKey: 'k',
+      activate: true,
+    });
+    const log = new DecisionLogStore();
+    const seenBodies: Array<{
+      input?: Array<{ type?: string; text?: string }>;
+      questions?: { action_mode?: { instructions?: string; criteria?: Record<string, string> } };
+    }> = [];
+    let nextAns = {
+      momentValue: 2.6,
+      rawMode: 'react_only' as 'silent' | 'react_only' | 'speak',
+      speakProb: 0.30,
+      reactProb: 0.60,
+      silentProb: 0.10,
+    };
+    let nextProbsOverride: Record<string, number> | null = null;
+
+    const client = new AuxiliaryModelClient({
+      store: pool,
+      decisionLog: log,
+      fetchImpl: (async (_url, init) => {
+        seenBodies.push(JSON.parse(String(init?.body ?? '{}')));
+        const probabilities = nextProbsOverride ?? {
+          speak: nextAns.speakProb,
+          react_only: nextAns.reactProb,
+          silent: nextAns.silentProb,
+        };
+        const confidence = Math.max(...Object.values(probabilities));
+        return new Response(JSON.stringify({
+          answers: {
+            moment_value: { type: 'score', score: nextAns.momentValue, confidence: 0.7 },
+            action_mode: {
+              type: 'choice',
+              choice: nextAns.rawMode,
+              probabilities,
+              confidence,
+            },
+            pet_move: { type: 'choice', choice: 'stay', confidence: 0.9 },
+            pet_vibe: { type: 'choice', choice: 'curious', confidence: 0.9 },
+            visual_for_main: { type: 'choice', choice: 'none', confidence: 0.9 },
+          },
+          usage: { inputTokens: 30 },
+        }), { status: 200 });
+      }) as typeof fetch,
+    });
+
+    let now = 30_000_000;
+    const engine = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client,
+      now: () => now,
+      deliverCandidate: async () => ({ ok: true, reasonCode: 'delivered', text: 'hey' }),
+    });
+    // Explicitly mark user activity (also sets lastRealChatAt) before stepping through the ramp
+    engine.notifyUserActivity(now);
+    await engine.saveConfig({
+      startupGreeting: false,
+      decision: {
+        speakThreshold: 0.38,
+        silenceDecayEnabled: true,
+        silenceDecayStartMinutes: 5,
+        silenceDecayMax: 0.12,
+        personaHint: '毒舌爱吐槽，哪怕日常切网页也乐于点评',
+      },
+    });
+    // At 4 min (outside 3 min hot chat, below 5 min decay start): silenceBonus === 0 (0.38 + 0.10*exp(-240/180) ≈ 0.41)
+    now += 240_000;
+    const preDecay = await engine.previewDecisionNow();
+    expect(preDecay.threshold).toBeCloseTo(0.41, 2);
+
+    // Lower start to 3 min and advance to 10 min total silence: intermediate ramp (strictly between 0.26 and 0.38)
+    await engine.saveConfig({ decision: { silenceDecayStartMinutes: 3 } });
+    now += 360_000;
+    const spoke = await engine.previewDecisionNow();
+    expect(spoke.action).toBe('speak');
+    expect(spoke.reason).toBe('speak_prob_passed');
+    expect(spoke.threshold).toBeGreaterThan(0.26);
+    expect(spoke.threshold).toBeLessThan(0.34);
+    const firstBody = seenBodies.at(-1)!;
+    expect(firstBody.input?.[0]?.text).toContain('Companion persona & speaking preference: "毒舌爱吐槽，哪怕日常切网页也乐于点评"');
+    expect(firstBody.questions?.action_mode?.instructions).not.toContain('毒舌爱吐槽');
+    expect(firstBody.questions?.action_mode?.instructions).toContain('following the companion persona & speaking preference above');
+    expect(firstBody.questions?.action_mode?.criteria?.silent).toContain('persona prefers staying quiet');
+    expect(firstBody.questions?.action_mode?.criteria?.speak).toContain('fits the companion persona');
+
+    // rawMode === 'silent' must not speak even if speakProb >= 0.25 and netScore >= threshold
+    nextAns = { momentValue: 2.6, rawMode: 'silent', speakProb: 0.25, reactProb: 0.05, silentProb: 0.70 };
+    const silentBlocked = await engine.previewDecisionNow();
+    expect(silentBlocked.action).not.toBe('speak');
+
+    // rawMode === 'react_only' with silentProb > speakProb must not speak
+    nextAns = { momentValue: 2.8, rawMode: 'react_only', speakProb: 0.25, reactProb: 0.38, silentProb: 0.37 };
+    const silentBeatsSpeak = await engine.previewDecisionNow();
+    expect(silentBeatsSpeak.action).not.toBe('speak');
+
+    // 3-way tie with rawMode === 'speak' and confidence < 0.35 must not bypass directSpeak's confidence gate
+    nextAns = { momentValue: 2.8, rawMode: 'speak', speakProb: 0.34, reactProb: 0.33, silentProb: 0.33 };
+    const lowConfSpeak = await engine.previewDecisionNow();
+    expect(lowConfSpeak.action).not.toBe('speak');
+
+    // 3-way tie with rawMode === 'react_only' and confidence < 0.35 must likewise not bypass the tie gate
+    nextAns = { momentValue: 2.8, rawMode: 'react_only', speakProb: 0.33, reactProb: 0.34, silentProb: 0.33 };
+    const lowConfReactSpeak = await engine.previewDecisionNow();
+    expect(lowConfReactSpeak.action).not.toBe('speak');
+
+    // Partial probability map omitting silent must infer remaining mass (1 - 0.25 - 0.35 = 0.40 > 0.25)
+    nextAns = { momentValue: 3.0, rawMode: 'react_only', speakProb: 0.25, reactProb: 0.35, silentProb: 0 };
+    nextProbsOverride = { speak: 0.25, react_only: 0.35 };
+    const partialSilentBlocked = await engine.previewDecisionNow();
+    nextProbsOverride = null;
+    expect(partialSilentBlocked.action).not.toBe('speak');
+
+    // probSpeak must not fire when momentValue < 2.0 even if speakThreshold is at the 0.10 floor
+    await engine.saveConfig({ decision: { speakThreshold: 0.10, silenceDecayMax: 0.35 } });
+    nextAns = { momentValue: 1.5, rawMode: 'react_only', speakProb: 0.30, reactProb: 0.50, silentProb: 0.20 };
+    const lowValueBlocked = await engine.previewDecisionNow();
+    expect(lowValueBlocked.threshold).toBeCloseTo(0.10, 2);
+    expect(lowValueBlocked.action).not.toBe('speak');
+
+    // Clearing personaHint restores default neutral prompt; disabling silenceDecay keeps threshold at speakThreshold
+    await engine.saveConfig({
+      decision: {
+        speakThreshold: 0.40,
+        silenceDecayEnabled: false,
+        personaHint: '',
+      },
+    });
+    nextAns = { momentValue: 2.6, rawMode: 'react_only', speakProb: 0.30, reactProb: 0.60, silentProb: 0.10 };
+    const noDecay = await engine.previewDecisionNow();
+    expect(noDecay.threshold).toBeCloseTo(0.40, 2);
+    expect(noDecay.action).not.toBe('speak');
+    const lastBody = seenBodies.at(-1)!;
+    expect(lastBody.input?.[0]?.text).not.toContain('Companion persona & speaking preference');
+    expect(lastBody.questions?.action_mode?.instructions).toContain('As a warm, observant desktop friend');
+
+    // Hot-chat window suppresses silenceBonus even when sinceLastSec > silenceDecayStartMinutes * 60
+    await engine.saveConfig({
+      decision: { speakThreshold: 0.50, silenceDecayEnabled: true, silenceDecayStartMinutes: 1, silenceDecayMax: 0.12 },
+    });
+    engine.notifyUserActivity(now);
+    now += 120_000; // 120s: > 60s decay start AND <= 180s HOT_CHAT_WINDOW_MS
+    await engine.triggerDecisionNow();
+    expect(engine.getStatus().lastDecisionEval?.threshold).toBeCloseTo(0.40, 2);
+
+    // silenceDecayMax = 0 leaves threshold unchanged after long silence
+    await engine.saveConfig({ decision: { speakThreshold: 0.40, silenceDecayEnabled: true, silenceDecayMax: 0 } });
+    now += 600_000;
+    const zeroMax = await engine.previewDecisionNow();
+    expect(zeroMax.threshold).toBeCloseTo(0.40, 2);
 
     await engine.flush();
     await pool.flush();

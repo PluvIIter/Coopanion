@@ -39,6 +39,14 @@ export interface ProactiveDecisionConfig {
   speakThreshold: number;
   /** Minimum probability threshold (0.20–0.95) for each multi-select `noul` context block. */
   contextBlockThreshold: number;
+  /** Optional persona observation/speaking style preference injected into the Decision Model (max 240 chars). */
+  personaHint: string;
+  /** Whether prolonged silence progressively lowers `speakThreshold` outside the hot-chat window. */
+  silenceDecayEnabled: boolean;
+  /** Silence duration (minutes) before threshold decay begins (1–60). */
+  silenceDecayStartMinutes: number;
+  /** Maximum reduction applied to `speakThreshold` as silence grows (0–0.35). */
+  silenceDecayMax: number;
 }
 
 export interface ProactiveRuleConfig {
@@ -161,6 +169,10 @@ export function defaultProactiveConfig(): ProactiveConfig {
       longSpanMinutes: 4,
       shortFrameCount: 2,
       contextBlockThreshold: 0.55,
+      personaHint: '',
+      silenceDecayEnabled: true,
+      silenceDecayStartMinutes: 3,
+      silenceDecayMax: 0.12,
     },
     rule: {
       ...p.rule,
@@ -178,6 +190,11 @@ function clampNum(val: unknown, min: number, max: number, fallback: number, roun
   if (!Number.isFinite(n)) return fallback;
   const clamped = Math.max(min, Math.min(max, n));
   return round ? Math.round(clamped) : Math.round(clamped * 100) / 100;
+}
+
+export function sanitizePersonaHint(val: unknown, fallback = ''): string {
+  if (typeof val !== 'string') return fallback;
+  return Array.from(val.replace(/\s+/g, ' ').trim()).slice(0, 240).join('');
 }
 
 function isDriverMode(v: unknown): v is ProactiveDriverMode {
@@ -320,6 +337,10 @@ export function sanitizeProactiveConfig(raw: unknown, fallback: ProactiveConfig)
       shortFrameCount: clampNum(decRaw.shortFrameCount, 1, 4, fallback.decision.shortFrameCount, true),
       speakThreshold: clampNum(decRaw.speakThreshold, 0.1, 0.95, fallback.decision.speakThreshold),
       contextBlockThreshold: clampNum(decRaw.contextBlockThreshold, 0.2, 0.95, fallback.decision.contextBlockThreshold),
+      personaHint: sanitizePersonaHint(decRaw.personaHint, fallback.decision.personaHint),
+      silenceDecayEnabled: typeof decRaw.silenceDecayEnabled === 'boolean' ? decRaw.silenceDecayEnabled : fallback.decision.silenceDecayEnabled,
+      silenceDecayStartMinutes: clampNum(decRaw.silenceDecayStartMinutes, 1, 60, fallback.decision.silenceDecayStartMinutes, true),
+      silenceDecayMax: clampNum(decRaw.silenceDecayMax, 0, 0.35, fallback.decision.silenceDecayMax),
     },
     rule: {
       intervalMinutes: clampNum(ruleRaw.intervalMinutes, 5, 240, fallback.rule.intervalMinutes, true),

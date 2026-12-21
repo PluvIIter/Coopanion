@@ -22,7 +22,7 @@ import type {
   PetMoveIntent,
   PetReactionVibe,
 } from 'companion-runtime';
-import type { ProactiveDecisionConfig } from './config.ts';
+import { sanitizePersonaHint, type ProactiveDecisionConfig } from './config.ts';
 import type { ProactiveTriggerReason } from './trigger-bus.ts';
 
 export type DecisionActionMode = 'silent' | 'react_only' | 'speak';
@@ -177,6 +177,10 @@ export async function runProactiveDecision(params: {
   if (params.activePromises && params.activePromises.length > 0) {
     briefLines.push(`Active user promises (check if any condition looks met):\n${params.activePromises.join('\n')}`);
   }
+  const personaHint = sanitizePersonaHint(params.cfg.personaHint);
+  if (personaHint.length > 0) {
+    briefLines.push(`Companion persona & speaking preference: ${JSON.stringify(personaHint)}`);
+  }
   if (params.recentOutreach.length > 0) {
     briefLines.push(`Recent companion remarks/reactions:\n${params.recentOutreach.join('\n')}`);
   }
@@ -215,11 +219,17 @@ export async function runProactiveDecision(params: {
   }
 
   const actionCriteria: Record<string, string> = {
-    silent: 'Do nothing right now; stay quiet (only for genuinely static/empty moments or exact repeats).',
-    speak: 'Wake the main companion LLM to make a short natural comment, reaction, joke, or promise check-in.',
+    silent: personaHint.length > 0
+      ? 'Do nothing right now; stay quiet (for static/empty moments, exact repeats, or when the companion persona prefers staying quiet).'
+      : 'Do nothing right now; stay quiet (only for genuinely static/empty moments or exact repeats).',
+    speak: personaHint.length > 0
+      ? 'Wake the main companion LLM to speak when this moment fits the companion persona (including light everyday remarks or teasing if it likes commenting often, or holding back for bigger moments if it is more reserved).'
+      : 'Wake the main companion LLM to make a short natural comment, reaction, joke, or promise check-in.',
   };
   if (params.allowMicroReactions) {
-    actionCriteria.react_only = 'Do a subtle non-verbal desktop pet reaction/move (expression/hop/window perch) instead of speaking when the moment is only mildly notable.';
+    actionCriteria.react_only = personaHint.length > 0
+      ? 'Do a subtle non-verbal desktop pet reaction/move (expression/hop/window perch) instead of speaking when the moment is only mildly notable or the persona prefers fewer verbal interruptions.'
+      : 'Do a subtle non-verbal desktop pet reaction/move (expression/hop/window perch) instead of speaking when the moment is only mildly notable.';
   }
 
   const moveCriteria: Record<string, string> = {
@@ -246,7 +256,9 @@ export async function runProactiveDecision(params: {
     },
     action_mode: {
       type: 'choice',
-      instructions: 'As a warm, observant desktop friend sitting beside the screen (your bubble never steals focus or interrupts controls), what is the best action right now?',
+      instructions: personaHint.length > 0
+        ? 'As a desktop companion sitting beside the screen (following the companion persona & speaking preference above; your bubble never steals focus or interrupts controls), what is the best action right now?'
+        : 'As a warm, observant desktop friend sitting beside the screen (your bubble never steals focus or interrupts controls), what is the best action right now?',
       criteria: actionCriteria,
     },
     pet_move: {
@@ -343,11 +355,15 @@ export async function runProactiveDecision(params: {
   const momentValue = mvAns?.type === 'score' ? mvAns.score : 1;
   const rawMode: DecisionActionMode = modeAns?.type === 'choice'
     && (modeAns.choice === 'speak' || modeAns.choice === 'react_only' || modeAns.choice === 'silent')
+    && modeAns.choice in actionCriteria
     ? modeAns.choice
     : 'silent';
   const confidence = modeAns?.type === 'choice' ? modeAns.confidence : 0;
   const speakProb = modeAns?.type === 'choice' ? (modeAns.probabilities.speak ?? (rawMode === 'speak' ? confidence : 0)) : 0;
   const reactProb = modeAns?.type === 'choice' ? (modeAns.probabilities.react_only ?? (rawMode === 'react_only' ? confidence : 0)) : 0;
+  const silentProb = modeAns?.type === 'choice'
+    ? (modeAns.probabilities.silent ?? (rawMode === 'silent' ? confidence : Math.round(Math.max(0, 1 - speakProb - reactProb) * 1e6) / 1e6))
+    : 0;
 
   const petMove: PetMoveIntent = moveAns?.type === 'choice'
     && VALID_MOVES.has(moveAns.choice as PetMoveIntent)
@@ -375,14 +391,31 @@ export async function runProactiveDecision(params: {
   const netScore = (momentValue - 1) * 0.15 + speakProb * 0.40;
   const earlyDecay = params.inHotChatWindow ? 0 : 0.10 * Math.exp(-params.sinceLastSec / 180);
   const warmBonus = params.inHotChatWindow ? -0.10 : 0;
-  const threshold = Math.min(0.95, Math.max(0.10, params.cfg.speakThreshold + earlyDecay + warmBonus));
+  const silenceStartSec = params.cfg.silenceDecayStartMinutes * 60;
+  let silenceBonus = 0;
+  if (
+    !params.inHotChatWindow
+    && params.cfg.silenceDecayEnabled
+    && params.cfg.silenceDecayMax > 0
+    && params.sinceLastSec > silenceStartSec
+  ) {
+    const overSec = params.sinceLastSec - silenceStartSec;
+    const tauSec = Math.max(180, silenceStartSec * 2);
+    silenceBonus = -params.cfg.silenceDecayMax * (1 - Math.exp(-overSec / tauSec));
+  }
+  const threshold = Math.min(0.95, Math.max(0.10, params.cfg.speakThreshold + earlyDecay + warmBonus + silenceBonus));
 
   let action: DecisionActionMode = 'silent';
   let reason = 'below_threshold';
   let logOutcome: 'silent' | 'react_only' | 'speak' | 'blocked' = 'silent';
 
   const directSpeak = rawMode === 'speak' && netScore >= threshold && confidence >= 0.35;
-  const probSpeak = speakProb >= 0.35 && netScore >= threshold && momentValue >= 3.0;
+  const probSpeak = rawMode === 'react_only'
+    && confidence >= 0.35
+    && speakProb >= 0.25
+    && speakProb >= silentProb
+    && netScore >= threshold
+    && momentValue >= 2.0;
   if (directSpeak || probSpeak) {
     action = 'speak';
     reason = directSpeak ? 'speak_passed' : 'speak_prob_passed';
