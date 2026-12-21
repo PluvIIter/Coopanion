@@ -236,6 +236,7 @@ export class CompanionWorld implements World {
       dir: contextDir,
       sensors: this.sensors,
       isPrivacyMode: () => this.isPrivacy(),
+      readMediaPlaying: () => this.os?.isMediaPlaying() === true,
       ...(a.guardrails?.getTemporaryDnd
         ? { getTemporaryDnd: (ms?: number) => a.guardrails!.getTemporaryDnd!(ms) }
         : {}),

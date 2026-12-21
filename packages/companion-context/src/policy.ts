@@ -72,6 +72,8 @@ export function defaultDesktopContextConfig(): DesktopContextConfig {
     watchCooldownSec: 30,
     afkDeferEnabled: true,
     afkMinutes: 3,
+    afkVideoExtendEnabled: true,
+    afkVideoMinutes: 30,
     sensitivePatterns: [],
     sceneRules: [],
   };
@@ -110,6 +112,8 @@ export function sanitizeDesktopContextConfig(
     watchCooldownSec: clampInt(raw.watchCooldownSec, 15, 1800, base.watchCooldownSec),
     afkDeferEnabled: strictBool(raw.afkDeferEnabled, base.afkDeferEnabled),
     afkMinutes: clampInt(raw.afkMinutes, 1, 60, base.afkMinutes),
+    afkVideoExtendEnabled: strictBool(raw.afkVideoExtendEnabled, base.afkVideoExtendEnabled),
+    afkVideoMinutes: clampInt(raw.afkVideoMinutes, 5, 180, base.afkVideoMinutes),
     sensitivePatterns: raw.sensitivePatterns !== undefined
       ? sanitizeSensitivePatterns(raw.sensitivePatterns)
       : [...base.sensitivePatterns],

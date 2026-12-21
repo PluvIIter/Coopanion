@@ -117,6 +117,57 @@ export const BROWSER_EXES = new Set([
   'brave', 'brave browser', 'arc', 'opera', 'vivaldi', 'zen', 'microsoft-edge',
 ]);
 
+const VIDEO_PLAYER_EXES = new Set([
+  'potplayermini64.exe', 'potplayermini.exe', 'vlc.exe', 'mpv.exe',
+  'mpc-hc64.exe', 'mpc-hc.exe', 'mpc-be64.exe', 'mpc-be.exe',
+  'wmplayer.exe', 'video.ui.exe', 'iina', 'plex.exe', 'kodi.exe',
+  'bilibili.exe', 'iqiyi.exe', 'qqlive.exe', 'youku.exe', 'douyu.exe', 'huya.exe',
+  'vlc', 'mpv', 'plex', 'kodi', 'quicktime player',
+  'bilibili', 'iqiyi', 'tencentvideo', 'youku',
+]);
+
+const BROWSER_VIDEO_TITLE_RE = /(?:哔哩哔哩|bilibili|youtube|twitch|斗鱼|虎牙|netflix|爱奇艺|优酷|腾讯视频|芒果tv|acfun|niconico|disney\+|prime\s*video|vimeo|直播间|番剧|电影|动漫)/i;
+
+export interface AfkPolicy {
+  afkDeferEnabled: boolean;
+  afkMinutes: number;
+  afkVideoExtendEnabled?: boolean;
+  afkVideoMinutes?: number;
+}
+
+export interface VideoPlaybackSignals {
+  windowInfo: ForegroundWindowInfo;
+  privacyMode: boolean;
+  displayKeepAwake?: boolean;
+  mediaPlaying?: boolean;
+  sessionLocked?: boolean;
+}
+
+/** True when the foreground window is a borderless fullscreen surface, dedicated video player, or video/live browser tab. */
+export function isForegroundVideoContext(windowInfo: ForegroundWindowInfo, privacyMode: boolean): boolean {
+  if (privacyMode) return false;
+  if (windowInfo.fullscreenKind === 'borderless') return true;
+  const procLower = windowInfo.processName?.trim().toLowerCase() ?? '';
+  if (procLower && VIDEO_PLAYER_EXES.has(procLower)) return true;
+  const title = windowInfo.title?.trim() ?? '';
+  return Boolean(procLower && BROWSER_EXES.has(procLower) && title && BROWSER_VIDEO_TITLE_RE.test(title));
+}
+
+/** True when video playback should extend AFK (never true while privacy mode, session lock, or presentation mode is active). */
+export function isVideoPlaybackActive(signals: VideoPlaybackSignals): boolean {
+  if (signals.privacyMode === true || signals.sessionLocked === true || signals.windowInfo.fullscreenKind === 'presentation') return false;
+  if (signals.displayKeepAwake === true) return true;
+  return signals.mediaPlaying === true && isForegroundVideoContext(signals.windowInfo, signals.privacyMode);
+}
+
+/** Returns effective AFK threshold minutes, extending (never shortening) during active video playback when enabled. */
+export function resolveEffectiveAfkMinutes(policy: AfkPolicy, videoPlaybackActive: boolean): number {
+  if (videoPlaybackActive && policy.afkVideoExtendEnabled === true && typeof policy.afkVideoMinutes === 'number' && Number.isFinite(policy.afkVideoMinutes)) {
+    return Math.max(policy.afkMinutes, policy.afkVideoMinutes);
+  }
+  return policy.afkMinutes;
+}
+
 /** Cache key for AI scene classification: browsers key by `(process, title)` so one tab never poisons the whole browser. */
 export function aiSceneCacheKey(info: ForegroundWindowInfo): string | null {
   const procLower = info.processName?.trim().toLowerCase() ?? '';
@@ -160,6 +211,11 @@ export interface ClassifySceneParams {
   input: InputActivitySnapshot;
   afkDeferEnabled: boolean;
   afkMinutes: number;
+  afkVideoExtendEnabled?: boolean;
+  afkVideoMinutes?: number;
+  displayKeepAwake?: boolean;
+  mediaPlaying?: boolean;
+  sessionLocked?: boolean;
   privacyMode: boolean;
   rules: readonly SceneAppRule[];
   focusLock: FocusSignal | null;
@@ -189,7 +245,23 @@ export function classifyScene(params: ClassifySceneParams): SceneAssessment {
     idleMs: input.idleMs,
   });
 
-  if (params.afkDeferEnabled && input.idleMs !== null && input.idleMs >= params.afkMinutes * 60_000) {
+  const videoActive = params.afkDeferEnabled
+    && params.afkVideoExtendEnabled === true
+    && !params.privacyMode
+    && isVideoPlaybackActive({
+      windowInfo,
+      privacyMode: params.privacyMode,
+      displayKeepAwake: params.displayKeepAwake,
+      mediaPlaying: params.mediaPlaying,
+      sessionLocked: params.sessionLocked,
+    });
+  const effectiveAfkMin = resolveEffectiveAfkMinutes({
+    afkDeferEnabled: params.afkDeferEnabled,
+    afkMinutes: params.afkMinutes,
+    afkVideoExtendEnabled: params.afkVideoExtendEnabled,
+    afkVideoMinutes: params.afkVideoMinutes,
+  }, videoActive);
+  if (params.afkDeferEnabled && input.idleMs !== null && input.idleMs >= effectiveAfkMin * 60_000) {
     const mins = Math.floor(input.idleMs / 60_000);
     return build('away', 'afk', `已连续 ${mins} 分钟无键鼠或手柄输入，暂不打扰`);
   }

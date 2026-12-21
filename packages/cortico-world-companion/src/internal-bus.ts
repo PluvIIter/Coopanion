@@ -111,7 +111,12 @@ export interface InternalAuthorizedContextSnapshot {
 
 export interface InternalDesktopContextService {
   isAvailable(): boolean;
-  getAfkPolicy(): { afkDeferEnabled: boolean; afkMinutes: number };
+  getAfkPolicy(): {
+    afkDeferEnabled: boolean;
+    afkMinutes: number;
+    afkVideoExtendEnabled?: boolean;
+    afkVideoMinutes?: number;
+  };
   getSceneRules(): InternalSceneAppRule[];
   getSensitivePatterns?(): readonly string[];
   readSanitizedForegroundWindow(includeTitle: boolean): InternalForegroundWindowInfo;
@@ -120,6 +125,9 @@ export interface InternalDesktopContextService {
   readInputActivity(windowSec: number, intenseThresholdPct?: number): InternalInputActivitySnapshot;
   isFullscreenActive(): boolean;
   getSystemIdleMs(): number | null;
+  isUserAway?(): boolean;
+  isDisplayKeepAwakeActive?(): boolean;
+  isSessionLocked?(): boolean;
   isSensitiveForeground(): boolean;
   isTrackWindowsEnabled(): boolean;
   isTrackBrowserTitlesEnabled?(): boolean;
@@ -149,6 +157,7 @@ export interface InternalVisualPulseService {
 }
 
 export interface InternalOsSensorsReader {
+  isMediaPlaying?(): boolean;
   readAuthorizedSnapshot(nowMs: number): Promise<{
     media: InternalContextBlockItem | null;
     hardware: InternalContextBlockItem | null;

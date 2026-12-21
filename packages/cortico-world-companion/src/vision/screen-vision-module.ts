@@ -574,10 +574,14 @@ export class ScreenVisionWorld implements World {
         ? dc.readSanitizedForegroundWindow(!privacy)
         : { title: null, processName: null, processPath: null, fullscreen: false, fullscreenKind: 'none' as const };
     const visibleWindows = !privacy ? this.a.readVisibleWindows?.(true) : undefined;
-    const idleMs = dc?.getSystemIdleMs() ?? this.bus.getSystemIdleMs?.() ?? null;
-    const afk = dc?.getAfkPolicy() ?? { afkDeferEnabled: false, afkMinutes: 10 };
-    const afkMs = afk.afkDeferEnabled ? afk.afkMinutes * 60_000 : 0;
-    const isAway = afkMs > 0 && idleMs !== null && idleMs >= afkMs;
+    const isAway = dc?.isUserAway
+      ? dc.isUserAway()
+      : (() => {
+        const idleMs = dc?.getSystemIdleMs() ?? this.bus.getSystemIdleMs?.() ?? null;
+        const afk = dc?.getAfkPolicy() ?? { afkDeferEnabled: false, afkMinutes: 10 };
+        const afkMs = afk.afkDeferEnabled ? afk.afkMinutes * 60_000 : 0;
+        return afkMs > 0 && idleMs !== null && idleMs >= afkMs;
+      })();
     const recordVideo = this.host?.modelFacts?.accepts?.('video/webm') === true;
     this.a.vision.syncRecorderState({
       privacyMode: privacy,
@@ -596,9 +600,14 @@ export class ScreenVisionWorld implements World {
     if (this.lastSnapshotAt > 0 && nowMs - this.lastSnapshotAt < intervalMs) return false;
 
     const dc = this.bus.desktopContext;
-    const afk = dc?.getAfkPolicy() ?? { afkDeferEnabled: false, afkMinutes: 10 };
-    const idleMs = dc?.getSystemIdleMs() ?? this.bus.getSystemIdleMs?.() ?? null;
-    if (afk.afkDeferEnabled && idleMs !== null && idleMs >= afk.afkMinutes * 60_000) return false;
+    const isAway = dc?.isUserAway
+      ? dc.isUserAway()
+      : (() => {
+        const afk = dc?.getAfkPolicy() ?? { afkDeferEnabled: false, afkMinutes: 10 };
+        const idleMs = dc?.getSystemIdleMs() ?? this.bus.getSystemIdleMs?.() ?? null;
+        return Boolean(afk.afkDeferEnabled && idleMs !== null && idleMs >= afk.afkMinutes * 60_000);
+      })();
+    if (isAway) return false;
 
     this.snapshotInFlight = true;
     const epochBefore = this.snapshotClearEpoch;

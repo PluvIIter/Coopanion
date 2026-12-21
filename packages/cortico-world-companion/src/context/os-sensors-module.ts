@@ -220,6 +220,15 @@ export class OsSensorsWorld implements World {
     return this.running;
   }
 
+  /** Returns true when OS media tracking is active and a non-ignored session reports `Playing`. */
+  isMediaPlaying(): boolean {
+    if (!this.running || this.isPrivacy()) return false;
+    const cfg = this.store.get();
+    if (!cfg.enabled || !cfg.mediaEnabled) return false;
+    const media = this.helper.getLatest().media;
+    return Boolean(media && !isIgnoredMediaSession(media) && media.status === 'Playing');
+  }
+
   private isPrivacy(): boolean {
     return Boolean(this.bus.guardrails?.isPrivacyMode());
   }
@@ -575,6 +584,7 @@ export class OsSensorsWorld implements World {
       }),
     ];
     this.osReaderInstance = {
+      isMediaPlaying: () => this.isMediaPlaying(),
       readAuthorizedSnapshot: (nowMs) => this.readAuthorizedSnapshot(nowMs),
     };
     this.bus.osSensors = this.osReaderInstance;

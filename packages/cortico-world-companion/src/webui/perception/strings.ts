@@ -46,6 +46,9 @@ export interface PerceptionStrings {
   afkLabel: string;
   afkCheck: string;
   afkMinLabel: string;
+  afkVideoLabel: string;
+  afkVideoCheck: string;
+  afkVideoMinLabel: string;
   intenseWinLabel: string;
   intensePctLabel: string;
   watchesTitle: string;
@@ -74,6 +77,7 @@ export interface PerceptionStrings {
   saveFailed: (err: string) => string;
   loadFailed: (err: string) => string;
   unsavedLeave: string;
+  savingLeave: string;
   tips?: Partial<Record<
     | 'sensitive'
     | 'screenVis'
@@ -91,6 +95,7 @@ export interface PerceptionStrings {
     | 'trackBrowser'
     | 'afk'
     | 'afkMin'
+    | 'afkVideo'
     | 'intenseWin'
     | 'intensePct'
     | 'watches'
@@ -150,6 +155,9 @@ const zh: PerceptionStrings = {
   afkLabel: '离席判定',
   afkCheck: '无键鼠操作达到阈值后判定为离席',
   afkMinLabel: '离席阈值',
+  afkVideoLabel: '看视频防离席',
+  afkVideoCheck: '播放视频时延长离席阈值',
+  afkVideoMinLabel: '视频离席上限',
   intenseWinLabel: '操作强度窗口',
   intensePctLabel: '激烈操作阈值',
   watchesTitle: '桌面事件订阅',
@@ -178,6 +186,7 @@ const zh: PerceptionStrings = {
   saveFailed: (e) => `保存失败：${e}`,
   loadFailed: (e) => `读取失败：${e}`,
   unsavedLeave: '屏蔽词有未保存修改，确认离开？',
+  savingLeave: '配置正在保存中，确认离开？',
   tips: {
     sensitive: '每行填写一个进程名或窗口标题关键词（不区分大小写）。命中时自动跳过截屏、录屏、快照与事件触发，并清空视觉缓存。',
     screenVis: '允许 Coo 按需截取当前屏幕画面（look_screen）及在无录屏时进行视觉变化采样。关闭后视觉脉冲缓存立即清空。',
@@ -193,8 +202,9 @@ const zh: PerceptionStrings = {
     dcEnabled: '桌面感知总开关。关闭后停止采集前台窗口、键鼠输入强度、轨迹与桌面事件订阅。',
     trackWin: '记录最近窗口停留轨迹与今日时长，并向模型提供带相对时间的轨迹上下文。关闭后轨迹与前台标题会一并脱敏。',
     trackBrowser: '启用时尝试解析浏览器当前标签页标题；关闭后仅保留浏览器进程名称。',
-    afk: '连续无键鼠与手柄操作达到阈值后判定为离席，自动暂停主动观察与后台录屏。',
+    afk: '连续无键鼠与手柄操作达到阈值后判定为离席，自动暂停主动观察、后台录屏与快照。',
     afkMin: '触发离席判定的无操作时长。范围 1–60 分钟，默认 3 分钟。',
+    afkVideo: '默认开启。识别到视频播放态时，将离席上限延长至设定值（5–180 分钟，默认 30 分钟；不会低于普通离席阈值）。Windows 防息屏请求会忽略前台窗口切换并持续延长；前台视频播放器、视频直播网页或无边框全屏窗口（含 QUNS_BUSY）需同时处于媒体播放中，暂停或切走即恢复。关闭「网页标题」后不再识别浏览器视频标签页。命中敏感窗口、锁屏或进入演示模式时立即恢复普通阈值；普通非全屏窗口后台纯听歌不会触发。',
     intenseWin: '统计键鼠高频活跃占比的滑动窗口长度。范围 10–120 秒，默认 15 秒。',
     intensePct: '滑动窗口内活跃采样占比达到该百分比时判定为激烈操作（intense），停止操作后会触发 burst_pause。范围 35–95%，默认 75%。',
     watches: '控制 Coo 是否可使用 desktop_watch_* 工具订阅应用启停、窗口聚焦、停留或离席事件；「自主发起」允许其在对话中主动创建提醒。',
@@ -253,6 +263,9 @@ const zhHant: PerceptionStrings = {
   afkLabel: '離席判定',
   afkCheck: '無鍵鼠操作達到閾值後判定為離席',
   afkMinLabel: '離席閾值',
+  afkVideoLabel: '看影片防離席',
+  afkVideoCheck: '播放影片時延長離席閾值',
+  afkVideoMinLabel: '影片離席上限',
   intenseWinLabel: '操作強度視窗',
   intensePctLabel: '激烈操作閾值',
   watchesTitle: '桌面事件訂閱',
@@ -281,6 +294,7 @@ const zhHant: PerceptionStrings = {
   saveFailed: (e) => `儲存失敗：${e}`,
   loadFailed: (e) => `讀取失敗：${e}`,
   unsavedLeave: '屏蔽詞有未儲存修改，確認離開？',
+  savingLeave: '配置正在儲存中，確認離開？',
 };
 
 const en: PerceptionStrings = {
@@ -329,6 +343,9 @@ const en: PerceptionStrings = {
   afkLabel: 'Away detection',
   afkCheck: 'Mark away after idle threshold',
   afkMinLabel: 'Away threshold',
+  afkVideoLabel: 'Video AFK grace',
+  afkVideoCheck: 'Extend away timeout while watching video',
+  afkVideoMinLabel: 'Video limit',
   intenseWinLabel: 'Input intensity window',
   intensePctLabel: 'Intense input threshold',
   watchesTitle: 'Desktop watches',
@@ -357,6 +374,7 @@ const en: PerceptionStrings = {
   saveFailed: (e) => `Save failed: ${e}`,
   loadFailed: (e) => `Load failed: ${e}`,
   unsavedLeave: 'Unsaved blocklist changes will be lost. Leave anyway?',
+  savingLeave: 'Changes are still saving. Leave anyway?',
 };
 
 const ja: PerceptionStrings = {
@@ -405,6 +423,9 @@ const ja: PerceptionStrings = {
   afkLabel: '離席判定',
   afkCheck: '無操作が閾値を超えたら離席と判定',
   afkMinLabel: '離席しきい値',
+  afkVideoLabel: '動画視聴の離席猶予',
+  afkVideoCheck: '動画再生中は離席判定を延長',
+  afkVideoMinLabel: '動画時上限',
   intenseWinLabel: '操作強度ウィンドウ',
   intensePctLabel: '激しい操作のしきい値',
   watchesTitle: 'デスクトップ購読',
@@ -433,6 +454,7 @@ const ja: PerceptionStrings = {
   saveFailed: (e) => `保存失敗: ${e}`,
   loadFailed: (e) => `読み込み失敗: ${e}`,
   unsavedLeave: '除外リストに未保存の変更があります。離れますか？',
+  savingLeave: '設定を保存中です。離れますか？',
 };
 
 const ko: PerceptionStrings = {
@@ -481,6 +503,9 @@ const ko: PerceptionStrings = {
   afkLabel: '자리 비움',
   afkCheck: '유휴 임계값 초과 시 자리 비움으로 표시',
   afkMinLabel: '자리 비움 임계값',
+  afkVideoLabel: '영상 시청 유예',
+  afkVideoCheck: '영상 재생 중 자리 비움 시간 연장',
+  afkVideoMinLabel: '영상 상한',
   intenseWinLabel: '입력 강도 창',
   intensePctLabel: '격렬한 입력 임계값',
   watchesTitle: '데스크톱 구독',
@@ -509,6 +534,7 @@ const ko: PerceptionStrings = {
   saveFailed: (e) => `저장 실패: ${e}`,
   loadFailed: (e) => `불러오기 실패: ${e}`,
   unsavedLeave: '차단 목록의 변경 사항이 사라집니다. 나가시겠습니까?',
+  savingLeave: '설정을 저장 중입니다. 나가시겠습니까?',
 };
 
 const fr: PerceptionStrings = {
@@ -557,6 +583,9 @@ const fr: PerceptionStrings = {
   afkLabel: 'Inactivité',
   afkCheck: 'Marquer absent après le seuil',
   afkMinLabel: 'Seuil d’absence',
+  afkVideoLabel: 'Délai vidéo',
+  afkVideoCheck: 'Prolonger l’absence pendant une vidéo',
+  afkVideoMinLabel: 'Limite vidéo',
   intenseWinLabel: 'Fenêtre d’intensité',
   intensePctLabel: 'Seuil d’intensité élevée',
   watchesTitle: 'Veilles bureau',
@@ -585,6 +614,7 @@ const fr: PerceptionStrings = {
   saveFailed: (e) => `Échec : ${e}`,
   loadFailed: (e) => `Erreur de chargement : ${e}`,
   unsavedLeave: 'Des modifications de filtre ne sont pas enregistrées. Quitter ?',
+  savingLeave: 'Enregistrement des réglages en cours. Quitter ?',
 };
 
 const de: PerceptionStrings = {
@@ -633,6 +663,9 @@ const de: PerceptionStrings = {
   afkLabel: 'Abwesenheit',
   afkCheck: 'Nach Inaktivität als abwesend markieren',
   afkMinLabel: 'Abwesenheitsschwelle',
+  afkVideoLabel: 'Video-Abwesenheit',
+  afkVideoCheck: 'Abwesenheit bei Videowiedergabe verlängern',
+  afkVideoMinLabel: 'Video-Limit',
   intenseWinLabel: 'Eingabeintensitätsfenster',
   intensePctLabel: 'Schwellwert für hohe Intensität',
   watchesTitle: 'Desktop-Watches',
@@ -661,6 +694,7 @@ const de: PerceptionStrings = {
   saveFailed: (e) => `Speichern fehlgeschlagen: ${e}`,
   loadFailed: (e) => `Laden fehlgeschlagen: ${e}`,
   unsavedLeave: 'Ungespeicherte Sperrlisten-Änderungen gehen verloren. Verlassen?',
+  savingLeave: 'Einstellungen werden noch gespeichert. Verlassen?',
 };
 
 const es: PerceptionStrings = {
@@ -709,6 +743,9 @@ const es: PerceptionStrings = {
   afkLabel: 'Ausencia',
   afkCheck: 'Marcar ausente tras el umbral de inactividad',
   afkMinLabel: 'Umbral de ausencia',
+  afkVideoLabel: 'Espera de video',
+  afkVideoCheck: 'Extender ausencia al ver video',
+  afkVideoMinLabel: 'Límite video',
   intenseWinLabel: 'Ventana de intensidad',
   intensePctLabel: 'Umbral de intensidad alta',
   watchesTitle: 'Alertas del escritorio',
@@ -737,6 +774,7 @@ const es: PerceptionStrings = {
   saveFailed: (e) => `Error al guardar: ${e}`,
   loadFailed: (e) => `Error al cargar: ${e}`,
   unsavedLeave: 'Se perderán los cambios en la lista de bloqueo. ¿Salir?',
+  savingLeave: 'Los cambios aún se están guardando. ¿Salir?',
 };
 
 const pt: PerceptionStrings = {
@@ -785,6 +823,9 @@ const pt: PerceptionStrings = {
   afkLabel: 'Ausência',
   afkCheck: 'Marcar ausente após inatividade',
   afkMinLabel: 'Limite de ausência',
+  afkVideoLabel: 'Espera de vídeo',
+  afkVideoCheck: 'Estender ausência ao ver vídeo',
+  afkVideoMinLabel: 'Limite vídeo',
   intenseWinLabel: 'Janela de intensidade',
   intensePctLabel: 'Limite de intensidade alta',
   watchesTitle: 'Alertas da área de trabalho',
@@ -813,6 +854,7 @@ const pt: PerceptionStrings = {
   saveFailed: (e) => `Falha ao salvar: ${e}`,
   loadFailed: (e) => `Falha ao carregar: ${e}`,
   unsavedLeave: 'Alterações na lista de bloqueio serão perdidas. Sair?',
+  savingLeave: 'As alterações ainda estão sendo salvas. Sair?',
 };
 
 const it: PerceptionStrings = {
@@ -861,6 +903,9 @@ const it: PerceptionStrings = {
   afkLabel: 'Assenza',
   afkCheck: 'Segna assente dopo la soglia di inattività',
   afkMinLabel: 'Soglia assenza',
+  afkVideoLabel: 'Attesa video',
+  afkVideoCheck: 'Estendi assenza durante i video',
+  afkVideoMinLabel: 'Limite video',
   intenseWinLabel: 'Finestra di intensità',
   intensePctLabel: 'Soglia di intensità elevata',
   watchesTitle: 'Avvisi desktop',
@@ -889,6 +934,7 @@ const it: PerceptionStrings = {
   saveFailed: (e) => `Errore salvataggio: ${e}`,
   loadFailed: (e) => `Errore caricamento: ${e}`,
   unsavedLeave: 'Le modifiche alle liste di blocco andranno perse. Uscire?',
+  savingLeave: 'Salvataggio delle impostazioni in corso. Uscire?',
 };
 
 const ru: PerceptionStrings = {
@@ -937,6 +983,9 @@ const ru: PerceptionStrings = {
   afkLabel: 'Отсутствие',
   afkCheck: 'Считать отсутствием после порога простоя',
   afkMinLabel: 'Порог простоя',
+  afkVideoLabel: 'Отсрочка для видео',
+  afkVideoCheck: 'Продлевать порог при просмотре видео',
+  afkVideoMinLabel: 'Лимит видео',
   intenseWinLabel: 'Окно интенсивности',
   intensePctLabel: 'Порог высокой интенсивности',
   watchesTitle: 'Подписки на события',
@@ -965,6 +1014,7 @@ const ru: PerceptionStrings = {
   saveFailed: (e) => `Ошибка сохранения: ${e}`,
   loadFailed: (e) => `Ошибка загрузки: ${e}`,
   unsavedLeave: 'Несохранённые изменения в стоп-списке будут потеряны. Выйти?',
+  savingLeave: 'Настройки ещё сохраняются. Выйти?',
 };
 
 const TABLE: Record<Language, PerceptionStrings> = {

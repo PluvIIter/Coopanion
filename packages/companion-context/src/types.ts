@@ -73,6 +73,8 @@ export interface DesktopSensorProvider {
   readVisibleWindows?(includeTitle: boolean): ForegroundWindowInfo[];
   isFullscreenActive(): boolean;
   getSystemIdleMs(): number | null;
+  isDisplayKeepAwakeActive?(): boolean;
+  isSessionLocked?(): boolean;
   readInputActivity(windowSec?: number, intenseThresholdPct?: number): InputActivitySnapshot;
 }
 
@@ -238,6 +240,8 @@ export interface DesktopContextConfig {
   watchCooldownSec: number;
   afkDeferEnabled: boolean;
   afkMinutes: number;
+  afkVideoExtendEnabled: boolean;
+  afkVideoMinutes: number;
   sensitivePatterns: string[];
   sceneRules: SceneAppRule[];
 }
@@ -260,7 +264,12 @@ export interface EnvironmentService {
   readSanitizedForegroundWindow(includeTitle: boolean): ForegroundWindowInfo;
   readSanitizedActivitySummary(): string | null;
   readSanitizedTimelineSummary(maxEntries?: number): string | null;
-  getAfkPolicy(): { afkDeferEnabled: boolean; afkMinutes: number };
+  getAfkPolicy(): {
+    afkDeferEnabled: boolean;
+    afkMinutes: number;
+    afkVideoExtendEnabled?: boolean;
+    afkVideoMinutes?: number;
+  };
   getSceneRules(): SceneAppRule[];
   isVisionAvailable(): boolean;
   isScreenshotAvailable(): boolean;

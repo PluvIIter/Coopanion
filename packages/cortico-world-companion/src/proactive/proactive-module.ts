@@ -249,6 +249,15 @@ export class ProactiveWorld implements World {
         windowSec,
       },
       getAfkPolicy: () => this.bus.desktopContext?.getAfkPolicy() ?? { afkDeferEnabled: true, afkMinutes: 10 },
+      isUserAway: () => (this.bus.desktopContext?.isUserAway ? this.bus.desktopContext.isUserAway() : undefined),
+      readVideoActivity: () => {
+        const sensitive = this.bus.desktopContext?.isSensitiveForeground?.() === true;
+        return {
+          displayKeepAwake: sensitive ? false : this.bus.desktopContext?.isDisplayKeepAwakeActive?.() === true,
+          mediaPlaying: sensitive ? false : this.bus.osSensors?.isMediaPlaying?.() === true,
+          sessionLocked: this.bus.desktopContext?.isSessionLocked?.() === true,
+        };
+      },
       getSceneRules: () => this.bus.desktopContext?.getSceneRules() ?? [],
       isVoiceActive: () => this.bus.isVoiceActive?.() === true,
       isUserBusy: () => this.bus.isUserBusy?.() === true,
@@ -800,9 +809,15 @@ export class ProactiveWorld implements World {
     ) return;
     if (this.bus.isVoiceActive?.() || this.bus.isUserBusy?.()) return;
     if (this.a.canDeliver ? !this.a.canDeliver() : (this.bus.canDeliverProactive?.() === false)) return;
-    const afk = this.bus.desktopContext?.getAfkPolicy();
-    const idleMs = this.bus.desktopContext?.getSystemIdleMs() ?? this.bus.getSystemIdleMs?.() ?? null;
-    if (afk?.afkDeferEnabled && idleMs !== null && idleMs >= afk.afkMinutes * 60_000) return;
+    const dc = this.bus.desktopContext;
+    const isAway = dc?.isUserAway
+      ? dc.isUserAway()
+      : (() => {
+        const afk = dc?.getAfkPolicy();
+        const idleMs = dc?.getSystemIdleMs() ?? this.bus.getSystemIdleMs?.() ?? null;
+        return Boolean(afk?.afkDeferEnabled && idleMs !== null && idleMs >= afk.afkMinutes * 60_000);
+      })();
+    if (isAway) return;
     const visual = this.bus.visualPulse;
     if (!visual?.isAnyVisualAvailable()) return;
 

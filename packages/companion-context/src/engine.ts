@@ -35,6 +35,8 @@ export interface DesktopContextEngineOptions {
   isPrivacyMode?: () => boolean;
   /** Layer-0 temporary focus/DND lock reader (e.g. Pomodoro). */
   getTemporaryDnd?: (nowMs?: number) => { active: boolean; ownerId?: string; label?: string; expiresAtMs?: number };
+  /** Reads whether non-ignored system media is currently playing (e.g. from OS sensors). */
+  readMediaPlaying?: () => boolean;
   legacySeed?: Partial<DesktopContextConfig>;
   now?: () => number;
 }
@@ -49,6 +51,7 @@ export class DesktopContextEngine {
   private readonly sensors: DesktopSensorProvider;
   private readonly isPrivacyModeFn: () => boolean;
   private readonly getTemporaryDndFn?: (nowMs?: number) => { active: boolean; ownerId?: string; label?: string; expiresAtMs?: number };
+  private readonly readMediaPlayingFn?: () => boolean;
   private readonly now: () => number;
   private readonly watchListeners = new Set<(trigger: DesktopWatchTrigger) => void>();
   private readonly transitionListeners = new Set<(ev: DesktopTransitionEvent) => void>();
@@ -82,7 +85,44 @@ export class DesktopContextEngine {
     this.sensors = opts.sensors;
     this.isPrivacyModeFn = opts.isPrivacyMode ?? (() => false);
     this.getTemporaryDndFn = opts.getTemporaryDnd;
+    this.readMediaPlayingFn = opts.readMediaPlaying;
     this.now = opts.now ?? Date.now;
+  }
+
+  private readVideoSignals(privacy: boolean): { displayKeepAwake: boolean; mediaPlaying: boolean; sessionLocked: boolean } {
+    const sessionLocked = this.sensors.isSessionLocked?.() === true;
+    if (privacy || sessionLocked) {
+      return { displayKeepAwake: false, mediaPlaying: false, sessionLocked };
+    }
+    return {
+      displayKeepAwake: this.sensors.isDisplayKeepAwakeActive?.() === true,
+      mediaPlaying: this.readMediaPlayingFn?.() === true,
+      sessionLocked,
+    };
+  }
+
+  /** Evaluates the unified AFK verdict with current policy and video-playback signals. */
+  isAwayNow(nowMs = this.now()): boolean {
+    const cfg = this.policy.getConfig();
+    if (!cfg.enabled || !cfg.afkDeferEnabled) return false;
+    const privacy = this.isPrivacyMode();
+    const rawWin = this.sensors.readForegroundWindow(!privacy);
+    const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(rawWin, cfg);
+    const input = this.sensors.readInputActivity(cfg.intensityWindowSeconds, cfg.intenseThresholdPct);
+    const video = this.readVideoSignals(privacy || sensitive);
+    return classifyScene({
+      windowInfo,
+      input,
+      afkDeferEnabled: cfg.afkDeferEnabled,
+      afkMinutes: cfg.afkMinutes,
+      afkVideoExtendEnabled: cfg.afkVideoExtendEnabled,
+      afkVideoMinutes: cfg.afkVideoMinutes,
+      ...video,
+      privacyMode: sensitive,
+      rules: cfg.sceneRules,
+      focusLock: this.resolveFocusLock(nowMs),
+      nowMs,
+    }).scene === 'away';
   }
 
   private resolveFocusLock(nowMs: number) {
@@ -234,11 +274,15 @@ export class DesktopContextEngine {
     this.lastWindowInfo = windowInfo;
     this.lastInput = input;
 
+    const video = this.readVideoSignals(privacy || sensitive);
     const sceneInfo = classifyScene({
       windowInfo,
       input,
       afkDeferEnabled: cfg.afkDeferEnabled,
       afkMinutes: cfg.afkMinutes,
+      afkVideoExtendEnabled: cfg.afkVideoExtendEnabled,
+      afkVideoMinutes: cfg.afkVideoMinutes,
+      ...video,
       privacyMode: sensitive,
       rules: cfg.sceneRules,
       focusLock: this.resolveFocusLock(nowMs),
@@ -400,11 +444,16 @@ export class DesktopContextEngine {
   getSnapshot(nowMs = this.now()): DesktopContextSnapshot {
     const cfg = this.policy.getConfig();
     const { windowInfo, sensitive } = this.sanitizeWindowForPolicy(this.lastWindowInfo, cfg);
+    const privacy = this.isPrivacyMode();
+    const video = this.readVideoSignals(privacy || sensitive);
     const scene = classifyScene({
       windowInfo,
       input: this.lastInput,
       afkDeferEnabled: cfg.afkDeferEnabled,
       afkMinutes: cfg.afkMinutes,
+      afkVideoExtendEnabled: cfg.afkVideoExtendEnabled,
+      afkVideoMinutes: cfg.afkVideoMinutes,
+      ...video,
       privacyMode: sensitive,
       rules: cfg.sceneRules,
       focusLock: this.resolveFocusLock(nowMs),
@@ -413,7 +462,6 @@ export class DesktopContextEngine {
     const browser = sensitive
       ? { isBrowser: false, browserName: null, pageTitle: null }
       : parseBrowserTitle(windowInfo.processName, windowInfo.title);
-    const privacy = this.isPrivacyMode();
     const showWindows = cfg.enabled && !privacy && cfg.trackWindows;
     const redactedScene = !showWindows
       ? { ...scene, processName: null, title: null }

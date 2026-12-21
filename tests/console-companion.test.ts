@@ -3,6 +3,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { LANGUAGES, type Language } from 'cortico/core/language.ts';
 import type { DecisionLogEntry, ModelPoolPublicView } from 'companion-runtime';
 import { defaultProactiveConfig } from 'companion-proactive';
+import { defaultDesktopContextConfig } from 'companion-context';
 import { panelText } from '../core/webui/strings.ts';
 import { companionText } from '../packages/cortico-world-companion/src/webui/companion/strings.ts';
 import { perceptionText } from '../packages/cortico-world-companion/src/webui/perception/strings.ts';
@@ -585,6 +586,207 @@ describe('cortico-world-companion 4-panel WebUI bundle', () => {
     sensArea.value = 'keepass\nmybank';
     sensArea.dispatchEvent(new Event('input', { bubbles: true }));
     expect(leaveGuards.some((g) => g() !== null)).toBe(true);
+  });
+
+  it('renders video AFK controls in perception panel with defaults, concurrent FIFO saves, cross-sheet messages, and hides limit when unchecked', async () => {
+    const dcDefaults = defaultDesktopContextConfig();
+    let desktopStatus = {
+      privacyMode: false,
+      policy: {
+        enabled: true,
+        trackWindows: true,
+        trackBrowserTitles: true,
+        afkDeferEnabled: true,
+        afkMinutes: dcDefaults.afkMinutes,
+        afkVideoExtendEnabled: dcDefaults.afkVideoExtendEnabled,
+        afkVideoMinutes: dcDefaults.afkVideoMinutes,
+        intensityWindowSeconds: dcDefaults.intensityWindowSeconds,
+        intenseThresholdPct: dcDefaults.intenseThresholdPct,
+        watchesEnabled: true,
+        allowSelfInitiatedWatches: false,
+        sensitivePatterns: [],
+      },
+    };
+    const savedPatches: Array<Record<string, unknown>> = [];
+    const deferredSaves: Array<{ patch: Record<string, unknown>; resolve: () => void }> = [];
+    let activeSaves = 0;
+    let maxActiveSaves = 0;
+    const { root, leaveGuards } = mountPanel(companionBundle.panels.perception, {
+      language: 'zh',
+      invoke: async (method, args) => {
+        if (method === 'desktop:status') return desktopStatus;
+        if (method === 'desktop:save') {
+          const patch = (args?.[0] ?? {}) as Partial<typeof desktopStatus.policy>;
+          savedPatches.push(patch as Record<string, unknown>);
+          activeSaves += 1;
+          maxActiveSaves = Math.max(maxActiveSaves, activeSaves);
+          await new Promise<void>((resolve) => {
+            deferredSaves.push({ patch: patch as Record<string, unknown>, resolve });
+          });
+          activeSaves -= 1;
+          desktopStatus = { ...desktopStatus, policy: { ...desktopStatus.policy, ...patch } };
+          return desktopStatus;
+        }
+        if (method === 'vision:status') return {
+          vision: {
+            config: {
+              screenVisionEnabled: true, rollingVideoEnabled: false, snapshotArchiveEnabled: false,
+              snapshotIntervalSec: 60, snapshotMaxCount: 120, videoDurationSec: 15, videoRetentionSec: 60, videoFps: 2, jpegQuality: 75,
+            },
+            pausedReason: null,
+            recorderError: null,
+          },
+          snapshots: { count: 0, totalBytes: 0 },
+        };
+        if (method === 'os:status') return {
+          privacyMode: false,
+          helperNeeded: false,
+          helperRunning: false,
+          config: { enabled: true, mediaEnabled: true, hardwareEnabled: true, notificationsEnabled: false, clipboardEnabled: false, notificationBlocklist: [] },
+        };
+        return desktopStatus;
+      },
+    });
+    const t = perceptionText('zh');
+    await vi.waitFor(() => expect(root.textContent).toContain(t.afkVideoLabel));
+    const videoSw = root.querySelector<HTMLInputElement>(`input[aria-label="${t.afkVideoLabel} · ${t.afkVideoCheck}"]`)!;
+    const videoMin = root.querySelector<HTMLInputElement>(`input[aria-label="${t.afkVideoLabel} · ${t.afkVideoMinLabel}"]`)!;
+    const sensArea = root.querySelector('textarea')!;
+    const sensSaveBtn = [...root.querySelectorAll('button')].find((b) => b.textContent === t.sensitiveSaveBtn)!;
+    const privMsgEl = sensSaveBtn.parentElement!.querySelector<HTMLElement>('.msgline')!;
+    const dcSheetEl = [...root.firstElementChild!.children].find((el) => el.contains(videoSw))!;
+    const dcMsgEl = dcSheetEl.querySelector<HTMLElement>('.msgline')!;
+    await vi.waitFor(() => {
+      expect(videoSw.checked).toBe(dcDefaults.afkVideoExtendEnabled);
+      expect(videoMin.value).toBe(String(dcDefaults.afkVideoMinutes));
+    });
+
+    // Enqueue 3 overlapping saves across privMsg (sensSaveBtn) and dcMsg (videoMin + videoSw)
+    sensArea.value = 'vault';
+    sensArea.dispatchEvent(new Event('input', { bubbles: true }));
+    sensSaveBtn.click();
+    videoMin.value = '45';
+    videoMin.dispatchEvent(new Event('change', { bubbles: true }));
+    videoSw.click();
+
+    await vi.waitFor(() => expect(deferredSaves).toHaveLength(1));
+    expect(maxActiveSaves).toBe(1);
+    expect(leaveGuards.some((g) => g() === t.unsavedLeave)).toBe(true);
+    expect(privMsgEl.textContent).toBe(t.saving);
+    expect(dcMsgEl.textContent).toBe(t.saving);
+    expect(videoSw.checked).toBe(false);
+
+    // Resolving save 1 (privMsg) clears sensDirty; leaveGuard switches to savingLeave while dcMsg saves stay in flight
+    deferredSaves[0]!.resolve();
+    await vi.waitFor(() => {
+      expect(privMsgEl.textContent).toBe(t.saved);
+      expect(deferredSaves).toHaveLength(2);
+    });
+    expect(maxActiveSaves).toBe(1);
+    expect(dcMsgEl.textContent).toBe(t.saving);
+    expect(leaveGuards.some((g) => g() === t.savingLeave)).toBe(true);
+
+    // Resolving intermediate save 2 must NOT flicker queued videoSw back to true
+    deferredSaves[1]!.resolve();
+    await vi.waitFor(() => expect(deferredSaves).toHaveLength(3));
+    expect(maxActiveSaves).toBe(1);
+    expect(videoSw.checked).toBe(false);
+    expect(dcMsgEl.textContent).toBe(t.saving);
+
+    // Resolving final save 3 drains queue, settles dcMsg, hides videoMin wrap, clears leaveGuard
+    deferredSaves[2]!.resolve();
+    await vi.waitFor(() => {
+      expect(savedPatches).toEqual([
+        { sensitivePatterns: ['vault'] },
+        { afkVideoMinutes: 45 },
+        { afkVideoExtendEnabled: false },
+      ]);
+      expect(dcMsgEl.textContent).toBe(t.saved);
+      expect(videoMin.closest<HTMLElement>('.rowbar')?.hidden).toBe(true);
+      expect(leaveGuards.every((g) => g() === null)).toBe(true);
+    });
+  });
+
+  it('rolls back desktop controls and keeps error sticky across overlapping saves on the same sheet, and skips queued saves after unmount', async () => {
+    const dcDefaults = defaultDesktopContextConfig();
+    const desktopStatus = {
+      privacyMode: false,
+      policy: {
+        enabled: true,
+        trackWindows: true,
+        trackBrowserTitles: true,
+        afkDeferEnabled: true,
+        afkMinutes: dcDefaults.afkMinutes,
+        afkVideoExtendEnabled: true,
+        afkVideoMinutes: 30,
+        intensityWindowSeconds: dcDefaults.intensityWindowSeconds,
+        intenseThresholdPct: dcDefaults.intenseThresholdPct,
+        watchesEnabled: true,
+        allowSelfInitiatedWatches: false,
+        sensitivePatterns: [],
+      },
+    };
+    const queue: Array<{ patch: Record<string, unknown>; resolve: () => void; reject: (e: Error) => void }> = [];
+    const { root, unmount } = mountPanel(companionBundle.panels.perception, {
+      language: 'zh',
+      invoke: async (method, args) => {
+        if (method === 'desktop:status') return desktopStatus;
+        if (method === 'desktop:save') {
+          const patch = (args?.[0] ?? {}) as Record<string, unknown>;
+          await new Promise<void>((resolve, reject) => queue.push({ patch, resolve, reject }));
+          return { ...desktopStatus, policy: { ...desktopStatus.policy, ...patch } };
+        }
+        if (method === 'vision:status') return {
+          vision: {
+            config: {
+              screenVisionEnabled: true, rollingVideoEnabled: false, snapshotArchiveEnabled: false,
+              snapshotIntervalSec: 60, snapshotMaxCount: 120, videoDurationSec: 15, videoRetentionSec: 60, videoFps: 2, jpegQuality: 75,
+            },
+            pausedReason: null,
+            recorderError: null,
+          },
+          snapshots: { count: 0, totalBytes: 0 },
+        };
+        if (method === 'os:status') return {
+          privacyMode: false,
+          helperNeeded: false,
+          helperRunning: false,
+          config: { enabled: true, mediaEnabled: true, hardwareEnabled: true, notificationsEnabled: false, clipboardEnabled: false, notificationBlocklist: [] },
+        };
+        return desktopStatus;
+      },
+    });
+    const t = perceptionText('zh');
+    await vi.waitFor(() => expect(root.textContent).toContain(t.afkVideoLabel));
+    const videoSw = root.querySelector<HTMLInputElement>(`input[aria-label="${t.afkVideoLabel} · ${t.afkVideoCheck}"]`)!;
+    const videoMin = root.querySelector<HTMLInputElement>(`input[aria-label="${t.afkVideoLabel} · ${t.afkVideoMinLabel}"]`)!;
+    const dcSheetEl = [...root.firstElementChild!.children].find((el) => el.contains(videoSw))!;
+    const dcMsgEl = dcSheetEl.querySelector<HTMLElement>('.msgline')!;
+    await vi.waitFor(() => expect(videoMin.value).toBe('30'));
+
+    // First save fails, second overlapping save on dcMsg succeeds: error stays sticky (not overwritten by t.saved)
+    videoMin.value = '45';
+    videoMin.dispatchEvent(new Event('change', { bubbles: true }));
+    videoSw.click();
+    await vi.waitFor(() => expect(queue).toHaveLength(1));
+    queue[0]!.reject(new Error('disk full'));
+    await vi.waitFor(() => expect(queue).toHaveLength(2));
+    expect(dcMsgEl.classList.contains('bad')).toBe(true);
+    expect(dcMsgEl.textContent).toContain('disk full');
+    queue[1]!.resolve();
+    await vi.waitFor(() => expect(videoMin.value).toBe('30'));
+    expect(dcMsgEl.classList.contains('bad')).toBe(true);
+    expect(dcMsgEl.textContent).toContain('disk full');
+
+    // Queued save after unmount (signal.aborted) must NOT call desktop:save
+    videoMin.value = '60';
+    videoMin.dispatchEvent(new Event('change', { bubbles: true }));
+    videoSw.click();
+    await vi.waitFor(() => expect(queue).toHaveLength(3));
+    unmount();
+    queue[2]!.resolve();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(queue).toHaveLength(3);
   });
 
   it('renders brain panel with single active Decision Model (no logs section)', async () => {

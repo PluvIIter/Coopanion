@@ -264,6 +264,7 @@ export class WinOsHelperClient {
         if (this.child !== child) return;
         this.child = null;
         this.stdoutBuf = '';
+        this.lastPayload = { media: null, audio: null };
         if (this.disposed || (!this.desired.media && !this.desired.audio)) return;
         const now = Date.now();
         this.restartTimestamps = this.restartTimestamps.filter((t) => now - t < 60_000);

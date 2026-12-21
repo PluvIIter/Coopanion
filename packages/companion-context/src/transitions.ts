@@ -17,6 +17,11 @@ function localDateKey(ms: number): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
 }
 
+function resolveAwayBaseIdleMs(idleMs: number | null, afkMinutes: number): number {
+  const minMs = afkMinutes * 60_000;
+  return typeof idleMs === 'number' && Number.isFinite(idleMs) ? Math.max(minMs, idleMs) : minMs;
+}
+
 export class TransitionDetector {
   private currentScene: ActivityScene | null = null;
   private sceneEnteredAt = 0;
@@ -34,6 +39,7 @@ export class TransitionDetector {
   private lastFocusEndAt = 0;
   private lastGameEndAt = 0;
   private lastReturnAt = 0;
+  private awayEnteredIdleMs = 0;
   private lateNightStartAt: number | null = null;
   private lastLateNightDate: string | null = null;
 
@@ -43,6 +49,7 @@ export class TransitionDetector {
     this.pendingExit = null;
     this.lastFocusProc = null;
     this.lastGameProc = null;
+    this.awayEnteredIdleMs = 0;
     this.lateNightStartAt = null;
   }
 
@@ -75,6 +82,7 @@ export class TransitionDetector {
     if (this.currentScene === null) {
       this.currentScene = scene;
       this.sceneEnteredAt = nowMs;
+      this.awayEnteredIdleMs = scene === 'away' ? resolveAwayBaseIdleMs(idleMs, policy.afkMinutes) : 0;
       if (scene === 'deep_work') this.lastFocusProc = proc;
       if (scene === 'entertainment_game') this.lastGameProc = proc;
       return out;
@@ -94,7 +102,8 @@ export class TransitionDetector {
         const extraAwayMs = Math.max(1, Math.min(5, policy.afkMinutes)) * 60_000;
         if (fromDurationMs >= extraAwayMs && nowMs - this.lastReturnAt >= TRANSITION_COOLDOWN_MS) {
           this.lastReturnAt = nowMs;
-          const mins = Math.max(1, Math.round(fromDurationMs / 60_000) + policy.afkMinutes);
+          const baseIdleMs = this.awayEnteredIdleMs || policy.afkMinutes * 60_000;
+          const mins = Math.max(1, Math.round((fromDurationMs + baseIdleMs) / 60_000));
           out.push({
             kind: 'returned_from_away',
             at: nowMs,
@@ -108,6 +117,7 @@ export class TransitionDetector {
         }
         this.currentScene = scene;
         this.sceneEnteredAt = nowMs;
+        this.awayEnteredIdleMs = 0;
         this.pendingExit = null;
         this.lastFocusProc = scene === 'deep_work' ? proc : null;
         this.lastGameProc = scene === 'entertainment_game' ? proc : null;
@@ -118,6 +128,7 @@ export class TransitionDetector {
         this.pendingExit = null;
         this.currentScene = scene;
         this.sceneEnteredAt = nowMs;
+        this.awayEnteredIdleMs = scene === 'away' ? resolveAwayBaseIdleMs(idleMs, policy.afkMinutes) : 0;
         const prevFocusProc = this.lastFocusProc;
         const prevGameProc = this.lastGameProc;
         this.lastFocusProc = scene === 'deep_work' ? proc : null;

@@ -5,8 +5,12 @@
 export {
   classifyScene,
   FocusSignalBus,
+  isForegroundVideoContext,
+  isVideoPlaybackActive,
+  resolveEffectiveAfkMinutes,
   sanitizeSceneRules,
   type ActivityScene,
+  type AfkPolicy,
   type ClassifySceneParams,
   type FocusSignal,
   type ForegroundWindowInfo,
@@ -17,4 +21,5 @@ export {
   type SceneAssessment,
   type SceneRuleMode,
   type SceneSource,
+  type VideoPlaybackSignals,
 } from 'companion-context';

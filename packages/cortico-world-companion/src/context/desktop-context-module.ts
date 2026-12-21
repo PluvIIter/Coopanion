@@ -219,7 +219,12 @@ export class DesktopContextWorld implements World {
       isAvailable: () => this.running && this.a.engine.policy.getConfig().enabled,
       getAfkPolicy: () => {
         const p = this.a.engine.policy.getConfig();
-        return { afkDeferEnabled: p.enabled && p.afkDeferEnabled, afkMinutes: p.afkMinutes };
+        return {
+          afkDeferEnabled: p.enabled && p.afkDeferEnabled,
+          afkMinutes: p.afkMinutes,
+          afkVideoExtendEnabled: p.afkVideoExtendEnabled,
+          afkVideoMinutes: p.afkVideoMinutes,
+        };
       },
       getSceneRules: () => this.a.engine.policy.getConfig().sceneRules,
       getSensitivePatterns: () => this.a.engine.policy.getConfig().sensitivePatterns,
@@ -229,6 +234,9 @@ export class DesktopContextWorld implements World {
       readInputActivity: (windowSec, intenseThresholdPct) => this.a.sensors.readInputActivity(windowSec, intenseThresholdPct),
       isFullscreenActive: () => this.a.sensors.isFullscreenActive(),
       getSystemIdleMs: () => this.a.sensors.getSystemIdleMs(),
+      isUserAway: () => this.running && this.a.engine.isAwayNow(),
+      isDisplayKeepAwakeActive: () => this.a.sensors.isDisplayKeepAwakeActive?.() === true,
+      isSessionLocked: () => this.a.sensors.isSessionLocked?.() === true,
       isSensitiveForeground: () => {
         const cfg = this.a.engine.policy.getConfig();
         const raw = this.a.sensors.readForegroundWindow(true);

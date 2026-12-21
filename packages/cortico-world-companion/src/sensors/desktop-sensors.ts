@@ -43,6 +43,10 @@ export interface DesktopSensors {
   isFullscreenActive(): boolean;
   /** Returns combined milliseconds since the last keyboard/mouse/gamepad input, or null if unavailable. */
   getSystemIdleMs(): number | null;
+  /** Returns true when the OS reports an active display-keep-awake request (e.g. video playback) while unlocked. */
+  isDisplayKeepAwakeActive?(): boolean;
+  /** Returns true when the user session is locked / user not present. */
+  isSessionLocked?(): boolean;
   /** Returns combined input activity snapshot (keyboard + mouse + gamepad + intensity within `windowSec`). */
   readInputActivity(windowSec?: number, intenseThresholdPct?: number): InputActivitySnapshot;
 }
@@ -82,6 +86,7 @@ interface Win32Api {
   IsWindowVisible?: (hwnd: bigint | number) => number;
   IsIconic?: (hwnd: bigint | number) => number;
   SHQueryUserNotificationState?: (stateOut: Buffer) => number;
+  CallNtPowerInformation?: (infoLevel: number, inBuf: null, inLen: number, outBuf: Buffer, outLen: number) => number;
   XInputGetState?: (userIndex: number, stateOut: Buffer) => number;
   joyGetPosEx?: (joyId: number, infoOut: Buffer) => number;
 }
@@ -114,6 +119,13 @@ function loadWin32(): Win32Api | null {
       queryNotif = shell32.func('int32_t __stdcall SHQueryUserNotificationState(void *pquns)') as Win32Api['SHQueryUserNotificationState'];
     } catch {
       queryNotif = undefined;
+    }
+    let callNtPowerInfo: Win32Api['CallNtPowerInformation'];
+    try {
+      const powrprof = koffi.load('powrprof.dll');
+      callNtPowerInfo = powrprof.func('int32_t __stdcall CallNtPowerInformation(int32_t InformationLevel, void *InputBuffer, uint32_t InputBufferLength, void *OutputBuffer, uint32_t OutputBufferLength)') as Win32Api['CallNtPowerInformation'];
+    } catch {
+      callNtPowerInfo = undefined;
     }
     let xinputGetState: Win32Api['XInputGetState'];
     for (const dll of ['xinput1_4.dll', 'xinput1_3.dll', 'xinput9_1_0.dll']) {
@@ -150,6 +162,7 @@ function loadWin32(): Win32Api | null {
       IsWindowVisible: user32.func('int __stdcall IsWindowVisible(intptr_t hwnd)') as Win32Api['IsWindowVisible'],
       IsIconic: user32.func('int __stdcall IsIconic(intptr_t hwnd)') as Win32Api['IsIconic'],
       SHQueryUserNotificationState: queryNotif,
+      CallNtPowerInformation: callNtPowerInfo,
       XInputGetState: xinputGetState,
       joyGetPosEx,
     };
@@ -354,6 +367,12 @@ function createUnixSensors(): DesktopSensors {
       refreshIdle();
       return cachedIdleMs;
     },
+    isDisplayKeepAwakeActive(): boolean {
+      return false;
+    },
+    isSessionLocked(): boolean {
+      return false;
+    },
     readInputActivity(windowSec = 30, intenseThresholdPct = DEFAULT_INTENSE_THRESHOLD_PCT): InputActivitySnapshot {
       refreshIdle();
       const clampedSec = Math.max(10, Math.min(120, Math.round(windowSec)));
@@ -382,10 +401,13 @@ export function createDesktopSensors(): DesktopSensors {
   const WS_CAPTION = 0x00c00000;
   const MONITOR_DEFAULTTONEAREST = 2;
   const MONITORINFO_BYTES = 40;
-  // QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4
+  // QUNS_NOT_PRESENT = 1, QUNS_BUSY = 2, QUNS_RUNNING_D3D_FULL_SCREEN = 3, QUNS_PRESENTATION_MODE = 4
+  const QUNS_NOT_PRESENT = 1;
   const QUNS_BUSY = 2;
   const QUNS_D3D_FULLSCREEN = 3;
   const QUNS_PRESENTATION = 4;
+  const SYSTEM_EXECUTION_STATE_INFO_LEVEL = 16;
+  const ES_DISPLAY_REQUIRED = 0x00000002;
 
   // Gamepad tracking state (XInput packet numbers + DirectInput fallback hash, with 5s backoff on disconnected slots)
   const lastXInputPackets = new Map<number, number>();
@@ -696,6 +718,16 @@ export function createDesktopSensors(): DesktopSensors {
     return results;
   };
 
+  const isUserNotPresent = (api: Win32Api): boolean => {
+    if (!api.SHQueryUserNotificationState) return false;
+    try {
+      const stateBuf = Buffer.alloc(4);
+      return api.SHQueryUserNotificationState(stateBuf) === 0 && stateBuf.readInt32LE(0) === QUNS_NOT_PRESENT;
+    } catch {
+      return false;
+    }
+  };
+
   return {
     start() {
       if (samplerTimer) return;
@@ -733,6 +765,23 @@ export function createDesktopSensors(): DesktopSensors {
     },
     getSystemIdleMs(): number | null {
       return readInputActivity(30).idleMs;
+    },
+    isSessionLocked(): boolean {
+      const api = loadWin32();
+      if (!api) return false;
+      return isUserNotPresent(api);
+    },
+    isDisplayKeepAwakeActive(): boolean {
+      const api = loadWin32();
+      if (!api?.CallNtPowerInformation) return false;
+      try {
+        if (isUserNotPresent(api)) return false;
+        const outBuf = Buffer.alloc(4);
+        const status = api.CallNtPowerInformation(SYSTEM_EXECUTION_STATE_INFO_LEVEL, null, 0, outBuf, 4);
+        return status === 0 && (outBuf.readUInt32LE(0) & ES_DISPLAY_REQUIRED) !== 0;
+      } catch {
+        return false;
+      }
     },
     readInputActivity,
   };

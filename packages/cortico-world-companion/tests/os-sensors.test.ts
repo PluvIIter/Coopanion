@@ -538,4 +538,65 @@ describe('cortico-world-os-sensors', () => {
     expect((await bus.osSensors!.readAuthorizedSnapshot(expiredAt + 3_000)).clipboard).toBeNull();
     await world.stop();
   });
+
+  it('gates isMediaPlaying() on running state, privacy mode, config flags, and non-ignored Playing status', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'coo-os-media-'));
+    dirs.push(dir);
+    let privacy = false;
+    let media: { title: string; artist: string; album: string; appId: string; status: string } | null = {
+      title: 'Movie',
+      artist: 'Channel',
+      album: '',
+      appId: 'potplayermini64.exe',
+      status: 'Playing',
+    };
+    const bus = createInternalCompanionBus({
+      guardrails: {
+        isPrivacyMode: () => privacy,
+        isQuietHours: () => false,
+        getSnapshot: () => ({ privacyMode: privacy, quietHoursEnabled: false, quietStartHour: 0, quietEndHour: 0 }),
+      },
+    });
+    const world = new OsSensorsWorld({
+      deployDir: dir,
+      bus,
+      backends: {
+        helper: {
+          sync: () => {},
+          stop: () => {},
+          resetForStart: () => {},
+          clearCache: () => {},
+          isRunning: () => true,
+          getLatest: () => ({ media, audio: null }),
+        },
+        clipboard: { poll: () => null, getLatest: () => null, clear: () => {} },
+        readBattery: () => null,
+        readNotifications: async () => [],
+      },
+    });
+    expect(world.isMediaPlaying()).toBe(false);
+    await world.start({ pushDeferred: () => {}, modelFacts: { accepts: () => true } } as unknown as WorldHost);
+    expect(world.isMediaPlaying()).toBe(true);
+    expect(bus.osSensors?.isMediaPlaying?.()).toBe(true);
+
+    media = { ...media, status: 'Paused' };
+    expect(world.isMediaPlaying()).toBe(false);
+
+    media = { title: 'TTS Streaming Audio Player', artist: '', album: '', appId: 'ai.pal.coopanion', status: 'Playing' };
+    expect(world.isMediaPlaying()).toBe(false);
+
+    media = { title: 'Video', artist: '', album: '', appId: 'chrome.exe', status: 'Playing' };
+    expect(world.isMediaPlaying()).toBe(true);
+
+    privacy = true;
+    expect(world.isMediaPlaying()).toBe(false);
+    privacy = false;
+    expect(world.isMediaPlaying()).toBe(true);
+
+    await world.saveConfig({ mediaEnabled: false });
+    expect(world.isMediaPlaying()).toBe(false);
+
+    await world.stop();
+    expect(world.isMediaPlaying()).toBe(false);
+  });
 });

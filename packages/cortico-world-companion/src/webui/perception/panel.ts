@@ -15,6 +15,8 @@ interface DesktopStatusView {
     trackBrowserTitles: boolean;
     afkDeferEnabled: boolean;
     afkMinutes: number;
+    afkVideoExtendEnabled?: boolean;
+    afkVideoMinutes?: number;
     intensityWindowSeconds: number;
     intenseThresholdPct: number;
     watchesEnabled: boolean;
@@ -100,7 +102,17 @@ export const perceptionPanel: WebUiPanel = {
     let notifEditRev = 0;
     let inFlight = 0;
     let seq = 0;
-    let desktopMutSeq = 0;
+    let desktopPending = 0;
+    const desktopMsgStates = new Map<HTMLElement, { pending: number; hadErr: boolean }>();
+    const getDesktopMsgState = (el: HTMLElement) => {
+      let st = desktopMsgStates.get(el);
+      if (!st) {
+        st = { pending: 0, hadErr: false };
+        desktopMsgStates.set(el, st);
+      }
+      return st;
+    };
+    let desktopQueue: Promise<void> = Promise.resolve();
     let visionMutSeq = 0;
     let osMutSeq = 0;
     let lastDesktop: DesktopStatusView | null = null;
@@ -199,6 +211,14 @@ export const perceptionPanel: WebUiPanel = {
     const trackBrowserSw = ui.checkbox(t.trackBrowserCheck, { onChange: (on) => void saveDesktop({ trackBrowserTitles: on }) });
     const afkSw = ui.checkbox(t.afkCheck, { onChange: (on) => void saveDesktop({ afkDeferEnabled: on }) });
     const afkMinNum = makeNumberUnit(ui, signal, { min: 1, max: 60, step: '1', unit: t.unitMin, ariaLabel: t.afkMinLabel, onCommit: (v) => void saveDesktop({ afkMinutes: v }), onInvalid: showDcErr });
+    const afkVideoSw = ui.checkbox(t.afkVideoCheck, { onChange: (on) => void saveDesktop({ afkVideoExtendEnabled: on }) });
+    afkVideoSw.el.querySelector('input')?.setAttribute('aria-label', `${t.afkVideoLabel} · ${t.afkVideoCheck}`);
+    const afkVideoMinNum = makeNumberUnit(ui, signal, { min: 5, max: 180, step: '1', unit: t.unitMin, ariaLabel: `${t.afkVideoLabel} · ${t.afkVideoMinLabel}`, onCommit: (v) => void saveDesktop({ afkVideoMinutes: v }), onInvalid: showDcErr });
+    const afkVideoMinWrap = ui.rowbar();
+    afkVideoMinWrap.style.marginBottom = '0';
+    afkVideoMinWrap.append(ui.h('span', 'companion-inline-label', t.afkVideoMinLabel), afkVideoMinNum.box);
+    const afkVideoRow = ui.rowbar();
+    afkVideoRow.append(afkVideoSw.el, afkVideoMinWrap);
     const intenseWinNum = makeNumberUnit(ui, signal, { min: 10, max: 120, step: '1', unit: t.unitSec, ariaLabel: t.intenseWinLabel, onCommit: (v) => void saveDesktop({ intensityWindowSeconds: v }), onInvalid: showDcErr });
     const intensePctNum = makeNumberUnit(ui, signal, { min: 35, max: 95, step: '1', unit: t.unitPct, ariaLabel: t.intensePctLabel, onCommit: (v) => void saveDesktop({ intenseThresholdPct: v }), onInvalid: showDcErr });
 
@@ -212,6 +232,7 @@ export const perceptionPanel: WebUiPanel = {
       row(t.trackBrowserLabel, trackBrowserSw.el, undefined, t.tips?.trackBrowser),
       row(t.afkLabel, afkSw.el, undefined, t.tips?.afk),
       row(t.afkMinLabel, afkMinNum.box, undefined, t.tips?.afkMin),
+      row(t.afkVideoLabel, afkVideoRow, undefined, t.tips?.afkVideo),
       row(t.intenseWinLabel, intenseWinNum.box, undefined, t.tips?.intenseWin),
       row(t.intensePctLabel, intensePctNum.box, undefined, t.tips?.intensePct),
       row(t.watchesTitle, watchCheckGroup, undefined, t.tips?.watches),
@@ -259,6 +280,10 @@ export const perceptionPanel: WebUiPanel = {
       trackBrowserSw.setChecked(st.policy.trackBrowserTitles);
       afkSw.setChecked(st.policy.afkDeferEnabled);
       afkMinNum.setValue(st.policy.afkMinutes);
+      const videoOn = st.policy.afkVideoExtendEnabled !== false;
+      afkVideoSw.setChecked(videoOn);
+      afkVideoMinWrap.hidden = !videoOn;
+      afkVideoMinNum.setValue(st.policy.afkVideoMinutes ?? 30);
       intenseWinNum.setValue(st.policy.intensityWindowSeconds);
       intensePctNum.setValue(st.policy.intenseThresholdPct);
       watchSw.setChecked(st.policy.watchesEnabled);
@@ -301,25 +326,46 @@ export const perceptionPanel: WebUiPanel = {
       if (!notifDirty && doc.activeElement !== notifArea) notifArea.value = st.config.notificationBlocklist.join('\n');
     };
 
-    const saveDesktop = async (patch: Record<string, unknown>, lock: Array<{ disabled: boolean }> = [], onSaved?: () => void, targetMsg: HTMLElement = dcMsg) => {
-      inFlight += 1;
-      seq += 1;
-      const myMut = ++desktopMutSeq;
-      setMsg(targetMsg, t.saving, false);
-      try {
-        const fn = () => ctx.invoke<DesktopStatusView>('desktop:save', [patch]);
-        const next = lock.length > 0 ? await runLocked(ui, lock, fn) : await fn();
-        if (signal.aborted) return;
-        onSaved?.();
-        seq += 1;
-        lastDesktop = next;
-        if (myMut === desktopMutSeq) { applyDesktop(next); setMsg(targetMsg, t.saved, false); }
-      } catch (e) {
-        if (!signal.aborted && myMut === desktopMutSeq) {
-          setMsg(targetMsg, t.saveFailed(errText(e)), true);
-          if (lastDesktop) applyDesktop(lastDesktop);
+    const saveDesktop = (patch: Record<string, unknown>, lock: Array<{ disabled: boolean }> = [], onSaved?: () => void, targetMsg: HTMLElement = dcMsg): Promise<void> => {
+      const enqueue = (): Promise<void> => {
+        const msgState = getDesktopMsgState(targetMsg);
+        if (msgState.pending === 0) {
+          msgState.hadErr = false;
+          setMsg(targetMsg, t.saving, false);
         }
-      } finally { inFlight = Math.max(0, inFlight - 1); }
+        msgState.pending += 1;
+        desktopPending += 1;
+        inFlight += 1;
+        seq += 1;
+        const task = desktopQueue.then(async () => {
+          let shouldResync = false;
+          try {
+            if (signal.aborted) return;
+            const next = await ctx.invoke<DesktopStatusView>('desktop:save', [patch]);
+            if (signal.aborted) return;
+            onSaved?.();
+            seq += 1;
+            lastDesktop = next;
+            if (desktopPending === 1) applyDesktop(next);
+            if (msgState.pending === 1 && !msgState.hadErr) setMsg(targetMsg, t.saved, false);
+          } catch (e) {
+            if (!signal.aborted) {
+              msgState.hadErr = true;
+              shouldResync = !lastDesktop;
+              setMsg(targetMsg, t.saveFailed(errText(e)), true);
+              if (desktopPending === 1 && lastDesktop) applyDesktop(lastDesktop);
+            }
+          } finally {
+            msgState.pending = Math.max(0, msgState.pending - 1);
+            desktopPending = Math.max(0, desktopPending - 1);
+            inFlight = Math.max(0, inFlight - 1);
+            if (shouldResync && inFlight === 0 && !lastDesktop && !signal.aborted) syncAll();
+          }
+        });
+        desktopQueue = task.catch(() => {});
+        return task;
+      };
+      return lock.length > 0 ? runLocked(ui, lock, enqueue) : enqueue();
     };
 
     const saveVision = async (patch: Record<string, unknown>) => {
@@ -381,7 +427,7 @@ export const perceptionPanel: WebUiPanel = {
 
     wrap.append(privSheet.el, visSheet.el, dcSheet.el, osSheet.el);
     ctx.root.append(wrap);
-    ctx.guardLeave(() => ((sensDirty || notifDirty) ? t.unsavedLeave : null));
+    ctx.guardLeave(() => ((sensDirty || notifDirty) ? t.unsavedLeave : desktopPending > 0 ? t.savingLeave : null));
     syncAll();
     ctx.interval(() => { if (!doc.hidden) syncAll(); }, 10_000);
   },

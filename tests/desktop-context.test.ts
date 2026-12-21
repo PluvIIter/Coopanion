@@ -5,7 +5,13 @@ import { renderWorldEnvPrompt } from 'cortico/core/prefix.ts';
 import type { BlobInput, EventEnvelope, WorldHost } from 'cortico/core/types.ts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  defaultDesktopContextConfig,
   DesktopContextEngine,
+  isForegroundVideoContext,
+  isVideoPlaybackActive,
+  resolveEffectiveAfkMinutes,
+  sanitizeDesktopContextConfig,
+  TransitionDetector,
   type DesktopSensorProvider,
   type ForegroundWindowInfo,
   type InputActivitySnapshot,
@@ -1887,5 +1893,234 @@ describe('DesktopContextWorld + ScreenVisionWorld + ContextRouterWorld integrati
       await engine.flush();
       await vision.flush();
     }
+  });
+
+  it('extends AFK during active video playback without affecting background music, lock, presentation, or privacy', () => {
+    const defaults = defaultDesktopContextConfig();
+    expect(defaults.afkVideoExtendEnabled).toBe(true);
+    expect(defaults.afkVideoMinutes).toBe(30);
+
+    expect(sanitizeDesktopContextConfig({ afkVideoMinutes: 1 }).afkVideoMinutes).toBe(5);
+    expect(sanitizeDesktopContextConfig({ afkVideoMinutes: 999 }).afkVideoMinutes).toBe(180);
+    expect(sanitizeDesktopContextConfig({ afkVideoExtendEnabled: false }).afkVideoExtendEnabled).toBe(false);
+
+    const idle10m: InputActivitySnapshot = {
+      idleMs: 10 * 60_000,
+      keyboardMouseIdleMs: 10 * 60_000,
+      gamepadIdleMs: null,
+      gamepadActive: false,
+      intensity: 'idle',
+      activeTicksInWindow: 0,
+      windowSec: 30,
+    };
+    const idle30m: InputActivitySnapshot = { ...idle10m, idleMs: 30 * 60_000, keyboardMouseIdleMs: 30 * 60_000 };
+    const codeWin: ForegroundWindowInfo = { title: 'main.ts', processName: 'code.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    const potWin: ForegroundWindowInfo = { title: 'movie.mkv - PotPlayer', processName: 'potplayermini64.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    const biliWin: ForegroundWindowInfo = { title: '测试视频 - 哔哩哔哩 - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    const borderlessWin: ForegroundWindowInfo = { title: 'Player', processName: 'customplayer.exe', processPath: null, fullscreen: true, fullscreenKind: 'borderless' };
+    const presWin: ForegroundWindowInfo = { title: 'Slides', processName: 'powerpnt.exe', processPath: null, fullscreen: true, fullscreenKind: 'presentation' };
+
+    // Display keep-awake extends AFK from 3m to 30m, then expires at 30m
+    expect(classifyScene({
+      windowInfo: codeWin, input: idle10m, afkDeferEnabled: true, afkMinutes: 3,
+      afkVideoExtendEnabled: true, afkVideoMinutes: 30, displayKeepAwake: true, privacyMode: false, rules: [], focusLock: null,
+    }).scene).not.toBe('away');
+    expect(classifyScene({
+      windowInfo: codeWin, input: idle30m, afkDeferEnabled: true, afkMinutes: 3,
+      afkVideoExtendEnabled: true, afkVideoMinutes: 30, displayKeepAwake: true, privacyMode: false, rules: [], focusLock: null,
+    }).scene).toBe('away');
+
+    // Foreground video player / browser video tab / borderless fullscreen with mediaPlaying extends AFK
+    for (const win of [potWin, biliWin, borderlessWin]) {
+      expect(classifyScene({
+        windowInfo: win, input: idle10m, afkDeferEnabled: true, afkMinutes: 3,
+        afkVideoExtendEnabled: true, afkVideoMinutes: 30, mediaPlaying: true, privacyMode: false, rules: [], focusLock: null,
+      }).scene).not.toBe('away');
+    }
+
+    // Background music playing while focused on editor/chat must NOT extend AFK
+    expect(classifyScene({
+      windowInfo: codeWin, input: idle10m, afkDeferEnabled: true, afkMinutes: 3,
+      afkVideoExtendEnabled: true, afkVideoMinutes: 30, mediaPlaying: true, privacyMode: false, rules: [], focusLock: null,
+    }).scene).toBe('away');
+
+    // Session locked, presentation mode, privacy mode, or switch OFF must NOT extend AFK
+    expect(isForegroundVideoContext(borderlessWin, true)).toBe(false);
+    expect(isVideoPlaybackActive({ windowInfo: potWin, privacyMode: true, displayKeepAwake: true, mediaPlaying: true })).toBe(false);
+    expect(isVideoPlaybackActive({ windowInfo: potWin, privacyMode: false, displayKeepAwake: true, mediaPlaying: true, sessionLocked: true })).toBe(false);
+    expect(isVideoPlaybackActive({ windowInfo: presWin, privacyMode: false, displayKeepAwake: true, mediaPlaying: true })).toBe(false);
+    expect(classifyScene({
+      windowInfo: potWin, input: idle10m, afkDeferEnabled: true, afkMinutes: 3,
+      afkVideoExtendEnabled: true, afkVideoMinutes: 30, displayKeepAwake: true, privacyMode: true, rules: [], focusLock: null,
+    }).scene).toBe('away');
+    expect(classifyScene({
+      windowInfo: potWin, input: idle10m, afkDeferEnabled: true, afkMinutes: 3,
+      afkVideoExtendEnabled: false, afkVideoMinutes: 30, displayKeepAwake: true, mediaPlaying: true, privacyMode: false, rules: [], focusLock: null,
+    }).scene).toBe('away');
+
+    // Normal afkMinutes > afkVideoMinutes must never shorten normal AFK
+    expect(resolveEffectiveAfkMinutes({ afkDeferEnabled: true, afkMinutes: 45, afkVideoExtendEnabled: true, afkVideoMinutes: 30 }, true)).toBe(45);
+
+    // TransitionDetector reports total idle duration across both initial and LEAVE_CONFIRM_MS paths
+    const td = new TransitionDetector();
+    const policy = sanitizeDesktopContextConfig({ afkMinutes: 3, afkVideoExtendEnabled: true, afkVideoMinutes: 30 });
+    const t0 = 10_000_000;
+    td.observe({ nowMs: t0, scene: 'away', idleMs: 30 * 60_000, processName: 'potplayermini64.exe', title: 'movie', policy });
+    const ret = td.observe({ nowMs: t0 + 5 * 60_000, scene: 'entertainment_game', idleMs: 1_000, processName: 'potplayermini64.exe', title: 'movie', policy });
+    expect(ret[0]?.kind).toBe('returned_from_away');
+    expect(ret[0]?.durationMinutes).toBe(35);
+
+    const tdConfirm = new TransitionDetector();
+    tdConfirm.observe({ nowMs: t0, scene: 'entertainment_game', idleMs: 0, processName: 'potplayermini64.exe', title: 'movie', policy });
+    tdConfirm.observe({ nowMs: t0 + 1_000, scene: 'away', idleMs: 30 * 60_000, processName: 'potplayermini64.exe', title: 'movie', policy });
+    tdConfirm.observe({ nowMs: t0 + 20_000, scene: 'away', idleMs: 30 * 60_000, processName: 'potplayermini64.exe', title: 'movie', policy });
+    const retConfirm = tdConfirm.observe({ nowMs: t0 + 20_000 + 5 * 60_000, scene: 'entertainment_game', idleMs: 1_000, processName: 'potplayermini64.exe', title: 'movie', policy });
+    expect(retConfirm[0]?.kind).toBe('returned_from_away');
+    expect(retConfirm[0]?.durationMinutes).toBe(35);
+
+    // Non-finite idleMs falls back to policy.afkMinutes rather than propagating NaN
+    const tdNan = new TransitionDetector();
+    tdNan.observe({ nowMs: t0, scene: 'away', idleMs: Number.NaN, processName: 'potplayermini64.exe', title: 'movie', policy });
+    const retNan = tdNan.observe({ nowMs: t0 + 5 * 60_000, scene: 'entertainment_game', idleMs: 1_000, processName: 'potplayermini64.exe', title: 'movie', policy });
+    expect(retNan[0]?.durationMinutes).toBe(8);
+  });
+
+  it('propagates video-playback AFK verdict across DesktopContextEngine, ProactiveEngine, and ScreenVisionWorld', async () => {
+    const dir = makeTempDir();
+    dirs.push(dir);
+    let mediaPlaying = true;
+    let idleMs = 10 * 60_000;
+    const fg: ForegroundWindowInfo = { title: 'video - 哔哩哔哩 - Google Chrome', processName: 'chrome.exe', processPath: null, fullscreen: false, fullscreenKind: 'none' };
+    const sensors: DesktopSensorProvider = {
+      ...makeFakeSensors({ fg }),
+      getSystemIdleMs: () => idleMs,
+      readInputActivity: () => ({
+        idleMs,
+        keyboardMouseIdleMs: idleMs,
+        gamepadIdleMs: null,
+        gamepadActive: false,
+        intensity: 'idle',
+        activeTicksInWindow: 0,
+        windowSec: 30,
+      }),
+      isDisplayKeepAwakeActive: () => false,
+      isSessionLocked: () => false,
+    };
+    const engine = new DesktopContextEngine({
+      dir: join(dir, 'context'),
+      sensors,
+      readMediaPlaying: () => mediaPlaying,
+    });
+    expect(engine.isAwayNow()).toBe(false);
+    mediaPlaying = false;
+    expect(engine.isAwayNow()).toBe(true);
+    mediaPlaying = true;
+
+    const bus = createInternalCompanionBus();
+    bus.desktopContext = {
+      isAvailable: () => true,
+      getAfkPolicy: () => {
+        const p = engine.policy.getConfig();
+        return { afkDeferEnabled: p.afkDeferEnabled, afkMinutes: p.afkMinutes, afkVideoExtendEnabled: p.afkVideoExtendEnabled, afkVideoMinutes: p.afkVideoMinutes };
+      },
+      getSceneRules: () => [],
+      readSanitizedForegroundWindow: () => fg,
+      readSanitizedActivitySummary: () => 'Chrome · video',
+      readSanitizedTimelineSummary: () => null,
+      readInputActivity: (w, pct) => sensors.readInputActivity(w, pct),
+      isFullscreenActive: () => false,
+      getSystemIdleMs: () => idleMs,
+      isUserAway: () => engine.isAwayNow(),
+      isDisplayKeepAwakeActive: () => false,
+      isSessionLocked: () => false,
+      isSensitiveForeground: () => false,
+      isTrackWindowsEnabled: () => true,
+      isGamepadActive: () => false,
+      onTransition: () => () => {},
+    };
+    const syncSpy = vi.fn();
+    const transport: ScreenVisionTransport = {
+      captureScreenshot: vi.fn(async () => ({ ok: true, jpegBase64: Buffer.from([1]).toString('base64'), width: 100, height: 100 })),
+      configureRecorder: vi.fn(),
+      captureClip: vi.fn(async () => ({ ok: false })),
+      dispose: vi.fn(),
+    };
+    const visionCtrl = new ScreenVisionController(join(dir, 'vision'), transport);
+    visionCtrl.updateConfig({ screenVisionEnabled: true, rollingVideoEnabled: true });
+    vi.spyOn(visionCtrl, 'syncRecorderState').mockImplementation(syncSpy);
+    const visWorld = new ScreenVisionWorld({ vision: visionCtrl, bus });
+    await visWorld.start({} as WorldHost);
+    syncSpy.mockClear();
+    visWorld.syncRecorder();
+    expect(syncSpy).toHaveBeenCalledWith(expect.objectContaining({ isAway: false }));
+    mediaPlaying = false;
+    visWorld.syncRecorder();
+    expect(syncSpy).toHaveBeenCalledWith(expect.objectContaining({ isAway: true }));
+
+    // ProactiveEngine delegates AFK verdict to DesktopContextEngine.isAwayNow()
+    mediaPlaying = true;
+    const proactive = new ProactiveEngine({
+      dir: join(dir, 'proactive'),
+      client: makeFakeClient(),
+      readForegroundWindow: () => engine.readSanitizedForegroundWindow(true),
+      readInputActivity: (w, pct) => sensors.readInputActivity(w, pct),
+      getAfkPolicy: () => bus.desktopContext!.getAfkPolicy(),
+      isUserAway: () => engine.isAwayNow(),
+      readVideoActivity: () => ({ mediaPlaying, displayKeepAwake: false, sessionLocked: false }),
+      deliverCandidate: async () => ({ ok: false, reasonCode: 'disabled' }),
+    });
+    expect(proactive.getDebugSnapshot().currentScene.scene).not.toBe('away');
+    mediaPlaying = false;
+    expect(proactive.getDebugSnapshot().currentScene.scene).toBe('away');
+
+    // Parity when trackWindows is false: browser video tab with mediaPlaying stays non-away in both
+    mediaPlaying = true;
+    await engine.policy.update({ trackWindows: false });
+    expect(engine.isAwayNow()).toBe(false);
+    expect(proactive.getDebugSnapshot().currentScene.scene).not.toBe('away');
+
+    // Standalone ProactiveEngine (without isUserAway) uses readVideoActivity directly
+    mediaPlaying = true;
+    const standaloneProactive = new ProactiveEngine({
+      dir: join(dir, 'proactive-standalone'),
+      client: makeFakeClient(),
+      readForegroundWindow: () => fg,
+      readInputActivity: (w, pct) => sensors.readInputActivity(w, pct),
+      getAfkPolicy: () => sanitizeDesktopContextConfig({ afkDeferEnabled: true, afkMinutes: 3, afkVideoExtendEnabled: true, afkVideoMinutes: 30 }),
+      readVideoActivity: () => ({ mediaPlaying, displayKeepAwake: false, sessionLocked: false }),
+      deliverCandidate: async () => ({ ok: false, reasonCode: 'disabled' }),
+    });
+    expect(standaloneProactive.getDebugSnapshot().currentScene.scene).not.toBe('away');
+    mediaPlaying = false;
+    expect(standaloneProactive.getDebugSnapshot().currentScene.scene).toBe('away');
+
+    // Parity on sensitive foreground window: both return away even with displayKeepAwake active
+    const keepAwakeSensors: DesktopSensorProvider = { ...sensors, isDisplayKeepAwakeActive: () => true };
+    const sensEngine = new DesktopContextEngine({
+      dir: join(dir, 'context-sens'),
+      sensors: keepAwakeSensors,
+      readMediaPlaying: () => true,
+    });
+    await sensEngine.policy.update({ sensitivePatterns: ['哔哩哔哩'] });
+    const sensProactive = new ProactiveEngine({
+      dir: join(dir, 'proactive-sens'),
+      client: makeFakeClient(),
+      readForegroundWindow: () => sensEngine.readSanitizedForegroundWindow(true),
+      readInputActivity: (w, pct) => keepAwakeSensors.readInputActivity(w, pct),
+      getAfkPolicy: () => sensEngine.policy.getConfig(),
+      isUserAway: () => sensEngine.isAwayNow(),
+      readVideoActivity: () => ({ mediaPlaying: true, displayKeepAwake: true, sessionLocked: false }),
+      deliverCandidate: async () => ({ ok: false, reasonCode: 'disabled' }),
+    });
+    expect(sensEngine.isAwayNow()).toBe(true);
+    expect(sensProactive.getDebugSnapshot().currentScene.scene).toBe('away');
+
+    await visWorld.stop();
+    await engine.flush();
+    await sensEngine.flush();
+    await visionCtrl.flush();
+    await proactive.flush();
+    await standaloneProactive.flush();
+    await sensProactive.flush();
   });
 });

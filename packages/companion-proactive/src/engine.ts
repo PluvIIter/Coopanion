@@ -159,9 +159,16 @@ export interface ProactiveEngineDeps {
   mainModelAcceptsVideo?: () => boolean;
   isFullscreenActive?: () => boolean;
   getSystemIdleMs?: () => number | null;
+  isUserAway?: () => boolean | undefined;
   readForegroundWindow?: () => ForegroundWindowInfo;
   readInputActivity?: (windowSec: number, intenseThresholdPct?: number) => InputActivitySnapshot;
-  getAfkPolicy?: () => { afkDeferEnabled: boolean; afkMinutes: number };
+  getAfkPolicy?: () => {
+    afkDeferEnabled: boolean;
+    afkMinutes: number;
+    afkVideoExtendEnabled?: boolean;
+    afkVideoMinutes?: number;
+  };
+  readVideoActivity?: () => { displayKeepAwake?: boolean; mediaPlaying?: boolean; sessionLocked?: boolean };
   getSceneRules?: () => SceneAppRule[];
   isVoiceActive?: () => boolean;
   isUserBusy?: () => boolean;
@@ -525,12 +532,41 @@ export class ProactiveEngine {
           expiresAtMs: dnd.expiresAtMs ?? (nowMs + 60_000),
         }
         : null;
+    const privacy = this.isPrivacyActive();
+    const externalAway = this.deps.isUserAway?.();
+    if (typeof externalAway === 'boolean') {
+      const res = classifyScene({
+        windowInfo: this.readWindowInfo(),
+        input: this.readInputSnapshot(),
+        afkDeferEnabled: false,
+        afkMinutes: afk.afkMinutes,
+        privacyMode: privacy,
+        rules: this.deps.getSceneRules?.() ?? [],
+        focusLock,
+        nowMs,
+      });
+      if (externalAway) {
+        return {
+          ...res,
+          scene: 'away',
+          source: 'afk',
+          reason: res.idleMs !== null ? `idle ${Math.floor(res.idleMs / 60_000)}m` : 'away',
+        };
+      }
+      return res;
+    }
+    const video = this.deps.readVideoActivity?.();
     return classifyScene({
       windowInfo: this.readWindowInfo(),
       input: this.readInputSnapshot(),
       afkDeferEnabled: afk.afkDeferEnabled,
       afkMinutes: afk.afkMinutes,
-      privacyMode: this.isPrivacyActive(),
+      afkVideoExtendEnabled: afk.afkVideoExtendEnabled,
+      afkVideoMinutes: afk.afkVideoMinutes,
+      displayKeepAwake: privacy ? false : video?.displayKeepAwake === true,
+      mediaPlaying: privacy ? false : video?.mediaPlaying === true,
+      sessionLocked: video?.sessionLocked === true,
+      privacyMode: privacy,
       rules: this.deps.getSceneRules?.() ?? [],
       focusLock,
       nowMs,

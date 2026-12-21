@@ -19,8 +19,13 @@ export {
   BROWSER_EXES,
   classifyScene,
   FocusSignalBus,
+  isForegroundVideoContext,
+  isVideoPlaybackActive,
+  resolveEffectiveAfkMinutes,
   sanitizeSceneRules,
+  type AfkPolicy,
   type ClassifySceneParams,
+  type VideoPlaybackSignals,
 } from './scene.ts';
 
 export { ActivityTimeline, formatClockHM, formatRelativeAgeZh } from './timeline.ts';
