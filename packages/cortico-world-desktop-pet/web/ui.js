@@ -32,6 +32,36 @@ export function tailAt(bw, x, size = 1) {
   return bw / 2 + (clamp(x, edge, bw - edge) - bw / 2) * k;
 }
 
+/** Extra vertical margin (px) required before flipping back to the preferred side, preventing breath jitter at the edge. */
+export const FLIP_HYSTERESIS = 16;
+
+/**
+ * Vertical placement for a bubble `bh` tall relative to anchor `a` (`{ x, y, below? }`) on a stage `pageHeight` tall.
+ * Prefers below when `a.below` is true, falling back above `box.y` when below does not fit and above does; otherwise
+ * prefers above and auto-flips below `box.y + box.h` when above clips the top margin and below fits. When `wasBelow`
+ * is boolean (an already-placed bubble), returning to the preferred side requires FLIP_HYSTERESIS extra room.
+ * Returns `{ below, top, bottom, clamped }`; `bottom` is always `top + bh`.
+ */
+export function bubblePlace(a, box, bh, gap, pageHeight, wasBelow) {
+  const preferBelow = !!a.below;
+  const aboveAnchor = preferBelow ? (box ? box.y : a.y) : a.y;
+  const belowAnchor = preferBelow ? a.y : (box ? box.y + box.h : a.y);
+  const padAbove = (wasBelow === true && !preferBelow) ? FLIP_HYSTERESIS : 0;
+  const padBelow = (wasBelow === false && preferBelow) ? FLIP_HYSTERESIS : 0;
+  const fitsAbove = aboveAnchor - gap - bh >= 8 + padAbove;
+  const fitsBelow = belowAnchor + gap + bh <= pageHeight - 8 - padBelow;
+  const below = preferBelow ? (fitsBelow || !fitsAbove) : (!fitsAbove && fitsBelow);
+  if (below) {
+    const rawTop = belowAnchor + gap;
+    const top = clamp(rawTop, 8, Math.max(8, pageHeight - bh - 8));
+    return { below: true, top, bottom: top + bh, clamped: top !== rawTop };
+  }
+  const rawBottom = aboveAnchor - gap;
+  const clamped = rawBottom - bh < 8;
+  const top = clamped ? 8 : rawBottom - bh;
+  return { below: false, top, bottom: top + bh, clamped };
+}
+
 /**
  * The narrowest width `el` can take without its text wrapping into more lines than at its widest: a wrapped line no
  * longer leaves its bubble as wide as the widest it may be with blank space after the shorter lines, and the lines come

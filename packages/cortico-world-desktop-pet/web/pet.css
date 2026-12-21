@@ -120,6 +120,7 @@ body.desk .floor{display:none}
 .status[hidden]{display:none}
 .status.fading{opacity:0}
 .bubble.status.pop{animation:rise-in var(--motion-base) var(--motion-pop-soft); --rise:3px}
+.bubble.status.below.pop{--rise:-3px}
 .status-text{overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
 .status-icon{display:flex; flex:none; color:color-mix(in srgb, var(--skin-eye) 78%, var(--skin-ink))}
 .status-icon svg{width:calc(14px * var(--bubble-font, 1)); height:calc(14px * var(--bubble-font, 1)); overflow:visible}
@@ -185,6 +186,10 @@ body.desk .floor{display:none}
 /* the surface triangle is the outline one moved up by the line's width across its 45° sides (--tail-line × √2, set by
    pet-app.js to the width the border is drawn at), unscaled, so the tail's line matches the border at any --bubble-size */
 .bubble::after{background:var(--surface); clip-path:path('M0.75 1.25 L8.9 9.4 Q11 11.5 13.1 9.4 L21.25 1.25 Z'); translate:0 calc(var(--tail-line, 2.5px) * -1.4142)}
+.bubble.below{transform-origin:var(--tail, 50%) calc(-10px * var(--bubble-size, 1))}
+.bubble.below::before, .bubble.below::after{top:-11px; bottom:auto; transform-origin:11px 11.5px}
+.bubble.below::before{clip-path:path('M0.75 10.25 L8.9 2.1 Q11 0 13.1 2.1 L21.25 10.25 Z')}
+.bubble.below::after{clip-path:path('M0.75 10.25 L8.9 2.1 Q11 0 13.1 2.1 L21.25 10.25 Z'); translate:0 calc(var(--tail-line, 2.5px) * 1.4142)}
 .bubble.heard{background:var(--said-bg); color:var(--said-ink); border-color:transparent; box-shadow:0 4px 14px var(--shadow); max-width:min(calc(260px * var(--bubble-size, 1)), calc(100vw - 20px))}
 .bubble.heard::before, .bubble.heard::after{display:none}
 /* what the person said, above Coo (pet-app.js lines): a settled one closes on a click, lit in the eye color on hover as the

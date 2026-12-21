@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it } from 'vitest';
 import { JSDOM } from 'jsdom';
-import { balancedWidth, clamp, CONTROL_GAP, f, fitsRight, holdControls, ICONS, layBeside, linked, previewFit, shrinkToBox, tailAt, tailLine } from '../packages/cortico-world-desktop-pet/web/ui.js';
+import { balancedWidth, bubblePlace, clamp, CONTROL_GAP, f, fitsRight, holdControls, ICONS, layBeside, linked, previewFit, shrinkToBox, tailAt, tailLine } from '../packages/cortico-world-desktop-pet/web/ui.js';
 import { COO_CSS, mini, normalizeSkin, skinCss } from '../packages/cortico-world-desktop-pet/web/coo/coo.js';
 import { t } from '../packages/cortico-world-desktop-pet/web/i18n.js';
 import { SIZE, scaleSlider, sizeEcho } from '../packages/cortico-world-desktop-pet/web/scale-slider.js';
@@ -42,7 +42,7 @@ function page({ host = false, hash = '', speech = {}, sfx = {}, fetchLooks = asy
     send(data) { this.sent.push(JSON.parse(data)); }
   };
   win.deps = {
-    applyTheme: (theme) => { win.document.documentElement.dataset.theme = theme; }, balancedWidth, clamp, CONTROL_GAP, f, fitsRight, holdControls, ICONS, layBeside, previewFit, shrinkToBox, tailAt, tailLine, linked: (text, n) => linked(text, n, win.document),
+    applyTheme: (theme) => { win.document.documentElement.dataset.theme = theme; }, balancedWidth, bubblePlace, clamp, CONTROL_GAP, f, fitsRight, holdControls, ICONS, layBeside, previewFit, shrinkToBox, tailAt, tailLine, linked: (text, n) => linked(text, n, win.document),
     COO_CSS, mini, normalizeSkin, skinCss,
     createSfx: () => ({ unlock() {}, pop() {}, alert() {}, babble() {}, blub() {}, configure() {}, set() {}, setPan() {}, listenStart() {}, listenEnd() {}, select() {}, tick() {}, ...sfx }),
     createSpeech: () => ({ configure() {}, begin() {}, reveal() { return false; }, stop() {}, active: false, ...speech }),
@@ -60,8 +60,8 @@ function page({ host = false, hash = '', speech = {}, sfx = {}, fetchLooks = asy
     mountHints() {}, tipOf, tipWithoutNote,
     motionLevel, setMotionChoice, watchMotion, cssMs, growFrom, showHide,
   };
-  win.eval(`const { applyTheme, balancedWidth, clamp, CONTROL_GAP, f, fitsRight, holdControls, ICONS, layBeside, previewFit, shrinkToBox, tailAt, tailLine, linked, COO_CSS, mini, normalizeSkin, skinCss, createSfx, createSpeech, textSteps, loadBody, t, language, useLanguage, lightWall, dressFloor, modeButton, glowColor, setGlow, bindAppearance, announcePainted, createMic, runFrames, fetchLooks, lookAvailable, lookPicture, sameLook, SIZE, scaleSlider, sizeEcho, restyle, springSize, swapIn, swapOut, mountHints, tipOf, tipWithoutNote, motionLevel, setMotionChoice, watchMotion, cssMs, growFrom, showHide } = window.deps;\n${source}\nbody = window.deps.body; window.page = { onOrder, openInput, openMenu, closeMenu, closeBubble, stepLend, clicksPass, stepWheel, stepSlider, stepTools, stepFade, setBottom, cursor, step: (dt) => { T += dt; stepDialog(dt); stepTalkRead(dt); stepLines(); stepStatus(); layout(dt); }, interactive: () => bubble.matches(UI_SELECTOR), lines: () => lines, overUi: (el) => el.matches(UI_SELECTOR), REPLIED_FADE, UNANSWERED_FADE, MAX_LINES, LINE_FADE };`);
-  return { ...win.page, bubble: win.document.querySelector('#bubble'), bodyChanges, doc: win.document, sockets, win };
+  win.eval(`const { applyTheme, balancedWidth, bubblePlace, clamp, CONTROL_GAP, f, fitsRight, holdControls, ICONS, layBeside, previewFit, shrinkToBox, tailAt, tailLine, linked, COO_CSS, mini, normalizeSkin, skinCss, createSfx, createSpeech, textSteps, loadBody, t, language, useLanguage, lightWall, dressFloor, modeButton, glowColor, setGlow, bindAppearance, announcePainted, createMic, runFrames, fetchLooks, lookAvailable, lookPicture, sameLook, SIZE, scaleSlider, sizeEcho, restyle, springSize, swapIn, swapOut, mountHints, tipOf, tipWithoutNote, motionLevel, setMotionChoice, watchMotion, cssMs, growFrom, showHide } = window.deps;\n${source}\nbody = window.deps.body; window.page = { onOrder, openInput, openMenu, closeMenu, closeBubble, stepLend, clicksPass, stepWheel, stepSlider, stepTools, stepFade, setBottom, cursor, step: (dt) => { T += dt; stepDialog(dt); stepTalkRead(dt); stepLines(); stepStatus(); layout(dt); }, interactive: () => bubble.matches(UI_SELECTOR), lines: () => lines, overUi: (el) => el.matches(UI_SELECTOR), REPLIED_FADE, UNANSWERED_FADE, MAX_LINES, LINE_FADE };`);
+  return { ...win.page, bubble: win.document.querySelector('#bubble'), body, bodyChanges, doc: win.document, sockets, win };
 }
 
 describe('pet page connection', () => {
@@ -1333,5 +1333,83 @@ describe('bubble close, input reflow and send button', () => {
     expect(p.setBottom(el, 40, 80)).toBe(8);
     expect(el.style.top).toBe('8px');
     expect(el.style.bottom).toBe('auto');
+  });
+
+  it('hangs bubbles below ceiling-mounted bodies and stacks multiple user lines downward', () => {
+    const p = page();
+    p.body.layout.box = { x: 260, y: 0, w: 100, h: 140 };
+    p.body.layout.bubble = { x: 310, y: 140, below: true };
+    Object.defineProperty(p.bubble, 'offsetHeight', { configurable: true, get: () => 50 });
+    p.onOrder({ t: 'said', text: '第一句' });
+    p.onOrder({ t: 'said', text: '第二句' });
+    for (const ln of p.lines()) Object.defineProperty(ln.el, 'offsetHeight', { configurable: true, get: () => 30 });
+    p.onOrder({ t: 'say', id: 'ceil', beats: [{ text: '挂在顶边看你。' }] });
+    p.step(.01); p.step(.2);
+
+    expect(p.bubble.classList.contains('below')).toBe(true);
+    expect(p.bubble.style.bottom).toBe('auto');
+    const bubbleTop = parseFloat(p.bubble.style.top);
+    expect(bubbleTop).toBe(158);
+    // Newest user line (index 1) sits directly below the reply bubble, older line (index 0) below it.
+    const olderTop = parseFloat(p.lines()[0].el.style.top);
+    const newerTop = parseFloat(p.lines()[1].el.style.top);
+    expect(p.lines()[0].el.classList.contains('below')).toBe(true);
+    expect(p.lines()[1].el.classList.contains('below')).toBe(true);
+    expect(newerTop).toBeGreaterThan(bubbleTop + 50);
+    expect(olderTop).toBeGreaterThan(newerTop);
+  });
+
+  it('auto-flips user lines below a normal body near the top edge even with no reply bubble open', () => {
+    const p = page();
+    p.body.layout.box = { x: 260, y: 10, w: 100, h: 120 };
+    p.body.layout.bubble = { x: 310, y: 20 };
+    p.onOrder({ t: 'said', text: '靠顶说话' });
+    Object.defineProperty(p.lines()[0].el, 'offsetHeight', { configurable: true, get: () => 40 });
+    p.step(.01);
+
+    expect(p.lines()[0].el.classList.contains('below')).toBe(true);
+    expect(parseFloat(p.lines()[0].el.style.top)).toBeGreaterThanOrEqual(130);
+  });
+
+  it('positions openInput immediately, preserves .below on status icon swaps, and pins confirm boxes until carried', () => {
+    const p = page();
+    p.body.layout.box = { x: 260, y: 0, w: 100, h: 140 };
+    p.body.layout.bubble = { x: 310, y: 140, below: true };
+    Object.defineProperty(p.bubble, 'offsetHeight', { configurable: true, get: () => 60 });
+    Object.defineProperty(p.bubble, 'offsetWidth', { configurable: true, get: () => 220 });
+
+    // openInput lays out synchronously before any frame step.
+    p.openInput();
+    expect(p.bubble.classList.contains('below')).toBe(true);
+    expect(parseFloat(p.bubble.style.top)).toBe(158);
+    expect(p.bubble.style.bottom).toBe('auto');
+    p.closeBubble();
+
+    // Status bubble keeps .below when switching icons.
+    p.onOrder({ t: 'status', status: { kind: 'read', text: '阅读' } });
+    p.step(.01);
+    expect(p.bubble.classList.contains('below')).toBe(true);
+    p.onOrder({ t: 'status', status: { kind: 'write', text: '写入' } });
+    p.step(1.3);
+    expect(p.bubble.classList.contains('below')).toBe(true);
+
+    // Pinned confirm auto-flipped below a normal near-top body stays put when body.box moves, and follows while dragged.
+    p.body.layout.box = { x: 260, y: 10, w: 100, h: 110 };
+    p.body.layout.bubble = { x: 310, y: 20 };
+    p.onOrder({ t: 'confirm', id: 'c1', question: '确认吗', options: ['好'] });
+    p.step(.01);
+    expect(p.bubble.classList.contains('below')).toBe(true);
+    const pinnedTop = parseFloat(p.bubble.style.top);
+    expect(pinnedTop).toBe(138);
+
+    p.body.layout.box = { x: 260, y: 400, w: 100, h: 110 };
+    p.step(.05);
+    expect(parseFloat(p.bubble.style.top)).toBe(pinnedTop);
+
+    p.body.layout.mode = 'drag';
+    p.body.layout.bubble = { x: 310, y: 410 };
+    p.step(.05);
+    expect(p.bubble.classList.contains('below')).toBe(false);
+    expect(p.bubble.style.top).toBe('auto');
   });
 });

@@ -1,4 +1,4 @@
-<!-- Owner: src/definition.ts, src/webui/client.ts, src/cua/cua.ts, src/cua/engine/user-activity.ts, src/cua/engine/wait-idle.ts, src/cua/engine/foreground.ts, src/world.ts, src/asr/hotkey.ts, src/asr/system-recognizer.ts, src/asr/transcription-api.ts, web/mic.js, host/app-store.cjs -->
+<!-- Owner: src/definition.ts, src/webui/client.ts, src/cua/cua.ts, src/cua/engine/user-activity.ts, src/cua/engine/wait-idle.ts, src/cua/engine/foreground.ts, src/world.ts, src/asr/hotkey.ts, src/asr/system-recognizer.ts, src/asr/transcription-api.ts, web/figure-frame.js, web/mic.js, host/app-store.cjs -->
 
 <p align="center">
   <picture>
@@ -340,6 +340,7 @@ Windows 上桌宠窗口从前台窗口拿走键盘，打字框关掉后还回去
 `figure.extent` 是身体在当前装扮和这一类姿势下占的框，决定身体离屏幕边缘多近，页面按它算出的每侧距离(`layout` 的 `side.reachLeft`、`side.reachRight`,`side.reach` 是较大的那个)摆放悬停按钮、菜单和滑条(规则见「桌宠窗口」),所以它只随装扮或姿势类别变，不逐帧变。
 逐帧变化的画面范围另给 `figure.outline`,kit 在画完这一帧后把超出舞台的画面移回来，身体的位置不变。
 自己报 `layout` 的身体可以报更大的 `side.reachLeft`、`side.reachRight`,让按钮离开画得更远的部分;没报的一侧按 `side.reach`。
+悬挂在屏幕顶边的身体可在 `layout().bubble` 里设 `below: true`,气泡挂在锚点下方、尾巴在顶边;未设时若上方放不下且身体下方有空间,气泡也会翻到身体下方。
 
 api 2 首次发布之后 kit 给形象、`createBody` 的选项和身体加的字段都列在 `kit.FEATURES` 里，同时要在旧版 Coopanion 上跑的包先查它再用(`layout`、`bounds`、`set` 和清单新增的不在里面):
 

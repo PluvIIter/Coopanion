@@ -10,7 +10,7 @@
  * Colors follow the World's `theme` through `data-theme` on the root element, and text the app
  * language (i18n.js): the one stamped on the page, then the one the World's prefs carry.
  */
-import { applyTheme, balancedWidth, clamp, CONTROL_GAP, f, fitsRight, holdControls, ICONS, layBeside, linked, previewFit, shrinkToBox, tailAt, tailLine } from './ui.js';
+import { applyTheme, balancedWidth, bubblePlace, clamp, CONTROL_GAP, f, fitsRight, holdControls, ICONS, layBeside, linked, previewFit, shrinkToBox, tailAt, tailLine } from './ui.js';
 import { language, t, useLanguage } from './i18n.js';
 import { createSfx } from './sound.js';
 import { createSpeech, textSteps } from './speech.js';
@@ -730,7 +730,8 @@ function dropAsks() {
 function openBubble(kind, html) {
   item.cursorAt = cursor.at;
   item.cursorHolding = false;
-  bubble.className = 'bubble ' + kind;
+  bubble.className = 'bubble ' + kind + (at()?.bubble?.below ? ' below' : '');
+  delete bubble.dataset.placed;
   bubble.style.maxWidth = '';
   bubble.removeAttribute('aria-label');
   delete bubble.dataset.kind; delete bubble.dataset.icon;
@@ -787,6 +788,7 @@ function closeBubble() {
   leaveBubble();
   for (const a of bubble.getAnimations?.({ subtree: true }) ?? []) if (!isCssAnimation(a)) a.cancel();
   bubble.hidden = true; bubble.innerHTML = '';
+  delete bubble.dataset.placed;
   // the lines it answered fade a moment after (stepLines)
   if (item) {
     item.endedAt = T;
@@ -858,8 +860,8 @@ function startItem(it) {
     else {
       sfx.alert();
       // the bubble stays where it opened while Coo moves; the World counts the wait from now
-      const a = at()?.bubble ?? { x: innerWidth / 2, y: innerHeight };
-      it.pinX = a.x; it.pinY = a.y;
+      const l = at(), a = l?.bubble ?? { x: innerWidth / 2, y: innerHeight };
+      it.pinX = a.x; it.pinY = a.y; it.pinBelow = !!a.below; it.pinBox = l?.box ? { ...l.box } : null;
       send({ t: 'confirm-shown', id: it.id });
     }
   }
@@ -1230,7 +1232,7 @@ function showDialogInput(it) {
       cards.querySelectorAll('.d-card').forEach((c) => c.classList.toggle('on', Number(c.dataset.i) === i));
       const o = all[i];
       // the bubble stays put from here on, so the cards do not run off while Coo shows how it moves
-      if (it.pinX === undefined) { const a = at()?.bubble ?? { x: innerWidth / 2, y: innerHeight }; it.pinX = a.x; it.pinY = a.y; }
+      if (it.pinX === undefined) { const l = at(), a = l?.bubble ?? { x: innerWidth / 2, y: innerHeight }; it.pinX = a.x; it.pinY = a.y; it.pinBelow = !!a.below; it.pinBox = l?.box ? { ...l.box } : null; }
       talk.motion = o?.motion ?? null; talk.next = 0;
       if (o?.skin) tryOn(o.skin);
       if (speak && o?.line) { it.text = o.line; it.shown = 0; it.acc = 0; }
@@ -1685,6 +1687,7 @@ function openInput() {
     closeBubble();
     if (prefs.saidBubbles) addLine('type', v, false, { images: it.images.length });
   });
+  layout();
   host?.focus?.();
   setTimeout(() => input.focus(), 30);
 }
@@ -1755,7 +1758,7 @@ function showHeard() {
 
 /*
  * ---------- what the person said: typed in the box, heard, or sent from the chat page ----------
- * Each line stays above Coo as a bubble of the heard kind (grey, no tail), the newest at the bottom. A line is
+ * Each line stays beside Coo's speech side as a bubble of the heard kind (grey, no tail), the newest nearest to Coo. A line is
  * answered by the first speech or question Coo starts after it settled; until that reply's last line is written out
  * (and, for a line not answered yet, while Coo works or has speech queued) the line and those before it stay, and
  * they fade REPLIED_FADE seconds after that, before the reply's bubble closes, or after it closes if that comes first.
@@ -1775,10 +1778,11 @@ const MARKS = { voice: ICONS.mic, chat: ICONS.expand };
  * answers it; `fadeAt` once it fades; `ox`, `oy`, its eased offset from Coo's head; `images` and `cursor`, a chat line's.
  */
 const lines = [];
+let linesBelow = null;
 
 function addLine(src, text, live = false, extra = {}) {
   const el = document.createElement('div');
-  el.className = 'bubble heard said pop';
+  el.className = 'bubble heard said pop' + ((linesBelow ?? !!at()?.bubble?.below) ? ' below' : '');
   el.setAttribute('role', 'status');
   document.body.append(el);
   const line = { el, src, text, live, settledAt: live ? null : T, reply: null, fadeAt: null, ox: null, oy: null, images: 0, cursor: null, ...extra };
@@ -1886,7 +1890,10 @@ function setStatus(next) {
 function drawStatus(next, pop) {
   const icon = next.kind;
   if (!bubble.classList.contains('status') || bubble.dataset.icon !== icon) {
-    bubble.className = 'bubble status';
+    const wasStatus = !bubble.hidden && bubble.classList.contains('status');
+    const keepBelow = wasStatus ? bubble.classList.contains('below') : !!at()?.bubble?.below;
+    bubble.className = 'bubble status' + (keepBelow ? ' below' : '');
+    if (!wasStatus || pop) delete bubble.dataset.placed;
     bubble.style.maxWidth = '';
     bubble.dataset.icon = icon;
     bubble.innerHTML = `<span class="status-icon">${ICONS[`status_${icon}`] || ICONS.status_work}</span><span class="status-text"></span>`;
@@ -3061,28 +3068,40 @@ function setBottom(el, bottom, bh) {
   el.style.bottom = f(innerHeight - bottom) + 'px';
   return bottom - bh;
 }
-/** Coo's bubble above its head, moved over to the side it faces. */
-function place(el, a, extraUp) {
+function setVertical(el, v) {
+  el.classList.toggle('below', v.below);
+  el.dataset.placed = '1';
+  if (v.below || v.clamped) { el.style.top = f(v.top) + 'px'; el.style.bottom = 'auto'; return v.top; }
+  el.style.top = 'auto';
+  el.style.bottom = f(innerHeight - v.bottom) + 'px';
+  return v.top;
+}
+/** Coo's bubble above its head (or below when near the top edge / `a.below`), moved over to the side it faces. */
+function place(el, a, extraUp, l = at()) {
   const bw = el.offsetWidth, bh = el.offsetHeight;
   // a close button hangs off the bubble's right side (sideColumn): it stays on the screen too
-  const left = clamp(a.x - bw / 2 + (at()?.facing ?? 1) * 26, 10, Math.max(10, innerWidth - bw - 10 - sideRoom(el)));
-  const top = setBottom(el, a.y - extraUp, bh);
+  const left = clamp(a.x - bw / 2 + (l?.facing ?? 1) * 26, 10, Math.max(10, innerWidth - bw - 10 - sideRoom(el)));
+  const wasBelow = el.dataset.placed === '1' ? el.classList.contains('below') : undefined;
+  const v = bubblePlace(a, l?.box, bh, extraUp, uiBottom(), wasBelow);
+  const top = setVertical(el, v);
   el.style.left = f(left) + 'px';
   el.style.setProperty('--tail', f(tailAt(bw, a.x - left, prefs.bubbleSize)) + 'px');
-  return { left, top, bw, bh };
+  return { left, top, bw, bh, below: v.below };
 }
-function placeTalk(it, a) {
+function placeTalk(it, a, l = at()) {
   const bw = bubble.offsetWidth, bh = bubble.offsetHeight;
   // picked up, or still falling when the bubble opened, Coo takes the bubble along until it has landed, and it
   // stays where Coo came down; the hops and strolls of stepTalkMotion's demo (talk.motion) are Coo's own and leave it be
-  const mode = at()?.mode;
+  const mode = l?.mode;
   if (mode === 'drag' || (FLYING.has(mode) && !talk.motion)) it.carried = true;
-  if (it.carried) { it.pinX = a.x; it.pinY = a.y; if (!FLYING.has(mode)) it.carried = false; }
+  if (it.carried) { it.pinX = a.x; it.pinY = a.y; it.pinBelow = !!a.below; it.pinBox = l?.box ? { ...l.box } : null; if (!FLYING.has(mode)) it.carried = false; }
   const left = clamp(it.pinX - bw / 2, 10, Math.max(10, innerWidth - bw - 10 - sideRoom(bubble)));
-  const top = setBottom(bubble, it.pinY - 18 * prefs.bubbleSize, bh);
+  const wasBelow = bubble.dataset.placed === '1' ? bubble.classList.contains('below') : undefined;
+  const v = bubblePlace({ x: it.pinX, y: it.pinY, below: !!it.pinBelow }, it.pinBox ?? l?.box, bh, 18 * prefs.bubbleSize, uiBottom(), wasBelow);
+  const top = setVertical(bubble, v);
   bubble.style.left = f(left) + 'px';
   bubble.style.setProperty('--tail', f(tailAt(bw, a.x - left, prefs.bubbleSize)) + 'px');
-  return { left, top, bw, bh };
+  return { left, top, bw, bh, below: v.below };
 }
 
 /** Milliseconds a group of controls let go of glides back to its place (`.returning` in pet.css), and a margin. */
@@ -3145,36 +3164,50 @@ function layout(dt = 0) {
   }
   const a = l.bubble;
   let sayBox = null;
-  // choice cards and a World's confirmation keep their bubble where it was; its tail follows Coo along the bottom edge
-  if (!bubble.hidden && item?.pinX !== undefined) sayBox = placeTalk(item, a);
-  else if (!bubble.hidden) sayBox = place(bubble, a, 18 * prefs.bubbleSize);
-  placeLines(a, sayBox, dt);
+  // choice cards and a World's confirmation keep their bubble where it was; its tail follows Coo along the facing edge
+  if (!bubble.hidden && item?.pinX !== undefined) sayBox = placeTalk(item, a, l);
+  else if (!bubble.hidden) sayBox = place(bubble, a, 18 * prefs.bubbleSize, l);
+  placeLines(a, sayBox, dt, l);
 }
 
-/** From Coo's head to the newest line's bottom edge, and between lines, in pixels at bubble size 1. */
+/** From Coo's bubble anchor to the newest user line's nearest edge, and between lines, in pixels at bubble size 1. */
 const LINES_UP = 46, LINES_GAP = 8;
 /**
- * The person's lines above Coo: newest at the bottom, older ones above it, centred over Coo's own bubble (`box`)
- * while it is up and over Coo's head otherwise. Each line eases to its place over `dt`, so a new line pushes the
- * others up and a closed one is closed over; a fading line stays where it was.
+ * The person's lines above or below Coo: stacked upward above Coo's bubble (or downward below it when the bubble hangs
+ * below, or when a normal body sits too near the top edge with room underneath). Each line eases to its place over `dt`,
+ * so a new line pushes the others out and a closed one is closed over; a fading line stays where it was.
  */
-function placeLines(a, box, dt) {
-  if (!lines.length) return;
-  const W = innerWidth, size = prefs.bubbleSize, gap = LINES_GAP * size;
+function placeLines(a, box, dt, l = at()) {
+  if (!lines.length) { linesBelow = null; return; }
+  const W = innerWidth, H = uiBottom(), size = prefs.bubbleSize, gap = LINES_GAP * size;
+  let below;
+  if (box) {
+    below = !!box.below;
+  } else {
+    const active = lines.findLast((ln) => ln.fadeAt === null) ?? lines[lines.length - 1];
+    const leadH = active.el.offsetHeight || 36 * size;
+    below = bubblePlace(a, l?.box, leadH, LINES_UP * size, H, linesBelow ?? undefined).below;
+  }
+  linesBelow = below;
   const cx = box ? box.left + box.bw / 2 : a.x;
-  let bottom = box ? box.top - gap : a.y - LINES_UP * size;
+  const aboveBase = a.below ? (l?.box ? l.box.y : a.y) : a.y;
+  const belowBase = a.below ? a.y : (l?.box ? l.box.y + l.box.h : a.y);
+  let edge = below
+    ? (box ? box.top + box.bh + gap : belowBase + LINES_UP * size)
+    : (box ? box.top - gap : aboveBase - LINES_UP * size);
   // at low motion the stack takes its places at once
   const k = dt > 0 && !lowMotion() ? Math.min(1, dt * 12) : 1;
   for (let i = lines.length - 1; i >= 0; i--) {
     const line = lines[i], el = line.el;
     el.classList.toggle('older', i !== lines.length - 1);
+    el.classList.toggle('below', below);
     if (line.fadeAt === null || line.ox === null) {
       const bw = el.offsetWidth, bh = el.offsetHeight;
       const left = clamp(cx - bw / 2, 10, Math.max(10, W - bw - 10));
-      const top = Math.max(8, bottom - bh);
+      const top = below ? Math.min(Math.max(8, H - bh - 8), edge) : Math.max(8, edge - bh);
       if (line.ox === null) { line.ox = left - a.x; line.oy = top - a.y; }
       else { line.ox += (left - a.x - line.ox) * k; line.oy += (top - a.y - line.oy) * k; }
-      bottom = top - gap;
+      edge = below ? top + bh + gap : top - gap;
     }
     el.style.left = f(a.x + line.ox) + 'px';
     el.style.top = f(a.y + line.oy) + 'px';
@@ -3213,8 +3246,8 @@ const inflate = (r, d) => ({ x: r.x - d, y: r.y - d, width: r.width + 2 * d, hei
 const rectOf = (el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, width: r.width, height: r.height }; };
 /** An element's rect, Coo's bubble's with its close button outside it (bubbleRect). */
 const partRect = (el) => (el === bubble ? bubbleRect() : rectOf(el));
-/** A bubble's rect with its shadow (0 8px 22px) and its tail below it, none of which is the screen behind. */
-const shadowed = (r) => ({ x: r.x - 14, y: r.y - 14, width: r.width + 28, height: r.height + 14 + 36 });
+/** A bubble's rect with its shadow (0 8px 22px) and its tail (above or below it), none of which is the screen behind. */
+const shadowed = (r) => ({ x: r.x - 14, y: r.y - 24, width: r.width + 28, height: r.height + 24 + 36 });
 /** Modes in which the body flies or is carried: a screen copy taken now would be of where it was a moment ago. */
 const FLYING = new Set(['air', 'drag', 'land']);
 
