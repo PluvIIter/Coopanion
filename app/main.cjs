@@ -63,6 +63,15 @@ if (x11Restart) {
 // falls back to software WebGL on its own, and the whale figure draws with WebGL: allow SwiftShader. It
 // only renders the app's own pages.
 app.commandLine.appendSwitch('enable-unsafe-swiftshader');
+// Prevent hidden TTS <audio> playback from registering as a Windows SMTC media session.
+const disabledFeatures = app.commandLine.getSwitchValue('disable-features')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+for (const feat of ['HardwareMediaKeyHandling', 'MediaSessionService']) {
+  if (!disabledFeatures.includes(feat)) disabledFeatures.push(feat);
+}
+app.commandLine.appendSwitch('disable-features', disabledFeatures.join(','));
 const APP_ROOT = app.getAppPath();
 const ICONS = join(__dirname, 'icons');
 /** Window icon: on Windows the .ico, so the taskbar picks the size it draws instead of scaling a 512 px PNG. */
