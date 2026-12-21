@@ -36,9 +36,13 @@ const BROWSER_NAMES: Readonly<Record<string, string>> = {
   'centbrowser.exe': 'CentBrowser',
 };
 
-const BROWSER_SUFFIX_RE = /\s+(?:[-–—]\s*(?:个人|工作|Profile\s+\d+|Person\s+\d+)\s*)?[-–—]\s*(?:Google Chrome|Microsoft\s*Edge|Mozilla Firefox|Firefox|Brave|Opera|Vivaldi|Arc|Zen Browser|Waterfox|LibreWolf|Floorp|Chromium|Safari|360安全浏览器|360极速浏览器|QQ浏览器)(?:\s*Beta|\s*Dev|\s*Canary)?$/i;
+const INVISIBLE_TITLE_CHARS_RE = /[\u200B\u200E\u200F\uFEFF]/g;
+const PROFILE_LABEL_PATTERN = '(?:(?:个人|個人|工作|Personal|Work)(?:\\s+\\d+)?|配置文件\\s*\\d+|設定檔\\s*\\d+|Profile\\s+\\d+|Person\\s+\\d+)';
+const BROWSER_BRAND_PATTERN = '(?:Google Chrome|Microsoft\\s*Edge|Mozilla Firefox|Firefox|Brave|Opera|Vivaldi|Arc|Zen Browser|Waterfox|LibreWolf|Floorp|Chromium|Safari|360安全浏览器|360极速浏览器|QQ浏览器)(?:\\s*Beta|\\s*Dev|\\s*Canary)?';
+const BROWSER_SUFFIX_RE = new RegExp(`\\s+(?:[-–—]\\s*${PROFILE_LABEL_PATTERN}\\s*)?[-–—]\\s*${BROWSER_BRAND_PATTERN}$`, 'i');
+const BROWSER_ONLY_RE = new RegExp(`^(?:[-–—]\\s*(?:${PROFILE_LABEL_PATTERN}\\s*[-–—]\\s*)?)?${BROWSER_BRAND_PATTERN}$`, 'i');
 const LEADING_UNREAD_RE = /^\(\d+\+?\)\s+/;
-const EDGE_TAB_COUNT_RE = /\s+和另外\s+\d+\s+个页面$/;
+const EDGE_TAB_COUNT_RE = /\s+和(?:另外|其他)\s*\d+\s*[个個][页頁]面$/;
 const EDGE_TAB_COUNT_EN_RE = /\s+and\s+\d+\s+more\s+pages?$/i;
 
 export function parseBrowserTitle(processName: string | null, rawTitle: string | null): ParsedBrowserTitle {
@@ -51,8 +55,8 @@ export function parseBrowserTitle(processName: string | null, rawTitle: string |
     return { isBrowser: false, browserName: null, pageTitle: null };
   }
   const browserName = BROWSER_NAMES[procLower] ?? (processName?.replace(/\.exe$/i, '').trim() || 'Browser');
-  let title = rawTitle?.trim() ?? '';
-  if (!title) {
+  let title = (rawTitle ?? '').replace(INVISIBLE_TITLE_CHARS_RE, '').trim();
+  if (!title || BROWSER_ONLY_RE.test(title)) {
     return { isBrowser: true, browserName, pageTitle: null };
   }
   title = title.replace(BROWSER_SUFFIX_RE, '').trim();

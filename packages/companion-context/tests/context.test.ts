@@ -71,6 +71,71 @@ describe('companion-context', () => {
       browserName: 'Edge',
       pageTitle: 'Reading Notes',
     });
+    expect(parseBrowserTitle('msedge.exe', 'MUSIC PARTY 和另外 4 个页面 - 个人 - Microsoft\u200B Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: 'MUSIC PARTY',
+    });
+    expect(parseBrowserTitle('msedge.exe', 'Docs - Microsoft Edge \u200B')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: 'Docs',
+    });
+    expect(parseBrowserTitle('msedge.exe', '\u200B  (3) Docs - 个人 1 - Microsoft\u200B Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: 'Docs',
+    });
+    expect(parseBrowserTitle('msedge.exe', '\u200B - 个人 - Microsoft\u200B Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: null,
+    });
+    expect(parseBrowserTitle('msedge.exe', 'Microsoft\u200B Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: null,
+    });
+    expect(parseBrowserTitle('chrome.exe', 'Work - Google Chrome')).toEqual({
+      isBrowser: true,
+      browserName: 'Chrome',
+      pageTitle: 'Work',
+    });
+    expect(parseBrowserTitle('msedge.exe', 'Docs and 1 more page - Work - Microsoft\u200B Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: 'Docs',
+    });
+    expect(parseBrowserTitle('msedge.exe', 'Inbox - Personal 2 - Microsoft\u200B Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: 'Inbox',
+    });
+    expect(parseBrowserTitle('msedge.exe', '新聞 和其他 2 個頁面 - 個人 - Microsoft\u200B Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: '新聞',
+    });
+    expect(parseBrowserTitle('msedge.exe', '新聞 和其他 2 個頁面 - 設定檔 1 - Microsoft\u200B Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: '新聞',
+    });
+    expect(parseBrowserTitle('chrome.exe', 'کتاب\u200Cها - Google Chrome')).toEqual({
+      isBrowser: true,
+      browserName: 'Chrome',
+      pageTitle: 'کتاب\u200Cها',
+    });
+    expect(parseBrowserTitle('msedge.exe', 'Family 👨‍👩‍👧 Notes - 个人 - Microsoft\u200B Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: 'Family 👨‍👩‍👧 Notes',
+    });
+    expect(parseBrowserTitle('msedge.exe', '关于和另外2个页面 - Microsoft Edge')).toEqual({
+      isBrowser: true,
+      browserName: 'Edge',
+      pageTitle: '关于和另外2个页面',
+    });
     expect(parseBrowserTitle('Code.exe', 'engine.ts - Coopanion')).toEqual({
       isBrowser: false,
       browserName: null,

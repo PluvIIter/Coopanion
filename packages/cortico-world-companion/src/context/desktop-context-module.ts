@@ -37,6 +37,8 @@ import {
 
 export const DESKTOP_CONTEXT_WORLD_ID = 'desktop-context';
 export const DESKTOP_WATCH_EVENT_TYPE = 'desktop-context.watch';
+export const COMPANION_EVENT_POLL_MS = 1_000;
+export const WINDOW_SWITCH_DWELL_MS = 1_500;
 
 const WATCH_KINDS: readonly DesktopWatchKind[] = [
   'app_opened', 'app_closed', 'window_focus', 'window_dwell', 'scene_change', 'idle_for', 'user_return',
@@ -544,7 +546,7 @@ export class DesktopContextWorld implements World {
     this.a.engine.setWatchDeliveryGate((w) => this.canTriggerWatch(w));
     this.a.engine.start();
     if (this.signalTimer) clearInterval(this.signalTimer);
-    this.signalTimer = setInterval(() => this.sampleCompanionEvents(Date.now()), 1_500);
+    this.signalTimer = setInterval(() => this.sampleCompanionEvents(Date.now()), COMPANION_EVENT_POLL_MS);
     this.signalTimer.unref?.();
     this.a.onActiveChange?.(this);
   }
@@ -588,7 +590,7 @@ export class DesktopContextWorld implements World {
           this.pendingWinKey = winKey;
           this.pendingWinSince = nowMs;
           this.pendingWinSummary = summary;
-        } else if (nowMs - this.pendingWinSince >= 2_000) {
+        } else if (nowMs - this.pendingWinSince >= WINDOW_SWITCH_DWELL_MS) {
           const hadStable = this.lastStableWinKey !== '';
           this.lastStableWinKey = winKey;
           this.pendingWinKey = '';
