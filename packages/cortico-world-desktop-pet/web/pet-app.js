@@ -926,7 +926,8 @@ function headInUse() {
 let externalTtsSpeaking = false;
 let externalTtsTalkAcc = 0;
 const TTS_DONE_TAIL_HOLD = 0.5;
-const TTS_CUE_WAIT_TIMEOUT = 15;
+// 5 s backend first-audio timeout + 1.5 s playback-start grace + 0.5 s IPC buffer
+const TTS_CUE_WAIT_TIMEOUT = 7;
 const TTS_BEAT_HOLD_MAX = 30;
 const ttsCues = new Map();
 function setExternalTtsSpeaking(on) {
@@ -982,7 +983,7 @@ function stepDialog(dt) {
         const beatTimedOut = cue?.phase === 'playing' && T - Math.max(it.beatOpenedAt ?? T, cue.at) >= TTS_BEAT_HOLD_MAX;
         if (cue?.phase === 'fallback' || waitTimedOut || beatTimedOut) {
           it.ttsSync = false;
-          if (it.beatDone && (waitTimedOut || beatTimedOut)) it.holdUntil = Math.min(it.holdUntil, T + 1.2);
+          if (it.beatDone) it.holdUntil = Math.min(it.holdUntil, T + 1.2);
         } else if (!held && cue?.phase === 'playing' && cue.beatIndex > it.i) {
           // Audio has moved to a later beat: fire skipped intermediate actions and jump directly to that beat
           const targetIdx = Math.min(cue.beatIndex, it.beats.length - 1);
