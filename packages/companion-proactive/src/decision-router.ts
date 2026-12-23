@@ -360,7 +360,9 @@ export async function runProactiveDecision(params: {
     : 'silent';
   const confidence = modeAns?.type === 'choice' ? modeAns.confidence : 0;
   const speakProb = modeAns?.type === 'choice' ? (modeAns.probabilities.speak ?? (rawMode === 'speak' ? confidence : 0)) : 0;
-  const reactProb = modeAns?.type === 'choice' ? (modeAns.probabilities.react_only ?? (rawMode === 'react_only' ? confidence : 0)) : 0;
+  const reactProb = modeAns?.type === 'choice' && params.allowMicroReactions
+    ? (modeAns.probabilities.react_only ?? (rawMode === 'react_only' ? confidence : 0))
+    : 0;
   const silentProb = modeAns?.type === 'choice'
     ? (modeAns.probabilities.silent ?? (rawMode === 'silent' ? confidence : Math.round(Math.max(0, 1 - speakProb - reactProb) * 1e6) / 1e6))
     : 0;
@@ -409,11 +411,13 @@ export async function runProactiveDecision(params: {
   let reason = 'below_threshold';
   let logOutcome: 'silent' | 'react_only' | 'speak' | 'blocked' = 'silent';
 
-  const directSpeak = rawMode === 'speak' && netScore >= threshold && confidence >= 0.35;
+  const speakMargin = Math.round((speakProb - silentProb) * 1e6) / 1e6;
+  const activeProb = Math.round((speakProb + reactProb) * 1e6) / 1e6;
+
+  const directSpeak = rawMode === 'speak' && netScore >= threshold && speakMargin >= 0.15;
   const probSpeak = rawMode === 'react_only'
-    && confidence >= 0.35
     && speakProb >= 0.25
-    && speakProb >= silentProb
+    && speakMargin >= 0.15
     && netScore >= threshold
     && momentValue >= 2.0;
   if (directSpeak || probSpeak) {
@@ -424,7 +428,7 @@ export async function runProactiveDecision(params: {
     params.allowMicroReactions
     && (
       (rawMode === 'react_only' && (reactProb >= 0.30 || momentValue >= 2.5))
-      || (rawMode === 'speak' && reactProb + speakProb >= 0.45 && momentValue >= 2.2)
+      || (rawMode === 'speak' && activeProb >= 0.45 && momentValue >= 2.2)
     )
   ) {
     if (params.microReactionOnCooldown) {

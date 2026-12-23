@@ -1059,9 +1059,16 @@ describe('ProactiveEngine unified single-driver behavior', () => {
       input?: Array<{ type?: string; text?: string }>;
       questions?: { action_mode?: { instructions?: string; criteria?: Record<string, string> } };
     }> = [];
-    let nextAns = {
+    let nextAns: {
+      momentValue: number;
+      rawMode: 'silent' | 'react_only' | 'speak';
+      speakProb: number;
+      reactProb: number;
+      silentProb: number;
+      confidence?: number;
+    } = {
       momentValue: 2.6,
-      rawMode: 'react_only' as 'silent' | 'react_only' | 'speak',
+      rawMode: 'react_only',
       speakProb: 0.30,
       reactProb: 0.60,
       silentProb: 0.10,
@@ -1078,7 +1085,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
           react_only: nextAns.reactProb,
           silent: nextAns.silentProb,
         };
-        const confidence = Math.max(...Object.values(probabilities));
+        const confidence = nextAns.confidence ?? Math.max(...Object.values(probabilities));
         return new Response(JSON.stringify({
           answers: {
             moment_value: { type: 'score', score: nextAns.momentValue, confidence: 0.7 },
@@ -1146,15 +1153,107 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     const silentBeatsSpeak = await engine.previewDecisionNow();
     expect(silentBeatsSpeak.action).not.toBe('speak');
 
-    // 3-way tie with rawMode === 'speak' and confidence < 0.35 must not bypass directSpeak's confidence gate
+    // 3-way tie with rawMode === 'speak' is blocked from speaking by speakMargin < 0.15
     nextAns = { momentValue: 2.8, rawMode: 'speak', speakProb: 0.34, reactProb: 0.33, silentProb: 0.33 };
     const lowConfSpeak = await engine.previewDecisionNow();
     expect(lowConfSpeak.action).not.toBe('speak');
 
-    // 3-way tie with rawMode === 'react_only' and confidence < 0.35 must likewise not bypass the tie gate
+    // 3-way tie with rawMode === 'react_only' must likewise be blocked from speaking by speakMargin < 0.15
     nextAns = { momentValue: 2.8, rawMode: 'react_only', speakProb: 0.33, reactProb: 0.34, silentProb: 0.33 };
     const lowConfReactSpeak = await engine.previewDecisionNow();
     expect(lowConfReactSpeak.action).not.toBe('speak');
+
+    // 2-way coin flip (0.52 / 0 / 0.48) is blocked from speaking by speakMargin < 0.15 (and becomes silent when allowMicroReactions is false)
+    nextAns = { momentValue: 3.2, rawMode: 'speak', speakProb: 0.52, reactProb: 0, silentProb: 0.48 };
+    const coinFlipBlocked = await engine.previewDecisionNow();
+    expect(coinFlipBlocked.action).not.toBe('speak');
+
+    await engine.saveConfig({ allowMicroReactions: false });
+    nextAns = { momentValue: 3.2, rawMode: 'speak', speakProb: 0.52, reactProb: 0, silentProb: 0.48 };
+    nextProbsOverride = { speak: 0.52, silent: 0.48 };
+    const twoWayCoinFlipBlocked = await engine.previewDecisionNow();
+    nextProbsOverride = null;
+    await engine.saveConfig({ allowMicroReactions: true });
+    expect(twoWayCoinFlipBlocked.action).toBe('silent');
+
+    // react_only with 0 < speakMargin < 0.15 must stay blocked (pins >= 0.15, not just >= 0)
+    nextAns = { momentValue: 3.0, rawMode: 'react_only', speakProb: 0.35, reactProb: 0.40, silentProb: 0.25 };
+    const narrowMarginBlocked = await engine.previewDecisionNow();
+    expect(narrowMarginBlocked.action).not.toBe('speak');
+
+    // Exact IEEE-754 boundary: 0.35 - 0.20 = 0.14999999999999997 must round to 0.15 and pass
+    await engine.saveConfig({ decision: { speakThreshold: 0.36, silenceDecayEnabled: false } });
+    nextAns = { momentValue: 3.0, rawMode: 'react_only', speakProb: 0.35, reactProb: 0.45, silentProb: 0.20 };
+    const exactMarginAllowed = await engine.previewDecisionNow();
+    expect(exactMarginAllowed.action).toBe('speak');
+    expect(exactMarginAllowed.reason).toBe('speak_prob_passed');
+
+    // Exact IEEE-754 boundary on downgraded_to_react_moderate: 0.30 + 0.15 = 0.44999999999999996 rounds to 0.45
+    nextAns = { momentValue: 2.5, rawMode: 'speak', speakProb: 0.30, reactProb: 0.15, silentProb: 0.55 };
+    const exactReactBoundary = await engine.previewDecisionNow();
+    expect(exactReactBoundary.action).toBe('react_only');
+    expect(exactReactBoundary.reason).toBe('downgraded_to_react_moderate');
+
+    // Partial map omitting react_only ({ speak: 0.50, silent: 0.06 }) still passes directSpeak
+    nextAns = { momentValue: 2.83, rawMode: 'speak', speakProb: 0.50, reactProb: 0, silentProb: 0.06 };
+    nextProbsOverride = { speak: 0.50, silent: 0.06 };
+    const partialReactAllowed = await engine.previewDecisionNow();
+    nextProbsOverride = null;
+    expect(partialReactAllowed.action).toBe('speak');
+    expect(partialReactAllowed.reason).toBe('speak_passed');
+
+    // When directSpeak is rejected by threshold, omitting react_only must NOT fabricate reactProb into downgraded_to_react_moderate
+    await engine.saveConfig({ decision: { speakThreshold: 0.90 } });
+    nextAns = { momentValue: 2.5, rawMode: 'speak', speakProb: 0.40, reactProb: 0, silentProb: 0.05 };
+    nextProbsOverride = { speak: 0.40, silent: 0.05 };
+    const noFabricatedReact = await engine.previewDecisionNow();
+    nextProbsOverride = null;
+    await engine.saveConfig({ decision: { speakThreshold: 0.36 } });
+    expect(noFabricatedReact.action).toBe('silent');
+
+    // Split speak/react_only zone with low normalized 3-way confidence (max(p) - 1/3) / (2/3) must still speak
+    const norm3Conf = (p: Record<string, number>) => (Math.max(...Object.values(p)) - 1 / 3) / (2 / 3);
+    nextAns = {
+      momentValue: 2.83,
+      rawMode: 'speak',
+      speakProb: 0.50,
+      reactProb: 0.44,
+      silentProb: 0.06,
+      confidence: norm3Conf({ speak: 0.50, react_only: 0.44, silent: 0.06 }),
+    };
+    const splitDirect = await engine.previewDecisionNow();
+    expect(splitDirect.confidence).toBeLessThan(0.35);
+    expect(splitDirect.action).toBe('speak');
+    expect(splitDirect.reason).toBe('speak_passed');
+
+    nextAns = {
+      momentValue: 3.37,
+      rawMode: 'react_only',
+      speakProb: 0.48,
+      reactProb: 0.49,
+      silentProb: 0.03,
+      confidence: norm3Conf({ speak: 0.48, react_only: 0.49, silent: 0.03 }),
+    };
+    const splitProb = await engine.previewDecisionNow();
+    expect(splitProb.confidence).toBeLessThan(0.35);
+    expect(splitProb.action).toBe('speak');
+    expect(splitProb.reason).toBe('speak_prob_passed');
+
+    // Monotonicity sweep across fixed silent=0.06 through the normalized confidence dip (including sp === re === 0.47)
+    for (const sp of [0.30, 0.42, 0.47, 0.48, 0.50, 0.72]) {
+      const re = Math.round((0.94 - sp) * 100) / 100;
+      const mode: 'speak' | 'react_only' = sp > re ? 'speak' : 'react_only';
+      nextAns = {
+        momentValue: 3.2,
+        rawMode: mode,
+        speakProb: sp,
+        reactProb: re,
+        silentProb: 0.06,
+        confidence: norm3Conf({ speak: sp, react_only: re, silent: 0.06 }),
+      };
+      const res = await engine.previewDecisionNow();
+      expect(res.action).toBe('speak');
+    }
 
     // Partial probability map omitting silent must infer remaining mass (1 - 0.25 - 0.35 = 0.40 > 0.25)
     nextAns = { momentValue: 3.0, rawMode: 'react_only', speakProb: 0.25, reactProb: 0.35, silentProb: 0 };
@@ -1164,7 +1263,7 @@ describe('ProactiveEngine unified single-driver behavior', () => {
     expect(partialSilentBlocked.action).not.toBe('speak');
 
     // probSpeak must not fire when momentValue < 2.0 even if speakThreshold is at the 0.10 floor
-    await engine.saveConfig({ decision: { speakThreshold: 0.10, silenceDecayMax: 0.35 } });
+    await engine.saveConfig({ decision: { speakThreshold: 0.10, silenceDecayEnabled: true, silenceDecayMax: 0.35 } });
     nextAns = { momentValue: 1.5, rawMode: 'react_only', speakProb: 0.30, reactProb: 0.50, silentProb: 0.20 };
     const lowValueBlocked = await engine.previewDecisionNow();
     expect(lowValueBlocked.threshold).toBeCloseTo(0.10, 2);
