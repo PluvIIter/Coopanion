@@ -9,6 +9,7 @@ import {
   MAX_TTS_RESPONSE_BYTES,
   splitSentencesForStreaming,
   TTS_ECHO_TAIL_PROTECT_MS,
+  TTS_FIRST_CHUNK_TIMEOUT_MS,
   TTS_PLAYBACK_START_GRACE_MS,
   TtsEngine,
   TtsWorld,
@@ -1000,6 +1001,315 @@ describe('Phase 2D: Streaming TTS Engine', () => {
       await engine.stop();
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces head-aware 5s first-audio timeout across openai_compat, WAV headers, edge_tts, lookahead queues, and preview', async () => {
+    expect(TTS_FIRST_CHUNK_TIMEOUT_MS).toBe(5_000);
+    const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const waitFor = async (cond: () => boolean, timeoutMs = 1_500) => {
+      const start = Date.now();
+      while (!cond()) {
+        if (Date.now() - start > timeoutMs) throw new Error('waitFor timed out');
+        await delay(10);
+      }
+    };
+    const wavHeaderOnly = wrapPcmAsWav(Buffer.alloc(0));
+    expect(wavHeaderOnly.byteLength).toBe(44);
+
+    const engines: TtsEngine[] = [];
+    const track = (e: TtsEngine) => { engines.push(e); return e; };
+    try {
+      // 1. OpenAI-compat hangs before response headers -> aborts at firstChunkTimeoutMs, aborts sibling, emits fallback, speaking=false
+      const dir1 = mkdtempSync(join(tmpdir(), 'companion-tts-fc-hang-'));
+      dirs.push(dir1);
+      const cues1: TtsCueEvent[] = [];
+      const aborts1: number[] = [];
+      const transport1: TtsPlaybackTransport = { enqueueChunk: () => {}, stop: () => {}, dispose: () => {} };
+      const engine1 = track(new TtsEngine({
+        deployDir: dir1,
+        transport: transport1,
+        firstChunkTimeoutMs: 120,
+        fetchImpl: (async (_url, init) => {
+          const idx = aborts1.length;
+          aborts1.push(0);
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              aborts1[idx] = 1;
+              reject(new Error('aborted'));
+            }, { once: true });
+          });
+        }) as typeof fetch,
+      }));
+      engine1.onCueChange((ev) => cues1.push(ev));
+      await engine1.saveConfig({ mode: 'openai_compat', syncBubbleWithSpeech: true, openai: { baseUrl: 'http://127.0.0.1:9/v1', model: 'm', voice: 'v', format: 'pcm' } });
+      engine1.speak('第一句。第二句。', { cue: { sayId: 'fc1', beatTexts: ['第一句。', '第二句。'] } });
+      await waitFor(() => cues1.some((c) => c.sayId === 'fc1' && c.phase === 'fallback'));
+      await waitFor(() => !engine1.getStatus().speaking);
+      expect(aborts1).toHaveLength(2);
+      expect(aborts1.every((v) => v === 1)).toBe(true);
+      expect(engine1.getStatus().lastError).toContain('首字超时');
+
+      // 1b. interrupt() clears armed timer cleanly without setting lastError
+      const dirInt = mkdtempSync(join(tmpdir(), 'companion-tts-fc-int-'));
+      dirs.push(dirInt);
+      const engineInt = track(new TtsEngine({
+        deployDir: dirInt,
+        transport: { enqueueChunk: () => {}, stop: () => {}, dispose: () => {} },
+        firstChunkTimeoutMs: 80,
+        fetchImpl: (async (_url, init) => await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+        })) as typeof fetch,
+      }));
+      await engineInt.saveConfig({ mode: 'openai_compat', openai: { baseUrl: 'http://127.0.0.1:9/v1', model: 'm', voice: 'v', format: 'pcm' } });
+      engineInt.speak('马上被打断。');
+      await delay(10);
+      engineInt.interrupt();
+      await delay(120);
+      expect(engineInt.getStatus().lastError).toBeNull();
+
+      // 1c. HTTP 500 error whose body hangs past firstChunkTimeoutMs keeps HTTP status error (not masked as timeout)
+      const dirHttp = mkdtempSync(join(tmpdir(), 'companion-tts-fc-http-'));
+      dirs.push(dirHttp);
+      const engineHttp = track(new TtsEngine({
+        deployDir: dirHttp,
+        transport: { enqueueChunk: () => {}, stop: () => {}, dispose: () => {} },
+        firstChunkTimeoutMs: 80,
+        fetchImpl: (async () => ({
+          ok: false,
+          status: 500,
+          text: () => new Promise<string>((r) => setTimeout(() => r('boom'), 140)),
+          body: null,
+        } as unknown as Response)) as typeof fetch,
+      }));
+      await engineHttp.saveConfig({ mode: 'openai_compat', openai: { baseUrl: 'http://127.0.0.1:9/v1', model: 'm', voice: 'v', format: 'pcm' } });
+      engineHttp.speak('服务端报错。');
+      await waitFor(() => Boolean(engineHttp.getStatus().lastError));
+      expect(engineHttp.getStatus().lastError).toContain('HTTP 500');
+
+      // 2. OpenAI-compat returns split streaming WAV header ('RI' + 'FF' + 40 bytes = 44 bytes) in a reused mutable buffer then stalls -> still times out
+      const dir2 = mkdtempSync(join(tmpdir(), 'companion-tts-fc-wav-'));
+      dirs.push(dir2);
+      const cues2: TtsCueEvent[] = [];
+      const engine2 = track(new TtsEngine({
+        deployDir: dir2,
+        transport: { enqueueChunk: () => {}, stop: () => {}, dispose: () => {} },
+        firstChunkTimeoutMs: 120,
+        fetchImpl: (async (_url, init) => {
+          const reusable = Buffer.alloc(4);
+          let step = 0;
+          const stream = new ReadableStream<Uint8Array>({
+            pull(controller) {
+              if (step === 0) {
+                wavHeaderOnly.copy(reusable, 0, 0, 2);
+                controller.enqueue(new Uint8Array(reusable.buffer, 0, 2));
+              } else if (step === 1) {
+                // Overwrite reused backing bytes AFTER chunk 0 was read and BEFORE delivering 'FF'
+                reusable.fill(0x58);
+                wavHeaderOnly.copy(reusable, 0, 2, 4);
+                controller.enqueue(new Uint8Array(reusable.buffer, 0, 2));
+              } else if (step === 2) {
+                controller.enqueue(new Uint8Array(wavHeaderOnly.subarray(4)));
+              }
+              step += 1;
+            },
+            start(controller) {
+              init?.signal?.addEventListener('abort', () => {
+                try { controller.error(new Error('aborted')); } catch { /* ignore */ }
+              }, { once: true });
+            },
+          }, { highWaterMark: 0 });
+          return new Response(stream, { status: 200, headers: { 'content-type': 'audio/wav' } });
+        }) as typeof fetch,
+      }));
+      engine2.onCueChange((ev) => cues2.push(ev));
+      await engine2.saveConfig({ mode: 'openai_compat', syncBubbleWithSpeech: true, openai: { baseUrl: 'http://127.0.0.1:9/v1', model: 'm', voice: 'v', format: 'wav' } });
+      engine2.speak('只发头不发声音。', { cue: { sayId: 'fc2', beatTexts: ['只发头不发声音。'] } });
+      await waitFor(() => cues2.some((c) => c.sayId === 'fc2' && c.phase === 'fallback'));
+      await waitFor(() => !engine2.getStatus().speaking);
+      expect(engine2.getStatus().lastError).toContain('首字超时');
+
+      // 2b. audio/wav with > 44 bytes clears timer and continues past firstChunkTimeoutMs
+      const dir2b = mkdtempSync(join(tmpdir(), 'companion-tts-fc-wav-ok-'));
+      dirs.push(dir2b);
+      const emitted2b: TtsAudioChunk[] = [];
+      const engine2b = track(new TtsEngine({
+        deployDir: dir2b,
+        transport: { enqueueChunk: (c) => emitted2b.push(c), stop: () => {}, dispose: () => {} },
+        firstChunkTimeoutMs: 120,
+        fetchImpl: (async (_url, init) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(Buffer.concat([wavHeaderOnly, Buffer.alloc(128, 7)])));
+              const t = setTimeout(() => {
+                controller.enqueue(new Uint8Array(Buffer.alloc(2048, 8)));
+                controller.close();
+              }, 220);
+              init?.signal?.addEventListener('abort', () => {
+                clearTimeout(t);
+                try { controller.error(new Error('aborted')); } catch { /* ignore */ }
+              }, { once: true });
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'content-type': 'audio/x-wav' } });
+        }) as typeof fetch,
+      }));
+      await engine2b.saveConfig({ mode: 'openai_compat', openai: { baseUrl: 'http://127.0.0.1:9/v1', model: 'm', voice: 'v', format: 'wav' } });
+      engine2b.speak('有音频正文。');
+      await waitFor(() => emitted2b.some((c) => c.final));
+      expect(engine2b.getStatus().lastError).toBeNull();
+
+      // 2c. Non-RIFF audio/wav disarms immediately on first 4 bytes
+      const dir2c = mkdtempSync(join(tmpdir(), 'companion-tts-fc-wav-raw-'));
+      dirs.push(dir2c);
+      const emitted2c: TtsAudioChunk[] = [];
+      const engine2c = track(new TtsEngine({
+        deployDir: dir2c,
+        transport: { enqueueChunk: (c) => emitted2c.push(c), stop: () => {}, dispose: () => {} },
+        firstChunkTimeoutMs: 120,
+        fetchImpl: (async (_url, init) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new Uint8Array(Buffer.from('ID3\x04test')));
+              const t = setTimeout(() => {
+                controller.enqueue(new Uint8Array(Buffer.alloc(2048, 9)));
+                controller.close();
+              }, 220);
+              init?.signal?.addEventListener('abort', () => {
+                clearTimeout(t);
+                try { controller.error(new Error('aborted')); } catch { /* ignore */ }
+              }, { once: true });
+            },
+          });
+          return new Response(stream, { status: 200, headers: { 'content-type': 'audio/wave' } });
+        }) as typeof fetch,
+      }));
+      await engine2c.saveConfig({ mode: 'openai_compat', openai: { baseUrl: 'http://127.0.0.1:9/v1', model: 'm', voice: 'v', format: 'wav' } });
+      engine2c.speak('非RIFF载荷。');
+      await waitFor(() => emitted2c.some((c) => c.final));
+      expect(engine2c.getStatus().lastError).toBeNull();
+
+      // 3. Head-aware lookahead protection: seq=1 waits deterministically until seq=0 ends (> firstChunkTimeoutMs)
+      //    without false timeout, then succeeds once seq=0 finishes and seq=1 becomes head
+      const dir3 = mkdtempSync(join(tmpdir(), 'companion-tts-fc-head-'));
+      dirs.push(dir3);
+      const emitted3: TtsAudioChunk[] = [];
+      let releaseSeq1!: () => void;
+      const seq1Gate = new Promise<void>((r) => { releaseSeq1 = r; });
+      let callIdx = 0;
+      const engine3 = track(new TtsEngine({
+        deployDir: dir3,
+        transport: { enqueueChunk: (c) => emitted3.push(c), stop: () => {}, dispose: () => {} },
+        firstChunkTimeoutMs: 180,
+        fetchImpl: (async (_url, init) => {
+          const myIdx = callIdx++;
+          if (myIdx === 0) {
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                const t1 = setTimeout(() => controller.enqueue(new Uint8Array(Buffer.alloc(4096, 1))), 20);
+                const t2 = setTimeout(() => {
+                  controller.enqueue(new Uint8Array(Buffer.alloc(4096, 2)));
+                  controller.close();
+                  setTimeout(releaseSeq1, 20);
+                }, 300);
+                init?.signal?.addEventListener('abort', () => {
+                  clearTimeout(t1);
+                  clearTimeout(t2);
+                  releaseSeq1();
+                  try { controller.error(new Error('aborted')); } catch { /* ignore */ }
+                }, { once: true });
+              },
+            });
+            return new Response(stream, { status: 200, headers: { 'content-type': 'audio/pcm; rate=24000' } });
+          }
+          init?.signal?.addEventListener('abort', releaseSeq1, { once: true });
+          await seq1Gate;
+          if (init?.signal?.aborted) throw new Error('aborted');
+          return new Response(new Uint8Array(Buffer.alloc(4096, 3)), { status: 200, headers: { 'content-type': 'audio/pcm; rate=24000' } });
+        }) as typeof fetch,
+      }));
+      await engine3.saveConfig({ mode: 'openai_compat', openai: { baseUrl: 'http://127.0.0.1:9/v1', model: 'm', voice: 'v', format: 'pcm' } });
+      engine3.speak('第一句慢慢流。第二句排队等。');
+      await waitFor(() => emitted3.some((c) => c.seq === 1 && c.final), 2_000);
+      expect(engine3.getStatus().lastError).toBeNull();
+      expect(emitted3.some((c) => c.seq === 0 && c.final)).toBe(true);
+
+      // 4. Lookahead seq=1 stalling AFTER becoming head times out cleanly
+      const dir4 = mkdtempSync(join(tmpdir(), 'companion-tts-fc-head-stall-'));
+      dirs.push(dir4);
+      const emitted4: TtsAudioChunk[] = [];
+      const cues4: TtsCueEvent[] = [];
+      let callIdx4 = 0;
+      const engine4 = track(new TtsEngine({
+        deployDir: dir4,
+        transport: { enqueueChunk: (c) => emitted4.push(c), stop: () => {}, dispose: () => {} },
+        firstChunkTimeoutMs: 120,
+        fetchImpl: (async (_url, init) => {
+          const myIdx = callIdx4++;
+          if (myIdx === 0) {
+            return new Response(new Uint8Array(Buffer.alloc(2048, 1)), { status: 200, headers: { 'content-type': 'audio/pcm; rate=24000' } });
+          }
+          return await new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+          });
+        }) as typeof fetch,
+      }));
+      engine4.onCueChange((ev) => cues4.push(ev));
+      await engine4.saveConfig({ mode: 'openai_compat', syncBubbleWithSpeech: true, openai: { baseUrl: 'http://127.0.0.1:9/v1', model: 'm', voice: 'v', format: 'pcm' } });
+      engine4.speak('第一句很快。第二句卡死。', { cue: { sayId: 'fc4', beatTexts: ['第一句很快。', '第二句卡死。'] } });
+      await waitFor(() => cues4.some((c) => c.sayId === 'fc4' && c.phase === 'fallback'));
+      expect(emitted4.some((c) => c.seq === 0 && c.final)).toBe(true);
+      expect(engine4.getStatus().lastError).toContain('首字超时');
+
+      // 5. edge_tts hanging before first chunk times out and aborts via signal
+      const dir5 = mkdtempSync(join(tmpdir(), 'companion-tts-fc-edge-'));
+      dirs.push(dir5);
+      let edgeAborted = false;
+      const engine5 = track(new TtsEngine({
+        deployDir: dir5,
+        transport: { enqueueChunk: () => {}, stop: () => {}, dispose: () => {} },
+        firstChunkTimeoutMs: 100,
+        edgeSynthesizer: async (_text, opts) => await new Promise((_resolve, reject) => {
+          opts.signal?.addEventListener('abort', () => {
+            edgeAborted = true;
+            reject(new Error('aborted'));
+          }, { once: true });
+        }),
+      }));
+      await engine5.saveConfig({ mode: 'edge_tts' });
+      engine5.speak('等不到首字。');
+      await waitFor(() => edgeAborted);
+      await waitFor(() => !engine5.getStatus().speaking);
+      expect(engine5.getStatus().lastError).toContain('首字超时');
+
+      // 6. preview() also enforces firstChunkTimeoutMs and clears timer when audio arrives in time
+      const prev = await engine5.preview('试听超时');
+      expect(prev.ok).toBe(false);
+      expect(prev.error).toContain('首字超时');
+
+      const dir6 = mkdtempSync(join(tmpdir(), 'companion-tts-fc-edge-ok-'));
+      dirs.push(dir6);
+      const emitted6: TtsAudioChunk[] = [];
+      const engine6 = track(new TtsEngine({
+        deployDir: dir6,
+        transport: { enqueueChunk: (c) => emitted6.push(c), stop: () => {}, dispose: () => {} },
+        firstChunkTimeoutMs: 120,
+        edgeSynthesizer: async (_text, opts) => {
+          opts.onChunk?.(Buffer.alloc(1024, 1));
+          await delay(200);
+          if (opts.signal?.aborted) throw new Error('aborted');
+          opts.onChunk?.(Buffer.alloc(1024, 2));
+          return { bytes: Buffer.alloc(0), mime: 'audio/mpeg' };
+        },
+      }));
+      await engine6.saveConfig({ mode: 'edge_tts' });
+      engine6.speak('流式持续播报。');
+      await waitFor(() => emitted6.some((c) => c.final));
+      expect(engine6.getStatus().lastError).toBeNull();
+      const prevOk = await engine6.preview('试听成功');
+      expect(prevOk.ok).toBe(true);
+    } finally {
+      await Promise.allSettled(engines.map((e) => e.stop()));
     }
   });
 });

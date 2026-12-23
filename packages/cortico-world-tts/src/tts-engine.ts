@@ -149,7 +149,36 @@ export const MAX_TTS_RESPONSE_BYTES = 24 * 1024 * 1024;
 export const TTS_PLAYBACK_START_GRACE_MS = 1_500;
 /** Post-playback acoustic echo tail guard window when `protectInterruptDuringSpeech` is enabled. */
 export const TTS_ECHO_TAIL_PROTECT_MS = 400;
+/** Head-of-line timeout waiting for the first audio payload bytes before abandoning TTS. */
+export const TTS_FIRST_CHUNK_TIMEOUT_MS = 5_000;
+const WAV_HEADER_BYTES = 44;
 const MAX_BUFFERED_SENTENCES = 3;
+
+function createFirstAudioTracker(mime: string, onFirstAudio?: () => void): (chunk: Buffer) => void {
+  let fired = false;
+  if (!onFirstAudio) return () => {};
+  const isWav = mime === 'audio/wav' || mime === 'audio/x-wav' || mime === 'audio/wave';
+  let totalBytes = 0;
+  let riffHeader: Buffer = Buffer.alloc(0);
+  let riffChecked = !isWav;
+  let hasRiffPrefix = false;
+  return (chunk: Buffer) => {
+    if (fired || chunk.byteLength === 0) return;
+    totalBytes += chunk.byteLength;
+    if (!riffChecked) {
+      const need = 4 - riffHeader.byteLength;
+      const piece = Buffer.from(chunk.subarray(0, Math.min(need, chunk.byteLength)));
+      riffHeader = riffHeader.byteLength === 0 ? piece : Buffer.concat([riffHeader, piece]);
+      if (riffHeader.byteLength < 4) return;
+      riffChecked = true;
+      hasRiffPrefix = riffHeader.toString('ascii', 0, 4) === 'RIFF';
+    }
+    if (!hasRiffPrefix || totalBytes > WAV_HEADER_BYTES) {
+      fired = true;
+      onFirstAudio();
+    }
+  };
+}
 
 const EDGE_TRUSTED_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4';
 const EDGE_WS_BASE = 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1';
@@ -682,6 +711,10 @@ interface SentenceStreamState {
   lastFlushAt: number;
   bufferedParts: Array<{ bytes: Buffer; final: boolean }>;
   done: boolean;
+  firstAudioReceived: boolean;
+  firstChunkAbort: AbortController;
+  firstChunkTimedOut: boolean;
+  firstChunkTimer: ReturnType<typeof setTimeout> | null;
 }
 
 export class TtsEngine {
@@ -692,6 +725,7 @@ export class TtsEngine {
   private readonly proxy?: HostNetworkProxy;
   private readonly fetchImpl: typeof fetch;
   private readonly edgeSynthesizer: typeof synthesizeEdgeTts;
+  private readonly firstChunkTimeoutMs: number;
   private config: TtsConfig;
 
   private generationId = 0;
@@ -728,6 +762,7 @@ export class TtsEngine {
     envStore?: CompanionEnvStore;
     fetchImpl?: typeof fetch;
     edgeSynthesizer?: typeof synthesizeEdgeTts;
+    firstChunkTimeoutMs?: number;
   }) {
     const dir = join(opts.deployDir, 'tts');
     mkdirSync(dir, { recursive: true });
@@ -737,6 +772,9 @@ export class TtsEngine {
     this.proxy = opts.proxy;
     this.fetchImpl = opts.fetchImpl ?? fetch;
     this.edgeSynthesizer = opts.edgeSynthesizer ?? synthesizeEdgeTts;
+    this.firstChunkTimeoutMs = typeof opts.firstChunkTimeoutMs === 'number' && Number.isFinite(opts.firstChunkTimeoutMs) && opts.firstChunkTimeoutMs > 0
+      ? Math.max(1, Math.round(opts.firstChunkTimeoutMs))
+      : TTS_FIRST_CHUNK_TIMEOUT_MS;
     this.config = this.loadConfig();
     this.unsubPlayback = opts.transport.onPlaybackState?.((playing, gen, seq) => {
       if (gen !== undefined && gen !== this.generationId) return;
@@ -1152,23 +1190,59 @@ export class TtsEngine {
     return run;
   }
 
+  private formatFirstChunkTimeoutError(): string {
+    const label = this.firstChunkTimeoutMs >= 1000 && this.firstChunkTimeoutMs % 1000 === 0
+      ? `${this.firstChunkTimeoutMs / 1000} 秒`
+      : `${this.firstChunkTimeoutMs}ms`;
+    return `TTS 首字超时（${label}内未收到音频，已放弃）`;
+  }
+
+  private clearFirstChunkTimer(state: SentenceStreamState): void {
+    if (state.firstChunkTimer) {
+      clearTimeout(state.firstChunkTimer);
+      state.firstChunkTimer = null;
+    }
+  }
+
+  private armFirstChunkTimer(gen: number, seq: number, state: SentenceStreamState): void {
+    if (
+      gen !== this.generationId
+      || seq !== this.nextEmitSeq
+      || state.firstAudioReceived
+      || state.done
+      || state.firstChunkTimer
+      || state.firstChunkAbort.signal.aborted
+    ) {
+      return;
+    }
+    state.firstChunkTimer = setTimeout(() => {
+      state.firstChunkTimer = null;
+      if (gen !== this.generationId || seq !== this.nextEmitSeq || state.firstAudioReceived || state.done) return;
+      state.firstChunkTimedOut = true;
+      try { state.firstChunkAbort.abort(); } catch { /* ignore */ }
+    }, this.firstChunkTimeoutMs);
+    state.firstChunkTimer.unref?.();
+  }
+
   private async synthesizeSentenceStream(
     text: string,
     cfg: TtsConfig,
     apiKey: string,
     signal: AbortSignal,
     onChunk: (chunk: Buffer, mime: string, sampleRate?: number, channels?: number) => void,
+    onFirstAudio?: () => void,
   ): Promise<{ mime: string; sampleRate?: number; channels?: number }> {
     if (cfg.mode === 'edge_tts') {
       let streamed = false;
       let streamedBytes = 0;
+      const trackEdgeFirst = createFirstAudioTracker('audio/mpeg', onFirstAudio);
       const res = await this.edgeSynthesizer(text, {
         ...(this.proxy ? { proxy: this.proxy } : {}),
         voice: cfg.edge.voice,
         speed: cfg.speed,
         pitch: cfg.edge.pitch,
         signal,
-        timeoutMs: 15_000,
+        timeoutMs: Math.max(15_000, this.firstChunkTimeoutMs),
         onChunk: (frame) => {
           if (frame.byteLength > 0) {
             streamedBytes += frame.byteLength;
@@ -1176,6 +1250,7 @@ export class TtsEngine {
               throw new Error('Edge-TTS 返回音频体积超过上限');
             }
             streamed = true;
+            trackEdgeFirst(frame);
             onChunk(frame, 'audio/mpeg');
           }
         },
@@ -1185,6 +1260,7 @@ export class TtsEngine {
         if (res.bytes.byteLength > MAX_TTS_RESPONSE_BYTES) {
           throw new Error('Edge-TTS 返回音频体积超过上限');
         }
+        trackEdgeFirst(res.bytes);
         onChunk(res.bytes, res.mime);
       }
       return { mime: res.mime || 'audio/mpeg' };
@@ -1198,7 +1274,7 @@ export class TtsEngine {
       const endpoint = u.toString();
       const headers: Record<string, string> = { 'Content-Type': 'application/json' };
       if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
-      const timeoutSig = AbortSignal.timeout(25_000);
+      const timeoutSig = AbortSignal.timeout(Math.max(25_000, this.firstChunkTimeoutMs));
       const sig = AbortSignal.any([signal, timeoutSig]);
       const res = await this.fetchImpl(endpoint, {
         method: 'POST',
@@ -1230,6 +1306,7 @@ export class TtsEngine {
       const mime = isPcm ? 'audio/pcm' : (isGenericBinary ? FORMAT_MIMES[cfg.openai.format] : ctBase);
       const sampleRate = mime === 'audio/pcm' ? parseSampleRateFromContentType(rawCt, DEFAULT_PCM_SAMPLE_RATE) : undefined;
       const channels = mime === 'audio/pcm' ? parseChannelsFromContentType(rawCt, 1) : undefined;
+      const trackFirst = createFirstAudioTracker(mime, onFirstAudio);
 
       const abortError = () => new Error(timeoutSig.aborted && !signal.aborted ? 'TTS 合成超时' : '已中断语音合成');
 
@@ -1257,7 +1334,9 @@ export class TtsEngine {
               if (totalBytes > MAX_TTS_RESPONSE_BYTES) {
                 throw new Error('TTS 返回音频体积超过上限');
               }
-              onChunk(Buffer.from(value.buffer, value.byteOffset, value.byteLength), mime, sampleRate, channels);
+              const chunk = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+              trackFirst(chunk);
+              onChunk(chunk, mime, sampleRate, channels);
             }
           }
         } finally {
@@ -1280,6 +1359,7 @@ export class TtsEngine {
       if (bytes.byteLength > MAX_TTS_RESPONSE_BYTES) {
         throw new Error('TTS 返回音频体积超过上限');
       }
+      trackFirst(bytes);
       onChunk(bytes, mime, sampleRate, channels);
       return { mime, sampleRate, channels };
     }
@@ -1311,12 +1391,17 @@ export class TtsEngine {
         }
       }
       if (entry.done) {
+        this.clearFirstChunkTimer(entry);
         this.sentenceStreams.delete(seq);
         this.nextEmitSeq += 1;
         freed = true;
       } else {
         break;
       }
+    }
+    if (gen === this.generationId) {
+      const nextHead = this.sentenceStreams.get(this.nextEmitSeq);
+      if (nextHead) this.armFirstChunkTimer(gen, this.nextEmitSeq, nextHead);
     }
     if (
       freed
@@ -1338,6 +1423,7 @@ export class TtsEngine {
     for (let i = 0; i < toSpawn; i++) {
       this.activeWorkers += 1;
       const workerTask = (async () => {
+        let currentState: SentenceStreamState | null = null;
         try {
           while (!abort.signal.aborted && gen === this.generationId) {
             if (this.sentenceStreams.size >= MAX_BUFFERED_SENTENCES) break;
@@ -1351,10 +1437,17 @@ export class TtsEngine {
               lastFlushAt: Date.now(),
               bufferedParts: [],
               done: false,
+              firstAudioReceived: false,
+              firstChunkAbort: new AbortController(),
+              firstChunkTimedOut: false,
+              firstChunkTimer: null,
             };
+            currentState = state;
             this.sentenceStreams.set(next.seq, state);
+            this.armFirstChunkTimer(gen, next.seq, state);
 
-            await this.synthesizeSentenceStream(next.text, cfg, apiKey, abort.signal, (chunk, mime, sampleRate, channels) => {
+            const sentSignal = AbortSignal.any([abort.signal, state.firstChunkAbort.signal]);
+            await this.synthesizeSentenceStream(next.text, cfg, apiKey, sentSignal, (chunk, mime, sampleRate, channels) => {
               if (abort.signal.aborted || gen !== this.generationId) return;
               state.mime = mime;
               if (sampleRate) state.sampleRate = sampleRate;
@@ -1376,8 +1469,12 @@ export class TtsEngine {
                 state.bufferedParts.push({ bytes: packed, final: false });
                 this.flushReadyChunks(gen, cfg.volume);
               }
+            }, () => {
+              state.firstAudioReceived = true;
+              this.clearFirstChunkTimer(state);
             });
 
+            this.clearFirstChunkTimer(state);
             if (abort.signal.aborted || gen !== this.generationId) break;
             const tail = state.accum.length === 0
               ? Buffer.alloc(0)
@@ -1386,11 +1483,18 @@ export class TtsEngine {
             state.accumBytes = 0;
             state.bufferedParts.push({ bytes: tail, final: true });
             state.done = true;
+            currentState = null;
             this.flushReadyChunks(gen, cfg.volume);
           }
         } catch (err) {
           if (!abort.signal.aborted && gen === this.generationId) {
-            this.lastError = err instanceof Error ? err.message : String(err);
+            for (const st of this.sentenceStreams.values()) {
+              this.clearFirstChunkTimer(st);
+            }
+            const isAbortLike = err instanceof Error && (err.name === 'AbortError' || /abort|已中断语音合成/i.test(err.message));
+            this.lastError = currentState?.firstChunkTimedOut && isAbortLike
+              ? this.formatFirstChunkTimeoutError()
+              : (err instanceof Error ? err.message : String(err));
             console.warn('[tts-engine] synthesis failed:', this.lastError);
             // Close any partially-streamed head sentence (whether this worker or its sibling) so the player never stalls
             const head = this.sentenceStreams.get(this.nextEmitSeq);
@@ -1414,6 +1518,7 @@ export class TtsEngine {
             try { abort.abort(); } catch { /* ignore */ }
           }
         } finally {
+          if (currentState) this.clearFirstChunkTimer(currentState);
           if (gen === this.generationId) {
             this.activeWorkers = Math.max(0, this.activeWorkers - 1);
             if (
@@ -1554,22 +1659,51 @@ export class TtsEngine {
         : null) || '你好呀，我是你的桌面伴侣，现在已经可以用自然人声陪你聊天啦。';
       const clean = (typeof sampleText === 'string' ? cleanTtsText(sampleText) : '') || fallbackSample;
       const abort = new AbortController();
+      const firstChunkAbort = new AbortController();
+      let firstChunkTimedOut = false;
+      let firstAudioReceived = false;
+      let firstChunkTimer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+        firstChunkTimer = null;
+        if (firstAudioReceived) return;
+        firstChunkTimedOut = true;
+        try { firstChunkAbort.abort(); } catch { /* ignore */ }
+      }, this.firstChunkTimeoutMs);
+      firstChunkTimer.unref?.();
+      const clearPreviewTimer = () => {
+        if (firstChunkTimer) {
+          clearTimeout(firstChunkTimer);
+          firstChunkTimer = null;
+        }
+      };
       const chunks: Buffer[] = [];
       let previewBytes = 0;
       let resolvedMime = cfg.mode === 'edge_tts' ? 'audio/mpeg' : FORMAT_MIMES[cfg.openai.format];
       let resolvedRate: number | undefined;
       let resolvedChannels: number | undefined;
-      await this.synthesizeSentenceStream(clean, cfg, apiKey, abort.signal, (chunk, mime, sampleRate, channels) => {
-        previewBytes += chunk.byteLength;
-        if (previewBytes > MAX_TTS_RESPONSE_BYTES) {
-          abort.abort();
-          throw new Error('TTS 试听音频体积超过上限');
+      try {
+        await this.synthesizeSentenceStream(clean, cfg, apiKey, AbortSignal.any([abort.signal, firstChunkAbort.signal]), (chunk, mime, sampleRate, channels) => {
+          previewBytes += chunk.byteLength;
+          if (previewBytes > MAX_TTS_RESPONSE_BYTES) {
+            abort.abort();
+            throw new Error('TTS 试听音频体积超过上限');
+          }
+          chunks.push(chunk);
+          resolvedMime = mime;
+          if (sampleRate) resolvedRate = sampleRate;
+          if (channels) resolvedChannels = channels;
+        }, () => {
+          firstAudioReceived = true;
+          clearPreviewTimer();
+        });
+      } catch (err) {
+        const isAbortLike = err instanceof Error && (err.name === 'AbortError' || /abort|已中断语音合成/i.test(err.message));
+        if (firstChunkTimedOut && isAbortLike) {
+          throw new Error(this.formatFirstChunkTimeoutError());
         }
-        chunks.push(chunk);
-        resolvedMime = mime;
-        if (sampleRate) resolvedRate = sampleRate;
-        if (channels) resolvedChannels = channels;
-      });
+        throw err;
+      } finally {
+        clearPreviewTimer();
+      }
       let bytes: Buffer = Buffer.concat(chunks);
       if (resolvedMime === 'audio/pcm') {
         bytes = wrapPcmAsWav(bytes, resolvedRate ?? DEFAULT_PCM_SAMPLE_RATE, resolvedChannels ?? 1);
@@ -1598,6 +1732,9 @@ export class TtsEngine {
       this.activeAbort = null;
     }
     this.pendingSentences = [];
+    for (const st of this.sentenceStreams.values()) {
+      this.clearFirstChunkTimer(st);
+    }
     this.sentenceStreams.clear();
     this.activeCfg = null;
     this.activeApiKey = '';
